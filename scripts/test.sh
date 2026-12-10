@@ -40,9 +40,18 @@ while IFS= read -r f; do
 done < <(find x/terminal -name '*.kova' | sort)
 "${KOVA_BIN}" check "${KOVA_FILES[@]}"
 
-echo "=== 3. Executable Pure-Kova Conformance Suites (Stage 1 / Stage 2 / Stage 3) ==="
-"${KOVA_BIN}" run tests/conformance/ui_terminal_stage1.kova
-"${KOVA_BIN}" run tests/conformance/ui_terminal_stage2.kova
-"${KOVA_BIN}" run tests/conformance/ui_terminal_stage3.kova
+echo "=== 3. Pure-Kova Conformance Suites (Stage 1 / Stage 2 / Stage 3) ==="
+for suite in \
+    tests/conformance/ui_terminal_stage1.kova \
+    tests/conformance/ui_terminal_stage2.kova \
+    tests/conformance/ui_terminal_stage3.kova; do
+    if [[ "$(uname -s)" == "Linux" ]]; then
+        echo "running ${suite}"
+        "${KOVA_BIN}" run "${suite}"
+    else
+        echo "checking ${suite} (kova run is Linux-only on current macOS nightly SDK)"
+        "${KOVA_BIN}" check "${suite}"
+    fi
+done
 
 echo "=== All Kova Terminal checks passed ==="
