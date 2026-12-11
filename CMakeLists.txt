@@ -254,7 +254,9 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/${_kova_src}"
                 --emit-obj --export-only --release
                 -o "${_obj}"
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_kova_src}"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/${_kova_src}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/testing/vt_test_abi.kova"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
             VERBATIM
         )
@@ -290,9 +292,7 @@ if(BUILD_TESTING)
         add_test(NAME kova_terminal_a01_host_tests COMMAND kova_terminal_a01_host_tests)
     endif()
 
-    add_executable(kova_terminal_input_encoder_tests tests/input_encoder/test_input_encoder_cabi.cpp)
-    target_include_directories(kova_terminal_input_encoder_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_input_encoder_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_input_encoder_tests tests/input_encoder/test_input_encoder_ctest.kova)
     add_test(NAME kova_terminal_input_encoder_tests COMMAND kova_terminal_input_encoder_tests)
 
     kova_add_pure_kova_test(kova_terminal_a04_config_ime_tests tests/test_terminal_a04_config_ime.kova)
@@ -301,9 +301,7 @@ if(BUILD_TESTING)
     kova_add_pure_kova_test(kova_terminal_a03_scrollback_tests tests/test_terminal_a03_scrollback.kova)
     add_test(NAME kova_terminal_a03_scrollback_tests COMMAND kova_terminal_a03_scrollback_tests)
 
-    add_executable(kova_terminal_vt_editing_scroll_tests tests/vt_editing_scroll/test_vt_editing_scroll.cpp)
-    target_include_directories(kova_terminal_vt_editing_scroll_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_vt_editing_scroll_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_vt_editing_scroll_tests tests/vt_editing_scroll/test_vt_editing_scroll_ctest.kova)
     add_test(NAME kova_terminal_vt_editing_scroll_tests COMMAND kova_terminal_vt_editing_scroll_tests)
 
     kova_add_pure_kova_test(kova_terminal_custom_glyphs_tests tests/custom_glyphs/test_custom_glyphs_ligatures.kova)
@@ -321,9 +319,7 @@ if(BUILD_TESTING)
     kova_add_pure_kova_test(kova_terminal_d03_tabs_splits_tests tests/test_terminal_d03_tabs_splits.kova)
     add_test(NAME kova_terminal_d03_tabs_splits_tests COMMAND kova_terminal_d03_tabs_splits_tests)
 
-    add_executable(kova_terminal_vt_dec_modes_tests tests/vt_dec_modes/test_vt_dec_modes.cpp)
-    target_include_directories(kova_terminal_vt_dec_modes_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_vt_dec_modes_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_vt_dec_modes_tests tests/vt_dec_modes/test_vt_dec_modes_ctest.kova)
     add_test(NAME kova_terminal_vt_dec_modes_tests COMMAND kova_terminal_vt_dec_modes_tests)
 
     kova_add_pure_kova_test(kova_terminal_vi_hints_tests tests/vi_hints/test_vi_copy_and_quick_hints.kova)
@@ -347,9 +343,7 @@ if(BUILD_TESTING)
     kova_add_pure_kova_test(kova_terminal_semantic_lens_tests tests/semantic_lens/test_semantic_data_lens.kova)
     add_test(NAME kova_terminal_semantic_lens_tests COMMAND kova_terminal_semantic_lens_tests)
 
-    add_executable(kova_terminal_vt_colors_sgr_tests tests/vt_colors_sgr/test_vt_colors_sgr.cpp)
-    target_include_directories(kova_terminal_vt_colors_sgr_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_vt_colors_sgr_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_vt_colors_sgr_tests tests/vt_colors_sgr/test_vt_colors_sgr_ctest.kova)
     add_test(NAME kova_terminal_vt_colors_sgr_tests COMMAND kova_terminal_vt_colors_sgr_tests)
 
     kova_add_pure_kova_test(kova_terminal_command_editor_tests tests/command_editor/test_command_editor.kova)
@@ -371,17 +365,13 @@ if(BUILD_TESTING)
     kova_add_pure_kova_test(kova_terminal_c04_graphics_notifications_tests tests/graphics_notifications/test_graphics_notifications.kova)
     add_test(NAME kova_terminal_c04_graphics_notifications_tests COMMAND kova_terminal_c04_graphics_notifications_tests)
 
-    add_executable(kova_terminal_kitty_input_mouse_tests tests/kitty_input_mouse/test_kitty_input_mouse.cpp)
-    target_include_directories(kova_terminal_kitty_input_mouse_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_kitty_input_mouse_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_kitty_input_mouse_tests tests/kitty_input_mouse/test_kitty_input_mouse_ctest.kova)
     add_test(NAME kova_terminal_kitty_input_mouse_tests COMMAND kova_terminal_kitty_input_mouse_tests)
 
     kova_add_pure_kova_test(kova_terminal_multifont_emoji_tests tests/multifont_emoji/test_multifont_emoji_hidpi.kova)
     add_test(NAME kova_terminal_multifont_emoji_tests COMMAND kova_terminal_multifont_emoji_tests)
 
-    add_executable(kova_terminal_unicode_grapheme_tests tests/unicode_grapheme/test_unicode_grapheme.cpp)
-    target_include_directories(kova_terminal_unicode_grapheme_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_unicode_grapheme_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_unicode_grapheme_tests tests/unicode_grapheme/test_unicode_grapheme_ctest.kova)
     add_test(NAME kova_terminal_unicode_grapheme_tests COMMAND kova_terminal_unicode_grapheme_tests)
 
     add_executable(kova_terminal_mux_daemon_tests tests/mux_daemon/test_mux_daemon_runner.c)

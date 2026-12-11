@@ -1,0 +1,294 @@
+//! Pure-Kova CTest suite: Kitty Keyboard Protocol (`CSI u`), xterm `modifyOtherKeys` & Fine Mouse `1000/1002/1003/1016` (TERMINA-9).
+//! Replaces tests/kitty_input_mouse/test_kitty_input_mouse.cpp with 100% assertion parity.
+
+package tests.kitty_input_mouse.test_kitty_input_mouse_ctest
+
+import std.fmt.{fmt_u64}
+import x.terminal.testing.vt_test_abi.{
+    KEY_EVENT_PRESS, KEY_EVENT_RELEASE, KEY_EVENT_REPEAT,
+    KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT, KITTY_MOD_SUPER,
+    MOUSE_ACT_DRAG, MOUSE_ACT_HOVER_MOVE, MOUSE_ACT_PRESS, MOUSE_ACT_RELEASE, MOUSE_ACT_WHEEL_UP,
+    MOUSE_TRACK_ANY_1003, MOUSE_TRACK_BUTTON_1002, MOUSE_TRACK_NORMAL_1000, MOUSE_TRACK_OFF,
+    KittyKeyEventC,
+    bytes_to_str, check, drain_reply, feed_str,
+    kova_pty_pal_calloc, kova_pty_pal_free,
+    kova_vt_session_create, kova_vt_session_destroy,
+    kova_vt_session_encode_kitty_key, kova_vt_session_encode_mouse_event,
+    kova_vt_session_kitty_kbd_flags, kova_vt_session_kitty_kbd_stack_depth,
+    kova_vt_session_modify_other_keys_mode, kova_vt_session_mouse_sgr_pixels_1016,
+    kova_vt_session_mouse_track_mode,
+}
+
+@io
+fn encode_kitty_full(
+    s: usize,
+    key_code: u32,
+    mods: u8,
+    event_type: u8,
+    shifted: u32,
+    base_key: u32,
+    text_cp: u32,
+) -> String {
+    let ev_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[KittyKeyEventC]())) }
+    unsafe {
+        ptr_store[KittyKeyEventC](builtin.bitcast[i64](ev_ptr), 0, KittyKeyEventC {
+            key_code: key_code,
+            shifted_key: shifted,
+            base_layout_key: base_key,
+            associated_text_cp: text_cp,
+            modifiers: mods,
+            event_type: event_type,
+        })
+    }
+    let buf = unsafe { kova_pty_pal_calloc(128, 1) }
+    let n = unsafe { kova_vt_session_encode_kitty_key(s, ev_ptr, buf, 128) }
+    let out = bytes_to_str(buf, n)
+    unsafe {
+        kova_pty_pal_free(buf)
+        kova_pty_pal_free(ev_ptr)
+    }
+    return out
+}
+
+@io
+fn encode_kitty(s: usize, key_code: u32, mods: u8) -> String {
+    return encode_kitty_full(s, key_code, mods, KEY_EVENT_PRESS, 0, 0, 0)
+}
+
+@io
+fn encode_mouse(s: usize, button: u8, action: u8, col: u32, row: u32, px_x: u32, px_y: u32) -> String {
+    let buf = unsafe { kova_pty_pal_calloc(128, 1) }
+    let n = unsafe { kova_vt_session_encode_mouse_event(s, button, action, col, row, px_x, px_y, 0, buf, 128) }
+    let out = bytes_to_str(buf, n)
+    unsafe { kova_pty_pal_free(buf) }
+    return out
+}
+
+// 1. Kitty keyboard protocol stack: push, pop, set/OR/AND-NOT, query, overflow clamp & RIS reset
+@io
+fn test_kitty_stack_operations_and_query() -> void {
+    let s = unsafe { kova_vt_session_create(80, 24) }
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 0, "initial flags 0")
+    check(unsafe { kova_vt_session_kitty_kbd_stack_depth(s) } == 0, "initial depth 0")
+
+    feed_str(s, "\x1b[?u")
+    check(drain_reply(s) == "\x1b[?0u", "initial Kitty query must reply \\x1b[?0u")
+
+    feed_str(s, "\x1b[>1u\x1b[>7u\x1b[?u")
+    check(unsafe { kova_vt_session_kitty_kbd_stack_depth(s) } == 2, "depth 2")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 7, "flags 7")
+    check(drain_reply(s) == "\x1b[?7u", "query 7")
+
+    // Set OR (mode 2): 7 | 8 = 15
+    feed_str(s, "\x1b[=8;2u\x1b[?u")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 15, "OR 15")
+    check(drain_reply(s) == "\x1b[?15u", "query 15")
+
+    // Set AND-NOT (mode 3): 15 & ~4 = 11
+    feed_str(s, "\x1b[=4;3u\x1b[?u")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 11, "AND-NOT 11")
+    check(drain_reply(s) == "\x1b[?11u", "query 11")
+
+    // Set exact (mode 1 default): 3
+    feed_str(s, "\x1b[=3u")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 3, "set exact 3")
+
+    // Pop 1 -> returns to 1
+    feed_str(s, "\x1b[<u")
+    check(unsafe { kova_vt_session_kitty_kbd_stack_depth(s) } == 1, "pop depth 1")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 1, "pop flags 1")
+
+    // Over-pop clamps cleanly to 0 without underflow
+    feed_str(s, "\x1b[<99u")
+    check(unsafe { kova_vt_session_kitty_kbd_stack_depth(s) } == 0, "over-pop depth 0")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 0, "over-pop flags 0")
+
+    // Bounded depth-16 circular overflow eviction (push 20 entries)
+    let mut i: u64 = 1
+    while i <= 20 {
+        feed_str(s, "\x1b[>" + fmt_u64(i & 31) + "u")
+        i = i + 1
+    }
+    check(unsafe { kova_vt_session_kitty_kbd_stack_depth(s) } == 16, "overflow clamped depth 16")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 20, "overflow top flags 20")
+
+    // ESC c (RIS) resets Kitty keyboard stack completely
+    feed_str(s, "\x1b" + "c")
+    check(unsafe { kova_vt_session_kitty_kbd_stack_depth(s) } == 0, "RIS depth 0")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 0, "RIS flags 0")
+
+    unsafe { kova_vt_session_destroy(s) }
+}
+
+// 2. Primary vs Alternate Screen isolated stacks
+@io
+fn test_primary_vs_alternate_screen_stack_isolation() -> void {
+    let s = unsafe { kova_vt_session_create(80, 24) }
+
+    check(encode_kitty(s, 105, KITTY_MOD_CTRL) == "\t", "legacy Ctrl+I in shell before TUI")
+
+    feed_str(s, "\x1b[?1049h\x1b[>31u\x1b[?u")
+    check(drain_reply(s) == "\x1b[?31u", "alt screen query 31")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 31, "alt screen flags 31")
+    check(encode_kitty(s, 105, KITTY_MOD_CTRL) == "\x1b[105;5u", "alt screen Ctrl+I CSI u")
+
+    // Crashed TUI exits ?1049l without CSI < u
+    feed_str(s, "\x1b[?1049l\x1b[?u")
+    check(drain_reply(s) == "\x1b[?0u", "exiting alt screen must restore Primary stack (0)")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 0, "primary flags 0")
+    check(encode_kitty(s, 105, KITTY_MOD_CTRL) == "\t", "zero CSI u leakage back into Primary shell after crashed TUI")
+
+    // Primary pushes flags=1; fresh alt screen starts cleanly at 0
+    feed_str(s, "\x1b[>1u\x1b[?1049h\x1b[?u")
+    check(drain_reply(s) == "\x1b[?0u", "fresh alt screen starts with clean stack (0)")
+    feed_str(s, "\x1b[>15u\x1b[?1049l")
+    check(unsafe { kova_vt_session_kitty_kbd_flags(s) } == 1, "Primary screen's own stack (1) preserved across alt screen")
+
+    unsafe { kova_vt_session_destroy(s) }
+}
+
+// 3. Full Kitty CSI u key encoding matrix via C ABI
+@io
+fn test_kitty_csi_u_encoding_cabi() -> void {
+    let s = unsafe { kova_vt_session_create(80, 24) }
+    feed_str(s, "\x1b[>1u")
+
+    check(encode_kitty(s, 105, KITTY_MOD_CTRL) == "\x1b[105;5u", "Ctrl+I")
+    check(encode_kitty(s, 0x110001, 0) == "\t", "Tab disambiguated from Ctrl+I")
+    check(encode_kitty(s, 109, KITTY_MOD_CTRL) == "\x1b[109;5u", "Ctrl+M")
+    check(encode_kitty(s, 0x110000, 0) == "\r", "Enter disambiguated from Ctrl+M")
+    check(encode_kitty(s, 0x110000, KITTY_MOD_SHIFT) == "\x1b[13;2u", "Shift+Enter")
+    check(encode_kitty(s, 59, KITTY_MOD_CTRL) == "\x1b[59;5u", "Ctrl+;")
+    check(encode_kitty(s, 0x110002, 0) == "\x1b[27u", "Escape disambiguated")
+    check(encode_kitty(s, 99, KITTY_MOD_SUPER) == "\x1b[99;9u", "Super+c")
+    check(encode_kitty_full(s, 97, 0, KEY_EVENT_RELEASE, 0, 0, 0) == "", "release silent without flag 2")
+
+    // Flags 7 (disambiguate + events + alternates)
+    feed_str(s, "\x1b[=7u")
+    check(
+        encode_kitty_full(s, 97, KITTY_MOD_SHIFT | KITTY_MOD_CTRL, KEY_EVENT_REPEAT, 65, 0, 0) == "\x1b[97:65;6:2u",
+        "Ctrl+Shift+A repeat with shifted alternate",
+    )
+    check(encode_kitty_full(s, 97, 0, KEY_EVENT_RELEASE, 0, 0, 0) == "\x1b[97;1:3u", "key release event")
+    check(
+        encode_kitty_full(s, 0x0441, KITTY_MOD_SHIFT | KITTY_MOD_CTRL, KEY_EVENT_PRESS, 0x0421, 99, 0) == "\x1b[1089:1057:99;6u",
+        "Ctrl+Shift+Cyrillic with shifted and Latin base layout key under flags=7",
+    )
+    feed_str(s, "\x1b[=15u")
+    check(
+        encode_kitty_full(s, 0x0441, KITTY_MOD_SHIFT, KEY_EVENT_PRESS, 0x0421, 99, 0) == "\x1b[1089:1057:99;2u",
+        "Shift+Cyrillic with shifted and Latin base layout key under flags=15",
+    )
+
+    // Flags 24 (all keys + associated text)
+    feed_str(s, "\x1b[=24u")
+    check(encode_kitty_full(s, 97, 0, KEY_EVENT_PRESS, 0, 0, 0) == "\x1b[97;1;97u", "flag 8+16 associated text")
+    check(encode_kitty_full(s, 0x110000, 0, KEY_EVENT_PRESS, 0, 0, 0) == "\x1b[13u", "flag 8 plain Enter as CSI 13u")
+
+    unsafe { kova_vt_session_destroy(s) }
+}
+
+// 4. xterm modifyOtherKeys (`CSI > 4 ; mode m`) fallback & priority
+@io
+fn test_xterm_modify_other_keys() -> void {
+    let s = unsafe { kova_vt_session_create(80, 24) }
+    check(unsafe { kova_vt_session_modify_other_keys_mode(s) } == 0, "initial modifyOtherKeys 0")
+
+    feed_str(s, "\x1b[>4;1m")
+    check(unsafe { kova_vt_session_modify_other_keys_mode(s) } == 1, "modifyOtherKeys 1")
+    check(encode_kitty(s, 0x110000, KITTY_MOD_SHIFT) == "\x1b[27;2;13~", "mode 1 Shift+Enter")
+    check(encode_kitty(s, 105, KITTY_MOD_CTRL) == "\x1b[27;5;105~", "mode 1 Ctrl+I")
+    check(encode_kitty(s, 109, KITTY_MOD_CTRL) == "\x1b[27;5;109~", "mode 1 Ctrl+M")
+    check(encode_kitty(s, 59, KITTY_MOD_CTRL) == "\x1b[27;5;59~", "mode 1 Ctrl+;")
+    check(encode_kitty(s, 97, KITTY_MOD_CTRL) == "\x01", "mode 1 Ctrl+A remains legacy 0x01")
+
+    feed_str(s, "\x1b[>4;2m")
+    check(unsafe { kova_vt_session_modify_other_keys_mode(s) } == 2, "modifyOtherKeys 2")
+    check(encode_kitty(s, 97, KITTY_MOD_CTRL) == "\x1b[27;5;97~", "mode 2 Ctrl+A -> CSI 27;5;97~")
+    check(encode_kitty(s, 97, KITTY_MOD_ALT) == "\x1b[27;3;97~", "mode 2 Alt+A -> CSI 27;3;97~")
+
+    // Kitty protocol takes precedence when pushed; popping restores modifyOtherKeys
+    feed_str(s, "\x1b[>1u")
+    check(encode_kitty(s, 97, KITTY_MOD_CTRL) == "\x1b[97;5u", "Kitty overrides modifyOtherKeys")
+    feed_str(s, "\x1b[<u")
+    check(encode_kitty(s, 97, KITTY_MOD_CTRL) == "\x1b[27;5;97~", "popping Kitty restores modifyOtherKeys")
+
+    // Reset via CSI > 4 m
+    feed_str(s, "\x1b[>4m")
+    check(unsafe { kova_vt_session_modify_other_keys_mode(s) } == 0, "reset modifyOtherKeys 0")
+    check(encode_kitty(s, 97, KITTY_MOD_CTRL) == "\x01", "legacy Ctrl+A restored")
+
+    unsafe { kova_vt_session_destroy(s) }
+}
+
+// 5. Fine-grained mouse tracking (1000 / 1002 / 1003 / 1016) + DECRQM
+@io
+fn test_fine_mouse_tracking_modes_and_sgr_pixels() -> void {
+    let s = unsafe { kova_vt_session_create(80, 24) }
+    check(unsafe { kova_vt_session_mouse_track_mode(s) } == MOUSE_TRACK_OFF, "mouse off")
+    check(!unsafe { kova_vt_session_mouse_sgr_pixels_1016(s) }, "1016 off")
+    check(encode_mouse(s, 0, MOUSE_ACT_PRESS, 5, 3, 50, 48) == "", "press silent when off")
+
+    // Mode 1000 + 1006: Click & Wheel ONLY
+    feed_str(s, "\x1b[?1000h\x1b[?1006h")
+    check(unsafe { kova_vt_session_mouse_track_mode(s) } == MOUSE_TRACK_NORMAL_1000, "mode 1000")
+    check(encode_mouse(s, 0, MOUSE_ACT_PRESS, 5, 3, 50, 48) == "\x1b[<0;6;4M", "1000 press")
+    check(encode_mouse(s, 0, MOUSE_ACT_RELEASE, 5, 3, 50, 48) == "\x1b[<0;6;4m", "1000 release")
+    check(encode_mouse(s, 0, MOUSE_ACT_WHEEL_UP, 5, 3, 50, 48) == "\x1b[<64;6;4M", "1000 wheel up")
+    check(encode_mouse(s, 0, MOUSE_ACT_DRAG, 6, 3, 60, 48) == "", "1000 must suppress drag")
+    check(encode_mouse(s, 0, MOUSE_ACT_HOVER_MOVE, 6, 3, 60, 48) == "", "1000 must suppress hover")
+
+    // DECRQM
+    feed_str(s, "\x1b[?1000$p")
+    check(drain_reply(s) == "\x1b[?1000;1$y", "DECRQM 1000=1")
+    feed_str(s, "\x1b[?1002$p")
+    check(drain_reply(s) == "\x1b[?1002;2$y", "DECRQM 1002=2")
+    feed_str(s, "\x1b[?1006$p")
+    check(drain_reply(s) == "\x1b[?1006;1$y", "DECRQM 1006=1")
+    feed_str(s, "\x1b[?1016$p")
+    check(drain_reply(s) == "\x1b[?1016;2$y", "DECRQM 1016=2")
+
+    // Mode 1002: Drag enabled, Hover suppressed
+    feed_str(s, "\x1b[?1002h")
+    check(unsafe { kova_vt_session_mouse_track_mode(s) } == MOUSE_TRACK_BUTTON_1002, "mode 1002")
+    check(encode_mouse(s, 0, MOUSE_ACT_DRAG, 6, 3, 60, 48) == "\x1b[<32;7;4M", "1002 drag")
+    check(encode_mouse(s, 0, MOUSE_ACT_HOVER_MOVE, 6, 3, 60, 48) == "", "1002 must suppress hover")
+
+    // Mode 1003: Hover enabled
+    feed_str(s, "\x1b[?1003h")
+    check(unsafe { kova_vt_session_mouse_track_mode(s) } == MOUSE_TRACK_ANY_1003, "mode 1003")
+    check(encode_mouse(s, 0, MOUSE_ACT_HOVER_MOVE, 6, 3, 60, 48) == "\x1b[<35;7;4M", "1003 hover")
+
+    // Mode 1016 (SGR-Pixels)
+    feed_str(s, "\x1b[?1016h")
+    check(unsafe { kova_vt_session_mouse_sgr_pixels_1016(s) }, "1016 enabled")
+    feed_str(s, "\x1b[?1016$p")
+    check(drain_reply(s) == "\x1b[?1016;1$y", "DECRQM 1016=1")
+    feed_str(s, "\x1b[?1006$p")
+    check(drain_reply(s) == "\x1b[?1006;2$y", "1016 supersedes 1006 coordinate encoding")
+    check(encode_mouse(s, 0, MOUSE_ACT_PRESS, 6, 3, 642, 318) == "\x1b[<0;642;318M", "1016 press px")
+    check(encode_mouse(s, 0, MOUSE_ACT_RELEASE, 6, 3, 642, 318) == "\x1b[<0;642;318m", "1016 release px")
+    check(encode_mouse(s, 0, MOUSE_ACT_HOVER_MOVE, 6, 3, 642, 318) == "\x1b[<35;642;318M", "1016 hover px")
+
+    // ESC c (RIS) resets mouse tracking & pixel mode
+    feed_str(s, "\x1b" + "c")
+    check(unsafe { kova_vt_session_mouse_track_mode(s) } == MOUSE_TRACK_OFF, "RIS mouse off")
+    check(!unsafe { kova_vt_session_mouse_sgr_pixels_1016(s) }, "RIS 1016 off")
+    check(encode_mouse(s, 0, MOUSE_ACT_PRESS, 6, 3, 642, 318) == "", "RIS press silent")
+
+    unsafe { kova_vt_session_destroy(s) }
+}
+
+@export
+@io
+pub fn kova_test_main(argc: i32, argv: usize) -> i32 {
+    let _ = argc
+    let _ = argv
+    test_kitty_stack_operations_and_query()
+    test_primary_vs_alternate_screen_stack_isolation()
+    test_kitty_csi_u_encoding_cabi()
+    test_xterm_modify_other_keys()
+    test_fine_mouse_tracking_modes_and_sgr_pixels()
+    println("[PASS] TERMINA-9 Kitty Keyboard Protocol + xterm modifyOtherKeys + Fine Mouse 1000/1002/1003/1016")
+    return 0
+}
