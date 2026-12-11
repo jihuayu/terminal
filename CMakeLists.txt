@@ -211,6 +211,21 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_custom_glyphs_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_custom_glyphs_tests COMMAND kova_terminal_custom_glyphs_tests)
 
+    add_executable(kova_terminal_chunk_invariance_tests tests/conformance/test_vt_chunk_invariance_and_corpora.cpp)
+    target_include_directories(kova_terminal_chunk_invariance_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_compile_definitions(kova_terminal_chunk_invariance_tests PRIVATE
+        "KOVA_TERMINAL_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\"")
+    target_link_libraries(kova_terminal_chunk_invariance_tests PRIVATE kova_terminal)
+    add_test(NAME kova_terminal_chunk_invariance_tests COMMAND kova_terminal_chunk_invariance_tests)
+
+    add_executable(kova_terminal_fuzz_defense_tests tests/fuzz/test_vt_fuzz_defense.cpp)
+    target_include_directories(kova_terminal_fuzz_defense_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_fuzz_defense_tests PRIVATE kova_terminal)
+    if(WIN32)
+        target_link_libraries(kova_terminal_fuzz_defense_tests PRIVATE psapi)
+    endif()
+    add_test(NAME kova_terminal_fuzz_defense_tests COMMAND kova_terminal_fuzz_defense_tests)
+
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
         # console child over ConPTY instead of `/bin/sh -c` scripts.
