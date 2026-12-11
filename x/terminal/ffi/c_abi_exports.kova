@@ -43,6 +43,9 @@ import x.terminal.view.custom_glyphs.{
     classify_custom_glyph, match_ligature_run_cells, rasterize_custom_glyph_alpha,
 }
 import x.terminal.view.ime_overlay.{ImeOverlayGeometryC, compute_ime_overlay_geometry}
+import x.terminal.view.interaction_a11y.{
+    WordBoundaryConfig, classify_word_char_class, compute_drag_edge_autoscroll,
+}
 import x.terminal.view.terminal_view.{MonospaceCellMetrics}
 import x.terminal.workbench.config.{
     TerminalConfig, clone_terminal_config, default_terminal_config, parse_terminal_config_toml,
@@ -50,7 +53,7 @@ import x.terminal.workbench.config.{
 }
 import x.terminal.workbench.split_tabs_workbench.{
     BUILTIN_THEME_COUNT, TerminalThemePalette, builtin_theme_by_index, lookup_builtin_theme,
-    wcag_contrast_ratio_x100,
+    clamp_split_ratio_x1000, derive_pane_grid_cells, wcag_contrast_ratio_x100,
 }
 
 // ============================================================================
@@ -3276,4 +3279,1239 @@ pub fn kova_terminal_renderer_v2_set_glyph_opts(
     ligatures: bool,
 ) -> bool {
     return renderer_v2_set_glyph_opts_obj(renderer, custom_glyphs, ligatures)
+}
+
+// ============================================================================
+// TERMINA-16: Recursive Split Tree, Tabs, Zoom, Close Guard, CWD Inheritance,
+//             Smart Selection & Zero-Alloc On-Demand Hover Scanner C11 ABI
+// ============================================================================
+
+@repr(c)
+struct SplitWbTabRaw {
+    tab_id: u32,
+    root_node_id: u32,
+    focused_pane_id: u32,
+    zoomed_pane_id: u32,
+}
+
+@repr(c)
+struct SplitWbNodeRaw {
+    node_id: u32,
+    tab_id: u32,
+    is_split: u8,
+    split_dir: u8, // 0 = HorizontalLeftRight, 1 = VerticalTopBottom
+    pad0: u16,
+    pane_id: u32,
+    ratio_x1000: u32,
+    left_node_id: u32,
+    right_node_id: u32,
+    parent_node_id: u32,
+}
+
+@repr(c)
+struct SplitWbPaneRaw {
+    pane_id: u32,
+    tab_id: u32,
+    session: usize,
+    cwd: RawBuf,
+}
+
+@repr(c)
+struct SplitWbObj {
+    active_tab_id: u32,
+    focused_pane_id: u32,
+    next_node_id: u32,
+    pad0: u32,
+    tabs_ptr: usize,
+    tabs_len: usize,
+    tabs_cap: usize,
+    nodes_ptr: usize,
+    nodes_len: usize,
+    nodes_cap: usize,
+    panes_ptr: usize,
+    panes_len: usize,
+    panes_cap: usize,
+}
+
+@repr(c)
+pub struct TerminalPaneLayoutC {
+    pub pane_id: u32,
+    pub tab_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub cols: u32,
+    pub rows: u32,
+    pub zoomed: bool,
+}
+
+@repr(c)
+pub struct TerminalHoverTargetC {
+    pub kind: u32, // 0=None, 1=ExplicitOsc8Url, 2=ImplicitUrl, 3=FileLineCol
+    pub col_start: u32,
+    pub col_end: u32,
+    pub line: u32,
+    pub column: u32,
+    pub target_len: u32,
+}
+
+fn split_wb_find_tab(wb: SplitWbObj, tab_id: u32) -> i64 {
+    let mut i: usize = 0
+    unsafe {
+        while i < wb.tabs_len {
+            let t = ptr_load[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), builtin.bitcast[i64](i))
+            if t.tab_id == tab_id { return builtin.bitcast[i64](i) }
+            i = i + 1
+        }
+    }
+    return -1
+}
+
+fn split_wb_find_node(wb: SplitWbObj, node_id: u32) -> i64 {
+    let mut i: usize = 0
+    unsafe {
+        while i < wb.nodes_len {
+            let n = ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), builtin.bitcast[i64](i))
+            if n.node_id == node_id { return builtin.bitcast[i64](i) }
+            i = i + 1
+        }
+    }
+    return -1
+}
+
+fn split_wb_find_leaf_for_pane(wb: SplitWbObj, pane_id: u32) -> i64 {
+    let mut i: usize = 0
+    unsafe {
+        while i < wb.nodes_len {
+            let n = ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), builtin.bitcast[i64](i))
+            if n.node_id != 0 && n.is_split == 0 && n.pane_id == pane_id { return builtin.bitcast[i64](i) }
+            i = i + 1
+        }
+    }
+    return -1
+}
+
+fn split_wb_find_pane(wb: SplitWbObj, pane_id: u32) -> i64 {
+    let mut i: usize = 0
+    unsafe {
+        while i < wb.panes_len {
+            let p = ptr_load[SplitWbPaneRaw](builtin.bitcast[i64](wb.panes_ptr), builtin.bitcast[i64](i))
+            if p.pane_id == pane_id { return builtin.bitcast[i64](i) }
+            i = i + 1
+        }
+    }
+    return -1
+}
+
+@io
+fn split_wb_capture_pane_cwd(wb: SplitWbObj, pane_id: u32) -> RawBuf {
+    let mut out = RawBuf.empty()
+    let pidx = split_wb_find_pane(wb, pane_id)
+    if pidx >= 0 {
+        let p = unsafe { ptr_load[SplitWbPaneRaw](builtin.bitcast[i64](wb.panes_ptr), pidx) }
+        if p.session != 0 {
+            let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](p.session), 0) }
+            if s.current_cwd.len > 0 && !(s.current_cwd.len == 1 && unsafe { ptr_load[u8](builtin.bitcast[i64](s.current_cwd.ptr), 0) } == 126) {
+                let _ = out.append_bytes(s.current_cwd.ptr, s.current_cwd.len)
+                return out
+            }
+        }
+        if p.cwd.len > 0 {
+            let _ = out.append_bytes(p.cwd.ptr, p.cwd.len)
+            return out
+        }
+    }
+    let _ = out.set_lit("~")
+    return out
+}
+
+@io
+fn split_wb_push_node(mut wb: SplitWbObj, node: SplitWbNodeRaw) -> (SplitWbObj, bool) {
+    if wb.nodes_len >= wb.nodes_cap {
+        let next: usize = if wb.nodes_cap == 0 { 16 } else { wb.nodes_cap.wrapping_mul(2) }
+        let elem = builtin.bitcast[usize](sizeof[SplitWbNodeRaw]())
+        let np = unsafe { if wb.nodes_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(wb.nodes_ptr, next * elem) } }
+        if np == 0 { return (wb, false) }
+        wb.nodes_ptr = np
+        wb.nodes_cap = next
+    }
+    unsafe { ptr_store[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), builtin.bitcast[i64](wb.nodes_len), node) }
+    wb.nodes_len = wb.nodes_len + 1
+    return (wb, true)
+}
+
+@io
+fn split_wb_push_pane(mut wb: SplitWbObj, pane: SplitWbPaneRaw) -> (SplitWbObj, bool) {
+    if wb.panes_len >= wb.panes_cap {
+        let next: usize = if wb.panes_cap == 0 { 8 } else { wb.panes_cap.wrapping_mul(2) }
+        let elem = builtin.bitcast[usize](sizeof[SplitWbPaneRaw]())
+        let np = unsafe { if wb.panes_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(wb.panes_ptr, next * elem) } }
+        if np == 0 { return (wb, false) }
+        wb.panes_ptr = np
+        wb.panes_cap = next
+    }
+    unsafe { ptr_store[SplitWbPaneRaw](builtin.bitcast[i64](wb.panes_ptr), builtin.bitcast[i64](wb.panes_len), pane) }
+    wb.panes_len = wb.panes_len + 1
+    return (wb, true)
+}
+
+@export
+@io
+pub fn kova_terminal_split_wb_create() -> usize {
+    let ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[SplitWbObj]())) }
+    if ptr == 0 { return 0 }
+    let mut wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](ptr), 0) }
+    wb.next_node_id = 1
+    unsafe { ptr_store[SplitWbObj](builtin.bitcast[i64](ptr), 0, wb) }
+    return ptr
+}
+
+@export
+@io
+pub fn kova_terminal_split_wb_destroy(wb_ptr: usize) -> void {
+    if wb_ptr == 0 { return }
+    let wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < wb.panes_len {
+            let mut p = ptr_load[SplitWbPaneRaw](builtin.bitcast[i64](wb.panes_ptr), builtin.bitcast[i64](i))
+            p.cwd.destroy()
+            i = i + 1
+        }
+        if wb.tabs_ptr != 0 { kova_pty_pal_free(wb.tabs_ptr) }
+        if wb.nodes_ptr != 0 { kova_pty_pal_free(wb.nodes_ptr) }
+        if wb.panes_ptr != 0 { kova_pty_pal_free(wb.panes_ptr) }
+        kova_pty_pal_free(wb_ptr)
+    }
+}
+
+@export
+@io
+pub fn kova_terminal_split_wb_open_tab(
+    wb_ptr: usize,
+    tab_id: u32,
+    pane_id: u32,
+    session: usize,
+    initial_cwd: usize,
+) -> bool {
+    if wb_ptr == 0 || tab_id == 0 || pane_id == 0 { return false }
+    let mut wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    if split_wb_find_tab(wb, tab_id) >= 0 || split_wb_find_pane(wb, pane_id) >= 0 { return false }
+
+    let mut cwd_buf = RawBuf.empty()
+    let clen = cstr_len(initial_cwd)
+    if clen > 0 {
+        let _ = cwd_buf.append_bytes(initial_cwd, clen)
+    } else if wb.focused_pane_id != 0 {
+        cwd_buf = split_wb_capture_pane_cwd(wb, wb.focused_pane_id)
+    } else {
+        let _ = cwd_buf.set_lit("~")
+    }
+
+    if wb.tabs_len >= wb.tabs_cap {
+        let next: usize = if wb.tabs_cap == 0 { 8 } else { wb.tabs_cap.wrapping_mul(2) }
+        let elem = builtin.bitcast[usize](sizeof[SplitWbTabRaw]())
+        let np = unsafe { if wb.tabs_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(wb.tabs_ptr, next * elem) } }
+        if np == 0 { cwd_buf.destroy(); return false }
+        wb.tabs_ptr = np
+        wb.tabs_cap = next
+    }
+
+    let nid = wb.next_node_id
+    wb.next_node_id = wb.next_node_id + 1
+    let (wb1, ok_n) = split_wb_push_node(wb, SplitWbNodeRaw {
+        node_id: nid,
+        tab_id: tab_id,
+        is_split: 0,
+        split_dir: 0,
+        pad0: 0,
+        pane_id: pane_id,
+        ratio_x1000: 500,
+        left_node_id: 0,
+        right_node_id: 0,
+        parent_node_id: 0,
+    })
+    if !ok_n { cwd_buf.destroy(); return false }
+    let (mut wb2, ok_p) = split_wb_push_pane(wb1, SplitWbPaneRaw {
+        pane_id: pane_id,
+        tab_id: tab_id,
+        session: session,
+        cwd: cwd_buf,
+    })
+    if !ok_p { return false }
+
+    unsafe {
+        ptr_store[SplitWbTabRaw](builtin.bitcast[i64](wb2.tabs_ptr), builtin.bitcast[i64](wb2.tabs_len), SplitWbTabRaw {
+            tab_id: tab_id,
+            root_node_id: nid,
+            focused_pane_id: pane_id,
+            zoomed_pane_id: 0,
+        })
+    }
+    wb2.tabs_len = wb2.tabs_len + 1
+    wb2.active_tab_id = tab_id
+    wb2.focused_pane_id = pane_id
+    unsafe { ptr_store[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0, wb2) }
+    return true
+}
+
+@export
+@io
+pub fn kova_terminal_split_wb_split_pane(
+    wb_ptr: usize,
+    target_pane_id: u32,
+    new_pane_id: u32,
+    new_session: usize,
+    split_dir: u32,
+    ratio_x1000: u32,
+    out_split_node_id: usize,
+) -> bool {
+    if wb_ptr == 0 || target_pane_id == 0 || new_pane_id == 0 { return false }
+    let mut wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    if split_wb_find_pane(wb, new_pane_id) >= 0 { return false }
+    let leaf_idx = split_wb_find_leaf_for_pane(wb, target_pane_id)
+    if leaf_idx < 0 { return false }
+    let old_leaf = unsafe { ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), leaf_idx) }
+    let tidx = split_wb_find_tab(wb, old_leaf.tab_id)
+    if tidx < 0 { return false }
+
+    let inherited_cwd = split_wb_capture_pane_cwd(wb, target_pane_id)
+    let split_id = wb.next_node_id
+    let new_leaf_id = split_id + 1
+    wb.next_node_id = split_id + 2
+    let clamped = clamp_split_ratio_x1000(ratio_x1000)
+    let dir_u8: u8 = if split_dir == 0 { 0 } else { 1 }
+    let old_parent_id = old_leaf.parent_node_id
+
+    let mut updated_old = old_leaf
+    updated_old.parent_node_id = split_id
+    unsafe { ptr_store[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), leaf_idx, updated_old) }
+
+    let (wb1, ok1) = split_wb_push_node(wb, SplitWbNodeRaw {
+        node_id: new_leaf_id,
+        tab_id: old_leaf.tab_id,
+        is_split: 0,
+        split_dir: 0,
+        pad0: 0,
+        pane_id: new_pane_id,
+        ratio_x1000: 500,
+        left_node_id: 0,
+        right_node_id: 0,
+        parent_node_id: split_id,
+    })
+    if !ok1 { return false }
+    let (wb2, ok2) = split_wb_push_node(wb1, SplitWbNodeRaw {
+        node_id: split_id,
+        tab_id: old_leaf.tab_id,
+        is_split: 1,
+        split_dir: dir_u8,
+        pad0: 0,
+        pane_id: 0,
+        ratio_x1000: clamped,
+        left_node_id: old_leaf.node_id,
+        right_node_id: new_leaf_id,
+        parent_node_id: old_parent_id,
+    })
+    if !ok2 { return false }
+    let (mut wb3, ok3) = split_wb_push_pane(wb2, SplitWbPaneRaw {
+        pane_id: new_pane_id,
+        tab_id: old_leaf.tab_id,
+        session: new_session,
+        cwd: inherited_cwd,
+    })
+    if !ok3 { return false }
+
+    unsafe {
+        let mut tab = ptr_load[SplitWbTabRaw](builtin.bitcast[i64](wb3.tabs_ptr), tidx)
+        if old_parent_id == 0 {
+            tab.root_node_id = split_id
+        } else {
+            let pidx = split_wb_find_node(wb3, old_parent_id)
+            if pidx >= 0 {
+                let mut pn = ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb3.nodes_ptr), pidx)
+                if pn.left_node_id == old_leaf.node_id { pn.left_node_id = split_id }
+                if pn.right_node_id == old_leaf.node_id { pn.right_node_id = split_id }
+                ptr_store[SplitWbNodeRaw](builtin.bitcast[i64](wb3.nodes_ptr), pidx, pn)
+            }
+        }
+        tab.focused_pane_id = new_pane_id
+        tab.zoomed_pane_id = 0
+        ptr_store[SplitWbTabRaw](builtin.bitcast[i64](wb3.tabs_ptr), tidx, tab)
+        wb3.active_tab_id = old_leaf.tab_id
+        wb3.focused_pane_id = new_pane_id
+        ptr_store[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0, wb3)
+        if out_split_node_id != 0 { ptr_store[u32](builtin.bitcast[i64](out_split_node_id), 0, split_id) }
+    }
+    return true
+}
+
+@export
+pub fn kova_terminal_split_wb_resize_splitter(wb_ptr: usize, split_node_id: u32, new_ratio_x1000: u32) -> bool {
+    if wb_ptr == 0 || split_node_id == 0 { return false }
+    let wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    let idx = split_wb_find_node(wb, split_node_id)
+    if idx < 0 { return false }
+    let mut n = unsafe { ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), idx) }
+    if n.is_split == 0 { return false }
+    n.ratio_x1000 = clamp_split_ratio_x1000(new_ratio_x1000)
+    unsafe { ptr_store[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), idx, n) }
+    return true
+}
+
+@io
+fn split_wb_emit_layout_rec(
+    wb: SplitWbObj,
+    node_id: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cell_w: f32,
+    cell_h: f32,
+    pad: f32,
+    splitter_px: f32,
+    apply_vt_resize: bool,
+    out_rects: usize,
+    max_rects: usize,
+    count: usize,
+) -> usize {
+    let idx = split_wb_find_node(wb, node_id)
+    if idx < 0 { return count }
+    let n = unsafe { ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), idx) }
+    if n.is_split == 0 {
+        let (cols, rows) = derive_pane_grid_cells(w, h, cell_w, cell_h, pad)
+        if apply_vt_resize {
+            let pidx = split_wb_find_pane(wb, n.pane_id)
+            if pidx >= 0 {
+                let p = unsafe { ptr_load[SplitWbPaneRaw](builtin.bitcast[i64](wb.panes_ptr), pidx) }
+                if p.session != 0 {
+                    let _ = vt_session_resize_obj(p.session, cols, rows)
+                }
+            }
+        }
+        if out_rects != 0 && count < max_rects {
+            unsafe {
+                ptr_store[TerminalPaneLayoutC](builtin.bitcast[i64](out_rects), builtin.bitcast[i64](count), TerminalPaneLayoutC {
+                    pane_id: n.pane_id,
+                    tab_id: n.tab_id,
+                    x: x,
+                    y: y,
+                    w: w,
+                    h: h,
+                    cols: cols,
+                    rows: rows,
+                    zoomed: false,
+                })
+            }
+        }
+        return count + 1
+    }
+    let sp: f32 = if splitter_px > 0.0 { splitter_px } else { 0.0 }
+    let frac: f32 = (builtin.lossy_to[f32](clamp_split_ratio_x1000(n.ratio_x1000))) / 1000.0
+    if n.split_dir == 0 {
+        let avail: f32 = if w > sp { w - sp } else { 0.0 }
+        let lw: f32 = avail * frac
+        let rw: f32 = avail - lw
+        let c1 = split_wb_emit_layout_rec(wb, n.left_node_id, x, y, lw, h, cell_w, cell_h, pad, sp, apply_vt_resize, out_rects, max_rects, count)
+        return split_wb_emit_layout_rec(wb, n.right_node_id, x + lw + sp, y, rw, h, cell_w, cell_h, pad, sp, apply_vt_resize, out_rects, max_rects, c1)
+    }
+    let avail: f32 = if h > sp { h - sp } else { 0.0 }
+    let th: f32 = avail * frac
+    let bh: f32 = avail - th
+    let c1 = split_wb_emit_layout_rec(wb, n.left_node_id, x, y, w, th, cell_w, cell_h, pad, sp, apply_vt_resize, out_rects, max_rects, count)
+    return split_wb_emit_layout_rec(wb, n.right_node_id, x, y + th + sp, w, bh, cell_w, cell_h, pad, sp, apply_vt_resize, out_rects, max_rects, c1)
+}
+
+@export
+@io
+pub fn kova_terminal_split_wb_compute_layout(
+    wb_ptr: usize,
+    tab_id: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    cell_w: f32,
+    cell_h: f32,
+    padding_px: f32,
+    splitter_px: f32,
+    apply_vt_resize: bool,
+    out_rects: usize,
+    max_rects: usize,
+) -> usize {
+    if wb_ptr == 0 || tab_id == 0 { return 0 }
+    let wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    let tidx = split_wb_find_tab(wb, tab_id)
+    if tidx < 0 { return 0 }
+    let tab = unsafe { ptr_load[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), tidx) }
+    if tab.zoomed_pane_id != 0 {
+        let (cols, rows) = derive_pane_grid_cells(viewport_w, viewport_h, cell_w, cell_h, padding_px)
+        if apply_vt_resize {
+            let pidx = split_wb_find_pane(wb, tab.zoomed_pane_id)
+            if pidx >= 0 {
+                let p = unsafe { ptr_load[SplitWbPaneRaw](builtin.bitcast[i64](wb.panes_ptr), pidx) }
+                if p.session != 0 { let _ = vt_session_resize_obj(p.session, cols, rows) }
+            }
+        }
+        if out_rects != 0 && max_rects >= 1 {
+            unsafe {
+                ptr_store[TerminalPaneLayoutC](builtin.bitcast[i64](out_rects), 0, TerminalPaneLayoutC {
+                    pane_id: tab.zoomed_pane_id,
+                    tab_id: tab_id,
+                    x: 0.0,
+                    y: 0.0,
+                    w: viewport_w,
+                    h: viewport_h,
+                    cols: cols,
+                    rows: rows,
+                    zoomed: true,
+                })
+            }
+        }
+        return 1
+    }
+    return split_wb_emit_layout_rec(
+        wb, tab.root_node_id, 0.0, 0.0, viewport_w, viewport_h,
+        cell_w, cell_h, padding_px, splitter_px, apply_vt_resize, out_rects, max_rects, 0,
+    )
+}
+
+@export
+pub fn kova_terminal_split_wb_focus_pane(wb_ptr: usize, pane_id: u32) -> bool {
+    if wb_ptr == 0 || pane_id == 0 { return false }
+    let mut wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    let pidx = split_wb_find_pane(wb, pane_id)
+    if pidx < 0 { return false }
+    let p = unsafe { ptr_load[SplitWbPaneRaw](builtin.bitcast[i64](wb.panes_ptr), pidx) }
+    let tidx = split_wb_find_tab(wb, p.tab_id)
+    if tidx < 0 { return false }
+    unsafe {
+        let mut tab = ptr_load[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), tidx)
+        tab.focused_pane_id = pane_id
+        if tab.zoomed_pane_id != 0 { tab.zoomed_pane_id = pane_id }
+        ptr_store[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), tidx, tab)
+        wb.active_tab_id = p.tab_id
+        wb.focused_pane_id = pane_id
+        ptr_store[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0, wb)
+    }
+    return true
+}
+
+@export
+pub fn kova_terminal_split_wb_switch_tab(wb_ptr: usize, tab_id: u32) -> bool {
+    if wb_ptr == 0 || tab_id == 0 { return false }
+    let mut wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    let tidx = split_wb_find_tab(wb, tab_id)
+    if tidx < 0 { return false }
+    let tab = unsafe { ptr_load[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), tidx) }
+    wb.active_tab_id = tab_id
+    wb.focused_pane_id = tab.focused_pane_id
+    unsafe { ptr_store[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0, wb) }
+    return true
+}
+
+@export
+pub fn kova_terminal_split_wb_active_tab(wb_ptr: usize) -> u32 {
+    if wb_ptr == 0 { return 0 }
+    return unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }.active_tab_id
+}
+
+@export
+pub fn kova_terminal_split_wb_focused_pane(wb_ptr: usize) -> u32 {
+    if wb_ptr == 0 { return 0 }
+    return unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }.focused_pane_id
+}
+
+@export
+pub fn kova_terminal_split_wb_toggle_zoom(wb_ptr: usize) -> u32 {
+    if wb_ptr == 0 { return 0 }
+    let wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    let tidx = split_wb_find_tab(wb, wb.active_tab_id)
+    if tidx < 0 { return 0 }
+    let mut tab = unsafe { ptr_load[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), tidx) }
+    tab.zoomed_pane_id = if tab.zoomed_pane_id == 0 { tab.focused_pane_id } else { 0 }
+    unsafe { ptr_store[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), tidx, tab) }
+    return tab.zoomed_pane_id
+}
+
+@export
+pub fn kova_terminal_split_wb_zoomed_pane(wb_ptr: usize, tab_id: u32) -> u32 {
+    if wb_ptr == 0 || tab_id == 0 { return 0 }
+    let wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    let tidx = split_wb_find_tab(wb, tab_id)
+    if tidx < 0 { return 0 }
+    return unsafe { ptr_load[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), tidx) }.zoomed_pane_id
+}
+
+@export
+@io
+pub fn kova_terminal_split_wb_focus_direction(
+    wb_ptr: usize,
+    direction: u32, // 0=Left, 1=Right, 2=Up, 3=Down
+    viewport_w: f32,
+    viewport_h: f32,
+    cell_w: f32,
+    cell_h: f32,
+    padding_px: f32,
+    splitter_px: f32,
+) -> u32 {
+    if wb_ptr == 0 { return 0 }
+    let wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    if wb.active_tab_id == 0 || wb.focused_pane_id == 0 { return 0 }
+    let elem = builtin.bitcast[usize](sizeof[TerminalPaneLayoutC]())
+    let cap: usize = 64
+    let buf = unsafe { kova_pty_pal_calloc(cap, elem) }
+    if buf == 0 { return wb.focused_pane_id }
+    let n = kova_terminal_split_wb_compute_layout(
+        wb_ptr, wb.active_tab_id, viewport_w, viewport_h, cell_w, cell_h, padding_px, splitter_px, false, buf, cap,
+    )
+    let count = if n > cap { cap } else { n }
+    let mut cur_idx: i64 = -1
+    let mut i: usize = 0
+    unsafe {
+        while i < count {
+            let r = ptr_load[TerminalPaneLayoutC](builtin.bitcast[i64](buf), builtin.bitcast[i64](i))
+            if r.pane_id == wb.focused_pane_id { cur_idx = builtin.bitcast[i64](i); break }
+            i = i + 1
+        }
+    }
+    let mut best_pane = wb.focused_pane_id
+    if cur_idx >= 0 {
+        let cur = unsafe { ptr_load[TerminalPaneLayoutC](builtin.bitcast[i64](buf), cur_idx) }
+        let cur_cx = cur.x + (cur.w * 0.5)
+        let cur_cy = cur.y + (cur.h * 0.5)
+        let mut best_score: f32 = 1000000000.0
+        let zero_f: f32 = 0.0
+        let four_f: f32 = 4.0
+        let mut j: usize = 0
+        unsafe {
+            while j < count {
+                if builtin.bitcast[i64](j) != cur_idx {
+                    let c = ptr_load[TerminalPaneLayoutC](builtin.bitcast[i64](buf), builtin.bitcast[i64](j))
+                    let cx = c.x + (c.w * 0.5)
+                    let cy = c.y + (c.h * 0.5)
+                    let mut valid = false
+                    let mut pd: f32 = 0.0
+                    let mut od: f32 = 0.0
+                    if direction == 1 { // Right
+                        if cx > cur_cx && c.x >= (cur.x + cur.w - 2.0) {
+                            valid = true; pd = c.x - (cur.x + cur.w)
+                            od = if cy >= cur_cy { cy - cur_cy } else { cur_cy - cy }
+                        }
+                    } else if direction == 0 { // Left
+                        if cx < cur_cx && (c.x + c.w) <= (cur.x + 2.0) {
+                            valid = true; pd = cur.x - (c.x + c.w)
+                            od = if cy >= cur_cy { cy - cur_cy } else { cur_cy - cy }
+                        }
+                    } else if direction == 3 { // Down
+                        if cy > cur_cy && c.y >= (cur.y + cur.h - 2.0) {
+                            valid = true; pd = c.y - (cur.y + cur.h)
+                            od = if cx >= cur_cx { cx - cur_cx } else { cur_cx - cx }
+                        }
+                    } else if direction == 2 { // Up
+                        if cy < cur_cy && (c.y + c.h) <= (cur.y + 2.0) {
+                            valid = true; pd = cur.y - (c.y + c.h)
+                            od = if cx >= cur_cx { cx - cur_cx } else { cur_cx - cx }
+                        }
+                    }
+                    if valid {
+                        let pclamp: f32 = if pd < zero_f { zero_f } else { pd }
+                        let score: f32 = (pclamp * four_f) + od
+                        if score < best_score { best_score = score; best_pane = c.pane_id }
+                    }
+                }
+                j = j + 1
+            }
+        }
+    }
+    unsafe { kova_pty_pal_free(buf) }
+    if best_pane != wb.focused_pane_id {
+        let _ = kova_terminal_split_wb_focus_pane(wb_ptr, best_pane)
+    }
+    return best_pane
+}
+
+fn split_wb_first_leaf_under(wb: SplitWbObj, node_id: u32) -> u32 {
+    let mut cur = node_id
+    let mut guard: u32 = 0
+    while cur != 0 && guard < 128 {
+        let idx = split_wb_find_node(wb, cur)
+        if idx < 0 { return 0 }
+        let n = unsafe { ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), idx) }
+        if n.is_split == 0 { return n.pane_id }
+        cur = n.left_node_id
+        guard = guard + 1
+    }
+    return 0
+}
+
+@export
+@io
+pub fn kova_terminal_split_wb_close_pane(
+    wb_ptr: usize,
+    pane_id: u32,
+    has_foreground_process: bool,
+    user_confirmed: bool,
+) -> u32 {
+    // Returns: 0 = Closed, 1 = BlockedForegroundProcess, 2 = NotFound
+    if wb_ptr == 0 || pane_id == 0 { return 2 }
+    let mut wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    let leaf_idx = split_wb_find_leaf_for_pane(wb, pane_id)
+    if leaf_idx < 0 { return 2 }
+    if has_foreground_process && !user_confirmed { return 1 }
+
+    let leaf = unsafe { ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), leaf_idx) }
+    let tidx = split_wb_find_tab(wb, leaf.tab_id)
+    if tidx < 0 { return 2 }
+
+    let pidx = split_wb_find_pane(wb, pane_id)
+    if pidx >= 0 {
+        unsafe {
+            let mut p = ptr_load[SplitWbPaneRaw](builtin.bitcast[i64](wb.panes_ptr), pidx)
+            if p.cwd.ptr != 0 { kova_pty_pal_free(p.cwd.ptr) }
+            p.cwd.ptr = 0
+            p.cwd.len = 0
+            p.cwd.cap = 0
+            p.pane_id = 0
+            p.tab_id = 0
+            p.session = 0
+            ptr_store[SplitWbPaneRaw](builtin.bitcast[i64](wb.panes_ptr), pidx, p)
+        }
+    }
+
+    unsafe {
+        let mut tab = ptr_load[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), tidx)
+        if leaf.parent_node_id == 0 {
+            let mut empty_n = leaf
+            empty_n.node_id = 0; empty_n.tab_id = 0; empty_n.pane_id = 0
+            ptr_store[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), leaf_idx, empty_n)
+            tab.tab_id = 0; tab.root_node_id = 0; tab.focused_pane_id = 0; tab.zoomed_pane_id = 0
+            ptr_store[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), tidx, tab)
+            if wb.active_tab_id == leaf.tab_id {
+                wb.active_tab_id = 0
+                wb.focused_pane_id = 0
+                let mut k: usize = 0
+                while k < wb.tabs_len {
+                    let ot = ptr_load[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), builtin.bitcast[i64](k))
+                    if ot.tab_id != 0 {
+                        wb.active_tab_id = ot.tab_id
+                        wb.focused_pane_id = ot.focused_pane_id
+                        break
+                    }
+                    k = k + 1
+                }
+            }
+            ptr_store[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0, wb)
+            return 0
+        }
+
+        let parent_idx = split_wb_find_node(wb, leaf.parent_node_id)
+        if parent_idx >= 0 {
+            let parent = ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), parent_idx)
+            let sib_id = if parent.left_node_id == leaf.node_id { parent.right_node_id } else { parent.left_node_id }
+            let sib_idx = split_wb_find_node(wb, sib_id)
+            if sib_idx >= 0 {
+                let mut sib = ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), sib_idx)
+                sib.parent_node_id = parent.parent_node_id
+                ptr_store[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), sib_idx, sib)
+            }
+            if parent.parent_node_id == 0 {
+                tab.root_node_id = sib_id
+            } else {
+                let gp_idx = split_wb_find_node(wb, parent.parent_node_id)
+                if gp_idx >= 0 {
+                    let mut gp = ptr_load[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), gp_idx)
+                    if gp.left_node_id == parent.node_id { gp.left_node_id = sib_id }
+                    if gp.right_node_id == parent.node_id { gp.right_node_id = sib_id }
+                    ptr_store[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), gp_idx, gp)
+                }
+            }
+            let mut tomb = leaf
+            tomb.node_id = 0; tomb.tab_id = 0; tomb.pane_id = 0
+            ptr_store[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), leaf_idx, tomb)
+            ptr_store[SplitWbNodeRaw](builtin.bitcast[i64](wb.nodes_ptr), parent_idx, tomb)
+
+            if tab.focused_pane_id == pane_id {
+                tab.focused_pane_id = split_wb_first_leaf_under(wb, sib_id)
+            }
+            if tab.zoomed_pane_id == pane_id { tab.zoomed_pane_id = 0 }
+            ptr_store[SplitWbTabRaw](builtin.bitcast[i64](wb.tabs_ptr), tidx, tab)
+            if wb.active_tab_id == leaf.tab_id { wb.focused_pane_id = tab.focused_pane_id }
+            ptr_store[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0, wb)
+        }
+    }
+    return 0
+}
+
+@export
+@io
+pub fn kova_terminal_split_wb_pane_cwd(wb_ptr: usize, pane_id: u32, out_buf: usize, buf_cap: usize) -> usize {
+    if wb_ptr == 0 || pane_id == 0 { return 0 }
+    let wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    let mut cwd = split_wb_capture_pane_cwd(wb, pane_id)
+    let res = copy_to_cbuf_ret_full(cwd.ptr, cwd.len, out_buf, buf_cap)
+    cwd.destroy()
+    return res
+}
+
+@export
+@io
+pub fn kova_terminal_multipane_sync_split_wb_visibility(mp_ptr: usize, wb_ptr: usize) -> u32 {
+    if mp_ptr == 0 || wb_ptr == 0 { return 0 }
+    let wb = unsafe { ptr_load[SplitWbObj](builtin.bitcast[i64](wb_ptr), 0) }
+    let zoomed = kova_terminal_split_wb_zoomed_pane(wb_ptr, wb.active_tab_id)
+    let mut visible_count: u32 = 0
+    let mut i: usize = 0
+    unsafe {
+        while i < wb.panes_len {
+            let p = ptr_load[SplitWbPaneRaw](builtin.bitcast[i64](wb.panes_ptr), builtin.bitcast[i64](i))
+            if p.pane_id != 0 {
+                let vis = (p.tab_id == wb.active_tab_id) && (zoomed == 0 || zoomed == p.pane_id)
+                if kova_terminal_multipane_set_visible(mp_ptr, p.pane_id, vis) && vis {
+                    visible_count = visible_count + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    return visible_count
+}
+
+// Smart multi-granularity selection C11 ABI
+@export
+pub fn kova_terminal_select_word_at(
+    session: usize,
+    col: u32,
+    row: u32,
+    include_path_chars: bool,
+    include_url_chars: bool,
+    out_col_start: usize,
+    out_col_end: usize,
+) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if row >= s.rows || col >= s.cols { return false }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let pr = plane_phys_row(p, row)
+    let row_base = (pr * s.cols) as i64
+    let cfg = WordBoundaryConfig {
+        include_path_chars: include_path_chars,
+        include_url_chars: include_url_chars,
+    }
+    unsafe {
+        let mut target_col = col
+        let mut c0 = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), row_base + (target_col as i64))
+        if (c0.attrs & ATTR_WIDE_CONT) != 0 && target_col > 0 {
+            target_col = target_col - 1
+            c0 = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), row_base + (target_col as i64))
+        }
+        let cls = classify_word_char_class(c0.codepoint, cfg)
+        let mut start_c = target_col
+        while start_c > 0 {
+            let mut prev_i = start_c - 1
+            let mut prev_cell = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), row_base + (prev_i as i64))
+            if (prev_cell.attrs & ATTR_WIDE_CONT) != 0 && prev_i > 0 {
+                prev_i = prev_i - 1
+                prev_cell = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), row_base + (prev_i as i64))
+            }
+            if classify_word_char_class(prev_cell.codepoint, cfg) != cls { break }
+            start_c = prev_i
+        }
+        let mut end_c = target_col + (if c0.width == 2 { 2 } else { 1 })
+        while end_c < s.cols {
+            let next_cell = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), row_base + (end_c as i64))
+            if (next_cell.attrs & ATTR_WIDE_CONT) != 0 {
+                end_c = end_c + 1
+                continue
+            }
+            if classify_word_char_class(next_cell.codepoint, cfg) != cls { break }
+            end_c = end_c + (if next_cell.width == 2 { 2 } else { 1 })
+        }
+        if cls == 1 {
+            while end_c > (start_c + 1) {
+                let tail_cp = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), row_base + ((end_c - 1) as i64)).codepoint
+                if tail_cp == 46 || tail_cp == 58 { end_c = end_c - 1 } else { break }
+            }
+        }
+        if out_col_start != 0 { ptr_store[u32](builtin.bitcast[i64](out_col_start), 0, start_c) }
+        if out_col_end != 0 { ptr_store[u32](builtin.bitcast[i64](out_col_end), 0, end_c) }
+    }
+    return true
+}
+
+@export
+pub fn kova_terminal_select_logical_line_at(
+    session: usize,
+    row: u32,
+    out_start_row: usize,
+    out_end_row: usize,
+) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if row >= s.rows { return false }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let mut sr = row
+    let mut er = row
+    unsafe {
+        if p.row_wrapped_prev_ptr != 0 {
+            while sr > 0 {
+                let pr = plane_phys_row(p, sr)
+                if ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), pr as i64) != 0 {
+                    sr = sr - 1
+                } else {
+                    break
+                }
+            }
+            while (er + 1) < s.rows {
+                let next_pr = plane_phys_row(p, er + 1)
+                if ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), next_pr as i64) != 0 {
+                    er = er + 1
+                } else {
+                    break
+                }
+            }
+        }
+        if out_start_row != 0 { ptr_store[u32](builtin.bitcast[i64](out_start_row), 0, sr) }
+        if out_end_row != 0 { ptr_store[u32](builtin.bitcast[i64](out_end_row), 0, er) }
+    }
+    return true
+}
+
+@export
+@io
+pub fn kova_terminal_extract_rect_selection_utf8(
+    session: usize,
+    start_row: u32,
+    start_col: u32,
+    end_row: u32,
+    end_col: u32,
+    out_utf8: usize,
+    buf_cap: usize,
+) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if s.rows == 0 || s.cols == 0 { return 0 }
+    let top = if start_row <= end_row { start_row } else { end_row }
+    let bot_raw = if start_row >= end_row { start_row } else { end_row }
+    let bot = if bot_raw >= s.rows { s.rows - 1 } else { bot_raw }
+    let left = if start_col <= end_col { start_col } else { end_col }
+    let right_raw = if start_col >= end_col { start_col } else { end_col }
+    let right = if right_raw >= s.cols { s.cols - 1 } else { right_raw }
+    if top > bot || left > right { return 0 }
+
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let mut out = RawBuf.empty()
+    let mut r = top
+    unsafe {
+        while r <= bot {
+            if r > top { let _ = out.push_u8(10) }
+            let row_base = (plane_phys_row(p, r) * s.cols) as i64
+            let mut last_non_space: i32 = -1
+            let mut ci: i32 = builtin.bitcast[i32](right)
+            while ci >= builtin.bitcast[i32](left) {
+                let cell = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), row_base + (ci as i64))
+                if (cell.attrs & ATTR_WIDE_CONT) == 0 && cell.codepoint > 32 {
+                    last_non_space = ci
+                    break
+                }
+                if (cell.attrs & ATTR_WIDE_CONT) != 0 && ci > builtin.bitcast[i32](left) {
+                    let prev_c = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), row_base + ((ci - 1) as i64))
+                    if prev_c.codepoint > 32 {
+                        last_non_space = ci
+                        break
+                    }
+                }
+                ci = ci - 1
+            }
+            let mut c: i32 = builtin.bitcast[i32](left)
+            while c <= last_non_space {
+                let cell = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), row_base + (c as i64))
+                if (cell.attrs & ATTR_WIDE_CONT) == 0 {
+                    let cp: u32 = if cell.codepoint >= 32 { cell.codepoint } else { 32 }
+                    let _ = out.append_utf8_cp(cp)
+                }
+                c = c + 1
+            }
+            r = r + 1
+        }
+    }
+    let res = copy_to_cbuf_ret_full(out.ptr, out.len, out_utf8, buf_cap)
+    out.destroy()
+    return res
+}
+
+@export
+pub fn kova_terminal_drag_edge_autoscroll(
+    pointer_y: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    cell_height_px: f32,
+    max_lines_per_tick: i32,
+) -> i32 {
+    return compute_drag_edge_autoscroll(pointer_y, viewport_top, viewport_bottom, cell_height_px, max_lines_per_tick)
+}
+
+// Zero-alloc on-demand hover scanner directly over VtCellC grid cells (explicit OSC 8, implicit URL, file:line:col & file(line,col)).
+@no_alloc
+@no_suspend
+fn cell_hover_ascii(cells_ptr: usize, row_base: i64, c: u32) -> u8 {
+    let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), row_base + (c as i64)) }
+    if (cell.attrs & ATTR_WIDE_CONT) != 0 { return 32 }
+    if cell.codepoint >= 33 && cell.codepoint < 127 { return builtin.truncate[u8](cell.codepoint) }
+    return 32
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cell_hover_is_delim(b: u8) -> bool {
+    return b <= 32 || b == 34 || b == 39 || b == 60 || b == 62 || b == 91 || b == 93 || b == 123 || b == 125
+}
+
+@no_alloc
+@no_suspend
+fn cell_hover_parse_u32(cells_ptr: usize, row_base: i64, start: u32, end: u32) -> u32 {
+    if start >= end || (end - start) > 9 { return 0 }
+    let mut val: u64 = 0
+    let mut i = start
+    while i < end {
+        let b = cell_hover_ascii(cells_ptr, row_base, i)
+        if b < 48 || b > 57 { return 0 }
+        val = (val * 10) + ((b - 48) as u64)
+        i = i + 1
+    }
+    if val == 0 || val > 99999999 { return 0 }
+    return builtin.truncate[u32](val)
+}
+
+@no_alloc
+@no_suspend
+fn cell_hover_looks_like_path(cells_ptr: usize, row_base: i64, start: u32, end: u32) -> bool {
+    if end <= start { return false }
+    let mut has_dot_or_sep = false
+    let mut has_alpha = false
+    let mut i = start
+    while i < end {
+        let b = cell_hover_ascii(cells_ptr, row_base, i)
+        if b == 46 || b == 47 || b == 92 { has_dot_or_sep = true }
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { has_alpha = true }
+        i = i + 1
+    }
+    return has_dot_or_sep && has_alpha
+}
+
+@no_alloc
+@no_suspend
+fn cell_hover_starts_http(cells_ptr: usize, row_base: i64, s: u32, e: u32) -> bool {
+    let n = e - s
+    if n < 7 { return false }
+    if cell_hover_ascii(cells_ptr, row_base, s) != 104 ||
+        cell_hover_ascii(cells_ptr, row_base, s + 1) != 116 ||
+        cell_hover_ascii(cells_ptr, row_base, s + 2) != 116 ||
+        cell_hover_ascii(cells_ptr, row_base, s + 3) != 112 {
+        return false
+    }
+    if n >= 8 && cell_hover_ascii(cells_ptr, row_base, s + 4) == 115 &&
+        cell_hover_ascii(cells_ptr, row_base, s + 5) == 58 &&
+        cell_hover_ascii(cells_ptr, row_base, s + 6) == 47 &&
+        cell_hover_ascii(cells_ptr, row_base, s + 7) == 47 {
+        return true
+    }
+    return cell_hover_ascii(cells_ptr, row_base, s + 4) == 58 &&
+        cell_hover_ascii(cells_ptr, row_base, s + 5) == 47 &&
+        cell_hover_ascii(cells_ptr, row_base, s + 6) == 47
+}
+
+fn copy_cells_ascii_range_to_cbuf(
+    cells_ptr: usize,
+    row_base: i64,
+    start: u32,
+    end: u32,
+    out_buf: usize,
+    buf_cap: usize,
+) -> u32 {
+    let full = if end > start { end - start } else { 0 }
+    if out_buf != 0 && buf_cap > 0 {
+        let mut copy_n = full as usize
+        if copy_n >= buf_cap { copy_n = buf_cap - 1 }
+        let mut i: usize = 0
+        unsafe {
+            while i < copy_n {
+                let b = cell_hover_ascii(cells_ptr, row_base, start + builtin.truncate[u32](i))
+                ptr_store[u8](builtin.bitcast[i64](out_buf), builtin.bitcast[i64](i), b)
+                i = i + 1
+            }
+            ptr_store[u8](builtin.bitcast[i64](out_buf), builtin.bitcast[i64](copy_n), 0)
+        }
+    }
+    return full
+}
+
+@export
+@io
+pub fn kova_terminal_scan_hover_at(
+    session: usize,
+    col: u32,
+    row: u32,
+    cmd_or_ctrl_held: bool,
+    out_meta: usize,
+    out_target_buf: usize,
+    target_cap: usize,
+) -> bool {
+    if out_meta != 0 {
+        unsafe { ptr_store[TerminalHoverTargetC](builtin.bitcast[i64](out_meta), 0, TerminalHoverTargetC { kind: 0, col_start: 0, col_end: 0, line: 0, column: 0, target_len: 0 }) }
+    }
+    if out_target_buf != 0 && target_cap > 0 {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out_target_buf), 0, 0) }
+    }
+    if session == 0 || !cmd_or_ctrl_held { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if row >= s.rows || col >= s.cols { return false }
+
+    // 1. Explicit OSC 8 hyperlink (highest priority)
+    let osc8_n = kova_vt_session_cell_hyperlink(session, col, row, out_target_buf, target_cap)
+    if osc8_n > 0 {
+        if out_meta != 0 {
+            unsafe {
+                ptr_store[TerminalHoverTargetC](builtin.bitcast[i64](out_meta), 0, TerminalHoverTargetC {
+                    kind: 1,
+                    col_start: col,
+                    col_end: col + 1,
+                    line: 0,
+                    column: 0,
+                    target_len: builtin.truncate[u32](osc8_n),
+                })
+            }
+        }
+        return true
+    }
+
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let row_base = (plane_phys_row(p, row) * s.cols) as i64
+    let cells = p.cells_ptr
+    if cell_hover_is_delim(cell_hover_ascii(cells, row_base, col)) { return false }
+
+    let mut st = col
+    while st > 0 && !cell_hover_is_delim(cell_hover_ascii(cells, row_base, st - 1)) {
+        st = st - 1
+    }
+    let mut en = col + 1
+    while en < s.cols && !cell_hover_is_delim(cell_hover_ascii(cells, row_base, en)) {
+        en = en + 1
+    }
+    while st < en && cell_hover_ascii(cells, row_base, st) == 40 { st = st + 1 }
+    while en > st {
+        let tb = cell_hover_ascii(cells, row_base, en - 1)
+        if tb == 44 || tb == 59 || tb == 33 || tb == 63 || tb == 46 || tb == 58 { en = en - 1 } else { break }
+    }
+    if en <= st || col < st || col >= en { return false }
+
+    // 2. Implicit http:// or https:// URL
+    if cell_hover_starts_http(cells, row_base, st, en) {
+        let mut ue = en
+        while ue > st {
+            let tb = cell_hover_ascii(cells, row_base, ue - 1)
+            if tb == 41 || tb == 46 || tb == 44 || tb == 59 { ue = ue - 1 } else { break }
+        }
+        if ue > st && col < ue {
+            let tlen = copy_cells_ascii_range_to_cbuf(cells, row_base, st, ue, out_target_buf, target_cap)
+            if out_meta != 0 {
+                unsafe {
+                    ptr_store[TerminalHoverTargetC](builtin.bitcast[i64](out_meta), 0, TerminalHoverTargetC {
+                        kind: 2, col_start: st, col_end: ue, line: 0, column: 0, target_len: tlen,
+                    })
+                }
+            }
+            return true
+        }
+    }
+
+    // 3. MSVC file(line,col) or file(line)
+    if (en - st) >= 4 && cell_hover_ascii(cells, row_base, en - 1) == 41 {
+        let mut lp = en - 2
+        while lp > st && cell_hover_ascii(cells, row_base, lp) != 40 { lp = lp - 1 }
+        if lp > st && cell_hover_ascii(cells, row_base, lp) == 40 && cell_hover_looks_like_path(cells, row_base, st, lp) {
+            let mut comma: u32 = 0
+            let mut ci = lp + 1
+            while ci < (en - 1) {
+                if cell_hover_ascii(cells, row_base, ci) == 44 { comma = ci; break }
+                ci = ci + 1
+            }
+            if comma > (lp + 1) {
+                let ln = cell_hover_parse_u32(cells, row_base, lp + 1, comma)
+                let cl = cell_hover_parse_u32(cells, row_base, comma + 1, en - 1)
+                if ln > 0 && cl > 0 {
+                    let tlen = copy_cells_ascii_range_to_cbuf(cells, row_base, st, lp, out_target_buf, target_cap)
+                    if out_meta != 0 {
+                        unsafe {
+                            ptr_store[TerminalHoverTargetC](builtin.bitcast[i64](out_meta), 0, TerminalHoverTargetC {
+                                kind: 3, col_start: st, col_end: en, line: ln, column: cl, target_len: tlen,
+                            })
+                        }
+                    }
+                    return true
+                }
+            } else {
+                let ln = cell_hover_parse_u32(cells, row_base, lp + 1, en - 1)
+                if ln > 0 {
+                    let tlen = copy_cells_ascii_range_to_cbuf(cells, row_base, st, lp, out_target_buf, target_cap)
+                    if out_meta != 0 {
+                        unsafe {
+                            ptr_store[TerminalHoverTargetC](builtin.bitcast[i64](out_meta), 0, TerminalHoverTargetC {
+                                kind: 3, col_start: st, col_end: en, line: ln, column: 0, target_len: tlen,
+                            })
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+    }
+
+    // 4. Colon-separated compiler error coordinate: path/to/file.kova:128:15 or file.rs:10
+    let mut ce = en
+    while ce > st && cell_hover_ascii(cells, row_base, ce - 1) == 41 { ce = ce - 1 }
+    let mut last_c: i64 = -1
+    let mut prev_c: i64 = -1
+    let mut idx_i: i64 = (ce as i64) - 1
+    while idx_i > (st as i64) {
+        if cell_hover_ascii(cells, row_base, builtin.truncate[u32](idx_i)) == 58 {
+            if last_c < 0 { last_c = idx_i } else { prev_c = idx_i; break }
+        }
+        idx_i = idx_i - 1
+    }
+    if last_c > (st as i64) {
+        if prev_c > ((st as i64) + 1) {
+            let pcu = builtin.truncate[u32](prev_c)
+            let lcu = builtin.truncate[u32](last_c)
+            let ln = cell_hover_parse_u32(cells, row_base, pcu + 1, lcu)
+            let cl = cell_hover_parse_u32(cells, row_base, lcu + 1, ce)
+            if ln > 0 && cl > 0 && cell_hover_looks_like_path(cells, row_base, st, pcu) {
+                let tlen = copy_cells_ascii_range_to_cbuf(cells, row_base, st, pcu, out_target_buf, target_cap)
+                if out_meta != 0 {
+                    unsafe {
+                        ptr_store[TerminalHoverTargetC](builtin.bitcast[i64](out_meta), 0, TerminalHoverTargetC {
+                            kind: 3, col_start: st, col_end: ce, line: ln, column: cl, target_len: tlen,
+                        })
+                    }
+                }
+                return true
+            }
+        }
+        if last_c > ((st as i64) + 1) {
+            let lcu = builtin.truncate[u32](last_c)
+            let ln = cell_hover_parse_u32(cells, row_base, lcu + 1, ce)
+            if ln > 0 && cell_hover_looks_like_path(cells, row_base, st, lcu) {
+                let tlen = copy_cells_ascii_range_to_cbuf(cells, row_base, st, lcu, out_target_buf, target_cap)
+                if out_meta != 0 {
+                    unsafe {
+                        ptr_store[TerminalHoverTargetC](builtin.bitcast[i64](out_meta), 0, TerminalHoverTargetC {
+                            kind: 3, col_start: st, col_end: ce, line: ln, column: 0, target_len: tlen,
+                        })
+                    }
+                }
+                return true
+            }
+        }
+    }
+    return false
 }
