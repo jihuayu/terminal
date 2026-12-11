@@ -11,7 +11,7 @@ import x.terminal.core.input_encoder.{
     encode_owner_key_sequence, osc52_base64_decode,
 }
 import x.terminal.core.raw_mem.{
-    ATTR_WIDE_CONT, KOVA_TERMINAL_ABI_VER,
+    ATTR_WIDE_CONT, DEFAULT_BG_RGB, DEFAULT_FG_RGB, KOVA_TERMINAL_ABI_VER,
     SEARCH_CANCELED, SEARCH_RUNNING,
     SHELL_PHASE_COMMAND_IDLE, SHELL_PHASE_RAW_FALLBACK,
     GpuTextureHandleC, HostRectC, KittyBudgetC, KittyImageInfoC, OscSecurityPolicyC,
@@ -22,7 +22,7 @@ import x.terminal.core.raw_mem.{
     find_byte_in_range, kova_pty_pal_calloc, kova_pty_pal_free,
     kova_pal_pty_backend_kind, kova_pal_pty_destroy, kova_pal_pty_is_echo_enabled,
     kova_pal_pty_poll_exit, kova_pal_pty_read, kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
-    memcpy, memset, parse_signed_i32_bytes, realloc,
+    make_blank_cell, memcpy, memset, parse_signed_i32_bytes, realloc,
 }
 import x.terminal.core.scrollback_arena.{
     ScrollbackStore, VtSearchObj, search_create_from_store, search_destroy_obj, search_tick_obj,
@@ -2170,6 +2170,18 @@ pub fn kova_terminal_workbench_v3_send_input_to_owner(wb_ptr: usize, bytes: usiz
         while i < wb.panes_len {
             let p = ptr_load[WorkbenchPaneRaw](builtin.bitcast[i64](wb.panes_ptr), builtin.bitcast[i64](i))
             if p.pane_id == wb.input_owner_pane_id {
+                // Snap scrollback viewport to live bottom on normal user input (not mouse/focus reports)
+                let mut is_non_typing_report = false
+                if len >= 3 && ptr_load[u8](builtin.bitcast[i64](bytes), 0) == 0x1b &&
+                    ptr_load[u8](builtin.bitcast[i64](bytes), 1) == 91 {
+                    let b2 = ptr_load[u8](builtin.bitcast[i64](bytes), 2)
+                    if b2 == 60 || b2 == 73 || b2 == 79 { // '<' SGR mouse, 'I'/'O' focus
+                        is_non_typing_report = true
+                    }
+                }
+                if len > 0 && !is_non_typing_report {
+                    let _ = kova_vt_session_snap_to_bottom(p.session)
+                }
                 if p.pty_actor != 0 {
                     return kova_pty_actor_write(p.pty_actor, bytes, len)
                 }
@@ -2889,6 +2901,313 @@ pub fn kova_terminal_config_parse_toml(
     }
     if out_err_buf != 0 && err_cap > 0 {
         unsafe { ptr_store[u8](builtin.bitcast[i64](out_err_buf), 0, 0) }
+    }
+    return true
+}
+
+// ============================================================================
+// Viewport Scrollback Composite Rendering, Anti-Jump Pinning & Scrollbar (TERMINA-3)
+// ============================================================================
+
+@export
+pub fn kova_vt_session_scroll_offset(session: usize) -> u32 {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if s.use_alternate { return 0 }
+    if (s.viewport_scroll_offset as usize) > s.sb.lines_len {
+        return builtin.truncate[u32](s.sb.lines_len)
+    }
+    return s.viewport_scroll_offset
+}
+
+@export
+@io
+pub fn kova_vt_session_set_scroll_offset(session: usize, offset_lines: u32) -> u32 {
+    if session == 0 { return 0 }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if s.use_alternate { return 0 }
+    let max_off = builtin.truncate[u32](s.sb.lines_len)
+    let clamped: u32 = if offset_lines > max_off { max_off } else { offset_lines }
+    if clamped != s.viewport_scroll_offset {
+        s.viewport_scroll_offset = clamped
+        mark_all_dirty_raw(s)
+        s.frame_generation = s.frame_generation.wrapping_add(1)
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
+    }
+    return clamped
+}
+
+@export
+@io
+pub fn kova_vt_session_scroll_viewport(session: usize, delta_lines: i32) -> u32 {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if s.use_alternate { return 0 }
+    let cur = kova_vt_session_scroll_offset(session) as i64
+    let max_off = builtin.bitcast[i64](s.sb.lines_len)
+    let mut next = cur + (delta_lines as i64)
+    if next < 0 { next = 0 }
+    if next > max_off { next = max_off }
+    return kova_vt_session_set_scroll_offset(session, builtin.truncate[u32](next))
+}
+
+@export
+@io
+pub fn kova_vt_session_snap_to_bottom(session: usize) -> bool {
+    if session == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if s.use_alternate || s.viewport_scroll_offset == 0 {
+        return false
+    }
+    s.viewport_scroll_offset = 0
+    mark_all_dirty_raw(s)
+    s.frame_generation = s.frame_generation.wrapping_add(1)
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
+    return true
+}
+
+@export
+@io
+pub fn kova_vt_session_read_viewport_row(
+    session: usize,
+    viewport_row: u32,
+    out_cells: usize,
+    max_cells: usize,
+) -> bool {
+    if session == 0 || out_cells == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if viewport_row >= s.rows || max_cells < (s.cols as usize) { return false }
+
+    let eff_offset: u32 = if s.use_alternate {
+        0
+    } else if (s.viewport_scroll_offset as usize) > s.sb.lines_len {
+        builtin.truncate[u32](s.sb.lines_len)
+    } else {
+        s.viewport_scroll_offset
+    }
+    let h: i64 = (viewport_row as i64) - (eff_offset as i64)
+    let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+
+    if h >= 0 {
+        let pr = builtin.truncate[u32](h)
+        if pr >= s.rows { return false }
+        let active_plane = if s.use_alternate { s.alternate } else { s.primary }
+        let phys_r = plane_phys_row(active_plane, pr)
+        let src = active_plane.cells_ptr.wrapping_add(((phys_r * s.cols) as usize) * cell_sz)
+        unsafe { let _ = memcpy(out_cells, src, (s.cols as usize) * cell_sz) }
+        return true
+    }
+
+    let sb_i_signed = (builtin.bitcast[i64](s.sb.lines_len)) + h
+    if sb_i_signed < 0 { return false }
+    let sb_idx = builtin.bitcast[usize](sb_i_signed)
+    let m = s.sb.get_meta(sb_idx)
+    let mut need: usize = s.cols as usize
+    if (m.cols as usize) > need { need = m.cols as usize }
+    if need < 64 { need = 64 }
+    if s.sb_row_scratch_cap < need {
+        let np = unsafe {
+            if s.sb_row_scratch_ptr == 0 {
+                kova_pty_pal_calloc(need, cell_sz)
+            } else {
+                realloc(s.sb_row_scratch_ptr, need * cell_sz)
+            }
+        }
+        if np == 0 { return false }
+        s.sb_row_scratch_ptr = np
+        s.sb_row_scratch_cap = need
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
+    }
+    let got = s.sb.materialize_row(sb_idx, s.sb_row_scratch_ptr, s.sb_row_scratch_cap)
+    let copy_n = if got < (s.cols as usize) { got } else { s.cols as usize }
+    if copy_n > 0 {
+        unsafe { let _ = memcpy(out_cells, s.sb_row_scratch_ptr, copy_n * cell_sz) }
+    }
+    if copy_n < (s.cols as usize) {
+        let blank = make_blank_cell(DEFAULT_FG_RGB, DEFAULT_BG_RGB)
+        let mut c = copy_n
+        unsafe {
+            while c < (s.cols as usize) {
+                ptr_store[VtCellC](builtin.bitcast[i64](out_cells), builtin.bitcast[i64](c), blank)
+                c = c + 1
+            }
+        }
+    }
+    return true
+}
+
+@export
+@io
+pub fn kova_vt_session_set_viewport_selection(
+    session: usize,
+    start_history_row: i32,
+    start_col: u32,
+    end_history_row: i32,
+    end_col: u32,
+) -> bool {
+    if session == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if s.use_alternate { return false }
+    let min_row = -(builtin.truncate[i32](s.sb.lines_len))
+    let max_row = if s.rows > 0 { builtin.bitcast[i32](s.rows - 1) } else { 0 }
+
+    let mut sr = start_history_row
+    let mut sc = start_col
+    let mut er = end_history_row
+    let mut ec = end_col
+    if sr > er || (sr == er && sc > ec) {
+        let tr = sr; sr = er; er = tr
+        let tc = sc; sc = ec; ec = tc
+    }
+    if sr < min_row { sr = min_row; sc = 0 }
+    if er > max_row { er = max_row; ec = s.cols }
+    if er < min_row || sr > max_row { return false }
+    if sc > s.cols { sc = s.cols }
+    if ec > s.cols { ec = s.cols }
+
+    s.has_hist_selection = true
+    s.hist_sel_sr = sr
+    s.hist_sel_sc = sc
+    s.hist_sel_er = er
+    s.hist_sel_ec = ec
+    mark_all_dirty_raw(s)
+    s.frame_generation = s.frame_generation.wrapping_add(1)
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
+    return true
+}
+
+@export
+@io
+pub fn kova_vt_session_clear_viewport_selection(session: usize) -> void {
+    if session == 0 { return }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if !s.has_hist_selection { return }
+    s.has_hist_selection = false
+    mark_all_dirty_raw(s)
+    s.frame_generation = s.frame_generation.wrapping_add(1)
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
+}
+
+@export
+pub fn kova_vt_session_get_viewport_selection(
+    session: usize,
+    out_sr: usize,
+    out_sc: usize,
+    out_er: usize,
+    out_ec: usize,
+) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if s.use_alternate || !s.has_hist_selection { return false }
+    unsafe {
+        if out_sr != 0 { ptr_store[i32](builtin.bitcast[i64](out_sr), 0, s.hist_sel_sr) }
+        if out_sc != 0 { ptr_store[u32](builtin.bitcast[i64](out_sc), 0, s.hist_sel_sc) }
+        if out_er != 0 { ptr_store[i32](builtin.bitcast[i64](out_er), 0, s.hist_sel_er) }
+        if out_ec != 0 { ptr_store[u32](builtin.bitcast[i64](out_ec), 0, s.hist_sel_ec) }
+    }
+    return true
+}
+
+@export
+@io
+pub fn kova_vt_session_set_search_highlights(
+    session: usize,
+    matches_ptr: usize,
+    match_count: usize,
+    active_index: i32,
+) -> bool {
+    if session == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if match_count == 0 || matches_ptr == 0 {
+        s.search_hl_len = 0
+        s.search_hl_active = -1
+        mark_all_dirty_raw(s)
+        s.frame_generation = s.frame_generation.wrapping_add(1)
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
+        return true
+    }
+    let elem = builtin.bitcast[usize](sizeof[VtSearchMatchC]())
+    if s.search_hl_cap < match_count {
+        let np = unsafe {
+            if s.search_hl_ptr == 0 {
+                kova_pty_pal_calloc(match_count, elem)
+            } else {
+                realloc(s.search_hl_ptr, match_count * elem)
+            }
+        }
+        if np == 0 { return false }
+        s.search_hl_ptr = np
+        s.search_hl_cap = match_count
+    }
+    unsafe { let _ = memcpy(s.search_hl_ptr, matches_ptr, match_count * elem) }
+    s.search_hl_len = match_count
+    s.search_hl_active = active_index
+    mark_all_dirty_raw(s)
+    s.frame_generation = s.frame_generation.wrapping_add(1)
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
+    return true
+}
+
+@export
+@io
+pub fn kova_vt_session_clear_search_highlights(session: usize) -> void {
+    if session == 0 { return }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if s.search_hl_len == 0 { return }
+    s.search_hl_len = 0
+    s.search_hl_active = -1
+    mark_all_dirty_raw(s)
+    s.frame_generation = s.frame_generation.wrapping_add(1)
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
+}
+
+@export
+pub fn kova_vt_session_scrollbar_metrics(
+    session: usize,
+    viewport_w: f32,
+    viewport_h: f32,
+    out_visible: usize,
+    out_thumb_y: usize,
+    out_thumb_h: usize,
+    out_scroll_ratio: usize,
+) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if s.use_alternate || s.sb.lines_len == 0 || s.rows == 0 || viewport_w < 16.0 || viewport_h < 24.0 {
+        unsafe {
+            if out_visible != 0 { ptr_store[bool](builtin.bitcast[i64](out_visible), 0, false) }
+            if out_thumb_y != 0 { ptr_store[f32](builtin.bitcast[i64](out_thumb_y), 0, 0.0) }
+            if out_thumb_h != 0 { ptr_store[f32](builtin.bitcast[i64](out_thumb_h), 0, 0.0) }
+            if out_scroll_ratio != 0 { ptr_store[f32](builtin.bitcast[i64](out_scroll_ratio), 0, 1.0) }
+        }
+        return true
+    }
+    let eff_offset: u32 = if (s.viewport_scroll_offset as usize) > s.sb.lines_len {
+        builtin.truncate[u32](s.sb.lines_len)
+    } else {
+        s.viewport_scroll_offset
+    }
+    let track_y: f32 = 4.0
+    let track_h: f32 = viewport_h - 8.0
+    let total_rows = s.sb.lines_len + (s.rows as usize)
+    let vis_frac = (builtin.lossy_to[f32](s.rows)) / (builtin.lossy_to[f32](total_rows))
+    let min_thumb: f32 = if track_h < 20.0 { track_h } else { 20.0 }
+    let raw_thumb_h = track_h * vis_frac
+    let thumb_h: f32 = if raw_thumb_h < min_thumb {
+        min_thumb
+    } else if raw_thumb_h > track_h {
+        track_h
+    } else {
+        raw_thumb_h
+    }
+    let ratio: f32 = 1.0 - ((builtin.lossy_to[f32](eff_offset)) / (builtin.lossy_to[f32](s.sb.lines_len)))
+    let travel: f32 = if track_h > thumb_h { track_h - thumb_h } else { 0.0 }
+    let thumb_y: f32 = track_y + (travel * ratio)
+    unsafe {
+        if out_visible != 0 { ptr_store[bool](builtin.bitcast[i64](out_visible), 0, true) }
+        if out_thumb_y != 0 { ptr_store[f32](builtin.bitcast[i64](out_thumb_y), 0, thumb_y) }
+        if out_thumb_h != 0 { ptr_store[f32](builtin.bitcast[i64](out_thumb_h), 0, thumb_h) }
+        if out_scroll_ratio != 0 { ptr_store[f32](builtin.bitcast[i64](out_scroll_ratio), 0, ratio) }
     }
     return true
 }

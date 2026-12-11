@@ -704,6 +704,39 @@ bool kova_terminal_config_parse_toml(const char* toml_utf8,
                                      char* out_err_buf,
                                      size_t err_cap);
 
+/* TERMINA-3: Viewport scrollback composite rendering, anti-jump pinning & scrollbar */
+uint32_t kova_vt_session_scroll_offset(const kova_vt_session_t* session);
+uint32_t kova_vt_session_set_scroll_offset(kova_vt_session_t* session, uint32_t offset_lines);
+uint32_t kova_vt_session_scroll_viewport(kova_vt_session_t* session, int32_t delta_lines);
+bool kova_vt_session_snap_to_bottom(kova_vt_session_t* session);
+bool kova_vt_session_read_viewport_row(kova_vt_session_t* session,
+                                       uint32_t viewport_row,
+                                       kova_vt_cell_c_t* out_cells,
+                                       size_t max_cells);
+bool kova_vt_session_set_viewport_selection(kova_vt_session_t* session,
+                                            int32_t start_history_row,
+                                            uint32_t start_col,
+                                            int32_t end_history_row,
+                                            uint32_t end_col);
+void kova_vt_session_clear_viewport_selection(kova_vt_session_t* session);
+bool kova_vt_session_get_viewport_selection(const kova_vt_session_t* session,
+                                            int32_t* out_start_row,
+                                            uint32_t* out_start_col,
+                                            int32_t* out_end_row,
+                                            uint32_t* out_end_col);
+bool kova_vt_session_set_search_highlights(kova_vt_session_t* session,
+                                           const kova_vt_search_match_c_t* matches,
+                                           size_t match_count,
+                                           int32_t active_index);
+void kova_vt_session_clear_search_highlights(kova_vt_session_t* session);
+bool kova_vt_session_scrollbar_metrics(const kova_vt_session_t* session,
+                                       float viewport_w,
+                                       float viewport_h,
+                                       bool* out_visible,
+                                       float* out_thumb_y,
+                                       float* out_thumb_h,
+                                       float* out_scroll_ratio);
+
 #ifdef __cplusplus
 }
 #endif

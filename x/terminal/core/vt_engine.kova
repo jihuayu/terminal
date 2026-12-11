@@ -12,6 +12,7 @@ import x.terminal.core.raw_mem.{
     SNAPSHOT_ERR_BAD_MAGIC, SNAPSHOT_ERR_CHECKSUM, SNAPSHOT_ERR_INCOMPATIBLE_VERSION,
     SNAPSHOT_ERR_INVALID_ARG, SNAPSHOT_ERR_PERMISSION_UID, SNAPSHOT_ERR_TRUNCATED, SNAPSHOT_OK,
     KittyBudgetC, KittyImageInfoC, OscSecurityPolicyC, RawBuf, SnapshotRestoreInfoC, VtCellC,
+    VtSearchMatchC,
     ansi16_palette, ansi256_to_rgb, base64_decode_strict_raw,
     bytes_eq_lit, bytes_starts_with_lit, copy_to_cbuf_ret_full, copy_to_cbuf_ret_written,
     crc32_bytes_raw, cstr_len, encode_utf8_to_ptr, find_byte_in_range, is_default_blank,
@@ -211,6 +212,20 @@ pub struct VtSessionObj {
     pub render_bitset_ptr: usize,
     pub render_bitset_cap: usize,
     pub render_ext_pool: RawBuf,
+
+    // Viewport scrollback composite offset, anti-jump pinning & cross-boundary overlays (TERMINA-3)
+    pub viewport_scroll_offset: u32,
+    pub sb_row_scratch_ptr: usize,
+    pub sb_row_scratch_cap: usize,
+    pub has_hist_selection: bool,
+    pub hist_sel_sr: i32,
+    pub hist_sel_sc: u32,
+    pub hist_sel_er: i32,
+    pub hist_sel_ec: u32,
+    pub search_hl_ptr: usize,
+    pub search_hl_len: usize,
+    pub search_hl_cap: usize,
+    pub search_hl_active: i32,
 }
 
 fn free_rawbuf_ptr(b: RawBuf) -> RawBuf {
@@ -421,8 +436,50 @@ pub fn vt_session_destroy_obj(ptr: usize) -> void {
         if s.render_gl_ptr != 0 { kova_pty_pal_free(s.render_gl_ptr) }
         if s.render_im_ptr != 0 { kova_pty_pal_free(s.render_im_ptr) }
         if s.render_bitset_ptr != 0 { kova_pty_pal_free(s.render_bitset_ptr) }
+        if s.sb_row_scratch_ptr != 0 { kova_pty_pal_free(s.sb_row_scratch_ptr) }
+        if s.search_hl_ptr != 0 { kova_pty_pal_free(s.search_hl_ptr) }
         kova_pty_pal_free(ptr)
     }
+}
+
+fn pin_viewport_after_scroll_push(mut s: VtSessionObj, pushed_lines: usize) -> VtSessionObj {
+    if pushed_lines == 0 { return s }
+    // Anti-jump viewport pinning: advance scroll offset in lockstep with new scrollback rows
+    if s.viewport_scroll_offset > 0 {
+        let next_off = (s.viewport_scroll_offset as usize) + pushed_lines
+        let clamped = if next_off > s.sb.lines_len { s.sb.lines_len } else { next_off }
+        s.viewport_scroll_offset = builtin.truncate[u32](clamped)
+    }
+    // Keep history-anchored selection & search highlights pinned to their content rows
+    let shift_i: i64 = builtin.bitcast[i64](pushed_lines)
+    let min_hist_row: i64 = -(builtin.bitcast[i64](s.sb.lines_len))
+    if s.has_hist_selection {
+        let nsr = (s.hist_sel_sr as i64) - shift_i
+        let ner = (s.hist_sel_er as i64) - shift_i
+        if ner < min_hist_row {
+            s.has_hist_selection = false
+        } else if nsr < min_hist_row {
+            s.hist_sel_sr = builtin.truncate[i32](min_hist_row)
+            s.hist_sel_sc = 0
+            s.hist_sel_er = builtin.truncate[i32](ner)
+        } else {
+            s.hist_sel_sr = builtin.truncate[i32](nsr)
+            s.hist_sel_er = builtin.truncate[i32](ner)
+        }
+    }
+    if s.search_hl_len > 0 && s.search_hl_ptr != 0 {
+        let shift_i32 = builtin.truncate[i32](pushed_lines)
+        let mut hi: usize = 0
+        unsafe {
+            while hi < s.search_hl_len {
+                let mut m = ptr_load[VtSearchMatchC](builtin.bitcast[i64](s.search_hl_ptr), builtin.bitcast[i64](hi))
+                m.row_index = m.row_index - shift_i32
+                ptr_store[VtSearchMatchC](builtin.bitcast[i64](s.search_hl_ptr), builtin.bitcast[i64](hi), m)
+                hi = hi + 1
+            }
+        }
+    }
+    return s
 }
 
 fn scroll_plane_up_impl(
@@ -454,6 +511,7 @@ fn scroll_plane_up_impl(
             y = y + 1
         }
         s.sb = sb
+        s = pin_viewport_after_scroll_push(s, n as usize)
     }
 
     if full_screen {
@@ -782,6 +840,8 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
                     let mut sb = s.sb
                     sb.clear()
                     s.sb = sb
+                    s.viewport_scroll_offset = 0
+                    s.has_hist_selection = false
                 }
             }
         }
@@ -1737,6 +1797,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     let csi_params = s.csi_params_ptr
     let mut total_rx = s.total_rx_bytes
     let mut scrolled_all_dirty = false
+    let mut fast_sb_pushed: usize = 0
     let mut sb = s.sb
 
     let mut i: usize = 0
@@ -1814,6 +1875,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                             pos = pos.wrapping_add(2)
                             li = li.wrapping_add(1)
                         }
+                        fast_sb_pushed = fast_sb_pushed.wrapping_add(num_lines)
                         // Materialize the final (rows - 1) lines directly into primary physical rows 0 .. rows-2
                         let blank_lo = (builtin.bitcast[u64](32)) | fg_hi
                         let blank_hi = hi64
@@ -2005,6 +2067,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                         let (tail_pos, lid2, nfg, nbg, nattrs) = sb.push_styled_bypass_batch(
                             bytes, i, bypass_n, cols, s.next_logical_line_id, fg, bg, attrs,
                         )
+                        fast_sb_pushed = fast_sb_pushed.wrapping_add(num_lines)
                         // Clear primary plane once so the final (rows - 1) lines render cleanly via normal fast path
                         let def_blank_lo = (builtin.bitcast[u64](32)) | ((DEFAULT_FG_RGB as u64) << 32)
                         let def_blank_hi = pack_cell_hi64(DEFAULT_BG_RGB, 0, 0)
@@ -2165,6 +2228,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                             } else {
                                 sb.push_row(lid, cols, wp, old_top_ptr)
                             }
+                            fast_sb_pushed = fast_sb_pushed.wrapping_add(1)
                         }
                         ring_top = if (old_top + 1) >= rows { 0 } else { old_top + 1 }
                         // Clear only the written prefix when bg is default (or full row for BCE non-default bg)
@@ -2409,6 +2473,10 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
             s.cur_hyperlink_slot = hlink
             s.total_rx_bytes = total_rx
             s.sb = sb
+            if fast_sb_pushed > 0 {
+                s = pin_viewport_after_scroll_push(s, fast_sb_pushed)
+                fast_sb_pushed = 0
+            }
             if scrolled_all_dirty {
                 mark_all_dirty_raw(s)
                 scrolled_all_dirty = false
@@ -2462,6 +2530,9 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     s.cur_hyperlink_slot = hlink
     s.total_rx_bytes = total_rx
     s.sb = sb
+    if fast_sb_pushed > 0 {
+        s = pin_viewport_after_scroll_push(s, fast_sb_pushed)
+    }
     if scrolled_all_dirty {
         mark_all_dirty_raw(s)
     }
@@ -2839,6 +2910,9 @@ pub fn vt_session_resize_obj(session_ptr: usize, new_cols: u32, new_rows: u32) -
         si = si + 1
     }
     s.sb = sb
+    if (s.viewport_scroll_offset as usize) > s.sb.lines_len {
+        s.viewport_scroll_offset = builtin.truncate[u32](s.sb.lines_len)
+    }
 
     let (mut np, nid) = plane_init(s.primary, new_cols, new_rows, s.next_logical_line_id)
     s.next_logical_line_id = nid
