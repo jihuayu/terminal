@@ -332,6 +332,11 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_multifont_emoji_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_multifont_emoji_tests COMMAND kova_terminal_multifont_emoji_tests)
 
+    add_executable(kova_terminal_unicode_grapheme_tests tests/unicode_grapheme/test_unicode_grapheme.cpp)
+    target_include_directories(kova_terminal_unicode_grapheme_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_unicode_grapheme_tests PRIVATE kova_terminal)
+    add_test(NAME kova_terminal_unicode_grapheme_tests COMMAND kova_terminal_unicode_grapheme_tests)
+
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
         # console child over ConPTY instead of `/bin/sh -c` scripts.
