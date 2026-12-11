@@ -282,6 +282,11 @@ if(BUILD_TESTING)
         "KOVA_SSH_MOCK_CHILD=\"$<TARGET_FILE:kova_ssh_mock_child>\"")
     add_test(NAME kova_terminal_ssh_e01_tests COMMAND kova_terminal_ssh_e01_tests)
 
+    add_executable(kova_terminal_semantic_lens_tests tests/semantic_lens/test_semantic_data_lens.cpp)
+    target_include_directories(kova_terminal_semantic_lens_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_semantic_lens_tests PRIVATE kova_terminal)
+    add_test(NAME kova_terminal_semantic_lens_tests COMMAND kova_terminal_semantic_lens_tests)
+
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
         # console child over ConPTY instead of `/bin/sh -c` scripts.

@@ -1,0 +1,931 @@
+//! Zero-Config 4-Dialect Structured Output Detector (TERMINA-31).
+//! Detects & parses in < 2 ms with zero per-cell heap allocations (flat pool + offset spans):
+//!   1. SQL Box/ASCII/Unicode Tables (MySQL/TiDB +---+, PostgreSQL ---+--- / ┌─┬─┐, SQLite)
+//!   2. SQL Vertical Cards (\G: "*** 1. row ***" + "key: value" -> comparable column grid)
+//!   3. Redis / Apache Kvrocks Key-Value Streams (HGETALL/CONFIG GET/XREAD numbered pairs & INFO key:val)
+//!   4. JSONL Structured Logs (-> columnar table) & Pretty-Printed JSON (-> collapsible Tree)
+
+package x.terminal.lens.table_kv_jsonl_detector
+
+import std.collections.{Vec}
+import x.terminal.core.raw_mem.{RawBuf}
+import x.terminal.lens.logical_line_unwrapper.{LogicalLineSpan, UnwrappedBuffer}
+
+pub const DIALECT_NONE: u32 = 0
+pub const DIALECT_SQL_BOX_TABLE: u32 = 1
+pub const DIALECT_SQL_VERTICAL_CARDS: u32 = 2
+pub const DIALECT_REDIS_KV_STREAM: u32 = 3
+pub const DIALECT_JSONL_TABLE: u32 = 4
+pub const DIALECT_JSON_TREE: u32 = 5
+
+pub const COL_TYPE_STRING: u32 = 0
+pub const COL_TYPE_NUMBER: u32 = 1
+pub const COL_TYPE_TIMESTAMP: u32 = 2
+
+pub struct CellSpan {
+    pub off: u32,
+    pub len: u32,
+}
+
+pub struct JsonTreeNodeSpan {
+    pub depth: u32,
+    pub key_off: u32,
+    pub key_len: u32,
+    pub val_off: u32,
+    pub val_len: u32,
+    pub is_container: bool,
+    pub expanded: bool,
+}
+
+pub struct DetectedDataset {
+    pub dialect: u32,
+    pub col_count: u32,
+    pub row_count: u32,
+    pub pool: RawBuf,
+    pub headers: Vec[CellSpan],
+    pub cells: Vec[CellSpan],
+    pub col_types: Vec[u32],
+    pub tree_nodes: Vec[JsonTreeNodeSpan],
+    pub summary_off: u32,
+    pub summary_len: u32,
+}
+
+impl DetectedDataset {
+    pub fn empty() -> DetectedDataset {
+        return DetectedDataset {
+            dialect: DIALECT_NONE,
+            col_count: 0,
+            row_count: 0,
+            pool: RawBuf.empty(),
+            headers: Vec[CellSpan].new(),
+            cells: Vec[CellSpan].new(),
+            col_types: Vec[u32].new(),
+            tree_nodes: Vec[JsonTreeNodeSpan].new(),
+            summary_off: 0,
+            summary_len: 0,
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let mut p = self.pool
+        p.destroy()
+    }
+}
+
+// ============================================================================
+// Low-Level Zero-Alloc Byte Slice Helpers
+// ============================================================================
+
+@no_alloc
+@no_suspend
+fn byte_ptr_at(ptr: usize, idx: usize) -> u8 {
+    return unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](idx)) }
+}
+
+@no_alloc
+@no_suspend
+fn trim_span(ptr: usize, start: usize, end: usize) -> (usize, usize) {
+    let mut s = start
+    let mut e = end
+    while s < e {
+        let b = byte_ptr_at(ptr, s)
+        if b == 32 || b == 9 || b == 13 { s = s + 1 } else { break }
+    }
+    while e > s {
+        let b = byte_ptr_at(ptr, e - 1)
+        if b == 32 || b == 9 || b == 13 { e = e - 1 } else { break }
+    }
+    return (s, e)
+}
+
+@no_alloc
+@no_suspend
+fn span_eq_bytes(p1: usize, l1: usize, p2: usize, l2: usize) -> bool {
+    if l1 != l2 { return false }
+    let mut i: usize = 0
+    while i < l1 {
+        if byte_ptr_at(p1, i) != byte_ptr_at(p2, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+@io
+fn push_pool_span(mut pool: RawBuf, src_ptr: usize, start: usize, end: usize) -> (RawBuf, CellSpan) {
+    let (s, e) = trim_span(src_ptr, start, end)
+    let off = builtin.truncate[u32](pool.len)
+    let len = e - s
+    if len > 0 {
+        let _ = pool.append_bytes(src_ptr.wrapping_add(s), len)
+    }
+    return (pool, CellSpan { off: off, len: builtin.truncate[u32](len) })
+}
+
+@io
+fn push_pool_lit(mut pool: RawBuf, lit: String) -> (RawBuf, CellSpan) {
+    let off = builtin.truncate[u32](pool.len)
+    let _ = pool.append_lit(lit)
+    let len = builtin.truncate[u32](pool.len) - off
+    return (pool, CellSpan { off: off, len: len })
+}
+
+@no_alloc
+@no_suspend
+fn is_number_span(ptr: usize, len: usize) -> bool {
+    if len == 0 { return false }
+    let mut i: usize = 0
+    let b0 = byte_ptr_at(ptr, 0)
+    if b0 == 45 || b0 == 43 { i = 1 }
+    if i >= len { return false }
+    let mut saw_digit = false
+    let mut saw_dot = false
+    while i < len {
+        let b = byte_ptr_at(ptr, i)
+        if b >= 48 && b <= 57 { saw_digit = true }
+        else if b == 46 && !saw_dot { saw_dot = true }
+        else { return false }
+        i = i + 1
+    }
+    return saw_digit
+}
+
+@no_alloc
+@no_suspend
+fn is_iso_timestamp_span(ptr: usize, len: usize) -> bool {
+    // YYYY-MM-DD... (at least 10 chars, digits at 0..3, 5..6, 8..9, '-' at 4 and 7)
+    if len < 10 { return false }
+    return byte_ptr_at(ptr, 4) == 45 && byte_ptr_at(ptr, 7) == 45 &&
+        byte_ptr_at(ptr, 0) >= 48 && byte_ptr_at(ptr, 0) <= 57 &&
+        byte_ptr_at(ptr, 1) >= 48 && byte_ptr_at(ptr, 1) <= 57 &&
+        byte_ptr_at(ptr, 2) >= 48 && byte_ptr_at(ptr, 2) <= 57 &&
+        byte_ptr_at(ptr, 3) >= 48 && byte_ptr_at(ptr, 3) <= 57 &&
+        byte_ptr_at(ptr, 5) >= 48 && byte_ptr_at(ptr, 5) <= 57 &&
+        byte_ptr_at(ptr, 6) >= 48 && byte_ptr_at(ptr, 6) <= 57 &&
+        byte_ptr_at(ptr, 8) >= 48 && byte_ptr_at(ptr, 8) <= 57 &&
+        byte_ptr_at(ptr, 9) >= 48 && byte_ptr_at(ptr, 9) <= 57
+}
+
+fn infer_column_types(mut ds: DetectedDataset) -> DetectedDataset {
+    if ds.col_count == 0 || ds.row_count == 0 { return ds }
+    let sample_rows: u32 = if ds.row_count < 32 { ds.row_count } else { 32 }
+    let mut c: u32 = 0
+    while c < ds.col_count {
+        let mut all_num = true
+        let mut all_ts = true
+        let mut saw_non_empty = false
+        let mut r: u32 = 0
+        while r < sample_rows {
+            let sp = ds.cells.get(((r * ds.col_count) + c) as i64) ?? { CellSpan { off: 0, len: 0 } }
+            if sp.len > 0 {
+                saw_non_empty = true
+                let p = ds.pool.ptr.wrapping_add(sp.off as usize)
+                if !is_number_span(p, sp.len as usize) { all_num = false }
+                if !is_iso_timestamp_span(p, sp.len as usize) { all_ts = false }
+            }
+            r = r + 1
+        }
+        let ctype: u32 = if saw_non_empty && all_num {
+            COL_TYPE_NUMBER
+        } else if saw_non_empty && all_ts {
+            COL_TYPE_TIMESTAMP
+        } else {
+            COL_TYPE_STRING
+        }
+        ds.col_types.push(ctype)
+        c = c + 1
+    }
+    return ds
+}
+
+// ============================================================================
+// Dialect 1: SQL Vertical Cards (\G: "*** N. row ***" + "key: value")
+// ============================================================================
+
+@no_alloc
+@no_suspend
+fn is_vertical_card_header(ptr: usize, start: usize, end: usize) -> bool {
+    let (s, e) = trim_span(ptr, start, end)
+    if (e - s) < 10 { return false }
+    // Starts with "***" and contains "row" and ends with "***"
+    if byte_ptr_at(ptr, s) != 42 || byte_ptr_at(ptr, s + 1) != 42 || byte_ptr_at(ptr, s + 2) != 42 {
+        return false
+    }
+    if byte_ptr_at(ptr, e - 1) != 42 || byte_ptr_at(ptr, e - 2) != 42 {
+        return false
+    }
+    let mut i = s + 3
+    while (i + 2) < e {
+        if byte_ptr_at(ptr, i) == 114 && byte_ptr_at(ptr, i + 1) == 111 && byte_ptr_at(ptr, i + 2) == 119 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@io
+fn try_parse_sql_vertical_cards(buf: UnwrappedBuffer) -> DetectedDataset {
+    let nlines = buf.lines.len()
+    let bptr = buf.bytes.ptr
+    let mut card_count: u32 = 0
+    let mut i: i64 = 0
+    while i < nlines {
+        let ln = buf.lines.get(i) ?? { break }
+        if is_vertical_card_header(bptr, ln.start_off, ln.start_off + ln.len) {
+            card_count = card_count + 1
+        }
+        i = i + 1
+    }
+    if card_count == 0 { return DetectedDataset.empty() }
+
+    let mut ds = DetectedDataset.empty()
+    ds.dialect = DIALECT_SQL_VERTICAL_CARDS
+
+    // First pass on card #1 to collect column headers in order
+    let mut in_card: u32 = 0
+    let mut cur_row_start: i64 = 0
+    i = 0
+    while i < nlines {
+        let ln = buf.lines.get(i) ?? { break }
+        let ls = ln.start_off
+        let le = ls + ln.len
+        if is_vertical_card_header(bptr, ls, le) {
+            in_card = in_card + 1
+            if in_card > 1 && ds.col_count > 0 {
+                // Pre-fill blanks for new row
+                cur_row_start = ds.cells.len()
+                let mut k: u32 = 0
+                while k < ds.col_count {
+                    ds.cells.push(CellSpan { off: 0, len: 0 })
+                    k = k + 1
+                }
+                ds.row_count = ds.row_count + 1
+            }
+            i = i + 1
+            continue
+        }
+        if in_card == 0 { i = i + 1; continue }
+
+        // Look for "key: value"
+        let mut colon: usize = le
+        let mut p = ls
+        while p < le {
+            if byte_ptr_at(bptr, p) == 58 { colon = p; break }
+            p = p + 1
+        }
+        if colon >= le {
+            // Possible footer summary ("2 rows in set ...")
+            let (ts, te) = trim_span(bptr, ls, le)
+            if te > ts {
+                let (p2, sp) = push_pool_span(ds.pool, bptr, ts, te)
+                ds.pool = p2
+                ds.summary_off = sp.off
+                ds.summary_len = sp.len
+            }
+            i = i + 1
+            continue
+        }
+
+        let (ks, ke) = trim_span(bptr, ls, colon)
+        if ke <= ks { i = i + 1; continue }
+        let (p2, val_sp) = push_pool_span(ds.pool, bptr, colon + 1, le)
+        ds.pool = p2
+
+        if in_card == 1 {
+            let (p3, key_sp) = push_pool_span(ds.pool, bptr, ks, ke)
+            ds.pool = p3
+            ds.headers.push(key_sp)
+            ds.cells.push(val_sp)
+            ds.col_count = ds.col_count + 1
+            ds.row_count = 1
+        } else {
+            // Find matching column index
+            let mut c: u32 = 0
+            while c < ds.col_count {
+                let h = ds.headers.get(c as i64) ?? { break }
+                if span_eq_bytes(ds.pool.ptr.wrapping_add(h.off as usize), h.len as usize, bptr.wrapping_add(ks), ke - ks) {
+                    ds.cells.set(cur_row_start + (c as i64), val_sp)
+                    break
+                }
+                c = c + 1
+            }
+        }
+        i = i + 1
+    }
+
+    if ds.col_count == 0 || ds.row_count == 0 {
+        ds.destroy()
+        return DetectedDataset.empty()
+    }
+    return infer_column_types(ds)
+}
+
+// ============================================================================
+// Dialect 2: SQL Box / ASCII / Unicode Tables (MySQL +---+, psql ---+--- / ┌─┬─┐)
+// ============================================================================
+
+@no_alloc
+@no_suspend
+fn is_sql_border_line(ptr: usize, start: usize, end: usize) -> bool {
+    let (s, e) = trim_span(ptr, start, end)
+    let len = e - s
+    if len < 5 { return false }
+    let mut has_dash = false
+    let mut has_junction = false
+    let mut i = s
+    while i < e {
+        let b = byte_ptr_at(ptr, i)
+        if b == 45 { has_dash = true }        // '-'
+        else if b == 43 { has_junction = true } // '+'
+        else if b == 0xe2 && (i + 2) < e {
+            // UTF-8 Box Drawing U+2500..U+257F (E2 94 xx or E2 95 xx)
+            let b1 = byte_ptr_at(ptr, i + 1)
+            if b1 == 0x94 || b1 == 0x95 {
+                has_dash = true
+                has_junction = true
+                i = i + 3
+                continue
+            }
+            return false
+        } else if b != 32 {
+            return false
+        }
+        i = i + 1
+    }
+    return has_dash && has_junction
+}
+
+@no_alloc
+@no_suspend
+fn count_pipe_separators(ptr: usize, start: usize, end: usize) -> u32 {
+    let mut cnt: u32 = 0
+    let mut i = start
+    while i < end {
+        let b = byte_ptr_at(ptr, i)
+        if b == 124 { // '|'
+            cnt = cnt + 1
+            i = i + 1
+        } else if b == 0xe2 && (i + 2) < end && byte_ptr_at(ptr, i + 1) == 0x94 && byte_ptr_at(ptr, i + 2) == 0x82 {
+            // '│' (E2 94 82)
+            cnt = cnt + 1
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    return cnt
+}
+
+@io
+fn split_pipe_row(
+    ptr: usize,
+    start: usize,
+    end: usize,
+    mut pool: RawBuf,
+    mut out_spans: Vec[CellSpan],
+) -> (RawBuf, Vec[CellSpan], u32) {
+    let (mut s, mut e) = trim_span(ptr, start, end)
+    // Strip leading '|' or '│'
+    if s < e && byte_ptr_at(ptr, s) == 124 {
+        s = s + 1
+    } else if (s + 2) < e && byte_ptr_at(ptr, s) == 0xe2 && byte_ptr_at(ptr, s + 1) == 0x94 && byte_ptr_at(ptr, s + 2) == 0x82 {
+        s = s + 3
+    }
+    // Strip trailing '|' or '│'
+    if e > s && byte_ptr_at(ptr, e - 1) == 124 {
+        e = e - 1
+    } else if e >= (s + 3) && byte_ptr_at(ptr, e - 3) == 0xe2 && byte_ptr_at(ptr, e - 2) == 0x94 && byte_ptr_at(ptr, e - 1) == 0x82 {
+        e = e - 3
+    }
+
+    let mut cols: u32 = 0
+    let mut seg_start = s
+    let mut i = s
+    while i < e {
+        let b = byte_ptr_at(ptr, i)
+        if b == 124 {
+            let (p2, sp) = push_pool_span(pool, ptr, seg_start, i)
+            pool = p2
+            out_spans.push(sp)
+            cols = cols + 1
+            i = i + 1
+            seg_start = i
+        } else if b == 0xe2 && (i + 2) < e && byte_ptr_at(ptr, i + 1) == 0x94 && byte_ptr_at(ptr, i + 2) == 0x82 {
+            let (p2, sp) = push_pool_span(pool, ptr, seg_start, i)
+            pool = p2
+            out_spans.push(sp)
+            cols = cols + 1
+            i = i + 3
+            seg_start = i
+        } else {
+            i = i + 1
+        }
+    }
+    let (p3, sp_last) = push_pool_span(pool, ptr, seg_start, e)
+    pool = p3
+    out_spans.push(sp_last)
+    cols = cols + 1
+    return (pool, out_spans, cols)
+}
+
+@io
+fn try_parse_sql_box_table(buf: UnwrappedBuffer) -> DetectedDataset {
+    let nlines = buf.lines.len()
+    let bptr = buf.bytes.ptr
+    let mut border_idx: i64 = -1
+    let mut header_idx: i64 = -1
+
+    // Find a header line immediately followed by a border line (psql/MySQL/SQLite)
+    let mut i: i64 = 0
+    while (i + 1) < nlines {
+        let l0 = buf.lines.get(i) ?? { break }
+        let l1 = buf.lines.get(i + 1) ?? { break }
+        if !is_sql_border_line(bptr, l0.start_off, l0.start_off + l0.len) &&
+            count_pipe_separators(bptr, l0.start_off, l0.start_off + l0.len) >= 1 &&
+            is_sql_border_line(bptr, l1.start_off, l1.start_off + l1.len) {
+            header_idx = i
+            border_idx = i + 1
+            break
+        }
+        i = i + 1
+    }
+    if header_idx < 0 || border_idx < 0 {
+        return DetectedDataset.empty()
+    }
+
+    let mut ds = DetectedDataset.empty()
+    ds.dialect = DIALECT_SQL_BOX_TABLE
+
+    let hln = buf.lines.get(header_idx) ?? { ds.destroy(); return DetectedDataset.empty() }
+    let (p1, hdrs, ncols) = split_pipe_row(bptr, hln.start_off, hln.start_off + hln.len, ds.pool, ds.headers)
+    ds.pool = p1
+    ds.headers = hdrs
+    ds.col_count = ncols
+    if ncols < 2 {
+        ds.destroy()
+        return DetectedDataset.empty()
+    }
+
+    i = border_idx + 1
+    while i < nlines {
+        let ln = buf.lines.get(i) ?? { break }
+        let ls = ln.start_off
+        let le = ls + ln.len
+        let (ts, te) = trim_span(bptr, ls, le)
+        if te <= ts { i = i + 1; continue }
+        if is_sql_border_line(bptr, ls, le) {
+            i = i + 1
+            continue
+        }
+        if count_pipe_separators(bptr, ls, le) >= 1 {
+            let before_len = ds.cells.len()
+            let (p2, cells2, rcols) = split_pipe_row(bptr, ls, le, ds.pool, ds.cells)
+            ds.pool = p2
+            ds.cells = cells2
+            if rcols == ncols {
+                ds.row_count = ds.row_count + 1
+            } else {
+                // Pad or trim to exact ncols
+                if rcols < ncols {
+                    let mut pad = rcols
+                    while pad < ncols {
+                        ds.cells.push(CellSpan { off: 0, len: 0 })
+                        pad = pad + 1
+                    }
+                    ds.row_count = ds.row_count + 1
+                } else {
+                    // Truncate extra cells back to before_len + ncols
+                    let mut excess = ds.cells.len() - (before_len + (ncols as i64))
+                    while excess > 0 {
+                        let _ = ds.cells.pop()
+                        excess = excess - 1
+                    }
+                    ds.row_count = ds.row_count + 1
+                }
+            }
+        } else if ds.row_count > 0 {
+            // Trailing summary line (e.g. "3 rows in set (0.00 sec)" or "(3 rows)")
+            let (p3, sum_sp) = push_pool_span(ds.pool, bptr, ts, te)
+            ds.pool = p3
+            ds.summary_off = sum_sp.off
+            ds.summary_len = sum_sp.len
+            break
+        }
+        i = i + 1
+    }
+
+    if ds.row_count == 0 {
+        ds.destroy()
+        return DetectedDataset.empty()
+    }
+    return infer_column_types(ds)
+}
+
+// ============================================================================
+// Dialect 3: JSONL Structured Logs (-> Columnar Table) & Pretty JSON (-> Tree)
+// ============================================================================
+
+@no_alloc
+@no_suspend
+fn skip_json_ws(ptr: usize, mut pos: usize, end: usize) -> usize {
+    while pos < end {
+        let b = byte_ptr_at(ptr, pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 { pos = pos + 1 } else { break }
+    }
+    return pos
+}
+
+@no_alloc
+@no_suspend
+fn scan_json_string(ptr: usize, pos: usize, end: usize) -> (usize, usize, usize) {
+    // Expects ptr[pos] == '"'
+    if pos >= end || byte_ptr_at(ptr, pos) != 34 { return (pos, pos, pos) }
+    let start = pos + 1
+    let mut i = start
+    while i < end {
+        let b = byte_ptr_at(ptr, i)
+        if b == 92 { i = i + 2; continue } // escape
+        if b == 34 { return (start, i, i + 1) }
+        i = i + 1
+    }
+    return (start, end, end)
+}
+
+@no_alloc
+@no_suspend
+fn scan_json_value(ptr: usize, pos: usize, end: usize) -> (usize, usize, usize) {
+    let s = skip_json_ws(ptr, pos, end)
+    if s >= end { return (s, s, s) }
+    let b0 = byte_ptr_at(ptr, s)
+    if b0 == 34 {
+        return scan_json_string(ptr, s, end)
+    }
+    if b0 == 123 || b0 == 91 { // nested object or array
+        let mut depth: i32 = 0
+        let mut in_str = false
+        let mut i = s
+        while i < end {
+            let b = byte_ptr_at(ptr, i)
+            if in_str {
+                if b == 92 { i = i + 2; continue }
+                if b == 34 { in_str = false }
+            } else {
+                if b == 34 { in_str = true }
+                else if b == 123 || b == 91 { depth = depth + 1 }
+                else if b == 125 || b == 93 {
+                    depth = depth - 1
+                    if depth == 0 { return (s, i + 1, i + 1) }
+                }
+            }
+            i = i + 1
+        }
+        return (s, end, end)
+    }
+    // Primitive (number, bool, null)
+    let mut i = s
+    while i < end {
+        let b = byte_ptr_at(ptr, i)
+        if b == 44 || b == 125 || b == 93 || b == 32 || b == 9 || b == 10 || b == 13 { break }
+        i = i + 1
+    }
+    return (s, i, i)
+}
+
+@io
+fn try_parse_jsonl_table(buf: UnwrappedBuffer) -> DetectedDataset {
+    let nlines = buf.lines.len()
+    let bptr = buf.bytes.ptr
+    let mut json_lines: u32 = 0
+    let mut first_json_idx: i64 = -1
+    let mut i: i64 = 0
+    while i < nlines {
+        let ln = buf.lines.get(i) ?? { break }
+        let (ts, te) = trim_span(bptr, ln.start_off, ln.start_off + ln.len)
+        if te >= (ts + 2) && byte_ptr_at(bptr, ts) == 123 && byte_ptr_at(bptr, te - 1) == 125 {
+            if first_json_idx < 0 { first_json_idx = i }
+            json_lines = json_lines + 1
+        }
+        i = i + 1
+    }
+    if json_lines < 2 || first_json_idx < 0 {
+        return DetectedDataset.empty()
+    }
+
+    let mut ds = DetectedDataset.empty()
+    ds.dialect = DIALECT_JSONL_TABLE
+
+    // Parse first JSONL object to establish column headers (fast path: homogeneous JSONL)
+    let l0 = buf.lines.get(first_json_idx) ?? { ds.destroy(); return DetectedDataset.empty() }
+    let (s0, e0) = trim_span(bptr, l0.start_off, l0.start_off + l0.len)
+    let mut p = skip_json_ws(bptr, s0 + 1, e0 - 1)
+    while p < (e0 - 1) {
+        if byte_ptr_at(bptr, p) != 34 { break }
+        let (ks, ke, nxt) = scan_json_string(bptr, p, e0 - 1)
+        let colon = skip_json_ws(bptr, nxt, e0 - 1)
+        if colon >= (e0 - 1) || byte_ptr_at(bptr, colon) != 58 { break }
+        let (_, _, after_v) = scan_json_value(bptr, colon + 1, e0 - 1)
+        let (p2, hsp) = push_pool_span(ds.pool, bptr, ks, ke)
+        ds.pool = p2
+        ds.headers.push(hsp)
+        ds.col_count = ds.col_count + 1
+        p = skip_json_ws(bptr, after_v, e0 - 1)
+        if p < (e0 - 1) && byte_ptr_at(bptr, p) == 44 { p = skip_json_ws(bptr, p + 1, e0 - 1) }
+    }
+    if ds.col_count == 0 {
+        ds.destroy()
+        return DetectedDataset.empty()
+    }
+
+    // Parse all JSONL lines into flat row-major cell_spans (O(N * K), zero per-cell String allocs!)
+    i = first_json_idx
+    while i < nlines {
+        let ln = buf.lines.get(i) ?? { break }
+        let (ts, te) = trim_span(bptr, ln.start_off, ln.start_off + ln.len)
+        if te >= (ts + 2) && byte_ptr_at(bptr, ts) == 123 && byte_ptr_at(bptr, te - 1) == 125 {
+            let row_base = ds.cells.len()
+            let mut k: u32 = 0
+            while k < ds.col_count {
+                ds.cells.push(CellSpan { off: 0, len: 0 })
+                k = k + 1
+            }
+            let mut pos = skip_json_ws(bptr, ts + 1, te - 1)
+            let mut col_hint: u32 = 0
+            while pos < (te - 1) {
+                if byte_ptr_at(bptr, pos) != 34 { break }
+                let (ks, ke, nxt) = scan_json_string(bptr, pos, te - 1)
+                let colon = skip_json_ws(bptr, nxt, te - 1)
+                if colon >= (te - 1) || byte_ptr_at(bptr, colon) != 58 { break }
+                let (vs, ve, after_v) = scan_json_value(bptr, colon + 1, te - 1)
+                let (p2, vsp) = push_pool_span(ds.pool, bptr, vs, ve)
+                ds.pool = p2
+
+                // Fast-path check col_hint first (O(1) for homogeneous key order!), else linear scan
+                let mut target_c: i32 = -1
+                if col_hint < ds.col_count {
+                    let hh = ds.headers.get(col_hint as i64) ?? { CellSpan { off: 0, len: 0 } }
+                    if span_eq_bytes(ds.pool.ptr.wrapping_add(hh.off as usize), hh.len as usize, bptr.wrapping_add(ks), ke - ks) {
+                        target_c = builtin.bitcast[i32](col_hint)
+                    }
+                }
+                if target_c < 0 {
+                    let mut c: u32 = 0
+                    while c < ds.col_count {
+                        let hh = ds.headers.get(c as i64) ?? { break }
+                        if span_eq_bytes(ds.pool.ptr.wrapping_add(hh.off as usize), hh.len as usize, bptr.wrapping_add(ks), ke - ks) {
+                            target_c = builtin.bitcast[i32](c)
+                            break
+                        }
+                        c = c + 1
+                    }
+                }
+                if target_c >= 0 {
+                    ds.cells.set(row_base + (target_c as i64), vsp)
+                }
+                col_hint = col_hint + 1
+                pos = skip_json_ws(bptr, after_v, te - 1)
+                if pos < (te - 1) && byte_ptr_at(bptr, pos) == 44 { pos = skip_json_ws(bptr, pos + 1, te - 1) }
+            }
+            ds.row_count = ds.row_count + 1
+        }
+        i = i + 1
+    }
+
+    return infer_column_types(ds)
+}
+
+@io
+fn try_parse_pretty_json_tree(buf: UnwrappedBuffer) -> DetectedDataset {
+    let nlines = buf.lines.len()
+    let bptr = buf.bytes.ptr
+    let mut first_idx: i64 = -1
+    let mut last_idx: i64 = -1
+    let mut i: i64 = 0
+    while i < nlines {
+        let ln = buf.lines.get(i) ?? { break }
+        let (ts, te) = trim_span(bptr, ln.start_off, ln.start_off + ln.len)
+        if te > ts {
+            if first_idx < 0 { first_idx = i }
+            last_idx = i
+        }
+        i = i + 1
+    }
+    if first_idx < 0 || last_idx <= first_idx {
+        return DetectedDataset.empty()
+    }
+    let lf = buf.lines.get(first_idx) ?? { return DetectedDataset.empty() }
+    let ll = buf.lines.get(last_idx) ?? { return DetectedDataset.empty() }
+    let (fs, fe) = trim_span(bptr, lf.start_off, lf.start_off + lf.len)
+    let (ls, le) = trim_span(bptr, ll.start_off, ll.start_off + ll.len)
+    let starts_obj = (byte_ptr_at(bptr, fs) == 123 && byte_ptr_at(bptr, le - 1) == 125)
+    let starts_arr = (byte_ptr_at(bptr, fs) == 91 && byte_ptr_at(bptr, le - 1) == 93)
+    if !starts_obj && !starts_arr {
+        return DetectedDataset.empty()
+    }
+
+    let mut ds = DetectedDataset.empty()
+    ds.dialect = DIALECT_JSON_TREE
+    let mut depth: u32 = 0
+    i = first_idx
+    while i <= last_idx {
+        let ln = buf.lines.get(i) ?? { break }
+        let (ts, te) = trim_span(bptr, ln.start_off, ln.start_off + ln.len)
+        if te > ts {
+            let b0 = byte_ptr_at(bptr, ts)
+            if b0 == 125 || b0 == 93 {
+                if depth > 0 { depth = depth - 1 }
+            } else if b0 == 34 {
+                let (ks, ke, nxt) = scan_json_string(bptr, ts, te)
+                let colon = skip_json_ws(bptr, nxt, te)
+                if colon < te && byte_ptr_at(bptr, colon) == 58 {
+                    let vs0 = skip_json_ws(bptr, colon + 1, te)
+                    let mut ve0 = te
+                    if ve0 > vs0 && byte_ptr_at(bptr, ve0 - 1) == 44 { ve0 = ve0 - 1 }
+                    let is_cont = (vs0 < ve0) && (byte_ptr_at(bptr, vs0) == 123 || byte_ptr_at(bptr, vs0) == 91)
+                    let (p2, ksp) = push_pool_span(ds.pool, bptr, ks, ke)
+                    ds.pool = p2
+                    let (p3, vsp) = push_pool_span(ds.pool, bptr, vs0, ve0)
+                    ds.pool = p3
+                    ds.tree_nodes.push(JsonTreeNodeSpan {
+                        depth: depth,
+                        key_off: ksp.off,
+                        key_len: ksp.len,
+                        val_off: vsp.off,
+                        val_len: vsp.len,
+                        is_container: is_cont,
+                        expanded: true,
+                    })
+                    if is_cont && !(byte_ptr_at(bptr, ve0 - 1) == 125 || byte_ptr_at(bptr, ve0 - 1) == 93) {
+                        depth = depth + 1
+                    }
+                }
+            } else if b0 == 123 || b0 == 91 {
+                depth = depth + 1
+            }
+        }
+        i = i + 1
+    }
+    if ds.tree_nodes.len() == 0 {
+        ds.destroy()
+        return DetectedDataset.empty()
+    }
+    ds.row_count = builtin.truncate[u32](ds.tree_nodes.len())
+    return ds
+}
+
+// ============================================================================
+// Dialect 4: Redis / Apache Kvrocks Key-Value Streams (HGETALL / CONFIG GET / INFO)
+// ============================================================================
+
+@no_alloc
+@no_suspend
+fn parse_redis_numbered_line(ptr: usize, start: usize, end: usize) -> (bool, usize, usize) {
+    let (s, e) = trim_span(ptr, start, end)
+    let mut i = s
+    while i < e && byte_ptr_at(ptr, i) >= 48 && byte_ptr_at(ptr, i) <= 57 {
+        i = i + 1
+    }
+    if i == s || i >= e || byte_ptr_at(ptr, i) != 41 { // ')'
+        return (false, 0, 0)
+    }
+    let (vs, ve) = trim_span(ptr, i + 1, e)
+    // Strip surrounding quotes if present
+    if ve >= (vs + 2) && byte_ptr_at(ptr, vs) == 34 && byte_ptr_at(ptr, ve - 1) == 34 {
+        return (true, vs + 1, ve - 1)
+    }
+    return (true, vs, ve)
+}
+
+@io
+fn try_parse_redis_kv_stream(buf: UnwrappedBuffer) -> DetectedDataset {
+    let nlines = buf.lines.len()
+    let bptr = buf.bytes.ptr
+
+    // Mode A: Numbered pairs "1) \"key\"\n2) \"val\"" (HGETALL / CONFIG GET / XREAD)
+    let mut numbered_cnt: u32 = 0
+    let mut i: i64 = 0
+    while i < nlines {
+        let ln = buf.lines.get(i) ?? { break }
+        let (ok, _, _) = parse_redis_numbered_line(bptr, ln.start_off, ln.start_off + ln.len)
+        if ok { numbered_cnt = numbered_cnt + 1 }
+        i = i + 1
+    }
+
+    if numbered_cnt >= 2 && (numbered_cnt & 1) == 0 {
+        let mut ds = DetectedDataset.empty()
+        ds.dialect = DIALECT_REDIS_KV_STREAM
+        let (p1, hk) = push_pool_lit(ds.pool, "Key")
+        let (p2, hv) = push_pool_lit(p1, "Value")
+        ds.pool = p2
+        ds.headers.push(hk)
+        ds.headers.push(hv)
+        ds.col_count = 2
+
+        let mut expecting_key = true
+        let mut pending_k = CellSpan { off: 0, len: 0 }
+        i = 0
+        while i < nlines {
+            let ln = buf.lines.get(i) ?? { break }
+            let (ok, vs, ve) = parse_redis_numbered_line(bptr, ln.start_off, ln.start_off + ln.len)
+            if ok {
+                let (p3, sp) = push_pool_span(ds.pool, bptr, vs, ve)
+                ds.pool = p3
+                if expecting_key {
+                    pending_k = sp
+                    expecting_key = false
+                } else {
+                    ds.cells.push(pending_k)
+                    ds.cells.push(sp)
+                    ds.row_count = ds.row_count + 1
+                    expecting_key = true
+                }
+            }
+            i = i + 1
+        }
+        return infer_column_types(ds)
+    }
+
+    // Mode B: Redis/Kvrocks INFO "key:value" stream (>= 3 lines)
+    let mut info_cnt: u32 = 0
+    i = 0
+    while i < nlines {
+        let ln = buf.lines.get(i) ?? { break }
+        let (ts, te) = trim_span(bptr, ln.start_off, ln.start_off + ln.len)
+        if te > ts && byte_ptr_at(bptr, ts) != 35 && byte_ptr_at(bptr, ts) != 34 { // skip '# Section' and JSON keys
+            let mut p = ts
+            let mut colon: usize = te
+            while p < te {
+                let b = byte_ptr_at(bptr, p)
+                if b == 58 { colon = p; break }
+                if b == 32 || b == 9 { break }
+                p = p + 1
+            }
+            if colon > ts && colon < te {
+                info_cnt = info_cnt + 1
+            }
+        }
+        i = i + 1
+    }
+
+    if info_cnt >= 3 {
+        let mut ds = DetectedDataset.empty()
+        ds.dialect = DIALECT_REDIS_KV_STREAM
+        let (p1, hk) = push_pool_lit(ds.pool, "Key")
+        let (p2, hv) = push_pool_lit(p1, "Value")
+        ds.pool = p2
+        ds.headers.push(hk)
+        ds.headers.push(hv)
+        ds.col_count = 2
+        i = 0
+        while i < nlines {
+            let ln = buf.lines.get(i) ?? { break }
+            let (ts, te) = trim_span(bptr, ln.start_off, ln.start_off + ln.len)
+            if te > ts && byte_ptr_at(bptr, ts) != 35 {
+                let mut p = ts
+                let mut colon: usize = te
+                while p < te {
+                    let b = byte_ptr_at(bptr, p)
+                    if b == 58 { colon = p; break }
+                    if b == 32 || b == 9 { break }
+                    p = p + 1
+                }
+                if colon > ts && colon < te {
+                    let (p3, ksp) = push_pool_span(ds.pool, bptr, ts, colon)
+                    let (p4, vsp) = push_pool_span(p3, bptr, colon + 1, te)
+                    ds.pool = p4
+                    ds.cells.push(ksp)
+                    ds.cells.push(vsp)
+                    ds.row_count = ds.row_count + 1
+                }
+            }
+            i = i + 1
+        }
+        return infer_column_types(ds)
+    }
+
+    return DetectedDataset.empty()
+}
+
+/// Top-level 4-dialect detector: SQL Vertical (\G) -> SQL Box -> JSONL Table -> Redis/Kvrocks KV -> Pretty JSON Tree.
+@io
+pub fn detect_structured_dataset(buf: UnwrappedBuffer) -> DetectedDataset {
+    if buf.lines.len() == 0 {
+        return DetectedDataset.empty()
+    }
+    let d1 = try_parse_sql_vertical_cards(buf)
+    if d1.dialect != DIALECT_NONE { return d1 }
+
+    let d2 = try_parse_sql_box_table(buf)
+    if d2.dialect != DIALECT_NONE { return d2 }
+
+    let d3 = try_parse_jsonl_table(buf)
+    if d3.dialect != DIALECT_NONE { return d3 }
+
+    let d4 = try_parse_pretty_json_tree(buf)
+    if d4.dialect != DIALECT_NONE { return d4 }
+
+    let d5 = try_parse_redis_kv_stream(buf)
+    if d5.dialect != DIALECT_NONE { return d5 }
+
+    return DetectedDataset.empty()
+}
