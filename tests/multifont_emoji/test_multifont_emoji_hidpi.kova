@@ -1,0 +1,409 @@
+//! TERMINA-12 Pure-Kova Verification Suite (migrated from test_multifont_emoji_hidpi.cpp):
+//!   1. HiDPI integer-pixel metrics matrix (1.0x/1.25x/1.5x/2.0x x 1.0/1.15/1.2/1.4)
+//!   2. Multi-font fallback TOML parsing & OS default ordering (Win/macOS/Linux)
+//!   3. End-to-end VT -> GPU texture pixel readback @ 1.0x & 2.0x DPI (color emoji + CJK + Nerd Font)
+
+package tests.multifont_emoji.test_multifont_emoji_hidpi
+
+import std.text.{byte_at, byte_len}
+
+@repr(c)
+struct GpuTextureHandleC {
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    width: u32,
+    height: u32,
+}
+
+@repr(c)
+struct TerminalRenderOptsC {
+    cell_width_px: f32,
+    cell_height_px: f32,
+    font_size_px: f32,
+    padding_px: f32,
+    sel_start_col: i32,
+    sel_start_row: i32,
+    sel_end_col: i32,
+    sel_end_row: i32,
+}
+
+@repr(c)
+struct TerminalRenderStatsC {
+    bg_span_draws: u32,
+    glyph_draws: u32,
+    dirty_rows_painted: u32,
+}
+
+struct RectStats {
+    non_bg: u32,
+    colored: u32,
+    hash: u64,
+}
+
+extern "c" fn kova_pty_pal_calloc(nmemb: usize, size: usize) -> usize
+extern "c" fn kova_pty_pal_free(ptr: usize) -> void
+extern "c" fn kova_terminal_snap_hidpi_metrics(
+    raw_cw: f32,
+    raw_ch: f32,
+    raw_bl: f32,
+    dpi_scale: f32,
+    line_height: f32,
+    out_cw: usize,
+    out_ch: usize,
+    out_bl: usize,
+) -> void
+extern "c" fn kova_terminal_config_resolve_font_fallback(
+    toml_utf8: usize,
+    toml_len: usize,
+    backend_kind: u32,
+    out_buf: usize,
+    out_cap: usize,
+) -> usize
+extern "c" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
+extern "c" fn kova_vt_session_destroy(vt: usize) -> void
+extern "c" fn kova_vt_session_feed(vt: usize, data: usize, len: usize) -> bool
+extern "c" fn kova_ui_host_create(w: f32, h: f32) -> usize
+extern "c" fn kova_ui_host_destroy(host: usize) -> void
+extern "c" fn kova_gpu_device_create_for_host(host: usize) -> usize
+extern "c" fn kova_gpu_device_destroy(dev: usize) -> void
+extern "c" fn kova_glyph_atlas_create(w: u32, h: u32) -> usize
+extern "c" fn kova_glyph_atlas_destroy(atlas: usize) -> void
+extern "c" fn kova_gpu_texture_create(dev: usize, w: u32, h: u32, out_tex: usize) -> bool
+extern "c" fn kova_gpu_texture_release(dev: usize, tex: GpuTextureHandleC) -> bool
+extern "c" fn kova_gpu_texture_readback_rgba(dev: usize, tex: GpuTextureHandleC, out_rgba: usize, len: usize) -> bool
+extern "c" fn kova_terminal_render_to_texture(
+    dev: usize,
+    tex: GpuTextureHandleC,
+    atlas: usize,
+    vt: usize,
+    opts: usize,
+    out_stats: usize,
+) -> bool
+
+fn is_exact_int(v: f32) -> bool {
+    let iv = builtin.lossy_to[i32](v + 0.5)
+    let d = v - builtin.lossy_to[f32](iv)
+    return d > -0.0001 && d < 0.0001
+}
+
+fn floor_i32(v: f32) -> i32 {
+    let i = builtin.lossy_to[i32](v)
+    if builtin.lossy_to[f32](i) > v { return i - 1 }
+    return i
+}
+
+fn ceil_i32(v: f32) -> i32 {
+    let i = builtin.lossy_to[i32](v)
+    if builtin.lossy_to[f32](i) < v { return i + 1 }
+    return i
+}
+
+fn abs_diff_u8(a: u8, b: u8) -> u32 {
+    let ia = a as u32
+    let ib = b as u32
+    return if ia >= ib { ia - ib } else { ib - ia }
+}
+
+@io
+fn str_to_raw(s: String) -> (usize, usize) {
+    let ni: i64 = byte_len(s)
+    let n: usize = builtin.bitcast[usize](ni)
+    let p = unsafe { kova_pty_pal_calloc(1, n + 1) }
+    let mut i: i64 = 0
+    unsafe {
+        while i < ni {
+            ptr_store[u8](builtin.bitcast[i64](p), i, builtin.truncate[u8](byte_at(s, i)))
+            i = i + 1
+        }
+    }
+    return (p, n)
+}
+
+fn buf_starts_with(buf: usize, buf_len: usize, lit: String) -> bool {
+    let ln: usize = builtin.bitcast[usize](byte_len(lit))
+    if ln > buf_len { return false }
+    let mut i: usize = 0
+    unsafe {
+        while i < ln {
+            let b = ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i))
+            if b != builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](i))) { return false }
+            i = i + 1
+        }
+    }
+    return true
+}
+
+fn buf_contains(buf: usize, buf_len: usize, lit: String) -> bool {
+    let ln: usize = builtin.bitcast[usize](byte_len(lit))
+    if ln == 0 { return true }
+    if ln > buf_len { return false }
+    let max_start = buf_len - ln
+    let mut start: usize = 0
+    unsafe {
+        while start <= max_start {
+            let mut j: usize = 0
+            let mut matched = true
+            while j < ln {
+                let b = ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](start + j))
+                if b != builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](j))) {
+                    matched = false
+                    break
+                }
+                j = j + 1
+            }
+            if matched { return true }
+            start = start + 1
+        }
+    }
+    return false
+}
+
+fn inspect_rect(
+    rgba: usize,
+    w: u32,
+    h: u32,
+    x0_in: i32,
+    y0_in: i32,
+    x1_in: i32,
+    y1_in: i32,
+    bg_r: u8,
+    bg_g: u8,
+    bg_b: u8,
+) -> RectStats {
+    let x0: i32 = if x0_in < 0 { 0 } else { x0_in }
+    let y0: i32 = if y0_in < 0 { 0 } else { y0_in }
+    let iw: i32 = builtin.bitcast[i32](w)
+    let ih: i32 = builtin.bitcast[i32](h)
+    let x1: i32 = if x1_in > iw { iw } else { x1_in }
+    let y1: i32 = if y1_in > ih { ih } else { y1_in }
+    let mut non_bg: u32 = 0
+    let mut colored: u32 = 0
+    let mut hash: u64 = 14695981039346656037
+    let mut y: i32 = y0
+    unsafe {
+        while y < y1 {
+            let mut x: i32 = x0
+            while x < x1 {
+                let yu: usize = builtin.bitcast[usize](y as i64)
+                let xu: usize = builtin.bitcast[usize](x as i64)
+                let off: usize = (yu * (w as usize) + xu) * 4
+                let r = ptr_load[u8](builtin.bitcast[i64](rgba), builtin.bitcast[i64](off))
+                let g = ptr_load[u8](builtin.bitcast[i64](rgba), builtin.bitcast[i64](off + 1))
+                let b = ptr_load[u8](builtin.bitcast[i64](rgba), builtin.bitcast[i64](off + 2))
+                if abs_diff_u8(r, bg_r) > 3 || abs_diff_u8(g, bg_g) > 3 || abs_diff_u8(b, bg_b) > 3 {
+                    non_bg = non_bg + 1
+                    if abs_diff_u8(r, g) > 8 || abs_diff_u8(g, b) > 8 || abs_diff_u8(r, b) > 8 {
+                        colored = colored + 1
+                    }
+                }
+                hash = (hash ^ (r as u64)).wrapping_mul(1099511628211)
+                hash = (hash ^ (g as u64)).wrapping_mul(1099511628211)
+                hash = (hash ^ (b as u64)).wrapping_mul(1099511628211)
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    return RectStats { non_bg: non_bg, colored: colored, hash: hash }
+}
+
+@io
+fn check_dpi_row(dpi: f32) -> bool {
+    let raw_w: f32 = 8.4 * dpi
+    let raw_h: f32 = 17.3 * dpi
+    let raw_bl: f32 = 13.6 * dpi
+    let box_p = unsafe { kova_pty_pal_calloc(3, 4) }
+    if box_p == 0 { return false }
+    let mut prev_h: f32 = 0.0
+    let mut prev_bl: f32 = 0.0
+    let mut li: u32 = 0
+    let mut ok = true
+    while li < 4 {
+        let lh: f32 = if li == 0 { 1.0 } else if li == 1 { 1.15 } else if li == 2 { 1.2 } else { 1.4 }
+        unsafe {
+            kova_terminal_snap_hidpi_metrics(raw_w, raw_h, raw_bl, dpi, lh, box_p, box_p.wrapping_add(4), box_p.wrapping_add(8))
+        }
+        let cw = unsafe { ptr_load[f32](builtin.bitcast[i64](box_p), 0) }
+        let ch = unsafe { ptr_load[f32](builtin.bitcast[i64](box_p), 1) }
+        let bl = unsafe { ptr_load[f32](builtin.bitcast[i64](box_p), 2) }
+        if !is_exact_int(cw) || !is_exact_int(ch) || !is_exact_int(bl) { ok = false; break }
+        if cw < 4.0 || ch < 8.0 || bl < 1.0 || bl > (ch - 1.0) { ok = false; break }
+        if ch < prev_h || bl < prev_bl { ok = false; break }
+        prev_h = ch
+        prev_bl = bl
+        li = li + 1
+    }
+    unsafe { kova_pty_pal_free(box_p) }
+    return ok
+}
+
+@io
+fn test_hidpi_integer_metrics_matrix() -> bool {
+    if !check_dpi_row(1.0) { return false }
+    if !check_dpi_row(1.25) { return false }
+    if !check_dpi_row(1.5) { return false }
+    if !check_dpi_row(2.0) { return false }
+    println("  [PASS] HiDPI integer-pixel metrics matrix (1.0x/1.25x/1.5x/2.0x x 1.0/1.15/1.2/1.4)")
+    return true
+}
+
+@io
+fn test_multifont_fallback_config() -> bool {
+    let toml = "font_family = \"JetBrains Mono\"\nfont_fallback = [\"Symbols Nerd Font Mono\", \"Sarasa Mono SC\", \"JetBrains Mono\"]\n"
+    let (tp, tn) = str_to_raw(toml)
+    let buf = unsafe { kova_pty_pal_calloc(1, 1024) }
+    if tp == 0 || buf == 0 { return false }
+
+    let nw = unsafe { kova_terminal_config_resolve_font_fallback(tp, tn, 3, buf, 1024) }
+    let ok_w = nw > 0 &&
+        buf_starts_with(buf, nw, "Symbols Nerd Font Mono\nSarasa Mono SC\n") &&
+        !buf_contains(buf, nw, "JetBrains Mono") &&
+        buf_contains(buf, nw, "Microsoft YaHei") &&
+        buf_contains(buf, nw, "Segoe UI Emoji")
+
+    let nm = unsafe { kova_terminal_config_resolve_font_fallback(tp, tn, 2, buf, 1024) }
+    let ok_m = nm > 0 &&
+        buf_starts_with(buf, nm, "Symbols Nerd Font Mono\nSarasa Mono SC\n") &&
+        buf_contains(buf, nm, "PingFang SC") &&
+        buf_contains(buf, nm, "Apple Color Emoji")
+
+    let (mp, mn) = str_to_raw("font_family = \"Cascadia Mono\"\n")
+    let nl = unsafe { kova_terminal_config_resolve_font_fallback(mp, mn, 1, buf, 1024) }
+    let ok_l = nl > 0 &&
+        buf_contains(buf, nl, "Symbols Nerd Font Mono") &&
+        buf_contains(buf, nl, "Noto Sans Mono CJK SC") &&
+        buf_contains(buf, nl, "Noto Color Emoji")
+
+    unsafe {
+        kova_pty_pal_free(tp)
+        kova_pty_pal_free(mp)
+        kova_pty_pal_free(buf)
+    }
+    if !ok_w || !ok_m || !ok_l { return false }
+    println("  [PASS] Multi-font fallback TOML parsing & OS default ordering (Win/macOS/Linux)")
+    return true
+}
+
+@io
+fn test_vt_session_gpu_color_emoji_cjk_hidpi(dpi_scale: f32) -> bool {
+    let cols: u32 = 40
+    let rows: u32 = 6
+    let session = unsafe { kova_vt_session_create(cols, rows) }
+    if session == 0 { return false }
+
+    // Feed exact UTF-8 bytes: 😀 (F0 9F 98 80), 🚀 (F0 9F 9A 80), 🔥 (F0 9F 94 A5), 你好世界, U+E0A0, U+F113, OK
+    let payload = "\x1b[38;2;240;240;240m  😀  🚀  🔥\r\n  你好世界\r\n  \xee\x82\xa0 \xef\x84\x93 OK\r\n"
+    let (pp, pn) = str_to_raw(payload)
+    let fed = unsafe { kova_vt_session_feed(session, pp, pn) }
+    unsafe { kova_pty_pal_free(pp) }
+    if !fed { unsafe { kova_vt_session_destroy(session) }; return false }
+
+    let mbox = unsafe { kova_pty_pal_calloc(3, 4) }
+    unsafe {
+        kova_terminal_snap_hidpi_metrics(9.0 * dpi_scale, 18.0 * dpi_scale, 14.0 * dpi_scale, dpi_scale, 1.2,
+                                         mbox, mbox.wrapping_add(4), mbox.wrapping_add(8))
+    }
+    let cw = unsafe { ptr_load[f32](builtin.bitcast[i64](mbox), 0) }
+    let ch = unsafe { ptr_load[f32](builtin.bitcast[i64](mbox), 1) }
+    let bl = unsafe { ptr_load[f32](builtin.bitcast[i64](mbox), 2) }
+    unsafe { kova_pty_pal_free(mbox) }
+    if !is_exact_int(cw) || !is_exact_int(ch) || !is_exact_int(bl) {
+        unsafe { kova_vt_session_destroy(session) }
+        return false
+    }
+
+    let pad: f32 = 4.0 * dpi_scale
+    let tex_w: u32 = builtin.bitcast[u32](ceil_i32(pad * 2.0 + builtin.lossy_to[f32](cols) * cw))
+    let tex_h: u32 = builtin.bitcast[u32](ceil_i32(pad * 2.0 + builtin.lossy_to[f32](rows) * ch))
+
+    let host = unsafe { kova_ui_host_create(builtin.lossy_to[f32](tex_w), builtin.lossy_to[f32](tex_h)) }
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    let atlas = unsafe { kova_glyph_atlas_create(1024, 1024) }
+    let tex_box = unsafe { kova_pty_pal_calloc(1, 32) }
+    let created = unsafe { kova_gpu_texture_create(dev, tex_w, tex_h, tex_box) }
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_box), 0) }
+    unsafe { kova_pty_pal_free(tex_box) }
+    if !created || tex.width != tex_w || tex.height != tex_h { return false }
+
+    let opts_box = unsafe { kova_pty_pal_calloc(1, 64) }
+    let st_box = unsafe { kova_pty_pal_calloc(1, 32) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_box), 0, TerminalRenderOptsC {
+            cell_width_px: cw,
+            cell_height_px: ch,
+            font_size_px: 14.0 * dpi_scale,
+            padding_px: pad,
+            sel_start_col: -1,
+            sel_start_row: -1,
+            sel_end_col: -1,
+            sel_end_row: -1,
+        })
+    }
+    let ren_ok = unsafe { kova_terminal_render_to_texture(dev, tex, atlas, session, opts_box, st_box) }
+    unsafe { kova_pty_pal_free(opts_box); kova_pty_pal_free(st_box) }
+    if !ren_ok { return false }
+
+    let rgba_len: usize = (tex_w as usize) * (tex_h as usize) * 4
+    let rgba = unsafe { kova_pty_pal_calloc(1, rgba_len) }
+    let rb_ok = unsafe { kova_gpu_texture_readback_rgba(dev, tex, rgba, rgba_len) }
+    if !rb_ok { unsafe { kova_pty_pal_free(rgba) }; return false }
+
+    let bg_r = unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), 0) }
+    let bg_g = unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), 1) }
+    let bg_b = unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), 2) }
+
+    let mut ok = true
+    // Row 0: 😀 at cols 2..3, 🚀 at cols 6..7, 🔥 at cols 10..11
+    let r0_y0 = floor_i32(pad)
+    let r0_y1 = ceil_i32(pad + ch)
+    let mut ei: u32 = 0
+    while ei < 3 {
+        let ec: f32 = if ei == 0 { 2.0 } else if ei == 1 { 6.0 } else { 10.0 }
+        let est = inspect_rect(rgba, tex_w, tex_h, floor_i32(pad + ec * cw), r0_y0, ceil_i32(pad + (ec + 2.0) * cw), r0_y1, bg_r, bg_g, bg_b)
+        if est.non_bg <= 15 || est.colored <= 8 { ok = false; break }
+        ei = ei + 1
+    }
+
+    // Row 1: 你好世界 at cols 2..9
+    let r1_y0 = floor_i32(pad + ch)
+    let r1_y1 = ceil_i32(pad + 2.0 * ch)
+    let c0 = inspect_rect(rgba, tex_w, tex_h, floor_i32(pad + 2.0 * cw), r1_y0, ceil_i32(pad + 4.0 * cw), r1_y1, bg_r, bg_g, bg_b)
+    let c1 = inspect_rect(rgba, tex_w, tex_h, floor_i32(pad + 4.0 * cw), r1_y0, ceil_i32(pad + 6.0 * cw), r1_y1, bg_r, bg_g, bg_b)
+    let c2 = inspect_rect(rgba, tex_w, tex_h, floor_i32(pad + 6.0 * cw), r1_y0, ceil_i32(pad + 8.0 * cw), r1_y1, bg_r, bg_g, bg_b)
+    let c3 = inspect_rect(rgba, tex_w, tex_h, floor_i32(pad + 8.0 * cw), r1_y0, ceil_i32(pad + 10.0 * cw), r1_y1, bg_r, bg_g, bg_b)
+    if c0.non_bg <= 10 || c1.non_bg <= 10 || c2.non_bg <= 10 || c3.non_bg <= 10 { ok = false }
+    if c0.hash == c1.hash || c1.hash == c2.hash || c2.hash == c3.hash { ok = false }
+
+    // Row 2: ASCII "OK" after Nerd Font chars
+    let r2_y0 = floor_i32(pad + 2.0 * ch)
+    let r2_y1 = ceil_i32(pad + 3.0 * ch)
+    let nst = inspect_rect(rgba, tex_w, tex_h, floor_i32(pad + 2.0 * cw), r2_y0, ceil_i32(pad + 12.0 * cw), r2_y1, bg_r, bg_g, bg_b)
+    if nst.non_bg <= 15 { ok = false }
+
+    unsafe {
+        kova_pty_pal_free(rgba)
+        let _ = kova_gpu_texture_release(dev, tex)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+        kova_vt_session_destroy(session)
+    }
+    if !ok { return false }
+    println("  [PASS] VT -> GPU pixel readback (color emoji + CJK + Nerd Font + sharp edges)")
+    return true
+}
+
+@export
+@io
+pub fn kova_test_main(argc: i32, argv: usize) -> i32 {
+    let _ = argc
+    let _ = argv
+    println("=== TERMINA-12: Multi-Font Fallback + Dual Atlas Color Emoji + HiDPI Tests ===")
+    if !test_hidpi_integer_metrics_matrix() { println("FAIL: hidpi metrics"); return 1 }
+    if !test_multifont_fallback_config() { println("FAIL: multifont config"); return 1 }
+    if !test_vt_session_gpu_color_emoji_cjk_hidpi(1.0) { println("FAIL: gpu emoji 1.0x"); return 1 }
+    if !test_vt_session_gpu_color_emoji_cjk_hidpi(2.0) { println("FAIL: gpu emoji 2.0x"); return 1 }
+    println("ALL TERMINA-12 TESTS PASSED")
+    return 0
+}

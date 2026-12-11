@@ -245,6 +245,28 @@ option(
 
 include(CTest)
 if(BUILD_TESTING)
+    function(kova_add_pure_kova_test _target _kova_src)
+        set(_obj "${CMAKE_CURRENT_BINARY_DIR}/${_target}_kova${CMAKE_C_OUTPUT_EXTENSION}")
+        add_custom_command(
+            OUTPUT "${_obj}"
+            COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-${_target}"
+                "${KOVA_TERMINAL_KOVA_BIN}" build
+                "${CMAKE_CURRENT_SOURCE_DIR}/${_kova_src}"
+                --emit-obj --export-only --release
+                -o "${_obj}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_kova_src}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            VERBATIM
+        )
+        set_source_files_properties("${_obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+        add_executable(${_target}
+            tests/common/kova_test_entry.c
+            "${_obj}"
+            ${ARGN}
+        )
+        target_link_libraries(${_target} PRIVATE kova_terminal)
+    endfunction()
+
     add_executable(kova_terminal_stage1_tests tests/test_terminal_stage1.cpp)
     target_include_directories(kova_terminal_stage1_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
     target_link_libraries(kova_terminal_stage1_tests PRIVATE kova_terminal)
@@ -285,21 +307,13 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_vt_editing_scroll_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_vt_editing_scroll_tests COMMAND kova_terminal_vt_editing_scroll_tests)
 
-    add_executable(kova_terminal_custom_glyphs_tests tests/custom_glyphs/test_custom_glyphs_ligatures.cpp)
-    target_include_directories(kova_terminal_custom_glyphs_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_custom_glyphs_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_custom_glyphs_tests tests/custom_glyphs/test_custom_glyphs_ligatures.kova)
     add_test(NAME kova_terminal_custom_glyphs_tests COMMAND kova_terminal_custom_glyphs_tests)
 
-    add_executable(kova_terminal_chunk_invariance_tests tests/conformance/test_vt_chunk_invariance_and_corpora.cpp)
-    target_include_directories(kova_terminal_chunk_invariance_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_compile_definitions(kova_terminal_chunk_invariance_tests PRIVATE
-        "KOVA_TERMINAL_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\"")
-    target_link_libraries(kova_terminal_chunk_invariance_tests PRIVATE kova_terminal)
-    add_test(NAME kova_terminal_chunk_invariance_tests COMMAND kova_terminal_chunk_invariance_tests)
+    kova_add_pure_kova_test(kova_terminal_chunk_invariance_tests tests/conformance/test_vt_chunk_invariance_and_corpora.kova)
+    add_test(NAME kova_terminal_chunk_invariance_tests COMMAND kova_terminal_chunk_invariance_tests "--fixtures=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 
-    add_executable(kova_terminal_fuzz_defense_tests tests/fuzz/test_vt_fuzz_defense.cpp)
-    target_include_directories(kova_terminal_fuzz_defense_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_fuzz_defense_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_fuzz_defense_tests tests/fuzz/test_vt_fuzz_defense.kova tests/fuzz/fuzz_rss_shim.c)
     if(WIN32)
         target_link_libraries(kova_terminal_fuzz_defense_tests PRIVATE psapi)
     endif()
@@ -377,9 +391,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME kova_terminal_sdk_tests COMMAND kova_terminal_sdk_tests)
 
-    add_executable(kova_terminal_c04_graphics_notifications_tests tests/graphics_notifications/test_graphics_notifications.cpp)
-    target_include_directories(kova_terminal_c04_graphics_notifications_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_c04_graphics_notifications_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_c04_graphics_notifications_tests tests/graphics_notifications/test_graphics_notifications.kova)
     add_test(NAME kova_terminal_c04_graphics_notifications_tests COMMAND kova_terminal_c04_graphics_notifications_tests)
 
     add_executable(kova_terminal_kitty_input_mouse_tests tests/kitty_input_mouse/test_kitty_input_mouse.cpp)
@@ -387,9 +399,7 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_kitty_input_mouse_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_kitty_input_mouse_tests COMMAND kova_terminal_kitty_input_mouse_tests)
 
-    add_executable(kova_terminal_multifont_emoji_tests tests/multifont_emoji/test_multifont_emoji_hidpi.cpp)
-    target_include_directories(kova_terminal_multifont_emoji_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_multifont_emoji_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_multifont_emoji_tests tests/multifont_emoji/test_multifont_emoji_hidpi.kova)
     add_test(NAME kova_terminal_multifont_emoji_tests COMMAND kova_terminal_multifont_emoji_tests)
 
     add_executable(kova_terminal_unicode_grapheme_tests tests/unicode_grapheme/test_unicode_grapheme.cpp)
