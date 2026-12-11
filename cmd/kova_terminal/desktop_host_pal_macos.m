@@ -21,9 +21,11 @@ typedef struct {
 enum {
     KEYDOWN = 1, WHEEL = 3, LBUTTON_DOWN = 4, MOUSE_MOVE = 5,
     LBUTTON_UP = 6, LBUTTON_DOUBLE = 7, RBUTTON_UP = 8, MBUTTON_DOWN = 9,
-    RBUTTON_DOWN = 10, MBUTTON_UP = 11,
+    RBUTTON_DOWN = 10, MBUTTON_UP = 11, KEYS_RESET = 12,
     EVENT_QUEUE_SIZE = 256,
 };
+
+enum { KEY_PRESS = 1, KEY_REPEAT = 2, KEY_RELEASE = 3 };
 
 enum {
     MOD_SHIFT = 1, MOD_CTRL = 2, MOD_ALT = 4, MOD_SUPER = 8,
@@ -106,6 +108,8 @@ static NSColor *frame_background(uint32_t rgb) {
     NSString *_markedText;
     NSRange _markedSelection;
     NSEvent *_interpretedKey;
+    BOOL _interpretedComposition;
+    NSMutableDictionary<NSNumber *, NSValue *> *_heldKeys;
     double _wheelRemainder;
 }
 - (void)updateBackingSize;
@@ -168,6 +172,17 @@ static NSColor *frame_background(uint32_t rgb) {
 - (void)windowDidMove:(NSNotification *)notification {
     [self.inputContext invalidateCharacterCoordinates];
 }
+- (void)clearHeldKeys {
+    if (_heldKeys.count == 0) return;
+    [_heldKeys removeAllObjects];
+    [self enqueue:(kova_term_event_t){.kind = KEYS_RESET}];
+}
+- (void)windowDidResignKey:(NSNotification *)notification { [self clearHeldKeys]; }
+- (BOOL)resignFirstResponder {
+    if (![super resignFirstResponder]) return NO;
+    [self clearHeldKeys];
+    return YES;
+}
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     closeRequested = YES;
     return NO;
@@ -191,32 +206,58 @@ static NSColor *frame_background(uint32_t rgb) {
             operation:NSCompositingOperationCopy fraction:1.0 respectFlipped:YES hints:nil];
 }
 
-- (void)enqueueKey:(uint32_t)key modifiers:(uint32_t)mods repeat:(BOOL)repeat {
-    // b carries the terminal key event type. The Win32 VK path uses b == 0.
-    [self enqueue:(kova_term_event_t){KEYDOWN, (int32_t)key, repeat ? 2 : 1, mods, 0}];
+- (void)forwardKey:(uint32_t)key modifiers:(uint32_t)mods event:(NSEvent *)event {
+    NSNumber *code = @(event.keyCode);
+    if (event.isARepeat && !_heldKeys[code]) return;
+
+    // b is the terminal event type. c also carries the hardware key ID so
+    // the desktop loop can pair PTY releases after routing local shortcuts.
+    uint32_t keyID = (uint32_t)event.keyCode + 1;
+    kova_term_event_t keyEvent = {KEYDOWN, (int32_t)key, event.isARepeat ? KEY_REPEAT : KEY_PRESS,
+                                  mods | (keyID << 8), 0};
+    if (!event.isARepeat) {
+        if (!_heldKeys) _heldKeys = [NSMutableDictionary dictionary];
+        _heldKeys[code] = [NSValue valueWithBytes:&keyEvent objCType:@encode(kova_term_event_t)];
+    }
+    [self enqueue:keyEvent];
 }
 
 - (void)keyDown:(NSEvent *)event {
+    if (!event.isARepeat) [_heldKeys removeObjectForKey:@(event.keyCode)];
     uint32_t mods = modifiers(event.modifierFlags);
     uint32_t ch = single_scalar(event.charactersIgnoringModifiers);
     uint32_t special = special_key(ch);
 
     if (!self.hasMarkedText) {
         if (special) {
-            [self enqueueKey:special modifiers:mods repeat:event.isARepeat];
+            [self forwardKey:special modifiers:mods event:event];
             return;
         }
         if ((mods & (MOD_CTRL | MOD_SUPER)) && ch >= 32 && ch < 127) {
             if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-            [self enqueueKey:ch modifiers:mods repeat:event.isARepeat];
+            [self forwardKey:ch modifiers:mods event:event];
             return;
         }
     }
 
     // Let the input method consume dead keys and composition controls.
     _interpretedKey = event;
+    _interpretedComposition = self.hasMarkedText;
     [self interpretKeyEvents:@[event]];
     _interpretedKey = nil;
+}
+
+- (void)keyUp:(NSEvent *)event {
+    NSNumber *code = @(event.keyCode);
+    NSValue *press = _heldKeys[code];
+    if (!press) return;
+    [_heldKeys removeObjectForKey:code];
+
+    kova_term_event_t release;
+    [press getValue:&release size:sizeof(release)];
+    release.b = KEY_RELEASE;
+    release.c = (release.c & ~0xffu) | modifiers(event.modifierFlags);
+    [self enqueue:release];
 }
 
 - (void)flagsChanged:(NSEvent *)event {
@@ -224,22 +265,21 @@ static NSColor *frame_background(uint32_t rgb) {
 }
 
 - (void)doCommandBySelector:(SEL)selector {
-    if (!_interpretedKey) return;
+    if (!_interpretedKey || _interpretedComposition) return;
     uint32_t key = special_key(single_scalar(_interpretedKey.charactersIgnoringModifiers));
     if (key) {
-        [self enqueueKey:key modifiers:modifiers(_interpretedKey.modifierFlags)
-                    repeat:_interpretedKey.isARepeat];
+        [self forwardKey:key modifiers:modifiers(_interpretedKey.modifierFlags) event:_interpretedKey];
     }
 }
 
-- (void)copy:(id)sender { [self enqueueKey:'c' modifiers:MOD_SUPER repeat:NO]; }
-- (void)paste:(id)sender { [self enqueueKey:'v' modifiers:MOD_SUPER repeat:NO]; }
+- (void)copy:(id)sender { [self enqueue:(kova_term_event_t){KEYDOWN, 'c', KEY_PRESS, MOD_SUPER, 0}]; }
+- (void)paste:(id)sender { [self enqueue:(kova_term_event_t){KEYDOWN, 'v', KEY_PRESS, MOD_SUPER, 0}]; }
 - (void)closeTerminalWindow:(id)sender { closeRequested = YES; }
 - (void)selectMenuCommand:(NSMenuItem *)item { menuCommand = (uint32_t)item.tag; }
 
 - (void)insertText:(id)text replacementRange:(NSRange)replacementRange {
     NSString *string = plain_text(text);
-    BOOL composing = self.hasMarkedText || preeditDirty;
+    BOOL composing = self.hasMarkedText || _interpretedComposition;
     if (self.hasMarkedText) [self unmarkText];
     if (string.length == 0) return;
 
@@ -250,7 +290,7 @@ static NSColor *frame_background(uint32_t rgb) {
         // scalar, preserving Alt for keys whose text is unchanged.
         uint32_t base = single_scalar(_interpretedKey.charactersIgnoringModifiers);
         if (base != scalar) mods &= ~MOD_ALT;
-        [self enqueueKey:scalar modifiers:mods repeat:_interpretedKey.isARepeat];
+        [self forwardKey:scalar modifiers:mods event:_interpretedKey];
         return;
     }
     NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
@@ -261,6 +301,7 @@ static NSColor *frame_background(uint32_t rgb) {
 
 - (void)setMarkedText:(id)text selectedRange:(NSRange)selectedRange
      replacementRange:(NSRange)replacementRange {
+    if (_interpretedKey) _interpretedComposition = YES;
     _markedText = [plain_text(text) copy];
     _markedSelection = selectedRange;
     preedit = [_markedText dataUsingEncoding:NSUTF8StringEncoding];
@@ -268,6 +309,7 @@ static NSColor *frame_background(uint32_t rgb) {
 }
 
 - (void)unmarkText {
+    if (_interpretedKey) _interpretedComposition = YES;
     _markedText = nil;
     _markedSelection = NSMakeRange(NSNotFound, 0);
     preedit = nil;

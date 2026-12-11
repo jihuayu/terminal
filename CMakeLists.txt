@@ -404,6 +404,13 @@ if(BUILD_TESTING)
     add_test(NAME kova_terminal_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --version)
     add_test(NAME kova_terminal_cli_headless_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --smoke)
 
+    if(APPLE)
+        add_executable(kova_terminal_macos_host_tests tests/cli/test_macos_host.m)
+        target_compile_options(kova_terminal_macos_host_tests PRIVATE -fobjc-arc)
+        target_link_libraries(kova_terminal_macos_host_tests PRIVATE "-framework Cocoa" "-framework QuartzCore")
+        add_test(NAME kova_terminal_macos_host_tests COMMAND kova_terminal_macos_host_tests)
+    endif()
+
     find_package(Python3 QUIET COMPONENTS Interpreter)
     # The Python E2E suites exercise the POSIX pty/termios/fcntl modules directly.
     if(Python3_Interpreter_FOUND AND NOT WIN32)
