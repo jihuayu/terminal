@@ -87,6 +87,7 @@ add_library(kova_terminal_pal STATIC
     src/pal/pty_pal_win32.c
     src/pal/clipboard_pal.c
     src/pal/ssh_askpass_pal.c
+    src/pal/graphics_pal.c
 )
 target_include_directories(kova_terminal_pal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set_target_properties(kova_terminal_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -94,7 +95,7 @@ if(UNIX)
     find_package(Threads REQUIRED)
     target_link_libraries(kova_terminal_pal PUBLIC Threads::Threads)
     if(NOT APPLE)
-        target_link_libraries(kova_terminal_pal PUBLIC util)
+        target_link_libraries(kova_terminal_pal PUBLIC util rt)
     endif()
 elseif(WIN32)
     # kova_terminal_pal is linked into the standalone Pure-Kova CLI (`kova build`, static CRT).
@@ -129,6 +130,7 @@ add_library(kova_terminal STATIC
     src/pal/pty_pal_win32.c
     src/pal/clipboard_pal.c
     src/pal/ssh_askpass_pal.c
+    src/pal/graphics_pal.c
 )
 target_include_directories(kova_terminal
     PUBLIC
@@ -140,7 +142,7 @@ set_target_properties(kova_terminal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(UNIX)
     target_link_libraries(kova_terminal PUBLIC Threads::Threads)
     if(NOT APPLE)
-        target_link_libraries(kova_terminal PUBLIC util)
+        target_link_libraries(kova_terminal PUBLIC util rt)
     endif()
 elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
     target_compile_options(kova_terminal PRIVATE /experimental:c11atomics)
@@ -314,6 +316,11 @@ if(BUILD_TESTING)
         target_link_libraries(kova_terminal_sdk_tests PRIVATE psapi)
     endif()
     add_test(NAME kova_terminal_sdk_tests COMMAND kova_terminal_sdk_tests)
+
+    add_executable(kova_terminal_c04_graphics_notifications_tests tests/graphics_notifications/test_graphics_notifications.cpp)
+    target_include_directories(kova_terminal_c04_graphics_notifications_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_c04_graphics_notifications_tests PRIVATE kova_terminal)
+    add_test(NAME kova_terminal_c04_graphics_notifications_tests COMMAND kova_terminal_c04_graphics_notifications_tests)
 
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32

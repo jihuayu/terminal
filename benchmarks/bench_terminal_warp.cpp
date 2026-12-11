@@ -58,7 +58,7 @@ constexpr BenchSpec kAllSpecs[] = {
     {"resize_100k_reflow", "100k-Line Resize Viewport Reflow Latency", "core"},
     {"input_to_present", "Input-to-Present Latency (Encode->Feed->Render P99)", "core"},
     {"render_4k_2x_incremental", "4K 2x (240x80 @ 2x) Incremental 1-Row Render", "core"},
-    {"render_4k_2x_scroll", "4K 2x (240x80 @ 2x) 1-Row Scroll Render", "kov-1470"},
+    {"render_4k_2x_scroll", "4K 2x (240x80 @ 2x) 1-Row Scroll Render", "core"},
 };
 
 struct BenchResult {
@@ -96,7 +96,7 @@ bool matches_suite(const CliOptions& cli, std::string_view id) {
         return true;
     }
     if (cli.suite == "core") {
-        return id != "render_4k_2x_scroll";
+        return true;
     }
     if (cli.suite == "render_pal") {
         return id == "render_4k_2x_incremental" || id == "render_4k_2x_scroll";
@@ -947,21 +947,21 @@ void bench_render_4k_2x(kova_gpu_device_t* dev,
         BenchResult res;
         res.id = "render_4k_2x_scroll";
         res.title = "4K 2x (240x80 @ 2x) 1-Row Scroll Render";
-        res.gate_group = "kov-1470";
+        res.gate_group = "core";
         res.unit = "ms/frame";
         res.gate_op = "<=";
         res.value = scroll_ms;
         res.gate = 0.35;
         res.gate_passed = (scroll_ms <= 0.35);
-        res.gate_desc = "4K 2x (240x80 @ 2x) 1-row scroll render must be <= 0.35 ms/frame (requires kova-ui KOV-1470)";
+        res.gate_desc = "4K 2x (240x80 @ 2x) 1-row scroll render must be <= 0.35 ms/frame (KOV-1470 + TERMINA-13)";
         char det[112];
-        std::snprintf(det, sizeof(det), "dirty_rows=%u, glyphs=%u, tex=%ux%u, dep=kova-ui:KOV-1470",
+        std::snprintf(det, sizeof(det), "dirty_rows=%u, glyphs=%u, tex=%ux%u, scroll_blit=ring",
                       last_dirty_rows, last_glyph_draws, kTexW, kTexH);
         res.detail = det;
         char extra[224];
         std::snprintf(extra, sizeof(extra),
                       "\"frames\":%d,\"tex_w\":%u,\"tex_h\":%u,\"dirty_rows_painted\":%u,"
-                      "\"glyph_draws\":%u,\"dependency\":\"kova-ui KOV-1470\"",
+                      "\"glyph_draws\":%u,\"scroll_blit\":\"ring\"",
                       kFrames, kTexW, kTexH, last_dirty_rows, last_glyph_draws);
         res.extra_json = extra;
         out.push_back(std::move(res));

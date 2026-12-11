@@ -37,8 +37,9 @@ import x.terminal.core.scrollback_arena.{
     ScrollbackStore, VtSearchObj, search_create_from_store, search_destroy_obj, search_tick_obj,
 }
 import x.terminal.core.vt_engine.{
-    CommandBlockRaw, HyperlinkSlotRaw, KittyImageRaw, VtSessionObj,
+    CommandBlockRaw, HyperlinkSlotRaw, KittyImageRaw, TerminalNotificationRaw, VtSessionObj,
     compute_logical_anchor_for_primary, mark_all_dirty_raw, plane_phys_row, session_palette_rgb,
+    total_scrollback_pushed_abs,
     vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, vt_session_resize_obj,
     vt_snapshot_restore_active_obj, vt_snapshot_restore_history_obj, vt_snapshot_serialize_obj,
 }
@@ -52,10 +53,12 @@ import x.terminal.lens.data_lens_overlay.{
 import x.terminal.lens.logical_line_unwrapper.{should_trigger_auto_lens}
 import x.terminal.lens.table_kv_jsonl_detector.{CellSpan, JsonTreeNodeSpan}
 import x.terminal.view.batch_renderer.{
+    compute_visual_bell_intensity_q8,
     render_full_to_texture, render_v2_incremental, render_v3_layers_to_texture,
     renderer_v2_create_obj, renderer_v2_destroy_obj, renderer_v2_set_glyph_opts_obj,
     renderer_v2_set_quick_hints_obj, renderer_v2_set_theme_obj,
 }
+import x.terminal.view.kitty_graphics_layer.{resolve_anchored_viewport_row}
 import x.terminal.view.custom_glyphs.{
     classify_custom_glyph, match_ligature_run_cells, rasterize_custom_glyph_alpha,
 }
@@ -6877,4 +6880,145 @@ pub fn kova_terminal_cmd_editor_handle_key(
         }
     }
     return act
+}
+
+// ============================================================================
+// TERMINA-13: Notifications (OSC 9 / 99 / 777), Visual Bell & Scroll-Anchored Images
+// ============================================================================
+
+@repr(c)
+pub struct TerminalNotificationMetaC {
+    pub seq: u64,
+    pub protocol: u32,
+    pub urgency: u32,
+    pub timestamp_ms: u64,
+    pub id_len: u32,
+    pub title_len: u32,
+    pub body_len: u32,
+}
+
+@export
+pub fn kova_vt_session_notification_count(session: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    return s.notif_len
+}
+
+@export
+@io
+pub fn kova_vt_session_pop_notification(
+    session: usize,
+    out_meta: usize,
+    out_id: usize,
+    id_cap: usize,
+    out_title: usize,
+    title_cap: usize,
+    out_body: usize,
+    body_cap: usize,
+) -> bool {
+    if session == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if s.notif_len == 0 || s.notif_ring_ptr == 0 { return false }
+
+    let idx = s.notif_head
+    let rec = unsafe { ptr_load[TerminalNotificationRaw](builtin.bitcast[i64](s.notif_ring_ptr), builtin.bitcast[i64](idx)) }
+    let _ = copy_to_cbuf_ret_full(rec.id_buf.ptr, rec.id_buf.len, out_id, id_cap)
+    let _ = copy_to_cbuf_ret_full(rec.title_buf.ptr, rec.title_buf.len, out_title, title_cap)
+    let _ = copy_to_cbuf_ret_full(rec.body_buf.ptr, rec.body_buf.len, out_body, body_cap)
+    if out_meta != 0 {
+        unsafe {
+            ptr_store[TerminalNotificationMetaC](builtin.bitcast[i64](out_meta), 0, TerminalNotificationMetaC {
+                seq: rec.seq,
+                protocol: rec.protocol,
+                urgency: rec.urgency,
+                timestamp_ms: rec.timestamp_ms,
+                id_len: builtin.truncate[u32](rec.id_buf.len),
+                title_len: builtin.truncate[u32](rec.title_buf.len),
+                body_len: builtin.truncate[u32](rec.body_buf.len),
+            })
+        }
+    }
+    unsafe {
+        if rec.id_buf.ptr != 0 { kova_pty_pal_free(rec.id_buf.ptr) }
+        if rec.title_buf.ptr != 0 { kova_pty_pal_free(rec.title_buf.ptr) }
+        if rec.body_buf.ptr != 0 { kova_pty_pal_free(rec.body_buf.ptr) }
+        ptr_store[TerminalNotificationRaw](builtin.bitcast[i64](s.notif_ring_ptr), builtin.bitcast[i64](idx), TerminalNotificationRaw {
+            seq: 0,
+            protocol: 0,
+            urgency: 0,
+            timestamp_ms: 0,
+            id_buf: RawBuf {},
+            title_buf: RawBuf {},
+            body_buf: RawBuf {},
+        })
+    }
+    s.notif_head = (s.notif_head + 1) % 16
+    s.notif_len = s.notif_len - 1
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
+    return true
+}
+
+@export
+pub fn kova_vt_session_visual_bell_state(
+    session: usize,
+    now_ms: u64,
+    out_active: usize,
+    out_intensity: usize,
+) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    let q8 = compute_visual_bell_intensity_q8(s, now_ms)
+    let active = q8 > 0
+    let intensity: f32 = (builtin.lossy_to[f32](q8)) / 255.0
+    unsafe {
+        if out_active != 0 { ptr_store[bool](builtin.bitcast[i64](out_active), 0, active) }
+        if out_intensity != 0 { ptr_store[f32](builtin.bitcast[i64](out_intensity), 0, intensity) }
+    }
+    return true
+}
+
+@export
+pub fn kova_vt_session_image_viewport_rect(
+    session: usize,
+    image_id: u32,
+    out_vp_row: usize,
+    out_col: usize,
+    out_cols_span: usize,
+    out_rows_span: usize,
+    out_visible: usize,
+) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    let total_sb = total_scrollback_pushed_abs(s)
+    let eff_offset: u32 = if s.use_alternate {
+        0
+    } else if (s.viewport_scroll_offset as usize) > s.sb.lines_len {
+        builtin.truncate[u32](s.sb.lines_len)
+    } else {
+        s.viewport_scroll_offset
+    }
+    let mut i: usize = 0
+    unsafe {
+        while i < s.kitty_images_len {
+            let im = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](i))
+            if im.image_id == image_id {
+                let vp_row: i64 = if im.is_alternate {
+                    im.anchor_row as i64
+                } else {
+                    resolve_anchored_viewport_row(im.anchor_abs_row, total_sb, eff_offset)
+                }
+                let vis = (im.is_alternate == s.use_alternate) &&
+                    (vp_row + (im.rows_span as i64)) > 0 &&
+                    vp_row < (s.rows as i64)
+                if out_vp_row != 0 { ptr_store[i32](builtin.bitcast[i64](out_vp_row), 0, builtin.truncate[i32](vp_row)) }
+                if out_col != 0 { ptr_store[u32](builtin.bitcast[i64](out_col), 0, im.anchor_col) }
+                if out_cols_span != 0 { ptr_store[u32](builtin.bitcast[i64](out_cols_span), 0, im.cols_span) }
+                if out_rows_span != 0 { ptr_store[u32](builtin.bitcast[i64](out_rows_span), 0, im.rows_span) }
+                if out_visible != 0 { ptr_store[bool](builtin.bitcast[i64](out_visible), 0, vis) }
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
 }
