@@ -88,6 +88,7 @@ add_library(kova_terminal_pal STATIC
     src/pal/clipboard_pal.c
     src/pal/ssh_askpass_pal.c
     src/pal/graphics_pal.c
+    src/pal/mux_ipc_pal.c
 )
 target_include_directories(kova_terminal_pal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set_target_properties(kova_terminal_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -131,6 +132,7 @@ add_library(kova_terminal STATIC
     src/pal/clipboard_pal.c
     src/pal/ssh_askpass_pal.c
     src/pal/graphics_pal.c
+    src/pal/mux_ipc_pal.c
 )
 target_include_directories(kova_terminal
     PUBLIC
@@ -182,6 +184,30 @@ target_link_libraries(kova_ssh_askpass_helper PRIVATE kova_terminal_pal)
 if(WIN32)
     set_target_properties(kova_ssh_askpass_helper PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
+
+# 3c. Pure-Kova Local & Remote-Stdio Session Persistence Mux Daemon (`kova-terminal-mux`, TERMINA-20).
+set(KOVA_TERMINAL_MUX_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_mux_app${CMAKE_C_OUTPUT_EXTENSION}")
+add_custom_command(
+    OUTPUT "${KOVA_TERMINAL_MUX_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
+        "${KOVA_TERMINAL_KOVA_BIN}" build
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_mux/main.kova"
+        --emit-obj --export-only --release
+        -o "${KOVA_TERMINAL_MUX_OBJ}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_mux/main.kova"
+        ${KOVA_TERMINAL_PURE_SOURCES}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    VERBATIM
+)
+set_source_files_properties("${KOVA_TERMINAL_MUX_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+
+add_executable(kova_terminal_mux
+    cmd/kova_terminal_mux/entry_pal.c
+    "${KOVA_TERMINAL_MUX_OBJ}"
+)
+set_target_properties(kova_terminal_mux PROPERTIES OUTPUT_NAME "kova-terminal-mux")
+target_link_libraries(kova_terminal_mux PRIVATE kova_terminal)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -337,11 +363,20 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_unicode_grapheme_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_unicode_grapheme_tests COMMAND kova_terminal_unicode_grapheme_tests)
 
+    add_executable(kova_terminal_mux_daemon_tests tests/mux_daemon/test_mux_daemon_runner.c)
+    target_include_directories(kova_terminal_mux_daemon_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_mux_daemon_tests PRIVATE kova_terminal)
+    add_dependencies(kova_terminal_mux_daemon_tests kova_terminal_mux)
+    target_compile_definitions(kova_terminal_mux_daemon_tests PRIVATE
+        "KOVA_MUX_DAEMON_BIN=\"$<TARGET_FILE:kova_terminal_mux>\"")
+    add_test(NAME kova_terminal_mux_daemon_tests COMMAND kova_terminal_mux_daemon_tests)
+    add_test(NAME kova_terminal_mux_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_mux> --version)
+
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
         # console child over ConPTY instead of `/bin/sh -c` scripts.
         add_executable(kova_terminal_pty_test_child tests/win/pty_test_child.cpp)
-        foreach(_pty_test kova_terminal_stage1_tests kova_terminal_stage2_tests kova_terminal_a01_host_tests kova_terminal_command_editor_tests)
+        foreach(_pty_test kova_terminal_stage1_tests kova_terminal_stage2_tests kova_terminal_a01_host_tests kova_terminal_command_editor_tests kova_terminal_mux_daemon_tests)
             add_dependencies(${_pty_test} kova_terminal_pty_test_child)
             target_compile_definitions(${_pty_test} PRIVATE
                 "KOVA_PTY_TEST_CHILD=\"$<TARGET_FILE:kova_terminal_pty_test_child>\"")

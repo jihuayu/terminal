@@ -1,0 +1,435 @@
+//! Pure-Kova KMUX v1 Wire Framing, IEEE 802.3 CRC-32 Verification, 256-Bit Capability Token
+//! Auth, Per-User Endpoint Resolution, and `--attach-stdio` Binary SSH Proxy (TERMINA-20 / ADR-001).
+
+package x.terminal.mux.kmux_protocol
+
+import x.terminal.core.raw_mem.{
+    RawBuf, crc32_bytes_raw, kova_pal_pty_backend_kind, kova_pty_pal_calloc, kova_pty_pal_free,
+    memcpy, memset, read_u32_le_ptr, write_u32_le_ptr,
+}
+
+// ============================================================================
+// Ultra-Thin C11 OS IPC Syscall PAL Bindings (include/kova/pal/kova_mux_ipc_pal.h)
+// ============================================================================
+
+pub extern "c" fn kova_pal_mux_current_uid() -> u32
+pub extern "c" fn kova_pal_mux_current_pid() -> u32
+pub extern "c" fn kova_pal_mux_monotonic_ms() -> u64
+pub extern "c" fn kova_pal_mux_sleep_ms(ms: u32) -> void
+pub extern "c" fn kova_pal_mux_random_bytes(out_buf: usize, len: usize) -> bool
+pub extern "c" fn kova_pal_mux_getenv(name: usize, out_buf: usize, buf_cap: usize) -> usize
+pub extern "c" fn kova_pal_mux_write_secret_file(path: usize, data: usize, len: usize) -> bool
+pub extern "c" fn kova_pal_mux_read_secret_file(path: usize, out_buf: usize, buf_cap: usize) -> i64
+pub extern "c" fn kova_pal_mux_unlink_file(path: usize) -> void
+
+pub extern "c" fn kova_pal_mux_server_listen(endpoint: usize) -> usize
+pub extern "c" fn kova_pal_mux_server_destroy(srv: usize) -> void
+pub extern "c" fn kova_pal_mux_server_accept(
+    srv: usize,
+    timeout_ms: u32,
+    out_peer_uid: usize,
+    out_peer_pid: usize,
+) -> usize
+
+pub extern "c" fn kova_pal_mux_client_connect(endpoint: usize, timeout_ms: u32) -> usize
+pub extern "c" fn kova_pal_mux_wrap_stdio() -> usize
+pub extern "c" fn kova_pal_mux_conn_close(conn: usize) -> void
+pub extern "c" fn kova_pal_mux_conn_is_alive(conn: usize) -> bool
+pub extern "c" fn kova_pal_mux_conn_poll_readable(conn: usize, timeout_ms: u32) -> i32
+pub extern "c" fn kova_pal_mux_conn_write_all(conn: usize, data: usize, len: usize) -> bool
+pub extern "c" fn kova_pal_mux_conn_read_exact(
+    conn: usize,
+    out_buf: usize,
+    len: usize,
+    timeout_ms: u32,
+) -> bool
+
+// ============================================================================
+// KMUX v1 Protocol Constants & Frame Header
+// ============================================================================
+
+pub const KMUX_MAGIC: u32 = 0x58554d4b // "KMUX" little-endian
+pub const KMUX_VERSION: u16 = 1
+pub const KMUX_FRAME_HDR_BYTES: usize = 16
+pub const KMUX_MAX_FRAME_BYTES: u32 = 8388608 // 8 MiB
+pub const KMUX_TOKEN_RAW_BYTES: usize = 32
+pub const KMUX_TOKEN_HEX_LEN: usize = 64
+
+pub const KMUX_DELTA_RING_BYTES: usize = 262144           // 256 KiB per-pane delta ring
+pub const KMUX_SLOW_CLIENT_WATERMARK_BYTES: u64 = 524288  // 512 KiB slow-client drop-to-snapshot
+pub const KMUX_MAX_TOPOLOGY_BYTES: usize = 65536          // 64 KiB persisted split/tab topology
+pub const KMUX_MAX_PANES: usize = 32
+pub const KMUX_MAX_CLIENTS: usize = 16
+
+pub const KMUX_MSG_HELLO_REQ: u8 = 0x01
+pub const KMUX_MSG_HELLO_ACK: u8 = 0x02
+pub const KMUX_MSG_ATTACH_REQ: u8 = 0x03
+pub const KMUX_MSG_ACTIVE_HYDRATE: u8 = 0x04
+pub const KMUX_MSG_HISTORY_CREDIT: u8 = 0x05
+pub const KMUX_MSG_HISTORY_CHUNK: u8 = 0x06
+pub const KMUX_MSG_INPUT_BYTES: u8 = 0x07
+pub const KMUX_MSG_LIVE_VT_DELTA: u8 = 0x08
+pub const KMUX_MSG_DETACH_REQ: u8 = 0x0a
+pub const KMUX_MSG_SHUTDOWN_REQ: u8 = 0x0b
+pub const KMUX_MSG_RESIZE_REQ: u8 = 0x0c
+pub const KMUX_MSG_PING: u8 = 0x0d
+pub const KMUX_MSG_PONG: u8 = 0x0e
+pub const KMUX_MSG_CREATE_PANE_REQ: u8 = 0x10
+pub const KMUX_MSG_CREATE_PANE_ACK: u8 = 0x11
+pub const KMUX_MSG_LIST_PANES_REQ: u8 = 0x12
+pub const KMUX_MSG_LIST_PANES_ACK: u8 = 0x13
+pub const KMUX_MSG_SET_TOPOLOGY_REQ: u8 = 0x14
+pub const KMUX_MSG_GET_TOPOLOGY_REQ: u8 = 0x15
+pub const KMUX_MSG_TOPOLOGY_DATA: u8 = 0x16
+pub const KMUX_MSG_CLOSE_PANE_REQ: u8 = 0x17
+pub const KMUX_MSG_FEED_SYNTHETIC_REQ: u8 = 0x18
+pub const KMUX_MSG_ERROR: u8 = 0x7f
+
+pub const KMUX_FLAG_NONE: u8 = 0
+pub const KMUX_FLAG_ACTIVE_ONLY: u8 = 1
+pub const KMUX_FLAG_HAS_MORE_HISTORY: u8 = 2
+pub const KMUX_FLAG_BACKPRESSURE_RESYNC: u8 = 4
+pub const KMUX_FLAG_HAS_EXT_STATE: u8 = 8
+
+pub const KMUX_ERR_NONE: u32 = 0
+pub const KMUX_ERR_VERSION_MISMATCH: u32 = 1
+pub const KMUX_ERR_AUTH_FAILED: u32 = 2
+pub const KMUX_ERR_BAD_FRAME: u32 = 3
+pub const KMUX_ERR_PANE_NOT_FOUND: u32 = 4
+pub const KMUX_ERR_SPAWN_FAILED: u32 = 5
+
+@repr(c)
+pub struct KmuxFrameHeader {
+    pub magic: u32 = KMUX_MAGIC,
+    pub version: u16 = KMUX_VERSION,
+    pub msg_type: u8 = 0,
+    pub flags: u8 = 0,
+    pub payload_len: u32 = 0,
+    pub payload_crc32: u32 = 0,
+}
+
+// ============================================================================
+// Pure-Kova Little-Endian & Constant-Time Security Primitives
+// ============================================================================
+
+pub fn kmux_write_u16_le(dst: usize, v: u16) -> void {
+    unsafe {
+        ptr_store[u8](builtin.bitcast[i64](dst), 0, builtin.truncate[u8](v & 0xff))
+        ptr_store[u8](builtin.bitcast[i64](dst), 1, builtin.truncate[u8]((v >> 8) & 0xff))
+    }
+}
+
+pub fn kmux_read_u16_le(src: usize) -> u16 {
+    unsafe {
+        let b0 = ptr_load[u8](builtin.bitcast[i64](src), 0) as u16
+        let b1 = ptr_load[u8](builtin.bitcast[i64](src), 1) as u16
+        return b0 | (b1 << 8)
+    }
+}
+
+pub fn kmux_write_u64_le(dst: usize, v: u64) -> void {
+    write_u32_le_ptr(dst, builtin.truncate[u32](v & 0xffffffff))
+    write_u32_le_ptr(dst.wrapping_add(4), builtin.truncate[u32](v >> 32))
+}
+
+pub fn kmux_read_u64_le(src: usize) -> u64 {
+    let lo = read_u32_le_ptr(src) as u64
+    let hi = read_u32_le_ptr(src.wrapping_add(4)) as u64
+    return lo | (hi << 32)
+}
+
+pub fn kmux_ct_memeq(a: usize, b: usize, len: usize) -> bool {
+    if a == 0 || b == 0 { return false }
+    let mut diff: u8 = 0
+    let mut i: usize = 0
+    unsafe {
+        while i < len {
+            let ba = ptr_load[u8](builtin.bitcast[i64](a), builtin.bitcast[i64](i))
+            let bb = ptr_load[u8](builtin.bitcast[i64](b), builtin.bitcast[i64](i))
+            diff = diff | (ba ^ bb)
+            i = i + 1
+        }
+    }
+    return diff == 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn nibble_to_hex(n: u8) -> u8 {
+    let v = n & 0x0f
+    return if v < 10 { 48 + v } else { 97 + (v - 10) }
+}
+
+// Generates a 256-bit (64 hex chars + NUL) capability token using OS CSPRNG in Pure Kova.
+@io
+pub fn kmux_generate_token_hex(out_hex65: usize) -> bool {
+    if out_hex65 == 0 { return false }
+    let rnd = unsafe { kova_pty_pal_calloc(KMUX_TOKEN_RAW_BYTES, 1) }
+    if rnd == 0 { return false }
+    let ok = unsafe { kova_pal_mux_random_bytes(rnd, KMUX_TOKEN_RAW_BYTES) }
+    if ok {
+        let mut i: usize = 0
+        unsafe {
+            while i < KMUX_TOKEN_RAW_BYTES {
+                let b = ptr_load[u8](builtin.bitcast[i64](rnd), builtin.bitcast[i64](i))
+                ptr_store[u8](builtin.bitcast[i64](out_hex65), builtin.bitcast[i64](i * 2), nibble_to_hex(b >> 4))
+                ptr_store[u8](builtin.bitcast[i64](out_hex65), builtin.bitcast[i64](i * 2 + 1), nibble_to_hex(b & 0x0f))
+                i = i + 1
+            }
+            ptr_store[u8](builtin.bitcast[i64](out_hex65), builtin.bitcast[i64](KMUX_TOKEN_HEX_LEN), 0)
+        }
+    }
+    unsafe {
+        let _ = memset(rnd, 0, KMUX_TOKEN_RAW_BYTES)
+        kova_pty_pal_free(rnd)
+    }
+    return ok
+}
+
+@io
+pub fn kmux_write_token_file(path_cstr: usize, token_hex64: usize) -> bool {
+    if path_cstr == 0 || token_hex64 == 0 { return false }
+    return unsafe { kova_pal_mux_write_secret_file(path_cstr, token_hex64, KMUX_TOKEN_HEX_LEN) }
+}
+
+@io
+pub fn kmux_read_token_file(path_cstr: usize, out_hex65: usize) -> bool {
+    if path_cstr == 0 || out_hex65 == 0 { return false }
+    let got = unsafe { kova_pal_mux_read_secret_file(path_cstr, out_hex65, KMUX_TOKEN_HEX_LEN) }
+    if got != builtin.bitcast[i64](KMUX_TOKEN_HEX_LEN) {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out_hex65), 0, 0) }
+        return false
+    }
+    unsafe { ptr_store[u8](builtin.bitcast[i64](out_hex65), builtin.bitcast[i64](KMUX_TOKEN_HEX_LEN), 0) }
+    return true
+}
+
+// Builds NUL-terminated default per-user endpoint in RawBuf:
+// - Windows: `\\.\pipe\kova-mux-<uid>-v1\0`
+// - POSIX:   `$XDG_RUNTIME_DIR/kova-mux/mux.sock\0` or `/tmp/kova-mux-<uid>/mux.sock\0`
+@io
+pub fn kmux_build_default_endpoint_cstr() -> RawBuf {
+    let mut out = RawBuf.empty()
+    let uid = unsafe { kova_pal_mux_current_uid() } as u64
+    let backend = unsafe { kova_pal_pty_backend_kind() }
+    if backend == 3 {
+        let _ = out.append_lit("\\\\.\\pipe\\kova-mux-")
+        out.append_u64_dec(uid)
+        let _ = out.append_lit("-v1")
+        let _ = out.push_u8(0)
+        return out
+    }
+    let env_name = unsafe { kova_pty_pal_calloc(20, 1) }
+    let env_val = unsafe { kova_pty_pal_calloc(240, 1) }
+    let mut xdg_len: usize = 0
+    if env_name != 0 && env_val != 0 {
+        let mut nb = RawBuf.empty()
+        let _ = nb.append_lit("XDG_RUNTIME_DIR")
+        let _ = nb.push_u8(0)
+        if nb.ptr != 0 {
+            xdg_len = unsafe { kova_pal_mux_getenv(nb.ptr, env_val, 240) }
+        }
+        nb.destroy()
+    }
+    if xdg_len > 0 && xdg_len < 200 {
+        let _ = out.append_bytes(env_val, xdg_len)
+        let _ = out.append_lit("/kova-mux/mux.sock")
+    } else {
+        let _ = out.append_lit("/tmp/kova-mux-")
+        out.append_u64_dec(uid)
+        let _ = out.append_lit("/mux.sock")
+    }
+    let _ = out.push_u8(0)
+    unsafe {
+        if env_name != 0 { kova_pty_pal_free(env_name) }
+        if env_val != 0 { kova_pty_pal_free(env_val) }
+    }
+    return out
+}
+
+// ============================================================================
+// Pure-Kova KMUX v1 Frame Codec (16-Byte Header + IEEE 802.3 CRC-32)
+// ============================================================================
+
+@io
+pub fn kmux_encode_frame_header(
+    dst16: usize,
+    version: u16,
+    msg_type: u8,
+    flags: u8,
+    payload_ptr: usize,
+    payload_len: u32,
+) -> void {
+    let crc: u32 = if payload_len > 0 && payload_ptr != 0 {
+        crc32_bytes_raw(payload_ptr, payload_len as usize)
+    } else {
+        0
+    }
+    write_u32_le_ptr(dst16, KMUX_MAGIC)
+    kmux_write_u16_le(dst16.wrapping_add(4), version)
+    unsafe {
+        ptr_store[u8](builtin.bitcast[i64](dst16), 6, msg_type)
+        ptr_store[u8](builtin.bitcast[i64](dst16), 7, flags)
+    }
+    write_u32_le_ptr(dst16.wrapping_add(8), payload_len)
+    write_u32_le_ptr(dst16.wrapping_add(12), crc)
+}
+
+pub fn kmux_decode_frame_header(src16: usize) -> KmuxFrameHeader {
+    let magic = read_u32_le_ptr(src16)
+    let version = kmux_read_u16_le(src16.wrapping_add(4))
+    let msg_type = unsafe { ptr_load[u8](builtin.bitcast[i64](src16), 6) }
+    let flags = unsafe { ptr_load[u8](builtin.bitcast[i64](src16), 7) }
+    let plen = read_u32_le_ptr(src16.wrapping_add(8))
+    let crc = read_u32_le_ptr(src16.wrapping_add(12))
+    return KmuxFrameHeader {
+        magic: magic,
+        version: version,
+        msg_type: msg_type,
+        flags: flags,
+        payload_len: plen,
+        payload_crc32: crc,
+    }
+}
+
+@io
+pub fn kmux_send_frame_ver(
+    conn: usize,
+    version: u16,
+    msg_type: u8,
+    flags: u8,
+    payload_ptr: usize,
+    payload_len: u32,
+) -> bool {
+    if conn == 0 || payload_len > KMUX_MAX_FRAME_BYTES { return false }
+    if payload_len > 0 && payload_ptr == 0 { return false }
+    let hdr_mem = unsafe { kova_pty_pal_calloc(KMUX_FRAME_HDR_BYTES, 1) }
+    if hdr_mem == 0 { return false }
+    kmux_encode_frame_header(hdr_mem, version, msg_type, flags, payload_ptr, payload_len)
+    let mut ok = unsafe { kova_pal_mux_conn_write_all(conn, hdr_mem, KMUX_FRAME_HDR_BYTES) }
+    unsafe { kova_pty_pal_free(hdr_mem) }
+    if ok && payload_len > 0 {
+        ok = unsafe { kova_pal_mux_conn_write_all(conn, payload_ptr, payload_len as usize) }
+    }
+    return ok
+}
+
+@io
+pub fn kmux_send_frame(
+    conn: usize,
+    msg_type: u8,
+    flags: u8,
+    payload_ptr: usize,
+    payload_len: u32,
+) -> bool {
+    return kmux_send_frame_ver(conn, KMUX_VERSION, msg_type, flags, payload_ptr, payload_len)
+}
+
+// Receives one complete KMUX v1 frame into `scratch` (resizing if needed) and validates CRC-32.
+// Returns `(scratch, status, hdr)` where status: 1 = frame ok, 0 = timeout, -1 = EOF/corrupt.
+@io
+pub fn kmux_recv_frame(
+    conn: usize,
+    mut scratch: RawBuf,
+    timeout_ms: u32,
+) -> (RawBuf, i32, KmuxFrameHeader) {
+    let empty_hdr = KmuxFrameHeader {}
+    if conn == 0 { return (scratch, -1, empty_hdr) }
+    let pr = unsafe { kova_pal_mux_conn_poll_readable(conn, timeout_ms) }
+    if pr <= 0 { return (scratch, pr, empty_hdr) }
+
+    let hdr_mem = unsafe { kova_pty_pal_calloc(KMUX_FRAME_HDR_BYTES, 1) }
+    if hdr_mem == 0 { return (scratch, -1, empty_hdr) }
+    let hok = unsafe { kova_pal_mux_conn_read_exact(conn, hdr_mem, KMUX_FRAME_HDR_BYTES, 5000) }
+    if !hok {
+        unsafe { kova_pty_pal_free(hdr_mem) }
+        return (scratch, -1, empty_hdr)
+    }
+    let hdr = kmux_decode_frame_header(hdr_mem)
+    unsafe { kova_pty_pal_free(hdr_mem) }
+
+    if hdr.magic != KMUX_MAGIC || hdr.payload_len > KMUX_MAX_FRAME_BYTES {
+        return (scratch, -1, hdr)
+    }
+    scratch.clear()
+    let plen = hdr.payload_len as usize
+    if plen > 0 {
+        if !scratch.reserve(plen) {
+            return (scratch, -1, hdr)
+        }
+        let pok = unsafe { kova_pal_mux_conn_read_exact(conn, scratch.ptr, plen, 10000) }
+        if !pok {
+            return (scratch, -1, hdr)
+        }
+        scratch.len = plen
+        let actual_crc = crc32_bytes_raw(scratch.ptr, plen)
+        if actual_crc != hdr.payload_crc32 {
+            return (scratch, -1, hdr)
+        }
+    }
+    return (scratch, 1, hdr)
+}
+
+// ============================================================================
+// Pure-Kova `--attach-stdio` Bidirectional 8-Bit Binary SSH Proxy Loop
+// ============================================================================
+
+@io
+pub fn run_kmux_attach_stdio_proxy(endpoint_cstr: usize) -> i32 {
+    let mut default_ep = RawBuf.empty()
+    let ep: usize = if endpoint_cstr != 0 {
+        endpoint_cstr
+    } else {
+        default_ep = kmux_build_default_endpoint_cstr()
+        default_ep.ptr
+    }
+    let daemon_conn = unsafe { kova_pal_mux_client_connect(ep, 3000) }
+    default_ep.destroy()
+    if daemon_conn == 0 { return 2 }
+
+    let stdio_conn = unsafe { kova_pal_mux_wrap_stdio() }
+    if stdio_conn == 0 {
+        unsafe { kova_pal_mux_conn_close(daemon_conn) }
+        return 3
+    }
+
+    let mut scratch = RawBuf.empty()
+    let mut exit_rc: i32 = 0
+    while unsafe { kova_pal_mux_conn_is_alive(daemon_conn) && kova_pal_mux_conn_is_alive(stdio_conn) } {
+        let mut progressed = false
+
+        let (s1, st_in, h1) = kmux_recv_frame(stdio_conn, scratch, 0)
+        scratch = s1
+        if st_in < 0 { break }
+        if st_in == 1 {
+            progressed = true
+            if !kmux_send_frame_ver(daemon_conn, h1.version, h1.msg_type, h1.flags, scratch.ptr, h1.payload_len) {
+                exit_rc = 1
+                break
+            }
+        }
+
+        let (s2, dm_in, h2) = kmux_recv_frame(daemon_conn, scratch, 0)
+        scratch = s2
+        if dm_in < 0 { break }
+        if dm_in == 1 {
+            progressed = true
+            if !kmux_send_frame_ver(stdio_conn, h2.version, h2.msg_type, h2.flags, scratch.ptr, h2.payload_len) {
+                exit_rc = 1
+                break
+            }
+        }
+
+        if !progressed {
+            unsafe { kova_pal_mux_sleep_ms(1) }
+        }
+    }
+
+    scratch.destroy()
+    unsafe {
+        kova_pal_mux_conn_close(stdio_conn)
+        kova_pal_mux_conn_close(daemon_conn)
+    }
+    return exit_rc
+}
