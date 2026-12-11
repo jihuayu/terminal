@@ -4,7 +4,8 @@
 package x.terminal.ffi.c_abi_exports
 
 import std.bytes.{Bytes}
-import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
+import std.collections.{Vec}
+import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
 import std.text.{byte_at, byte_len}
 import x.infra.render.{RectF}
 import x.terminal.core.input_encoder.{
@@ -12,9 +13,12 @@ import x.terminal.core.input_encoder.{
     encode_owner_key_sequence, osc52_base64_decode,
 }
 import x.terminal.core.remote_ssh_broker.{
+    SSH_CFG_MAX_EXPANDED_BYTES, SSH_CFG_MAX_INCLUDE_DEPTH, SSH_CFG_MAX_VISITED_FILES,
     SSH_PROMPT_KIND_HOST_KEY_TAMPERING, SshConfigHostEntry, SshLaunchSpec, SshStrictHostKeyMode,
-    build_interactive_ssh_argv, classify_ssh_askpass_prompt, parse_ssh_config_text,
-    ssh_auth_prompt_kind_code,
+    build_interactive_ssh_argv, classify_ssh_askpass_prompt, evaluate_askpass_request_policy,
+    parse_ssh_config_text, ssh_auth_prompt_kind_code, ssh_filter_and_sort_glob_entries,
+    ssh_parse_include_line, ssh_path_basename, ssh_path_dirname, ssh_path_has_glob,
+    ssh_resolve_include_pattern, ssh_vec_contains_path,
 }
 import x.terminal.core.raw_mem.{
     ATTR_UNDERLINE, ATTR_WIDE_CONT, DEFAULT_BG_RGB, DEFAULT_FG_RGB, KOVA_TERMINAL_ABI_VER,
@@ -6195,11 +6199,15 @@ pub fn kova_terminal_agent_bridge_get_audit(
 }
 
 // ============================================================================
-// TERMINA-18: Real System OpenSSH Transport, SSH_ASKPASS IPC & ~/.ssh/config
+// TERMINA-18 / Thin-PAL Wave B: Pure-Kova OpenSSH Transport, Askpass Policy & ~/.ssh/config Expander
 // ============================================================================
 
 extern "c" fn kova_pal_secure_zero(ptr: usize, len: usize) -> void
-extern "c" fn kova_pal_ssh_probe_version(ssh_bin_or_null: usize, out_buf: usize, buf_cap: usize) -> bool
+extern "c" fn kova_pal_ssh_sleep_ms(ms: u32) -> void
+extern "c" fn kova_pal_ssh_get_home_dir(out_buf: usize, buf_cap: usize) -> usize
+extern "c" fn kova_pal_ssh_canonical_path(in_path: usize, out_buf: usize, buf_cap: usize) -> bool
+extern "c" fn kova_pal_ssh_read_file_ro(path: usize, out_buf: usize, buf_cap: usize) -> i64
+extern "c" fn kova_pal_ssh_list_dir(dir_path: usize, out_nl: usize, buf_cap: usize) -> i64
 extern "c" fn kova_pal_ssh_pty_spawn(
     prog: usize,
     argv: usize,
@@ -6209,7 +6217,6 @@ extern "c" fn kova_pal_ssh_pty_spawn(
     askpass_endpoint: usize,
     askpass_token: usize,
 ) -> usize
-extern "c" fn kova_pal_read_ssh_config_expanded(config_path_or_null: usize, out_buf: usize, buf_cap: usize) -> i64
 
 @repr(c)
 struct SshLaunchSpecC {
@@ -6245,6 +6252,234 @@ fn cstr_to_string(ptr: usize) -> String {
     if ptr == 0 { return "" }
     let n = cstr_len(ptr)
     return cbytes_to_string(ptr, n)
+}
+
+@io
+fn ssh_str_to_cstr_buf(text: String) -> RawBuf {
+    let n = byte_len(text)
+    let mut rb = RawBuf.empty()
+    let _ = rb.reserve(builtin.bitcast[usize](n + 2))
+    let mut i: i64 = 0
+    while i < n {
+        let _ = rb.push_u8(builtin.truncate[u8](byte_at(text, i)))
+        i = i + 1
+    }
+    let _ = rb.push_u8(0)
+    return rb
+}
+
+@io
+fn ssh_get_home_dir_str() -> String {
+    let buf = unsafe { kova_pty_pal_calloc(512, 1) }
+    if buf == 0 { return "" }
+    let n = unsafe { kova_pal_ssh_get_home_dir(buf, 512) }
+    let s = if n > 0 { cstr_to_string(buf) } else { "" }
+    unsafe { kova_pty_pal_free(buf) }
+    return s
+}
+
+@io
+fn ssh_canonical_path_str(path: String) -> String {
+    let mut pbuf = ssh_str_to_cstr_buf(path)
+    let out = unsafe { kova_pty_pal_calloc(512, 1) }
+    let mut res: String = ""
+    if out != 0 && pbuf.ptr != 0 {
+        if unsafe { kova_pal_ssh_canonical_path(pbuf.ptr, out, 512) } {
+            res = cstr_to_string(out)
+        }
+    }
+    if out != 0 { unsafe { kova_pty_pal_free(out) } }
+    pbuf.destroy()
+    return res
+}
+
+@io
+fn ssh_read_file_ro_str(path: String) -> Option[String] {
+    let mut pbuf = ssh_str_to_cstr_buf(path)
+    if pbuf.ptr == 0 { return None }
+    let sz = unsafe { kova_pal_ssh_read_file_ro(pbuf.ptr, 0, 0) }
+    if sz < 0 {
+        pbuf.destroy()
+        return None
+    }
+    if sz == 0 {
+        pbuf.destroy()
+        return Some("")
+    }
+    let cap = builtin.bitcast[usize](sz) + 2
+    let mem = unsafe { kova_pty_pal_calloc(cap, 1) }
+    if mem == 0 {
+        pbuf.destroy()
+        return None
+    }
+    let got = unsafe { kova_pal_ssh_read_file_ro(pbuf.ptr, mem, cap) }
+    pbuf.destroy()
+    let mut res: Option[String] = None
+    if got >= 0 {
+        let take = if got < sz { builtin.bitcast[usize](got) } else { builtin.bitcast[usize](sz) }
+        res = Some(cbytes_to_string(mem, take))
+    }
+    unsafe { kova_pty_pal_free(mem) }
+    return res
+}
+
+@io
+fn ssh_list_dir_str(dir_path: String) -> Option[String] {
+    let mut dbuf = ssh_str_to_cstr_buf(dir_path)
+    if dbuf.ptr == 0 { return None }
+    let sz = unsafe { kova_pal_ssh_list_dir(dbuf.ptr, 0, 0) }
+    if sz <= 0 {
+        dbuf.destroy()
+        return None
+    }
+    let cap = builtin.bitcast[usize](sz) + 2
+    let mem = unsafe { kova_pty_pal_calloc(cap, 1) }
+    if mem == 0 {
+        dbuf.destroy()
+        return None
+    }
+    let got = unsafe { kova_pal_ssh_list_dir(dbuf.ptr, mem, cap) }
+    dbuf.destroy()
+    let mut res: Option[String] = None
+    if got > 0 {
+        let take = if got < sz { builtin.bitcast[usize](got) } else { builtin.bitcast[usize](sz) }
+        res = Some(cbytes_to_string(mem, take))
+    }
+    unsafe { kova_pty_pal_free(mem) }
+    return res
+}
+
+@io
+fn ssh_append_str_to_rawbuf(mut out: RawBuf, text: String) -> RawBuf {
+    let max_cap = builtin.bitcast[usize](SSH_CFG_MAX_EXPANDED_BYTES)
+    if out.len >= max_cap { return out }
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    while i < n && out.len < max_cap {
+        let _ = out.push_u8(builtin.truncate[u8](byte_at(text, i)))
+        i = i + 1
+    }
+    return out
+}
+
+@io
+fn ssh_expand_config_rec(
+    file_path: String,
+    home_dir: String,
+    depth: i64,
+    visited: Vec[String],
+    mut out: RawBuf,
+) -> RawBuf {
+    if byte_len(file_path) == 0 || depth > SSH_CFG_MAX_INCLUDE_DEPTH || visited.len() >= SSH_CFG_MAX_VISITED_FILES {
+        return out
+    }
+    let canon = ssh_canonical_path_str(file_path)
+    if byte_len(canon) == 0 || ssh_vec_contains_path(visited, canon) {
+        return out
+    }
+    visited.push(canon)
+
+    let content = ssh_read_file_ro_str(file_path) ?? { return out }
+    let base_dir = ssh_path_dirname(file_path)
+    let n = byte_len(content)
+    let mut pos: i64 = 0
+    while pos < n {
+        let start = pos
+        while pos < n && byte_at(content, pos) != 10 {
+            pos = pos + 1
+        }
+        let line = if pos > start { byte_slice_raw(content, start, pos) } else { "" }
+        if pos < n && byte_at(content, pos) == 10 {
+            pos = pos + 1
+        }
+        if let Some(inc_toks) = ssh_parse_include_line(line) {
+            let mut k: i64 = 0
+            while k < inc_toks.len() {
+                let pat = inc_toks.get(k) ?? { break }
+                let full_pat = ssh_resolve_include_pattern(base_dir, home_dir, pat)
+                if byte_len(full_pat) > 0 && depth < SSH_CFG_MAX_INCLUDE_DEPTH {
+                    if ssh_path_has_glob(full_pat) {
+                        let dpart = ssh_path_dirname(full_pat)
+                        let bpat = ssh_path_basename(full_pat)
+                        if let Some(listing) = ssh_list_dir_str(dpart) {
+                            let matched = ssh_filter_and_sort_glob_entries(listing, dpart, bpat)
+                            let mut mi: i64 = 0
+                            while mi < matched.len() {
+                                let mpath = matched.get(mi) ?? { break }
+                                out = ssh_expand_config_rec(mpath, home_dir, depth + 1, visited, out)
+                                mi = mi + 1
+                            }
+                            matched.destroy()
+                        }
+                    } else {
+                        out = ssh_expand_config_rec(full_pat, home_dir, depth + 1, visited, out)
+                    }
+                }
+                k = k + 1
+            }
+            inc_toks.destroy()
+        } else {
+            out = ssh_append_str_to_rawbuf(out, line)
+            let _ = out.push_u8(10)
+        }
+    }
+    return out
+}
+
+@export
+@io
+pub fn kova_ssh_eval_askpass_policy(
+    expected_tok: usize,
+    expected_len: usize,
+    recv_tok: usize,
+    recv_len: usize,
+    prompt: usize,
+    prompt_len: usize,
+    out_kind: usize,
+) -> u32 {
+    let exp_s = cbytes_to_string(expected_tok, expected_len)
+    let recv_s = cbytes_to_string(recv_tok, recv_len)
+    let prompt_s = cbytes_to_string(prompt, prompt_len)
+    let (policy_dec, kind_code) = evaluate_askpass_request_policy(exp_s, recv_s, prompt_s)
+    if out_kind != 0 {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](out_kind), 0, kind_code) }
+    }
+    return policy_dec
+}
+
+@export
+@io
+pub fn kova_pal_ssh_classify_prompt(prompt_utf8: usize, prompt_len: usize) -> u32 {
+    return kova_ssh_classify_askpass_prompt(prompt_utf8, prompt_len)
+}
+
+@export
+@io
+pub fn kova_pal_read_ssh_config_expanded(
+    config_path_or_null: usize,
+    out_buf: usize,
+    buf_cap: usize,
+) -> i64 {
+    let home = ssh_get_home_dir_str()
+    let mut target = cstr_to_string(config_path_or_null)
+    if byte_len(target) == 0 {
+        if byte_len(home) == 0 { return -1 }
+        target = home + "/.ssh/config"
+    }
+    let probe = ssh_read_file_ro_str(target)
+    if probe.is_none() { return -1 }
+
+    let visited = Vec[String].new()
+    let mut out = RawBuf.empty()
+    out = ssh_expand_config_rec(target, home, 0, visited, out)
+    visited.destroy()
+
+    let total = builtin.bitcast[i64](out.len)
+    if out_buf != 0 && buf_cap > 0 {
+        let _ = copy_to_cbuf_ret_full(out.ptr, out.len, out_buf, buf_cap)
+    }
+    out.destroy()
+    return total
 }
 
 fn write_ssh_config_hosts_to_cbuf(config_text: String, out_hosts: usize, max_hosts: usize) -> usize {
@@ -6294,8 +6529,115 @@ pub fn kova_ssh_secure_zero(ptr: usize, len: usize) -> void {
 
 @export
 @io
+pub fn kova_pal_ssh_probe_version(ssh_bin_or_null: usize, out_buf: usize, buf_cap: usize) -> bool {
+    return kova_ssh_probe_system_version(ssh_bin_or_null, out_buf, buf_cap)
+}
+
+@export
+@io
 pub fn kova_ssh_probe_system_version(ssh_bin_or_null: usize, out_buf: usize, buf_cap: usize) -> bool {
-    return unsafe { kova_pal_ssh_probe_version(ssh_bin_or_null, out_buf, buf_cap) }
+    if out_buf != 0 && buf_cap > 0 {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out_buf), 0, 0) }
+    }
+    let bin_str = if ssh_bin_or_null != 0 && cstr_len(ssh_bin_or_null) > 0 {
+        cstr_to_string(ssh_bin_or_null)
+    } else {
+        "ssh"
+    }
+    let mut bbuf = ssh_str_to_cstr_buf(bin_str)
+    let mut fbuf = ssh_str_to_cstr_buf("-V")
+    let argv_mem = unsafe { kova_pty_pal_calloc(3, 8) }
+    if bbuf.ptr == 0 || fbuf.ptr == 0 || argv_mem == 0 {
+        if argv_mem != 0 { unsafe { kova_pty_pal_free(argv_mem) } }
+        fbuf.destroy()
+        bbuf.destroy()
+        return false
+    }
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](argv_mem), 0, bbuf.ptr)
+        ptr_store[usize](builtin.bitcast[i64](argv_mem), 1, fbuf.ptr)
+        ptr_store[usize](builtin.bitcast[i64](argv_mem), 2, 0)
+    }
+    let pal = unsafe { kova_pal_pty_spawn(bbuf.ptr, argv_mem, 160, 4) }
+    unsafe { kova_pty_pal_free(argv_mem) }
+    fbuf.destroy()
+    bbuf.destroy()
+    if pal == 0 { return false }
+
+    let vt = vt_session_create_obj(160, 4)
+    let scratch = unsafe { kova_pty_pal_calloc(4096, 1) }
+    let code_box = unsafe { kova_pty_pal_calloc(4, 1) }
+    if vt == 0 || scratch == 0 || code_box == 0 {
+        if code_box != 0 { unsafe { kova_pty_pal_free(code_box) } }
+        if scratch != 0 { unsafe { kova_pty_pal_free(scratch) } }
+        if vt != 0 { vt_session_destroy_obj(vt) }
+        unsafe { kova_pal_pty_destroy(pal) }
+        return false
+    }
+
+    let mut exited = false
+    let mut exit_code: i32 = 1
+    let mut iter: i32 = 0
+    while iter < 200 {
+        let mut r = unsafe { kova_pal_pty_read(pal, scratch, 4096) }
+        while r > 0 {
+            let _ = vt_session_feed_fast(vt, scratch, builtin.bitcast[usize](r))
+            r = unsafe { kova_pal_pty_read(pal, scratch, 4096) }
+        }
+        if unsafe { kova_pal_pty_poll_exit(pal, code_box) } {
+            exited = true
+            exit_code = unsafe { ptr_load[i32](builtin.bitcast[i64](code_box), 0) }
+            break
+        }
+        unsafe { kova_pal_ssh_sleep_ms(15) }
+        iter = iter + 1
+    }
+    let mut drain = unsafe { kova_pal_pty_read(pal, scratch, 4096) }
+    while drain > 0 {
+        let _ = vt_session_feed_fast(vt, scratch, builtin.bitcast[usize](drain))
+        drain = unsafe { kova_pal_pty_read(pal, scratch, 4096) }
+    }
+
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt), 0) }
+    let mut banner = RawBuf.empty()
+    let mut r_idx: u32 = 0
+    while r_idx < s.rows {
+        let pr = plane_phys_row(s.primary, r_idx)
+        let row_base = (pr * s.cols) as i64
+        let mut last_non_space: u32 = 0
+        let mut c: u32 = 0
+        while c < s.cols {
+            let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](s.primary.cells_ptr), row_base + (c as i64)) }
+            if cell.codepoint > 32 && cell.codepoint < 127 {
+                last_non_space = c + 1
+            }
+            c = c + 1
+        }
+        if last_non_space > 0 {
+            if banner.len > 0 { let _ = banner.push_u8(32) }
+            let mut k: u32 = 0
+            while k < last_non_space {
+                let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](s.primary.cells_ptr), row_base + (k as i64)) }
+                let cp: u32 = if cell.codepoint >= 32 && cell.codepoint < 127 { cell.codepoint } else { 32 }
+                let _ = banner.push_u8(builtin.truncate[u8](cp))
+                k = k + 1
+            }
+        }
+        r_idx = r_idx + 1
+    }
+
+    let ok = exited && exit_code == 0 && banner.len > 0
+    if ok && out_buf != 0 && buf_cap > 0 {
+        let _ = copy_to_cbuf_ret_full(banner.ptr, banner.len, out_buf, buf_cap)
+    }
+    banner.destroy()
+    unsafe {
+        kova_pty_pal_free(code_box)
+        kova_pty_pal_free(scratch)
+        kova_pal_pty_destroy(pal)
+    }
+    vt_session_destroy_obj(vt)
+    return ok
 }
 
 @export
@@ -6355,12 +6697,12 @@ pub fn kova_ssh_config_discover_file(
     out_hosts: usize,
     max_hosts: usize,
 ) -> usize {
-    let need = unsafe { kova_pal_read_ssh_config_expanded(config_path_or_null, 0, 0) }
+    let need = kova_pal_read_ssh_config_expanded(config_path_or_null, 0, 0)
     if need <= 0 { return 0 }
     let raw_len = builtin.bitcast[usize](need)
     let raw_ptr = unsafe { kova_pty_pal_calloc(raw_len + 2, 1) }
     if raw_ptr == 0 { return 0 }
-    let got = unsafe { kova_pal_read_ssh_config_expanded(config_path_or_null, raw_ptr, raw_len + 1) }
+    let got = kova_pal_read_ssh_config_expanded(config_path_or_null, raw_ptr, raw_len + 1)
     let mut count: usize = 0
     if got > 0 {
         let actual_len = builtin.bitcast[usize](got)
