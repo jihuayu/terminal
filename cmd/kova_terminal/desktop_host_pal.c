@@ -1,7 +1,7 @@
 /* Ultra-thin C11 Native Desktop Window & Env/Exec Syscall PAL for kova-terminal.
  * Clock, sleep, file I/O, and dir-exists reuse kova-ui's sys_pal; all CLI parsing,
- * shell argv/path resolution, key/surrogate decoding, wheel accumulation, RGBA->BGRA
- * swizzle, and VT/PTY event-loop logic live in Pure Kova.
+ * shell argv/path resolution, key/surrogate/selection/menu logic, wheel accumulation,
+ * RGBA->BGRA swizzle, and VT/PTY event-loop logic live in Pure Kova.
  */
 #if defined(_WIN32)
 #define _CRT_SECURE_NO_WARNINGS
@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,9 +32,9 @@ extern int32_t kova_terminal_app_main(int32_t argc, const char* const* argv);
 extern void kova_pal_sleep_ms(uint32_t ms);
 
 typedef struct {
-    uint32_t kind; /* 1=KEYDOWN(vk,mods), 2=CHAR(utf16,mods), 3=WHEEL(delta,x,y), 4=LBUTTONDOWN(x,y) */
+    uint32_t kind; /* 1=KEYDOWN 2=CHAR 3=WHEEL 4=LDOWN 5=MOVE 6=LUP 7=LDBLCLK 8=RUP 9=MDOWN */
     int32_t a, b;
-    uint32_t c;
+    uint32_t c, d;
 } kova_term_event_t;
 
 typedef struct kova_term_window {
@@ -42,7 +43,7 @@ typedef struct kova_term_window {
 #endif
     uint32_t client_w, client_h, frame_w, frame_h, bg_rgb, ev_head, ev_tail;
     float dpi_scale, ime_x, ime_y, ime_w, ime_h;
-    bool resize_pending, should_close, ime_preedit_dirty;
+    bool resize_pending, should_close, ime_preedit_dirty, mouse_track_active;
     uint8_t* bgra_pixels;
     size_t bgra_cap, ime_preedit_len, ime_commit_len;
     kova_term_event_t events[256];
@@ -126,13 +127,13 @@ size_t kova_term_host_exe_dir(char* out_buf, size_t buf_cap) {
     return copy_cstr_bounded(tmp, strlen(tmp), out_buf, buf_cap);
 }
 
-/* --- Native Desktop Window, DPI, IMM32 IME & Message Pump --- */
+/* --- Native Desktop Window, DPI, IMM32 IME, Context Menu & Message Pump --- */
 
 #if defined(_WIN32)
-static void push_ev(kova_term_window_t* win, uint32_t kind, int32_t a, int32_t b, uint32_t c) {
+static void push_ev(kova_term_window_t* win, uint32_t kind, int32_t a, int32_t b, uint32_t c, uint32_t d) {
     uint32_t next = (win->ev_tail + 1u) & 255u;
     if (next == win->ev_head) win->ev_head = (win->ev_head + 1u) & 255u;
-    win->events[win->ev_tail] = (kova_term_event_t){kind, a, b, c};
+    win->events[win->ev_tail] = (kova_term_event_t){kind, a, b, c, d};
     win->ev_tail = next;
 }
 
@@ -155,11 +156,7 @@ static void blit_window_frame(kova_term_window_t* win, HDC hdc) {
     COLORREF bg = RGB((win->bg_rgb >> 16) & 0xffu, (win->bg_rgb >> 8) & 0xffu, win->bg_rgb & 0xffu);
     HBRUSH br = CreateSolidBrush(bg);
     if (!win->bgra_pixels || win->frame_w == 0 || win->frame_h == 0) {
-        RECT rc;
-        GetClientRect(win->hwnd, &rc);
-        FillRect(hdc, &rc, br);
-        DeleteObject(br);
-        return;
+        RECT rc; GetClientRect(win->hwnd, &rc); FillRect(hdc, &rc, br); DeleteObject(br); return;
     }
     BITMAPINFO bmi;
     memset(&bmi, 0, sizeof(bmi));
@@ -169,12 +166,10 @@ static void blit_window_frame(kova_term_window_t* win, HDC hdc) {
     SetDIBitsToDevice(hdc, 0, 0, win->frame_w, win->frame_h, 0, 0, 0, win->frame_h,
                       win->bgra_pixels, &bmi, DIB_RGB_COLORS);
     if (win->client_w > win->frame_w) {
-        RECT r = {(LONG)win->frame_w, 0, (LONG)win->client_w, (LONG)win->client_h};
-        FillRect(hdc, &r, br);
+        RECT r = {(LONG)win->frame_w, 0, (LONG)win->client_w, (LONG)win->client_h}; FillRect(hdc, &r, br);
     }
     if (win->client_h > win->frame_h) {
-        RECT b = {0, (LONG)win->frame_h, (LONG)win->client_w, (LONG)win->client_h};
-        FillRect(hdc, &b, br);
+        RECT b = {0, (LONG)win->frame_h, (LONG)win->client_w, (LONG)win->client_h}; FillRect(hdc, &b, br);
     }
     DeleteObject(br);
 }
@@ -186,9 +181,7 @@ static void apply_win32_ime_caret(kova_term_window_t* win) {
     LONG cw = (LONG)(win->ime_w > 1.0f ? win->ime_w : 8.0f), ch = (LONG)(win->ime_h > 1.0f ? win->ime_h : 17.0f);
     COMPOSITIONFORM cf = {CFS_POINT, {cx, cy}, {0, 0, 0, 0}};
     CANDIDATEFORM cd = {0, CFS_EXCLUDE, {cx, cy + ch}, {cx, cy, cx + cw, cy + ch}};
-    ImmSetCompositionWindow(himc, &cf);
-    ImmSetCandidateWindow(himc, &cd);
-    ImmReleaseContext(win->hwnd, himc);
+    ImmSetCompositionWindow(himc, &cf); ImmSetCandidateWindow(himc, &cd); ImmReleaseContext(win->hwnd, himc);
 }
 
 static size_t query_ime_utf8(HIMC himc, DWORD idx, char* out, size_t cap) {
@@ -228,29 +221,23 @@ static LRESULT CALLBACK kova_term_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             const RECT* r = (const RECT*)lp;
             if (r) SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
                                 SWP_NOZORDER | SWP_NOACTIVATE);
-            win->resize_pending = true;
-            return 0;
+            win->resize_pending = true; return 0;
         }
         case WM_ERASEBKGND: if (win->bgra_pixels) return 1; break;
         case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC hdc = BeginPaint(hwnd, &ps);
-            blit_window_frame(win, hdc);
-            EndPaint(hwnd, &ps);
+            PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps); blit_window_frame(win, hdc); EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             uint32_t m = win32_mods();
-            push_ev(win, 1u, (int32_t)wp, 0, m);
+            push_ev(win, 1u, (int32_t)wp, 0, m, 0u);
             if (wp == VK_RETURN || wp == VK_TAB || wp == VK_ESCAPE || wp == VK_BACK ||
                 (wp >= VK_PRIOR && wp <= VK_DOWN) ||
-                ((m & 2u) && !(m & 4u) && wp >= 'A' && wp <= 'Z')) return 0;
+                ((m & 2u) && !(m & 4u) && ((wp >= 'A' && wp <= 'Z') || wp == VK_SPACE))) return 0;
             break;
         }
-        case WM_CHAR:
-            push_ev(win, 2u, (int32_t)(uint16_t)wp, 0, win32_mods());
-            return 0;
+        case WM_CHAR: push_ev(win, 2u, (int32_t)(uint16_t)wp, 0, win32_mods(), 0u); return 0;
         case WM_IME_STARTCOMPOSITION: apply_win32_ime_caret(win); return 0;
         case WM_IME_COMPOSITION: {
             HIMC h = ImmGetContext(hwnd);
@@ -260,8 +247,7 @@ static LRESULT CALLBACK kova_term_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     win->ime_preedit_dirty = true;
                 }
                 if (lp & GCS_RESULTSTR) {
-                    char tmp[512];
-                    size_t rl = query_ime_utf8(h, GCS_RESULTSTR, tmp, sizeof(tmp));
+                    char tmp[512]; size_t rl = query_ime_utf8(h, GCS_RESULTSTR, tmp, sizeof(tmp));
                     if (rl > 0 && win->ime_commit_len + rl < sizeof(win->ime_commit)) {
                         memcpy(win->ime_commit + win->ime_commit_len, tmp, rl);
                         win->ime_commit_len += rl; win->ime_commit[win->ime_commit_len] = '\0';
@@ -270,24 +256,62 @@ static LRESULT CALLBACK kova_term_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 }
                 ImmReleaseContext(hwnd, h);
             }
-            apply_win32_ime_caret(win);
-            return 0;
+            apply_win32_ime_caret(win); return 0;
         }
         case WM_IME_ENDCOMPOSITION:
-            win->ime_preedit[0] = '\0'; win->ime_preedit_len = 0; win->ime_preedit_dirty = true;
-            return 0;
+            win->ime_preedit[0] = '\0'; win->ime_preedit_len = 0; win->ime_preedit_dirty = true; return 0;
         case WM_MOUSEWHEEL: {
             POINT pt = {(LONG)(int16_t)LOWORD(lp), (LONG)(int16_t)HIWORD(lp)};
             ScreenToClient(hwnd, &pt);
-            push_ev(win, 3u, (int32_t)(int16_t)HIWORD(wp), (int32_t)pt.x, (uint32_t)(int32_t)pt.y);
+            push_ev(win, 3u, (int32_t)(int16_t)HIWORD(wp), (int32_t)pt.x, (uint32_t)(int32_t)pt.y, win32_mods());
             return 0;
         }
         case WM_LBUTTONDOWN:
-            push_ev(win, 4u, (int32_t)(int16_t)LOWORD(lp), (int32_t)(int16_t)HIWORD(lp), 0u);
+            SetCapture(hwnd);
+            push_ev(win, 4u, (int32_t)(int16_t)LOWORD(lp), (int32_t)(int16_t)HIWORD(lp), win32_mods(), 0u);
+            return 0;
+        case WM_MOUSEMOVE: {
+            uint32_t m = win32_mods();
+            if (GetCapture() == hwnd || (m & 2u) || win->mouse_track_active) {
+                push_ev(win, 5u, (int32_t)(int16_t)LOWORD(lp), (int32_t)(int16_t)HIWORD(lp), m, 0u);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+            if (GetCapture() == hwnd) ReleaseCapture();
+            push_ev(win, 6u, (int32_t)(int16_t)LOWORD(lp), (int32_t)(int16_t)HIWORD(lp), win32_mods(), 0u);
+            return 0;
+        case WM_LBUTTONDBLCLK:
+            push_ev(win, 7u, (int32_t)(int16_t)LOWORD(lp), (int32_t)(int16_t)HIWORD(lp), win32_mods(), 0u);
+            return 0;
+        case WM_RBUTTONUP:
+            push_ev(win, 8u, (int32_t)(int16_t)LOWORD(lp), (int32_t)(int16_t)HIWORD(lp), win32_mods(), 0u);
+            return 0;
+        case WM_MBUTTONDOWN:
+            push_ev(win, 9u, (int32_t)(int16_t)LOWORD(lp), (int32_t)(int16_t)HIWORD(lp), win32_mods(), 0u);
             return 0;
         default: break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void attach_parent_console_if_cli(int argc, char** argv) {
+    bool want_cli = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "--smoke") == 0 ||
+            strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0 ||
+            strcmp(argv[i], "--headless") == 0) {
+            want_cli = true; break;
+        }
+    }
+    if (!want_cli) return;
+    HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (ho && ho != INVALID_HANDLE_VALUE && GetFileType(ho) != FILE_TYPE_UNKNOWN) return;
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE* fp = NULL;
+        (void)freopen_s(&fp, "CONOUT$", "w", stdout);
+        (void)freopen_s(&fp, "CONOUT$", "w", stderr);
+    }
 }
 #endif
 
@@ -305,8 +329,8 @@ kova_term_window_t* kova_term_window_create(const char* title_utf8, uint32_t wid
         typedef BOOL(WINAPI* dpi_ctx_fn)(DPI_AWARENESS_CONTEXT);
         dpi_ctx_fn fn = u32 ? (dpi_ctx_fn)GetProcAddress(u32, "SetProcessDpiAwarenessContext") : NULL;
         if (fn) fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        WNDCLASSEXW wc = {sizeof(wc), CS_HREDRAW | CS_VREDRAW | CS_OWNDC, kova_term_wndproc, 0, 0,
-                          GetModuleHandleW(NULL), NULL, LoadCursorW(NULL, MAKEINTRESOURCEW(32513)),
+        WNDCLASSEXW wc = {sizeof(wc), CS_HREDRAW | CS_VREDRAW | CS_OWNDC | CS_DBLCLKS, kova_term_wndproc,
+                          0, 0, GetModuleHandleW(NULL), NULL, LoadCursorW(NULL, MAKEINTRESOURCEW(32513)),
                           CreateSolidBrush(RGB(13, 17, 23)), NULL, L"KovaTerminalDesktopHostWindow", NULL};
         RegisterClassExW(&wc);
     }
@@ -328,11 +352,9 @@ kova_term_window_t* kova_term_window_create(const char* title_utf8, uint32_t wid
     if (FAILED(DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark))))
         DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
     if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
-        win->client_w = (uint32_t)(rc.right - rc.left);
-        win->client_h = (uint32_t)(rc.bottom - rc.top);
+        win->client_w = (uint32_t)(rc.right - rc.left); win->client_h = (uint32_t)(rc.bottom - rc.top);
     }
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
+    ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd);
 #else
     (void)title_utf8;
 #endif
@@ -344,8 +366,7 @@ void kova_term_window_destroy(kova_term_window_t* win) {
 #if defined(_WIN32)
     if (win->hwnd) DestroyWindow(win->hwnd);
 #endif
-    free(win->bgra_pixels);
-    free(win);
+    free(win->bgra_pixels); free(win);
 }
 
 void kova_term_window_set_title(kova_term_window_t* win, const char* title_utf8) {
@@ -356,6 +377,39 @@ void kova_term_window_set_title(kova_term_window_t* win, const char* title_utf8)
     }
 #else
     (void)win; (void)title_utf8;
+#endif
+}
+
+void kova_term_window_set_mouse_tracking(kova_term_window_t* win, bool active) {
+    if (win) win->mouse_track_active = active;
+}
+
+uint32_t kova_term_window_show_context_menu(kova_term_window_t* win, int32_t client_x, int32_t client_y,
+                                            bool has_selection, bool scrolled_back) {
+#if defined(_WIN32)
+    if (!win || !win->hwnd) return 0u;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return 0u;
+    AppendMenuW(menu, MF_STRING | (has_selection ? 0u : MF_GRAYED), 1u, L"Copy\tCtrl+Shift+C");
+    AppendMenuW(menu, MF_STRING, 2u, L"Paste\tCtrl+Shift+V");
+    AppendMenuW(menu, MF_SEPARATOR, 0u, NULL);
+    AppendMenuW(menu, MF_STRING, 3u, L"Select All");
+    AppendMenuW(menu, MF_STRING, 4u, L"Clear Screen\tCtrl+L");
+    AppendMenuW(menu, MF_STRING | (scrolled_back ? 0u : MF_GRAYED), 5u, L"Scroll to Bottom");
+    AppendMenuW(menu, MF_SEPARATOR, 0u, NULL);
+    AppendMenuW(menu, MF_STRING, 6u, L"Toggle Vi Copy Mode\tCtrl+Shift+Space");
+    AppendMenuW(menu, MF_STRING, 7u, L"Quick Hints\tCtrl+Shift+H");
+    AppendMenuW(menu, MF_SEPARATOR, 0u, NULL);
+    AppendMenuW(menu, MF_STRING, 8u, L"Close Window");
+    POINT pt = {client_x, client_y};
+    ClientToScreen(win->hwnd, &pt);
+    SetForegroundWindow(win->hwnd);
+    UINT cmd = (UINT)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, win->hwnd, NULL);
+    DestroyMenu(menu);
+    return (uint32_t)cmd;
+#else
+    (void)win; (void)client_x; (void)client_y; (void)has_selection; (void)scrolled_back;
+    return 0u;
 #endif
 }
 
@@ -372,9 +426,7 @@ bool kova_term_window_wait_events(kova_term_window_t* win, uint32_t timeout_ms) 
         }
         if (pass == 0 && !had && !win->should_close && timeout_ms > 0u) {
             MsgWaitForMultipleObjectsEx(0, NULL, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        } else {
-            break;
-        }
+        } else break;
     }
 #else
     if (timeout_ms > 0u) kova_pal_sleep_ms(timeout_ms);
@@ -446,5 +498,8 @@ bool kova_term_window_poll_ime(kova_term_window_t* win, bool is_commit, char* ou
 }
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    attach_parent_console_if_cli(argc, argv);
+#endif
     return (int)kova_terminal_app_main((int32_t)argc, (const char* const*)argv);
 }

@@ -175,6 +175,9 @@ set_target_properties(kova_terminal_cli PROPERTIES OUTPUT_NAME "kova-terminal")
 target_link_libraries(kova_terminal_cli PRIVATE kova_terminal)
 if(WIN32)
     target_link_libraries(kova_terminal_cli PRIVATE user32 gdi32 dwmapi imm32)
+    # Link as Windows GUI subsystem so double-clicking kova-terminal.exe opens zero black console
+    # window while keeping main(argc, argv) and parent-console/pipe stdout for CLI flags.
+    target_link_options(kova_terminal_cli PRIVATE "/SUBSYSTEM:WINDOWS" "/ENTRY:mainCRTStartup")
 endif()
 
 # 3b. Standalone OpenSSH SSH_ASKPASS IPC helper binary (TERMINA-18).
