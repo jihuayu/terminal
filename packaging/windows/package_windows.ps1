@@ -51,12 +51,18 @@ New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "terminfo") | Out
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "icons") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "explorer") | Out-Null
 
-# 1. Stage binary, sibling runtime DLLs (e.g. libwebp/libsharpyuv), and assets
+# 1. Stage binary, optional sibling runtime DLLs (expected: 0 for standalone single-EXE), and assets
 $StagedExe = Join-Path $StageDir "kova-terminal.exe"
 Copy-Item -LiteralPath $BinaryPath -Destination $StagedExe -Force
 $BinDir = Split-Path -Parent (Resolve-Path -LiteralPath $BinaryPath).Path
-Get-ChildItem -LiteralPath $BinDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $StageDir $_.Name) -Force
+$SiblingDlls = @(Get-ChildItem -LiteralPath $BinDir -Filter "*.dll" -File -ErrorAction SilentlyContinue)
+foreach ($dll in $SiblingDlls) {
+    Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $StageDir $dll.Name) -Force
+}
+if ($SiblingDlls.Count -eq 0) {
+    Write-Host "Bundled third-party DLLs: 0 (standalone single-EXE)"
+} else {
+    Write-Host ("Bundled third-party DLLs: {0} ({1})" -f $SiblingDlls.Count, (($SiblingDlls | ForEach-Object { $_.Name }) -join ", "))
 }
 Copy-Item -LiteralPath (Join-Path $RootDir "packaging\terminfo\kova-terminal.terminfo") `
     -Destination (Join-Path $StageDir "terminfo\kova-terminal.terminfo") -Force
@@ -93,6 +99,7 @@ Quick Start:
   3. Optional terminfo for WSL/MSYS2/Git Bash:
      tic -x -o ~/.terminfo terminfo/kova-terminal.terminfo
 
+Bundled third-party DLLs: $($SiblingDlls.Count)
 Bundled ConPTY runtime staged: $BundledConPty
 "@
 [System.IO.File]::WriteAllText((Join-Path $StageDir "README-PORTABLE.txt"), ($ReadmeContent -replace "`r`n", "`n"))
