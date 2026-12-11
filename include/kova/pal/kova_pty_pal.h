@@ -22,6 +22,11 @@ int64_t kova_pal_pty_write(kova_pal_pty_t* pty, const uint8_t* buf, size_t len);
 bool kova_pal_pty_resize(kova_pal_pty_t* pty, uint16_t cols, uint16_t rows);
 bool kova_pal_pty_poll_exit(kova_pal_pty_t* pty, int32_t* out_exit_code);
 bool kova_pal_pty_is_echo_enabled(const kova_pal_pty_t* pty);
+
+#define KOVA_TTY_FLAG_ECHO   (1u << 0)
+#define KOVA_TTY_FLAG_ICANON (1u << 1)
+#define KOVA_TTY_FLAG_KNOWN  (1u << 2)
+bool kova_pty_pal_query_tty_flags(const kova_pal_pty_t* pty, uint32_t* flags_out);
 #ifdef __cplusplus
 }
 #endif

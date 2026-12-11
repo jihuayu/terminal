@@ -136,10 +136,20 @@ bool kova_pal_pty_poll_exit(kova_pal_pty_t* pty, int32_t* out_exit_code) {
     if (pty->exited && out_exit_code) *out_exit_code = pty->exit_code;
     return pty->exited;
 }
-bool kova_pal_pty_is_echo_enabled(const kova_pal_pty_t* pty) {
+bool kova_pty_pal_query_tty_flags(const kova_pal_pty_t* pty, uint32_t* flags_out) {
+    if (flags_out) *flags_out = 0u;
     if (!pty || pty->master_fd < 0) return false;
     struct termios tio;
     if (tcgetattr(pty->master_fd, &tio) != 0) return false;
-    return (tio.c_lflag & ECHO) != 0;
+    uint32_t flags = KOVA_TTY_FLAG_KNOWN;
+    if ((tio.c_lflag & ECHO) != 0) flags |= KOVA_TTY_FLAG_ECHO;
+    if ((tio.c_lflag & ICANON) != 0) flags |= KOVA_TTY_FLAG_ICANON;
+    if (flags_out) *flags_out = flags;
+    return true;
+}
+bool kova_pal_pty_is_echo_enabled(const kova_pal_pty_t* pty) {
+    uint32_t flags = 0u;
+    if (!kova_pty_pal_query_tty_flags(pty, &flags)) return false;
+    return (flags & KOVA_TTY_FLAG_ECHO) != 0u;
 }
 #endif

@@ -1440,6 +1440,92 @@ bool kova_vt_session_get_cell_decor(const kova_vt_session_t* session,
                                     uint32_t* out_ul_rgb,
                                     bool* out_overline);
 
+/* TERMINA-15: PTY TTY Flags Probe & Idle-Gated Native Multiline Command Editor ABI */
+#define KOVA_TTY_FLAG_ECHO   (1u << 0)
+#define KOVA_TTY_FLAG_ICANON (1u << 1)
+#define KOVA_TTY_FLAG_KNOWN  (1u << 2)
+
+bool kova_pty_actor_query_tty_flags(const kova_pty_actor_t* actor, uint32_t* out_flags);
+
+typedef struct kova_terminal_cmd_editor kova_terminal_cmd_editor_t;
+
+typedef enum {
+    KOVA_CMD_FALLBACK_NONE = 0,
+    KOVA_CMD_FALLBACK_OPT_OUT = 1,
+    KOVA_CMD_FALLBACK_NOT_IDLE = 2,
+    KOVA_CMD_FALLBACK_ALT_SCREEN = 3,
+    KOVA_CMD_FALLBACK_NO_ECHO_SECRET = 4,
+    KOVA_CMD_FALLBACK_UNVERIFIED_SUBSHELL_OR_SSH = 5,
+    KOVA_CMD_FALLBACK_REPL_PROMPT = 6,
+    KOVA_CMD_FALLBACK_SUBMITTED = 7,
+    KOVA_CMD_FALLBACK_CTRL_C = 8,
+} kova_cmd_fallback_reason_c_t;
+
+typedef enum {
+    KOVA_CMD_ED_ACT_BYPASS_RAW = 0,
+    KOVA_CMD_ED_ACT_UPDATED = 1,
+    KOVA_CMD_ED_ACT_SUBMITTED = 2,
+    KOVA_CMD_ED_ACT_CTRL_C_RAW = 3,
+} kova_cmd_editor_action_c_t;
+
+typedef struct {
+    bool enabled;
+    bool secret_mode_active;
+    bool has_selection;
+    uint32_t fallback_reason;
+    uint32_t caret_byte_offset;
+    uint32_t caret_row;
+    uint32_t caret_col;
+    uint32_t line_count;
+    uint32_t sel_start;
+    uint32_t sel_end;
+    uint32_t buffer_len;
+    uint32_t ghost_len;
+    uint32_t history_count;
+} kova_cmd_editor_snapshot_c_t;
+
+kova_terminal_cmd_editor_t* kova_terminal_cmd_editor_create(void);
+void kova_terminal_cmd_editor_destroy(kova_terminal_cmd_editor_t* ed);
+bool kova_terminal_cmd_editor_set_opt_in(kova_terminal_cmd_editor_t* ed, bool enabled);
+bool kova_terminal_cmd_editor_sync_state(kova_terminal_cmd_editor_t* ed,
+                                         bool opt_in,
+                                         uint32_t shell_phase,
+                                         bool alt_screen,
+                                         bool echo_enabled,
+                                         bool unverified_subshell_or_ssh,
+                                         const char* prompt_cstr_or_null);
+bool kova_terminal_cmd_editor_sync_pty(kova_terminal_cmd_editor_t* ed,
+                                       kova_pty_actor_t* actor,
+                                       bool subshell_or_ssh_unverified);
+bool kova_terminal_cmd_editor_snapshot(const kova_terminal_cmd_editor_t* ed,
+                                       kova_cmd_editor_snapshot_c_t* out_snap);
+size_t kova_terminal_cmd_editor_get_buffer(const kova_terminal_cmd_editor_t* ed,
+                                           char* out_buf,
+                                           size_t buf_cap);
+size_t kova_terminal_cmd_editor_get_ghost_suffix(const kova_terminal_cmd_editor_t* ed,
+                                                 char* out_buf,
+                                                 size_t buf_cap);
+bool kova_terminal_cmd_editor_add_history(kova_terminal_cmd_editor_t* ed, const char* cmd_cstr);
+size_t kova_terminal_cmd_editor_history_count(const kova_terminal_cmd_editor_t* ed);
+size_t kova_terminal_cmd_editor_history_get(const kova_terminal_cmd_editor_t* ed,
+                                            size_t index,
+                                            char* out_buf,
+                                            size_t buf_cap);
+uint32_t kova_terminal_cmd_editor_click(kova_terminal_cmd_editor_t* ed,
+                                        int32_t row,
+                                        int32_t col,
+                                        bool extend_sel);
+bool kova_terminal_cmd_editor_insert_text(kova_terminal_cmd_editor_t* ed,
+                                          const char* utf8_ptr,
+                                          size_t utf8_len);
+uint32_t kova_terminal_cmd_editor_handle_key(kova_terminal_cmd_editor_t* ed,
+                                             uint32_t key_code,
+                                             uint8_t modifiers,
+                                             kova_pty_actor_t* optional_pty_actor,
+                                             char* out_payload,
+                                             size_t payload_cap,
+                                             size_t* out_payload_len);
+
 #ifdef __cplusplus
 }
 #endif

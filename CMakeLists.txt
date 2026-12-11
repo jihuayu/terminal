@@ -300,11 +300,16 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_vt_colors_sgr_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_vt_colors_sgr_tests COMMAND kova_terminal_vt_colors_sgr_tests)
 
+    add_executable(kova_terminal_command_editor_tests tests/command_editor/test_command_editor.cpp)
+    target_include_directories(kova_terminal_command_editor_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_command_editor_tests PRIVATE kova_terminal)
+    add_test(NAME kova_terminal_command_editor_tests COMMAND kova_terminal_command_editor_tests)
+
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
         # console child over ConPTY instead of `/bin/sh -c` scripts.
         add_executable(kova_terminal_pty_test_child tests/win/pty_test_child.cpp)
-        foreach(_pty_test kova_terminal_stage1_tests kova_terminal_stage2_tests kova_terminal_a01_host_tests)
+        foreach(_pty_test kova_terminal_stage1_tests kova_terminal_stage2_tests kova_terminal_a01_host_tests kova_terminal_command_editor_tests)
             add_dependencies(${_pty_test} kova_terminal_pty_test_child)
             target_compile_definitions(${_pty_test} PRIVATE
                 "KOVA_PTY_TEST_CHILD=\"$<TARGET_FILE:kova_terminal_pty_test_child>\"")
