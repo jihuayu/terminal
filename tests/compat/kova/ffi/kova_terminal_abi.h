@@ -1334,6 +1334,78 @@ kova_pty_actor_t* kova_ssh_pty_actor_spawn_interactive(const char* prog,
                                                        const char* askpass_endpoint,
                                                        const char* askpass_token);
 
+/* TERMINA-31: Zero-Install SSH Semantic Data Lens ABI */
+typedef struct kova_terminal_lens kova_terminal_lens_t;
+
+typedef enum {
+    KOVA_LENS_MODE_RAW = 0,
+    KOVA_LENS_MODE_LENS = 1,
+} kova_lens_mode_c_t;
+
+typedef enum {
+    KOVA_LENS_DIALECT_NONE = 0,
+    KOVA_LENS_DIALECT_SQL_BOX_TABLE = 1,
+    KOVA_LENS_DIALECT_SQL_VERTICAL_CARDS = 2,
+    KOVA_LENS_DIALECT_REDIS_KV_STREAM = 3,
+    KOVA_LENS_DIALECT_JSONL_TABLE = 4,
+    KOVA_LENS_DIALECT_JSON_TREE = 5,
+} kova_lens_dialect_c_t;
+
+typedef enum {
+    KOVA_LENS_COL_STRING = 0,
+    KOVA_LENS_COL_NUMBER = 1,
+    KOVA_LENS_COL_TIMESTAMP = 2,
+} kova_lens_col_type_c_t;
+
+typedef enum {
+    KOVA_LENS_EXPORT_CSV = 1,
+    KOVA_LENS_EXPORT_TSV = 2,
+    KOVA_LENS_EXPORT_MARKDOWN = 3,
+    KOVA_LENS_EXPORT_JSON = 4,
+    KOVA_LENS_EXPORT_SQL_INSERT = 5,
+} kova_lens_export_format_c_t;
+
+typedef struct {
+    uint32_t dialect;
+    uint32_t mode;
+    uint32_t col_count;
+    uint32_t total_rows;
+    uint32_t visible_rows;
+    uint32_t tree_node_count;
+    bool sticky_header;
+    bool truncated_by_cap;
+} kova_data_lens_summary_c_t;
+
+kova_terminal_lens_t* kova_terminal_lens_create(void);
+void kova_terminal_lens_destroy(kova_terminal_lens_t* lens);
+bool kova_terminal_lens_should_auto_trigger(bool is_alt_screen, bool block_closed, uint64_t idle_ms);
+uint32_t kova_terminal_lens_analyze_session(kova_terminal_lens_t* lens,
+                                            const kova_vt_session_t* session,
+                                            uint32_t max_lines);
+bool kova_terminal_lens_summary(const kova_terminal_lens_t* lens,
+                                kova_data_lens_summary_c_t* out_summary);
+uint32_t kova_terminal_lens_set_mode(kova_terminal_lens_t* lens, uint32_t mode);
+bool kova_terminal_lens_sort(kova_terminal_lens_t* lens, uint32_t col, bool ascending);
+uint32_t kova_terminal_lens_set_filter(kova_terminal_lens_t* lens,
+                                       const char* query_ptr,
+                                       size_t query_len);
+uint32_t kova_terminal_lens_set_col_width(kova_terminal_lens_t* lens, uint32_t col, uint32_t width_px);
+uint32_t kova_terminal_lens_autofit_col(kova_terminal_lens_t* lens, uint32_t col);
+uint32_t kova_terminal_lens_col_width(const kova_terminal_lens_t* lens, uint32_t col);
+uint32_t kova_terminal_lens_col_type(const kova_terminal_lens_t* lens, uint32_t col);
+size_t kova_terminal_lens_header(const kova_terminal_lens_t* lens,
+                                 uint32_t col,
+                                 char* out_buf,
+                                 size_t buf_cap);
+size_t kova_terminal_lens_cell(const kova_terminal_lens_t* lens,
+                               uint32_t visible_row_idx,
+                               uint32_t col,
+                               char* out_buf,
+                               size_t buf_cap);
+size_t kova_terminal_lens_export(const kova_terminal_lens_t* lens,
+                                 uint32_t format,
+                                 char* out_buf,
+                                 size_t buf_cap);
 #ifdef __cplusplus
 }
 #endif
