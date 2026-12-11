@@ -1,0 +1,354 @@
+//! Pure-Kova CTest suite: DEC Modes, Charsets, Tabs, Queries & DECSCUSR GPU Rendering (TERMINA-7).
+//! Replaces tests/vt_dec_modes/test_vt_dec_modes.cpp with 100% assertion & GPU pixel parity.
+
+package tests.vt_dec_modes.test_vt_dec_modes_ctest
+
+import std.fmt.{fmt_u64}
+import x.terminal.testing.vt_test_abi.{
+    GpuTextureHandleC, TerminalRenderOptsC,
+    assert_wide_invariants, bufs_equal, cell_at, check, drain_reply, feed_str,
+    kova_glyph_atlas_create, kova_glyph_atlas_destroy,
+    kova_gpu_device_create_for_host, kova_gpu_device_destroy,
+    kova_gpu_texture_create, kova_gpu_texture_readback_rgba, kova_gpu_texture_release,
+    kova_pty_pal_calloc, kova_pty_pal_free,
+    kova_terminal_render_to_texture, kova_terminal_renderer_v2_create,
+    kova_terminal_renderer_v2_destroy, kova_terminal_renderer_v2_render_incremental,
+    kova_ui_host_create, kova_ui_host_destroy,
+    kova_vt_session_create, kova_vt_session_cursor_style, kova_vt_session_destroy,
+    kova_vt_session_resize, kova_vt_session_set_cell_pixel_size,
+    read_row_cells_buf, read_row_text, scrollback_stats, snapshot_state,
+}
+
+fn pixel_is_cursor(buf: usize, x: u32, y: u32) -> bool {
+    let off = (((y * 160) + x) * 4) as i64
+    let r = unsafe { ptr_load[u8](builtin.bitcast[i64](buf), off) }
+    let g = unsafe { ptr_load[u8](builtin.bitcast[i64](buf), off + 1) }
+    return r >= 200 && g >= 200
+}
+
+@io
+fn test_decawm_pending_wrap_and_decom_and_irm() -> void {
+    // 1. DECAWM (?7h/l) + exact bottom-right cell zero-scroll pending_wrap + BS semantics
+    {
+        let s = unsafe { kova_vt_session_create(8, 3) }
+        feed_str(s, "AAAAAAAABBBBBBBBCCCCCCCC")
+        check(scrollback_stats(s).active_lines == 0, "writing bottom-right cell under DECAWM must not scroll immediately")
+        check(
+            read_row_text(s, 0) == "AAAAAAAA" && read_row_text(s, 1) == "BBBBBBBB" &&
+            read_row_text(s, 2) == "CCCCCCCC",
+            "all 3 rows filled without premature scroll",
+        )
+        let s1 = snapshot_state(s)
+        check(s1.cursor_row == 2 && s1.cursor_col == 7, "cursor rests at bottom-right cell in pending_wrap state")
+
+        // BS from pending_wrap clears pending_wrap without moving left
+        feed_str(s, "\x08Z")
+        check(scrollback_stats(s).active_lines == 0, "BS from pending_wrap + print overwrites last col without scrolling")
+        check(read_row_text(s, 2) == "CCCCCCCZ", "BS from pending_wrap replaced col 7 cleanly")
+
+        // Next printable char 'Q' wraps & scrolls 1 row
+        feed_str(s, "Q")
+        check(scrollback_stats(s).active_lines == 1, "next printable char after pending_wrap wraps and scrolls 1 row")
+        check(
+            read_row_text(s, 0) == "BBBBBBBB" && read_row_text(s, 1) == "CCCCCCCZ" &&
+            read_row_text(s, 2) == "Q",
+            "wrapped char landed at col 0 of newly scrolled bottom row",
+        )
+
+        // Disable DECAWM (?7l)
+        feed_str(s, "\x1b[?7l\x1b[3;1H0123456789XYZ")
+        check(scrollback_stats(s).active_lines == 1, "DECAWM off (?7l) never wraps or scrolls")
+        check(read_row_text(s, 2) == "0123456Z", "DECAWM off overwrote right margin cell in place")
+        let s2 = snapshot_state(s)
+        check(s2.cursor_row == 2 && s2.cursor_col == 7, "cursor clamped at right margin with DECAWM off")
+
+        // Re-enable DECAWM (?7h) and verify CSI K clears pending_wrap cleanly
+        feed_str(s, "\x1b[?7h\x1b[1;1H12345678\x1b[K!")
+        check(read_row_text(s, 0) == "1234567!", "CSI K cleared pending_wrap so '!' overwrote col 7")
+        unsafe { kova_vt_session_destroy(s) }
+    }
+
+    // 2. DECOM (?6h/l) Origin Mode
+    {
+        let s = unsafe { kova_vt_session_create(16, 6) }
+        feed_str(s, "\x1b[2;5r")
+        feed_str(s, "\x1b[?6h")
+        let s1 = snapshot_state(s)
+        check(s1.cursor_row == 1 && s1.cursor_col == 0, "DECOM on homes cursor to scroll_top")
+        feed_str(s, "\x1b[1;4H")
+        let s2 = snapshot_state(s)
+        check(s2.cursor_row == 1 && s2.cursor_col == 3, "CUP under DECOM is relative to scroll_top")
+        feed_str(s, "\x1b[99;2H")
+        let s3 = snapshot_state(s)
+        check(s3.cursor_row == 4 && s3.cursor_col == 1, "CUP under DECOM clamps to scroll_bottom")
+        feed_str(s, "\x1b[2d")
+        let s4 = snapshot_state(s)
+        check(s4.cursor_row == 2 && s4.cursor_col == 1, "VPA under DECOM is relative to scroll_top")
+        feed_str(s, "\x1b[99A")
+        let s5 = snapshot_state(s)
+        check(s5.cursor_row == 1, "CUU under DECOM clamps to scroll_top")
+        feed_str(s, "\x1b[?6l")
+        let s6 = snapshot_state(s)
+        check(s6.cursor_row == 0 && s6.cursor_col == 0, "DECOM off homes cursor to (0,0)")
+        feed_str(s, "\x1b[6;1H")
+        let s7 = snapshot_state(s)
+        check(s7.cursor_row == 5, "CUP reaches row 5 after DECOM off")
+        unsafe { kova_vt_session_destroy(s) }
+    }
+
+    // 3. IRM (CSI 4h/l) Insert/Replace Mode + CJK wide boundary sanitization
+    {
+        let s = unsafe { kova_vt_session_create(10, 3) }
+        feed_str(s, "A中文B")
+        feed_str(s, "\x1b[1;3H\x1b[4hX")
+        assert_wide_invariants(s, 10, 3, "IRM ASCII insert on wide right half")
+        let r0 = read_row_cells_buf(s, 0, 10)
+        check(
+            cell_at(r0, 0).codepoint == 65 && cell_at(r0, 1).codepoint == 32 && cell_at(r0, 2).codepoint == 88 &&
+            cell_at(r0, 4).codepoint == 0x6587 && cell_at(r0, 4).width == 2 && cell_at(r0, 6).codepoint == 66,
+            "IRM sanitized split wide char and shifted right cleanly",
+        )
+        unsafe { kova_pty_pal_free(r0) }
+
+        feed_str(s, "\x1b[1;1H你")
+        assert_wide_invariants(s, 10, 3, "IRM CJK insert at col 0")
+        let r0b = read_row_cells_buf(s, 0, 10)
+        check(
+            cell_at(r0b, 0).codepoint == 0x4f60 && cell_at(r0b, 0).width == 2 && cell_at(r0b, 2).codepoint == 65 &&
+            cell_at(r0b, 4).codepoint == 88 && cell_at(r0b, 6).codepoint == 0x6587 && cell_at(r0b, 8).codepoint == 66,
+            "IRM inserted CJK wide char shifting existing cells right by 2",
+        )
+        unsafe { kova_pty_pal_free(r0b) }
+
+        feed_str(s, "\x1b[4l\x1b[1;3H!")
+        let r0c = read_row_cells_buf(s, 0, 10)
+        check(cell_at(r0c, 2).codepoint == 33 && cell_at(r0c, 4).codepoint == 88, "IRM off (CSI 4l) restores replace mode")
+        unsafe {
+            kova_pty_pal_free(r0c)
+            kova_vt_session_destroy(s)
+        }
+    }
+}
+
+@io
+fn test_decscusr_cursor_shapes_and_rendering() -> void {
+    let host = unsafe { kova_ui_host_create(320.0, 160.0) }
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    let atlas = unsafe { kova_glyph_atlas_create(256, 256) }
+    let tex_inc_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    let tex_full_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    check(unsafe { kova_gpu_texture_create(dev, 160, 80, tex_inc_ptr) }, "create inc tex")
+    check(unsafe { kova_gpu_texture_create(dev, 160, 80, tex_full_ptr) }, "create full tex")
+    let tex_inc = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_inc_ptr), 0) }
+    let tex_full = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_full_ptr), 0) }
+
+    let s = unsafe { kova_vt_session_create(16, 4) }
+    check(unsafe { kova_vt_session_cursor_style(s) } == 0, "default DECSCUSR is 0")
+    let mut st: u32 = 0
+    while st <= 6 {
+        feed_str(s, "\x1b[" + fmt_u64(st as u64) + " q")
+        check(unsafe { kova_vt_session_cursor_style(s) } == st, "DECSCUSR parsed exact style 0..6")
+        st = st + 1
+    }
+    feed_str(s, "\x1b[9 q")
+    check(unsafe { kova_vt_session_cursor_style(s) } == 6, "invalid DECSCUSR > 6 ignored")
+
+    feed_str(s, "\x1b[1;1HM\x1b[1;1H")
+    let opts_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_ptr), 0, TerminalRenderOptsC {
+            cell_width_px: 10.0,
+            cell_height_px: 20.0,
+            font_size_px: 13.0,
+            padding_px: 0.0,
+            sel_start_col: -1,
+            sel_start_row: -1,
+            sel_end_col: -1,
+            sel_end_row: -1,
+        })
+    }
+    let r2 = unsafe { kova_terminal_renderer_v2_create() }
+    let px_bytes: usize = 160 * 80 * 4
+    let px_inc = unsafe { kova_pty_pal_calloc(px_bytes, 1) }
+    let px_full = unsafe { kova_pty_pal_calloc(px_bytes, 1) }
+
+    // 1. Block cursor (DECSCUSR 2)
+    feed_str(s, "\x1b[2 q")
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s, opts_ptr, 1000, 100, 0, 1, 0) }, "render block inc")
+    check(unsafe { kova_terminal_render_to_texture(dev, tex_full, atlas, s, opts_ptr, 0) }, "render block full")
+    check(
+        unsafe { kova_gpu_texture_readback_rgba(dev, tex_inc, px_inc, px_bytes) } &&
+        unsafe { kova_gpu_texture_readback_rgba(dev, tex_full, px_full, px_bytes) },
+        "readback block",
+    )
+    check(bufs_equal(px_inc, px_full, px_bytes), "DECSCUSR Block incremental == full repaint")
+    check(pixel_is_cursor(px_inc, 1, 1) && pixel_is_cursor(px_inc, 8, 18), "Block cursor fills cell corners with cursor color")
+
+    // 2. Underline cursor (DECSCUSR 4)
+    feed_str(s, "\x1b[4 q")
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s, opts_ptr, 1016, 100, 1, 2, 0) }, "render underline inc")
+    check(unsafe { kova_terminal_render_to_texture(dev, tex_full, atlas, s, opts_ptr, 0) }, "render underline full")
+    check(
+        unsafe { kova_gpu_texture_readback_rgba(dev, tex_inc, px_inc, px_bytes) } &&
+        unsafe { kova_gpu_texture_readback_rgba(dev, tex_full, px_full, px_bytes) },
+        "readback underline",
+    )
+    check(bufs_equal(px_inc, px_full, px_bytes), "DECSCUSR Underline incremental == full repaint (zero ghosting)")
+    check(
+        pixel_is_cursor(px_inc, 5, 19) && !pixel_is_cursor(px_inc, 1, 1) && !pixel_is_cursor(px_inc, 8, 1),
+        "Underline cursor paints bottom 2px bar without filling top of cell",
+    )
+
+    // 3. Beam cursor (DECSCUSR 6)
+    feed_str(s, "\x1b[6 q")
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s, opts_ptr, 1032, 100, 2, 3, 0) }, "render beam inc")
+    check(unsafe { kova_terminal_render_to_texture(dev, tex_full, atlas, s, opts_ptr, 0) }, "render beam full")
+    check(
+        unsafe { kova_gpu_texture_readback_rgba(dev, tex_inc, px_inc, px_bytes) } &&
+        unsafe { kova_gpu_texture_readback_rgba(dev, tex_full, px_full, px_bytes) },
+        "readback beam",
+    )
+    check(bufs_equal(px_inc, px_full, px_bytes), "DECSCUSR Beam incremental == full repaint (zero ghosting)")
+    check(
+        pixel_is_cursor(px_inc, 0, 2) && pixel_is_cursor(px_inc, 1, 18) && !pixel_is_cursor(px_inc, 8, 18),
+        "Beam cursor paints left 2px bar without filling right side of cell",
+    )
+
+    unsafe {
+        kova_pty_pal_free(px_full)
+        kova_pty_pal_free(px_inc)
+        kova_pty_pal_free(opts_ptr)
+        kova_terminal_renderer_v2_destroy(r2)
+        kova_vt_session_destroy(s)
+        let _ = kova_gpu_texture_release(dev, tex_full)
+        let _ = kova_gpu_texture_release(dev, tex_inc)
+        kova_pty_pal_free(tex_full_ptr)
+        kova_pty_pal_free(tex_inc_ptr)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+    }
+}
+
+@io
+fn test_dec_special_graphics_and_dynamic_tabs_and_queries() -> void {
+    // 1. DEC Special Graphics: ESC ( 0 / ESC ( B / ESC ) 0 / ESC ) B + SO (0x0E) / SI (0x0F)
+    {
+        let s = unsafe { kova_vt_session_create(24, 4) }
+        feed_str(s, "\x1b(0lqqk\r\nxntu\r\nmvwj\x1b(B OK")
+        let r0 = read_row_cells_buf(s, 0, 24)
+        let r1 = read_row_cells_buf(s, 1, 24)
+        let r2 = read_row_cells_buf(s, 2, 24)
+        check(
+            cell_at(r0, 0).codepoint == 0x250c && cell_at(r0, 1).codepoint == 0x2500 &&
+            cell_at(r0, 2).codepoint == 0x2500 && cell_at(r0, 3).codepoint == 0x2510,
+            "ESC ( 0 mapped lqqk -> ┌──┐",
+        )
+        check(
+            cell_at(r1, 0).codepoint == 0x2502 && cell_at(r1, 1).codepoint == 0x253c &&
+            cell_at(r1, 2).codepoint == 0x251c && cell_at(r1, 3).codepoint == 0x2524,
+            "ESC ( 0 mapped xntu -> │┼├┤",
+        )
+        check(
+            cell_at(r2, 0).codepoint == 0x2514 && cell_at(r2, 1).codepoint == 0x2534 &&
+            cell_at(r2, 2).codepoint == 0x252c && cell_at(r2, 3).codepoint == 0x2518 &&
+            cell_at(r2, 5).codepoint == 79 && cell_at(r2, 6).codepoint == 75,
+            "ESC ( 0 mapped mvwj -> └┴┬┘ and ESC ( B restored ASCII",
+        )
+        unsafe {
+            kova_pty_pal_free(r0)
+            kova_pty_pal_free(r1)
+            kova_pty_pal_free(r2)
+        }
+
+        feed_str(s, "\x1b[4;1H\x1b)0A\x0e" + "qfg~\x0f" + "q")
+        let r3 = read_row_cells_buf(s, 3, 24)
+        check(
+            cell_at(r3, 0).codepoint == 65 && cell_at(r3, 1).codepoint == 0x2500 &&
+            cell_at(r3, 2).codepoint == 0x00b0 && cell_at(r3, 3).codepoint == 0x00b1 &&
+            cell_at(r3, 4).codepoint == 0x00b7 && cell_at(r3, 5).codepoint == 113,
+            "ESC ) 0 + SO/SI toggled G1 DEC Special Graphics and back to G0 ASCII",
+        )
+        unsafe {
+            kova_pty_pal_free(r3)
+            kova_vt_session_destroy(s)
+        }
+    }
+
+    // 2. Dynamic Tab Stops: default 8-col, TBC (CSI 3 g / 0 g), HTS (ESC H), CHT (CSI I), CBT (CSI Z), resize
+    {
+        let s = unsafe { kova_vt_session_create(24, 3) }
+        feed_str(s, "\t")
+        check(snapshot_state(s).cursor_col == 8, "default HT 0 -> 8")
+        feed_str(s, "\t")
+        check(snapshot_state(s).cursor_col == 16, "default HT 8 -> 16")
+
+        feed_str(s, "\x1b[3g\r\t")
+        check(snapshot_state(s).cursor_col == 23, "TBC 3 cleared all stops")
+
+        feed_str(s, "\x1b[1;6H\x1bH\x1b[1;12H\x1bH\x1b[1;20H\x1bH")
+        feed_str(s, "\r\t")
+        check(snapshot_state(s).cursor_col == 5, "custom HTS stop at col 5")
+        feed_str(s, "\x1b[2I")
+        check(snapshot_state(s).cursor_col == 19, "CHT 2 jumped 5 -> 11 -> 19")
+        feed_str(s, "\x1b[1Z")
+        check(snapshot_state(s).cursor_col == 11, "CBT 1 jumped 19 -> 11")
+        feed_str(s, "\x1b[2Z")
+        check(snapshot_state(s).cursor_col == 0, "CBT 2 jumped 11 -> 5 -> 0")
+
+        feed_str(s, "\x1b[1;12H\x1b[0g\x1b[1;6H\t")
+        check(snapshot_state(s).cursor_col == 19, "TBC 0 cleared only col 11")
+
+        check(unsafe { kova_vt_session_resize(s, 40, 3) }, "resize 24 -> 40")
+        feed_str(s, "\r\t")
+        check(snapshot_state(s).cursor_col == 5, "resize kept custom stop 5")
+        feed_str(s, "\x1b[2I")
+        check(snapshot_state(s).cursor_col == 24, "resize added default stop 24")
+        unsafe { kova_vt_session_destroy(s) }
+    }
+
+    // 3. Device & Window Queries: DA2, XTVERSION, DECRQM, XTWINOPS
+    {
+        let s = unsafe { kova_vt_session_create(80, 24) }
+        check(unsafe { kova_vt_session_set_cell_pixel_size(s, 9, 18) }, "set cell pixel size 9x18")
+
+        feed_str(s, "\x1b[>c")
+        check(drain_reply(s) == "\x1b[>0;20;0c", "DA2 CSI > c reply")
+        feed_str(s, "\x1b[>0c")
+        check(drain_reply(s) == "\x1b[>0;20;0c", "DA2 CSI > 0 c reply")
+
+        feed_str(s, "\x1b[>0q")
+        check(drain_reply(s) == "\x1bP>|KovaTerminal(0.2)\x1b\\", "XTVERSION CSI > 0 q reply")
+        feed_str(s, "\x1b[>q")
+        check(drain_reply(s) == "\x1bP>|KovaTerminal(0.2)\x1b\\", "XTVERSION CSI > q reply")
+
+        feed_str(s, "\x1b[?7$p")
+        check(drain_reply(s) == "\x1b[?7;1$y", "DECRQM ?7 (DECAWM) initially set (Pm=1)")
+        feed_str(s, "\x1b[?7l\x1b[?7$p")
+        check(drain_reply(s) == "\x1b[?7;2$y", "DECRQM ?7 after ?7l reset (Pm=2)")
+        feed_str(s, "\x1b[?999$p")
+        check(drain_reply(s) == "\x1b[?999;0$y", "DECRQM ?999 unrecognized (Pm=0)")
+        feed_str(s, "\x1b[4h\x1b[4$p")
+        check(drain_reply(s) == "\x1b[4;1$y", "ANSI DECRQM 4 (IRM) set (Pm=1)")
+
+        feed_str(s, "\x1b[14t")
+        check(drain_reply(s) == "\x1b[4;432;720t", "XTWINOPS 14t window pixel size 432x720")
+        feed_str(s, "\x1b[16t")
+        check(drain_reply(s) == "\x1b[6;18;9t", "XTWINOPS 16t cell pixel size 18x9")
+        feed_str(s, "\x1b[18t")
+        check(drain_reply(s) == "\x1b[8;24;80t", "XTWINOPS 18t text area 24x80")
+        unsafe { kova_vt_session_destroy(s) }
+    }
+}
+
+@export
+@io
+pub fn kova_test_main(argc: i32, argv: usize) -> i32 {
+    let _ = argc
+    let _ = argv
+    test_decawm_pending_wrap_and_decom_and_irm()
+    test_decscusr_cursor_shapes_and_rendering()
+    test_dec_special_graphics_and_dynamic_tabs_and_queries()
+    println("PASS: Kova Terminal DEC Modes, Charsets, Tabs & Queries tests (TERMINA-7) all passed")
+    return 0
+}
