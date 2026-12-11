@@ -420,6 +420,251 @@ void test_real_pty_shell_integration_blocks_and_native_editor_gating() {
     kova_pty_actor_destroy(actor);
 }
 
+/* KOV-1468: O(1) ring-top scrolling, exact CJK search display columns, concurrent-feed search safety,
+ * and viewport-first lazy resize reflow over large scrollback */
+void test_kov1468_ring_scroll_cjk_search_concurrent_and_lazy_reflow() {
+    // 1. Multi-wrap O(1) ring_top scrolling parity across read_row, a11y, URL detect, CSI K/J, and render
+    {
+        kova_vt_session_t* s = kova_vt_session_create(80, 12);
+        for (int i = 0; i < 60; ++i) {
+            char line[128]{};
+            int n = std::snprintf(
+                line, sizeof(line),
+                "\x1b[38;2;255;128;64m\x1b[48;5;25mROW_%03d\x1b[0m https://kova.dev/r/%03d 你好\r\n",
+                i, i);
+            check(kova_vt_session_feed(s, reinterpret_cast<const uint8_t*>(line), static_cast<size_t>(n)),
+                  "feed multi-wrap ring scroll line");
+        }
+        // Bottom row (row 11) is blank cursor row; row 10 has ROW_059, row 0 has ROW_049
+        char a11y0[128]{};
+        check(kova_terminal_project_a11y_row(s, 0, a11y0, sizeof(a11y0)) > 0 &&
+                  std::string_view(a11y0) == "ROW_049 https://kova.dev/r/049 你好",
+              "ring-wrapped logical row 0 projects exact a11y UTF-8 text");
+        std::vector<kova_vt_cell_c_t> r10(80);
+        check(kova_vt_session_read_row(s, 10, r10.data(), 80), "read ring-wrapped row 10");
+        check(r10[0].codepoint == 'R' && r10[5].codepoint == '5' && r10[6].codepoint == '9' &&
+                  r10[0].fg_rgb == 0x00ff8040u,
+              "ring-wrapped row 10 preserves exact codepoints and 24-bit TrueColor fg_rgb");
+        char url[128]{};
+        check(kova_terminal_detect_url_at(s, 12, 10, url, sizeof(url)) > 0 &&
+                  std::string_view(url) == "https://kova.dev/r/059",
+              "URL detection maps through ring_top on scrolled row 10");
+
+        // Erase from cursor on row 10 with CSI K after ring wrap
+        const std::string_view csi_k = "\x1b[11;8H\x1b[K";
+        check(kova_vt_session_feed(s, reinterpret_cast<const uint8_t*>(csi_k.data()), csi_k.size()),
+              "CSI K after ring wrap");
+        char a11y10[128]{};
+        check(kova_terminal_project_a11y_row(s, 10, a11y10, sizeof(a11y10)) > 0 &&
+                  std::string_view(a11y10) == "ROW_059",
+              "CSI K clears right portion of logical row 10 after ring wrap");
+
+        // Pixel-identical incremental vs full render on ring-wrapped plane
+        kova_ui_host_t* host = kova_ui_host_create(640.0f, 320.0f);
+        kova_gpu_device_t* dev = kova_gpu_device_create_for_host(host);
+        kova_glyph_atlas_t* atlas = kova_glyph_atlas_create(512, 512);
+        kova_gpu_texture_handle_c_t tex_inc{}, tex_full{};
+        check(kova_gpu_texture_create(dev, 360, 220, &tex_inc), "create ring inc tex");
+        check(kova_gpu_texture_create(dev, 360, 220, &tex_full), "create ring full tex");
+        kova_terminal_render_opts_c_t opts{8.0f, 18.0f, 12.0f, 4.0f, -1, -1, -1, -1};
+        kova_terminal_renderer_v2_t* r2 = kova_terminal_renderer_v2_create();
+        check(kova_terminal_renderer_v2_render_incremental(
+                  r2, dev, tex_inc, atlas, s, &opts, 1000, 100, 0, 1, nullptr),
+              "ring-wrapped incremental render");
+        const std::string_view more = "\x1b[12;1HSCROLL_EXTRA_LINE\r\n";
+        check(kova_vt_session_feed(s, reinterpret_cast<const uint8_t*>(more.data()), more.size()),
+              "feed extra scroll line");
+        check(kova_terminal_renderer_v2_render_incremental(
+                  r2, dev, tex_inc, atlas, s, &opts, 1016, 100, 1, 2, nullptr),
+              "ring-wrapped incremental render after another scroll");
+        check(kova_terminal_render_to_texture(dev, tex_full, atlas, s, &opts, nullptr),
+              "ring-wrapped full render");
+        std::vector<uint8_t> px_inc(360u * 220u * 4u), px_full(360u * 220u * 4u);
+        check(kova_gpu_texture_readback_rgba(dev, tex_inc, px_inc.data(), px_inc.size()) &&
+                  kova_gpu_texture_readback_rgba(dev, tex_full, px_full.data(), px_full.size()) &&
+                  px_inc == px_full,
+              "ring-wrapped incremental render is pixel-identical to full render");
+        kova_terminal_renderer_v2_destroy(r2);
+        kova_glyph_atlas_destroy(atlas);
+        kova_gpu_device_destroy(dev);
+        kova_ui_host_destroy(host);
+        kova_vt_session_destroy(s);
+    }
+
+    // 2. CJK search exact display-column col_start/col_end (primary + hot + compressed scrollback)
+    {
+        kova_vt_session_t* s = kova_vt_session_create(80, 6);
+        // Prefix "ID=001 [日志] " has display width: 7 ("ID=001 ") + 1 ('[') + 4 ("日志") + 2 ("] ") = 14 cols!
+        // Needle "中文_KEY_你好" has display width: 4 ("中文") + 5 ("_KEY_") + 4 ("你好") = 13 cols -> [14..27)!
+        for (int i = 0; i < 80; ++i) {
+            char line[128]{};
+            int n = std::snprintf(line, sizeof(line), "ID=%03d [日志] 中文_KEY_你好 tail\r\n", i);
+            check(kova_vt_session_feed(s, reinterpret_cast<const uint8_t*>(line), static_cast<size_t>(n)),
+                  "feed CJK search line");
+        }
+        const std::string_view needle = "中文_KEY_你好";
+        auto verify_all_matches = [&](const char* phase) {
+            kova_vt_search_t* q = kova_vt_search_create(s, needle.data(), needle.size());
+            check(q != nullptr, phase);
+            while (kova_vt_search_tick(q, 16) == KOVA_SEARCH_RUNNING) {}
+            check(kova_vt_search_status(q) == KOVA_SEARCH_COMPLETED, phase);
+            const size_t mc = kova_vt_search_match_count(q);
+            check(mc == 80u, phase);
+            for (size_t i = 0; i < mc; ++i) {
+                kova_vt_search_match_c_t m{};
+                check(kova_vt_search_get_match(q, i, &m), phase);
+                check(m.col_start == 14u && m.col_end == 27u,
+                      "CJK search match must report exact display columns [14..27)");
+            }
+            kova_vt_search_destroy(q);
+        };
+        verify_all_matches("CJK search with hot + arena scrollback");
+        (void)kova_vt_session_idle_compress_scrollback(s);
+        verify_all_matches("CJK search after full idle compression");
+        kova_vt_session_destroy(s);
+    }
+
+    // 3. Concurrent feed (slab eviction + ring growth) & concurrent resize during incremental search
+    {
+        kova_vt_session_t* s = kova_vt_session_create(40, 5);
+        check(kova_vt_session_set_scrollback_budget(s, 80, 16384), "set tight budget for eviction test");
+        for (int i = 0; i < 120; ++i) {
+            char line[64]{};
+            int n = std::snprintf(line, sizeof(line), "CONC_%03d NEEDLE_OK\r\n", i);
+            check(kova_vt_session_feed(s, reinterpret_cast<const uint8_t*>(line), static_cast<size_t>(n)),
+                  "seed concurrent search lines");
+        }
+        kova_vt_search_t* q1 = kova_vt_search_create(s, "NEEDLE_OK", 9);
+        check(q1 != nullptr, "create concurrent search q1");
+        check(kova_vt_search_tick(q1, 8) == KOVA_SEARCH_RUNNING, "initial partial tick");
+        // Interleave heavy feeding (evicting slabs & rotating hot window) with ticks
+        int feed_seq = 120;
+        while (kova_vt_search_status(q1) == KOVA_SEARCH_RUNNING) {
+            for (int k = 0; k < 25; ++k) {
+                char line[64]{};
+                int n = std::snprintf(line, sizeof(line), "LIVE_%03d NEEDLE_OK\r\n", feed_seq++);
+                check(kova_vt_session_feed(s, reinterpret_cast<const uint8_t*>(line), static_cast<size_t>(n)),
+                      "concurrent feed during active search");
+            }
+            (void)kova_vt_search_tick(q1, 12);
+        }
+        check(kova_vt_search_status(q1) == KOVA_SEARCH_COMPLETED &&
+                  kova_vt_search_match_count(q1) > 0,
+              "concurrent-feed incremental search completed safely without UAF");
+        kova_vt_search_destroy(q1);
+
+        // Concurrent resize cancels active search cleanly
+        kova_vt_search_t* q2 = kova_vt_search_create(s, "NEEDLE_OK", 9);
+        check(kova_vt_search_tick(q2, 4) == KOVA_SEARCH_RUNNING, "q2 running before resize");
+        check(kova_vt_session_resize(s, 60, 8), "resize during active search");
+        check(kova_vt_search_tick(q2, 8) == KOVA_SEARCH_CANCELED,
+              "concurrent resize cancels active search cleanly");
+        kova_vt_search_destroy(q2);
+        kova_vt_session_destroy(s);
+    }
+
+    // 4. Viewport-first lazy resize reflow over large scrollback (20k lines)
+    {
+        kova_vt_session_t* s = kova_vt_session_create(100, 12);
+        check(kova_vt_session_set_scrollback_budget(s, 25000, 64u * 1024u * 1024u),
+              "set 25k scrollback budget");
+        std::string batch;
+        batch.reserve(256u * 1024u);
+        for (int i = 0; i < 20000; ++i) {
+            batch += "HIST_ROW_00000_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789\r\n";
+            if (batch.size() >= 196608u) {
+                check(kova_vt_session_feed(s, reinterpret_cast<const uint8_t*>(batch.data()), batch.size()),
+                      "feed batch");
+                batch.clear();
+            }
+        }
+        if (!batch.empty()) {
+            check(kova_vt_session_feed(s, reinterpret_cast<const uint8_t*>(batch.data()), batch.size()),
+                  "feed final batch");
+        }
+        const std::string tail = "01234567890123456789012345678901234567890123456789SELECT_ME";
+        check(kova_vt_session_feed(s, reinterpret_cast<const uint8_t*>(tail.data()), tail.size()),
+              "feed tracked tail line");
+        // Cursor is on bottom row 11, cols [50..59)
+        check(kova_vt_session_set_tracked_selection(s, 11, 50, 11, 59), "set tracked selection on bottom row");
+        check(kova_vt_session_resize(s, 40, 12), "lazy resize 100 -> 40 over 20k scrollback");
+        uint32_t sr = 0, sc = 0, er = 0, ec = 0;
+        check(kova_vt_session_get_tracked_selection(s, &sr, &sc, &er, &ec),
+              "tracked selection preserved after lazy reflow");
+        check(sc == 10u && ec == 19u && sr == er,
+              "tracked selection wrapped accurately to cols [10..19)");
+        check(kova_vt_session_resize(s, 100, 12), "lazy resize 40 -> 100");
+        check(kova_vt_session_get_tracked_selection(s, &sr, &sc, &er, &ec) &&
+                  sc == 50u && ec == 59u && sr == er,
+              "tracked selection unwrapped accurately back to cols [50..59)");
+        kova_scrollback_stats_c_t st{};
+        check(kova_vt_session_scrollback_stats(s, &st) && st.active_lines >= 19900u,
+              "lazy resize preserved untouched historical scrollback rows");
+        std::vector<kova_vt_cell_c_t> old_row(100);
+        check(kova_vt_session_read_scrollback_row(s, 0, old_row.data(), 100) &&
+                  old_row[0].codepoint == 'H' && old_row[4].codepoint == '_',
+              "oldest scrollback row remains readable after lazy resize");
+        kova_vt_session_destroy(s);
+    }
+
+    // 5. Bulk plain-ASCII & styled TrueColor+UTF-8/CJK bypass exact cell-for-cell parity vs 32-byte chunked feed
+    {
+        auto assert_cell_eq = [](const kova_vt_cell_c_t& a, const kova_vt_cell_c_t& b, const char* msg) {
+            check(a.codepoint == b.codepoint && a.fg_rgb == b.fg_rgb && a.bg_rgb == b.bg_rgb &&
+                      a.width == b.width && a.attrs == b.attrs && a.reserved == b.reserved,
+                  msg);
+        };
+        std::string styled_stream;
+        styled_stream.reserve(16384);
+        for (int i = 0; i < 80; ++i) {
+            char head[64]{};
+            int hn = std::snprintf(head, sizeof(head), "\x1b[38;2;88;166;255m[%03d:", i);
+            styled_stream.append(head, static_cast<size_t>(hn));
+            styled_stream.append("中文日志]\x1b[0m \x1b[48;2;22;27;34m\x1b[38;2;63;185;80m \xe2\x9c\x93 OK \x1b[0m ");
+            styled_stream.append("\x1b[38;5;214m性能测试\x1b[0m \xe2\x86\x92 310\xc2\xb5s   \r\n");
+        }
+        // Prime both sessions to bottom row first so single-shot feed hits bulk styled bypass
+        kova_vt_session_t* bulk_s = kova_vt_session_create(100, 10);
+        kova_vt_session_t* ref_s = kova_vt_session_create(100, 10);
+        for (int r = 0; r < 12; ++r) {
+            std::string p = "PRIME_" + std::to_string(r) + "\r\n";
+            check(kova_vt_session_feed(bulk_s, reinterpret_cast<const uint8_t*>(p.data()), p.size()), "prime bulk");
+            check(kova_vt_session_feed(ref_s, reinterpret_cast<const uint8_t*>(p.data()), p.size()), "prime ref");
+        }
+        check(kova_vt_session_feed(bulk_s, reinterpret_cast<const uint8_t*>(styled_stream.data()), styled_stream.size()),
+              "feed bulk styled stream");
+        for (size_t off = 0; off < styled_stream.size(); off += 32u) {
+            const size_t n = std::min<size_t>(32u, styled_stream.size() - off);
+            check(kova_vt_session_feed(ref_s, reinterpret_cast<const uint8_t*>(styled_stream.data() + off), n),
+                  "feed chunked ref stream");
+        }
+        kova_scrollback_stats_c_t st_b{}, st_r{};
+        check(kova_vt_session_scrollback_stats(bulk_s, &st_b) && kova_vt_session_scrollback_stats(ref_s, &st_r),
+              "stats parity");
+        check(st_b.active_lines == st_r.active_lines && st_b.active_lines >= 80u,
+              "bulk styled bypass scrollback line count matches chunked reference");
+        std::vector<kova_vt_cell_c_t> row_b(100), row_r(100);
+        for (uint32_t r = 0; r < 10; ++r) {
+            check(kova_vt_session_read_row(bulk_s, r, row_b.data(), 100) &&
+                      kova_vt_session_read_row(ref_s, r, row_r.data(), 100),
+                  "read primary parity row");
+            for (uint32_t c = 0; c < 100; ++c) {
+                assert_cell_eq(row_b[c], row_r[c], "primary cell parity mismatch vs chunked reference");
+            }
+        }
+        for (uint32_t sidx = 0; sidx < st_b.active_lines; ++sidx) {
+            check(kova_vt_session_read_scrollback_row(bulk_s, sidx, row_b.data(), 100) &&
+                      kova_vt_session_read_scrollback_row(ref_s, sidx, row_r.data(), 100),
+                  "read scrollback parity row");
+            for (uint32_t c = 0; c < 100; ++c) {
+                assert_cell_eq(row_b[c], row_r[c], "scrollback cell parity mismatch vs chunked reference");
+            }
+        }
+        kova_vt_session_destroy(bulk_s);
+        kova_vt_session_destroy(ref_s);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -428,6 +673,7 @@ int main() {
     test_incremental_dirty_row_renderer_and_dec2026();
     test_layout_hit_test_url_ime_and_a11y();
     test_real_pty_shell_integration_blocks_and_native_editor_gating();
-    std::puts("PASS: Kova Terminal Stage 2 (KOV-1004, 1005, 1006, 1008, 1009, 1010) all tests passed");
+    test_kov1468_ring_scroll_cjk_search_concurrent_and_lazy_reflow();
+    std::puts("PASS: Kova Terminal Stage 2 (KOV-1004, 1005, 1006, 1008, 1009, 1010, 1468) all tests passed");
     return 0;
 }

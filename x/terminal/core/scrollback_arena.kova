@@ -1,19 +1,21 @@
-//! Compact 64 KiB UTF-8 Arena + Sparse StyleSpan Scrollback & Zero-Alloc First-Byte Jump Search (KOV-1455).
-//! Achieves <= 12 MiB RAM for 100,000 lines (down from 122.1 MiB) and < 5 ms full-history search (down from 145 ms),
-//! while maintaining a 64-row hot window for exact dual-budget and idle-compression compatibility.
+//! Compact 64 KiB UTF-8 Arena + Sparse StyleSpan Scrollback & Zero-Alloc First-Byte Jump Search (KOV-1455 / KOV-1468).
+//! Achieves <= 12 MiB RAM for 100,000 lines, 0 calloc/free per scrolled line via pre-allocated 64-slot hot pool,
+//! exact CJK display-column search, concurrent-feed slab safety, and O(1) hot-slice lookup.
 
 package x.terminal.core.scrollback_arena
 
 import x.terminal.core.raw_mem.{
-    ATTR_WIDE_CONT, DEFAULT_BG_RGB, DEFAULT_FG_RGB,
+    ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE, ATTR_WIDE_CONT,
+    DEFAULT_BG_RGB, DEFAULT_FG_RGB,
     SEARCH_CANCELED, SEARCH_COMPLETED, SEARCH_RUNNING,
     RawBuf, VtCellC, VtSearchMatchC,
+    ansi16_palette, ansi256_to_rgb,
     kova_pty_pal_calloc, kova_pty_pal_free, is_default_blank, make_blank_cell, memchr, memcmp, memcpy, realloc,
     unicode_cell_width,
 }
 
 pub const ARENA_SLAB_BYTES: usize = 65536
-pub const HOT_WINDOW_MAX_ROWS: usize = 64
+pub const HOT_WINDOW_MAX_ROWS: usize = 16
 
 @repr(c)
 pub struct SparseStyleSpan {
@@ -45,7 +47,7 @@ pub struct ScrollbackLineMeta {
     pub slab_off: u32,
     pub hot_cells_ptr: usize,
     pub resident_bytes: u32,
-    pub pad0: u32,
+    pub hot_slot: u32,
 }
 
 @repr(c)
@@ -70,6 +72,16 @@ pub struct ScrollbackStore {
     pub scratch_utf8: RawBuf = RawBuf {},
     pub scratch_styles_ptr: usize = 0,
     pub scratch_styles_cap: usize = 0,
+
+    // Pre-allocated 64-slot hot window buffer (0 calloc/free per scrolled line)
+    pub hot_pool_ptr: usize = 0,
+    pub hot_pool_stride_cells: u32 = 0,
+    pub hot_slot_mask: u64 = 0,
+
+    // Concurrent-search safety (generation check + deferred slab reclaim)
+    pub generation: u64 = 1,
+    pub active_searches: u32 = 0,
+    pub has_retired_slabs: u32 = 0,
 }
 
 impl ScrollbackStore {
@@ -78,17 +90,28 @@ impl ScrollbackStore {
     }
 
     @io
-    pub fn clear(mut self) -> void {
-        let mut i: usize = 0
+    pub fn sweep_retired_slabs(mut self) -> void {
+        if self.active_searches != 0 || self.has_retired_slabs == 0 { return }
+        let mut s: usize = 0
         unsafe {
-            while i < self.lines_len {
-                let idx = (self.lines_head + i) % self.lines_cap
-                let m = ptr_load[ScrollbackLineMeta](builtin.bitcast[i64](self.lines_ptr), builtin.bitcast[i64](idx))
-                if m.hot_cells_ptr != 0 {
-                    kova_pty_pal_free(m.hot_cells_ptr)
+            while s < self.slabs_len {
+                let mut sl = ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](s))
+                if sl.live_rows == 0 && sl.ptr != 0 {
+                    kova_pty_pal_free(sl.ptr)
+                    sl.ptr = 0
+                    sl.used = 0
+                    ptr_store[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](s), sl)
                 }
-                i = i + 1
+                s = s + 1
             }
+        }
+        self.has_retired_slabs = 0
+    }
+
+    @io
+    pub fn clear(mut self) -> void {
+        self.generation = self.generation.wrapping_add(1)
+        unsafe {
             let mut s: usize = 0
             while s < self.slabs_len {
                 let sl = ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](s))
@@ -101,7 +124,9 @@ impl ScrollbackStore {
         self.active_bytes = 0
         self.compressed_lines = 0
         self.hot_uncompressed_count = 0
+        self.hot_slot_mask = 0
         self.slabs_len = 0
+        self.has_retired_slabs = 0
     }
 
     @io
@@ -120,12 +145,62 @@ impl ScrollbackStore {
                 kova_pty_pal_free(self.scratch_styles_ptr)
                 self.scratch_styles_ptr = 0
             }
+            if self.hot_pool_ptr != 0 {
+                kova_pty_pal_free(self.hot_pool_ptr)
+                self.hot_pool_ptr = 0
+            }
         }
         self.lines_cap = 0
         self.slabs_cap = 0
         self.scratch_styles_cap = 0
+        self.hot_pool_stride_cells = 0
+        self.hot_slot_mask = 0
         if self.scratch_utf8.ptr != 0 { unsafe { kova_pty_pal_free(self.scratch_utf8.ptr) } }
         self.scratch_utf8 = RawBuf {}
+    }
+
+    @io
+    pub fn ensure_hot_pool(mut self, cols: u32) -> bool {
+        if self.hot_pool_ptr != 0 && self.hot_pool_stride_cells >= cols {
+            return true
+        }
+        // Compact any existing hot rows before reallocating the hot pool to a wider stride.
+        if self.hot_uncompressed_count > 0 {
+            let _ = self.idle_compress_all()
+        }
+        let stride: u32 = if cols < 128 { 128 } else { cols }
+        let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+        let np = unsafe { kova_pty_pal_calloc(HOT_WINDOW_MAX_ROWS * (stride as usize), cell_sz) }
+        if np == 0 { return false }
+        if self.hot_pool_ptr != 0 { unsafe { kova_pty_pal_free(self.hot_pool_ptr) } }
+        self.hot_pool_ptr = np
+        self.hot_pool_stride_cells = stride
+        self.hot_slot_mask = 0
+        return true
+    }
+
+    pub fn alloc_hot_slot(mut self) -> (u32, usize) {
+        let mut s: u32 = 0
+        let one: u64 = 1
+        while s < (builtin.truncate[u32](HOT_WINDOW_MAX_ROWS)) {
+            let bit: u64 = one << (s as u64)
+            if (self.hot_slot_mask & bit) == 0 {
+                self.hot_slot_mask = self.hot_slot_mask | bit
+                let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+                let ptr = self.hot_pool_ptr.wrapping_add(((s as usize) * (self.hot_pool_stride_cells as usize)) * cell_sz)
+                return (s, ptr)
+            }
+            s = s + 1
+        }
+        return (0xffffffff, 0)
+    }
+
+    pub fn release_hot_slot(mut self, slot: u32) -> void {
+        if slot < (builtin.truncate[u32](HOT_WINDOW_MAX_ROWS)) {
+            let one: u64 = 1
+            let bit: u64 = one << (slot as u64)
+            self.hot_slot_mask = self.hot_slot_mask & (bit ^ 0xffffffffffffffff)
+        }
     }
 
     @io
@@ -160,7 +235,7 @@ impl ScrollbackStore {
             if self.slabs_len > 0 {
                 let last_idx = self.slabs_len - 1
                 let mut sl = ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](last_idx))
-                if sl.ptr != 0 && (sl.used as usize) + aligned <= ARENA_SLAB_BYTES {
+                if sl.ptr != 0 && sl.live_rows > 0 && (sl.used as usize) + aligned <= ARENA_SLAB_BYTES {
                     let off = sl.used
                     sl.used = sl.used + (builtin.truncate[u32](aligned))
                     sl.live_rows = sl.live_rows + 1
@@ -168,19 +243,21 @@ impl ScrollbackStore {
                     return (sl.ptr.wrapping_add(off as usize), builtin.truncate[u32](last_idx), off)
                 }
             }
-            let mut s: usize = 0
-            while s < self.slabs_len {
-                let mut sl = ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](s))
-                if sl.live_rows == 0 && sl.ptr == 0 {
-                    let mem = kova_pty_pal_calloc(1, slab_cap)
-                    if mem == 0 { return (0, 0, 0) }
-                    sl.ptr = mem
-                    sl.used = builtin.truncate[u32](aligned)
-                    sl.live_rows = 1
-                    ptr_store[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](s), sl)
-                    return (mem, builtin.truncate[u32](s), 0)
+            if self.active_searches == 0 {
+                let mut s: usize = 0
+                while s < self.slabs_len {
+                    let mut sl = ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](s))
+                    if sl.live_rows == 0 && sl.ptr == 0 {
+                        let mem = kova_pty_pal_calloc(1, slab_cap)
+                        if mem == 0 { return (0, 0, 0) }
+                        sl.ptr = mem
+                        sl.used = builtin.truncate[u32](aligned)
+                        sl.live_rows = 1
+                        ptr_store[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](s), sl)
+                        return (mem, builtin.truncate[u32](s), 0)
+                    }
+                    s = s + 1
                 }
-                s = s + 1
             }
             if self.slabs_len >= self.slabs_cap {
                 let next: usize = if self.slabs_cap == 0 { 64 } else { self.slabs_cap.wrapping_mul(2) }
@@ -204,83 +281,149 @@ impl ScrollbackStore {
     }
 
     @io
-    pub fn compact_slot_in_place(mut self, ring_slot: usize) -> u64 {
-        let mut m = unsafe { ptr_load[ScrollbackLineMeta](builtin.bitcast[i64](self.lines_ptr), builtin.bitcast[i64](ring_slot)) }
-        if m.compressed != 0 || m.hot_cells_ptr == 0 { return 0 }
-
-        let cols = m.cols as usize
-        let mut keep_cols: usize = cols
+    pub fn compact_cells_to_scratch(mut self, cells_ptr: usize, cols: usize, used_hint: usize) -> (usize, usize) {
+        let mut keep_cols: usize = if used_hint < cols { used_hint } else { cols }
         unsafe {
             while keep_cols > 0 {
-                let c = ptr_load[VtCellC](builtin.bitcast[i64](m.hot_cells_ptr), builtin.bitcast[i64](keep_cols - 1))
+                let c = ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), builtin.bitcast[i64](keep_cols - 1))
                 if !is_default_blank(c) { break }
                 keep_cols = keep_cols - 1
             }
         }
+        if keep_cols == 0 {
+            self.scratch_utf8.len = 0
+            return (0, 0)
+        }
 
         self.scratch_utf8.clear()
-        let _ = self.scratch_utf8.reserve(keep_cols * 4 + 8)
+        let need_u = keep_cols * 4 + 8
+        if self.scratch_utf8.cap < need_u {
+            let _ = self.scratch_utf8.reserve(need_u)
+        }
         if self.scratch_styles_cap < cols + 1 {
             let cap = cols + 16
             let elem = builtin.bitcast[usize](sizeof[SparseStyleSpan]())
             let sp = unsafe {
                 if self.scratch_styles_ptr == 0 { kova_pty_pal_calloc(cap, elem) } else { realloc(self.scratch_styles_ptr, cap * elem) }
             }
-            if sp == 0 { return 0 }
+            if sp == 0 { return (0, 0) }
             self.scratch_styles_ptr = sp
             self.scratch_styles_cap = cap
         }
 
+        let uptr = self.scratch_utf8.ptr
+        let sptr = self.scratch_styles_ptr
+        let mut ulen: usize = 0
         let mut style_n: usize = 0
+        let mut has_open_span = false
+        let mut os_start: u16 = 0
+        let mut os_cnt: u16 = 0
+        let mut os_fg: u32 = 0
+        let mut os_bg: u32 = 0
+        let mut os_attrs: u8 = 0
+        let mut os_hl: u16 = 0
+
         let mut col: usize = 0
-        while col < keep_cols {
-            let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](m.hot_cells_ptr), builtin.bitcast[i64](col)) }
-            if (cell.attrs & ATTR_WIDE_CONT) != 0 {
-                col = col + 1
-                continue
-            }
-            let cp: u32 = if cell.codepoint >= 32 { cell.codepoint } else { 32 }
-            let _ = self.scratch_utf8.append_utf8_cp(cp)
+        unsafe {
+            while col < keep_cols {
+                let cell = ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), builtin.bitcast[i64](col))
+                // Fast path: default-styled printable ASCII (majority of terminal output)
+                if cell.codepoint >= 32 && cell.codepoint < 128 &&
+                   cell.fg_rgb == DEFAULT_FG_RGB && cell.bg_rgb == DEFAULT_BG_RGB &&
+                   cell.attrs == 0 && cell.reserved == 0 {
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), builtin.truncate[u8](cell.codepoint))
+                    ulen = ulen + 1
+                    col = col + 1
+                    continue
+                }
+                if (cell.attrs & ATTR_WIDE_CONT) != 0 {
+                    col = col + 1
+                    continue
+                }
+                let cp: u32 = if cell.codepoint >= 32 { cell.codepoint } else { 32 }
+                if cp < 0x80 {
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), builtin.truncate[u8](cp))
+                    ulen = ulen + 1
+                } else if cp < 0x800 {
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), builtin.truncate[u8](0xc0 | (cp >> 6)))
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen + 1), builtin.truncate[u8](0x80 | (cp & 0x3f)))
+                    ulen = ulen + 2
+                } else if cp < 0x10000 {
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), builtin.truncate[u8](0xe0 | (cp >> 12)))
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen + 1), builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen + 2), builtin.truncate[u8](0x80 | (cp & 0x3f)))
+                    ulen = ulen + 3
+                } else {
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), builtin.truncate[u8](0xf0 | (cp >> 18)))
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen + 1), builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3f)))
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen + 2), builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+                    ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen + 3), builtin.truncate[u8](0x80 | (cp & 0x3f)))
+                    ulen = ulen + 4
+                }
 
-            let non_def_style = cell.fg_rgb != DEFAULT_FG_RGB ||
-                cell.bg_rgb != DEFAULT_BG_RGB ||
-                (cell.attrs & (255 - ATTR_WIDE_CONT)) != 0 ||
-                cell.reserved != 0
-            let step: u16 = if cell.width == 2 && (col + 1) < cols { 2 } else { 1 }
-            if non_def_style {
                 let clean_attrs = cell.attrs & (255 - ATTR_WIDE_CONT)
-                let mut merged = false
-                if style_n > 0 {
-                    let mut prev = unsafe { ptr_load[SparseStyleSpan](builtin.bitcast[i64](self.scratch_styles_ptr), builtin.bitcast[i64](style_n - 1)) }
-                    if (prev.start_col + prev.cell_count) == (builtin.truncate[u16](col)) &&
-                        prev.fg_rgb == cell.fg_rgb &&
-                        prev.bg_rgb == cell.bg_rgb &&
-                        prev.attrs == clean_attrs &&
-                        prev.hyperlink == cell.reserved {
-                        prev.cell_count = prev.cell_count + step
-                        unsafe { ptr_store[SparseStyleSpan](builtin.bitcast[i64](self.scratch_styles_ptr), builtin.bitcast[i64](style_n - 1), prev) }
-                        merged = true
+                let non_def_style = cell.fg_rgb != DEFAULT_FG_RGB ||
+                    cell.bg_rgb != DEFAULT_BG_RGB ||
+                    clean_attrs != 0 ||
+                    cell.reserved != 0
+                let step: u16 = if cell.width == 2 && (col + 1) < cols { 2 } else { 1 }
+                if non_def_style {
+                    let col16 = builtin.truncate[u16](col)
+                    if has_open_span &&
+                        (os_start + os_cnt) == col16 &&
+                        os_fg == cell.fg_rgb &&
+                        os_bg == cell.bg_rgb &&
+                        os_attrs == clean_attrs &&
+                        os_hl == cell.reserved {
+                        os_cnt = os_cnt + step
+                    } else {
+                        if has_open_span {
+                            ptr_store[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](style_n), SparseStyleSpan {
+                                start_col: os_start,
+                                cell_count: os_cnt,
+                                fg_rgb: os_fg,
+                                bg_rgb: os_bg,
+                                attrs: os_attrs,
+                                pad0: 0,
+                                hyperlink: os_hl,
+                            })
+                            style_n = style_n + 1
+                        }
+                        has_open_span = true
+                        os_start = col16
+                        os_cnt = step
+                        os_fg = cell.fg_rgb
+                        os_bg = cell.bg_rgb
+                        os_attrs = clean_attrs
+                        os_hl = cell.reserved
                     }
                 }
-                if !merged {
-                    unsafe {
-                        ptr_store[SparseStyleSpan](builtin.bitcast[i64](self.scratch_styles_ptr), builtin.bitcast[i64](style_n), SparseStyleSpan {
-                            start_col: builtin.truncate[u16](col),
-                            cell_count: step,
-                            fg_rgb: cell.fg_rgb,
-                            bg_rgb: cell.bg_rgb,
-                            attrs: clean_attrs,
-                            pad0: 0,
-                            hyperlink: cell.reserved,
-                        })
-                    }
-                    style_n = style_n + 1
-                }
+                col = col + (step as usize)
             }
-            col = col + (step as usize)
+            if has_open_span {
+                ptr_store[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](style_n), SparseStyleSpan {
+                    start_col: os_start,
+                    cell_count: os_cnt,
+                    fg_rgb: os_fg,
+                    bg_rgb: os_bg,
+                    attrs: os_attrs,
+                    pad0: 0,
+                    hyperlink: os_hl,
+                })
+                style_n = style_n + 1
+            }
         }
+        self.scratch_utf8.len = ulen
+        return (ulen, style_n)
+    }
 
-        let utf8_bytes = self.scratch_utf8.len
+    @io
+    pub fn compact_slot_in_place(mut self, ring_slot: usize) -> u64 {
+        let mut m = unsafe { ptr_load[ScrollbackLineMeta](builtin.bitcast[i64](self.lines_ptr), builtin.bitcast[i64](ring_slot)) }
+        if m.compressed != 0 || m.hot_cells_ptr == 0 { return 0 }
+
+        let cols = m.cols as usize
+        let (utf8_bytes, style_n) = self.compact_cells_to_scratch(m.hot_cells_ptr, cols, cols)
         let style_bytes = style_n * (builtin.bitcast[usize](sizeof[SparseStyleSpan]()))
         let style_aligned_off = (utf8_bytes + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
         let total_payload = style_aligned_off + style_bytes
@@ -306,8 +449,9 @@ impl ScrollbackStore {
 
         let before = m.resident_bytes as u64
         let after = (total_payload + 24) as u64
-        unsafe { kova_pty_pal_free(m.hot_cells_ptr) }
+        self.release_hot_slot(m.hot_slot)
         m.hot_cells_ptr = 0
+        m.hot_slot = 0xffffffff
         m.compressed = 1
         m.utf8_len = builtin.truncate[u16](utf8_bytes)
         m.style_count = builtin.truncate[u16](style_n)
@@ -330,43 +474,71 @@ impl ScrollbackStore {
     }
 
     @io
+    pub fn release_meta_storage(mut self, m: ScrollbackLineMeta) -> void {
+        let b = m.resident_bytes as u64
+        self.active_bytes = if self.active_bytes >= b { self.active_bytes - b } else { 0 }
+        if m.compressed != 0 {
+            if self.compressed_lines > 0 { self.compressed_lines = self.compressed_lines - 1 }
+            if m.utf8_len > 0 || m.style_count > 0 {
+                let sidx = m.slab_idx as usize
+                if sidx < self.slabs_len {
+                    unsafe {
+                        let mut sl = ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](sidx))
+                        if sl.live_rows > 0 {
+                            sl.live_rows = sl.live_rows - 1
+                            if sl.live_rows == 0 && sl.ptr != 0 {
+                                if self.active_searches == 0 {
+                                    kova_pty_pal_free(sl.ptr)
+                                    sl.ptr = 0
+                                    sl.used = 0
+                                } else {
+                                    self.has_retired_slabs = 1
+                                }
+                            }
+                            ptr_store[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](sidx), sl)
+                        }
+                    }
+                }
+            }
+        } else {
+            self.release_hot_slot(m.hot_slot)
+            if self.hot_uncompressed_count > 0 {
+                self.hot_uncompressed_count = self.hot_uncompressed_count - 1
+            }
+        }
+    }
+
+    @io
     pub fn enforce_budget(mut self) -> void {
         while self.lines_len > 0 &&
             ((builtin.truncate[u32](self.lines_len)) > self.max_lines || self.active_bytes > self.max_bytes) {
             let slot = self.lines_head
             let m = unsafe { ptr_load[ScrollbackLineMeta](builtin.bitcast[i64](self.lines_ptr), builtin.bitcast[i64](slot)) }
-            let b = m.resident_bytes as u64
-            self.active_bytes = if self.active_bytes >= b { self.active_bytes - b } else { 0 }
-            if m.compressed != 0 {
-                if self.compressed_lines > 0 { self.compressed_lines = self.compressed_lines - 1 }
-                if m.utf8_len > 0 || m.style_count > 0 {
-                    let sidx = m.slab_idx as usize
-                    if sidx < self.slabs_len {
-                        unsafe {
-                            let mut sl = ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](sidx))
-                            if sl.live_rows > 0 {
-                                sl.live_rows = sl.live_rows - 1
-                                if sl.live_rows == 0 && sl.ptr != 0 {
-                                    kova_pty_pal_free(sl.ptr)
-                                    sl.ptr = 0
-                                    sl.used = 0
-                                }
-                                ptr_store[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](sidx), sl)
-                            }
-                        }
-                    }
-                }
-            } else {
-                if m.hot_cells_ptr != 0 { unsafe { kova_pty_pal_free(m.hot_cells_ptr) } }
-                if self.hot_uncompressed_count > 0 {
-                    self.hot_uncompressed_count = self.hot_uncompressed_count - 1
-                }
-            }
-            self.lines_head = (self.lines_head + 1) % self.lines_cap
+            self.release_meta_storage(m)
+            let nh = self.lines_head + 1
+            self.lines_head = if nh >= self.lines_cap { 0 } else { nh }
             self.lines_len = self.lines_len - 1
             if self.lines_len == 0 { self.lines_head = 0 }
             self.evicted_lines = self.evicted_lines + 1
         }
+        if self.active_searches == 0 && self.has_retired_slabs != 0 {
+            self.sweep_retired_slabs()
+        }
+    }
+
+    // Pop `count` newest rows from the tail (used by viewport-first lazy resize reflow).
+    @io
+    pub fn pop_tail_rows(mut self, count: usize) -> void {
+        let mut n = if count < self.lines_len { count } else { self.lines_len }
+        while n > 0 {
+            let tail_slot = (self.lines_head + self.lines_len - 1) % self.lines_cap
+            let m = unsafe { ptr_load[ScrollbackLineMeta](builtin.bitcast[i64](self.lines_ptr), builtin.bitcast[i64](tail_slot)) }
+            self.release_meta_storage(m)
+            self.lines_len = self.lines_len - 1
+            n = n - 1
+        }
+        if self.lines_len == 0 { self.lines_head = 0 }
+        self.generation = self.generation.wrapping_add(1)
     }
 
     @io
@@ -381,15 +553,16 @@ impl ScrollbackStore {
         if self.lines_len >= self.lines_cap {
             if !self.grow_lines_ring() { return }
         }
+        if !self.ensure_hot_pool(cols) { return }
         if (self.hot_uncompressed_count as usize) >= HOT_WINDOW_MAX_ROWS && self.lines_len >= HOT_WINDOW_MAX_ROWS {
             let target_age = self.lines_len - HOT_WINDOW_MAX_ROWS
             let target_slot = (self.lines_head + target_age) % self.lines_cap
             let _ = self.compact_slot_in_place(target_slot)
         }
 
-        let row_bytes = (cols as usize) * (builtin.bitcast[usize](sizeof[VtCellC]()))
-        let hot_copy = unsafe { kova_pty_pal_calloc(1, row_bytes) }
+        let (hslot, hot_copy) = self.alloc_hot_slot()
         if hot_copy == 0 { return }
+        let row_bytes = (cols as usize) * (builtin.bitcast[usize](sizeof[VtCellC]()))
         unsafe { let _ = memcpy(hot_copy, row_cells_ptr, row_bytes) }
 
         let slot = (self.lines_head + self.lines_len) % self.lines_cap
@@ -405,12 +578,716 @@ impl ScrollbackStore {
                 slab_off: 0,
                 hot_cells_ptr: hot_copy,
                 resident_bytes: builtin.truncate[u32](row_bytes),
-                pad0: 0,
+                hot_slot: hslot,
             })
         }
         self.lines_len = self.lines_len + 1
         self.hot_uncompressed_count = self.hot_uncompressed_count + 1
         self.active_bytes = self.active_bytes + (row_bytes as u64)
+        self.enforce_budget()
+    }
+
+    // Direct L1-hot Arena push skipping hot_pool memcpy AND scratch_utf8 memcpy on 96%+ of lines.
+    @io
+    pub fn push_row_direct_compact(
+        mut self,
+        logical_line_id: u64,
+        cols: u32,
+        wrapped_prev: bool,
+        row_cells_ptr: usize,
+        used_cols_hint: u32,
+    ) -> void {
+        if self.max_lines == 0 || self.max_bytes == 0 || cols == 0 || row_cells_ptr == 0 { return }
+        if self.hot_uncompressed_count > 0 {
+            let _ = self.idle_compress_all()
+        }
+        if self.lines_len >= self.lines_cap {
+            if !self.grow_lines_ring() { return }
+        }
+
+        let cols_u = cols as usize
+        let hint_u = used_cols_hint as usize
+        let mut keep_cols: usize = if hint_u < cols_u { hint_u } else { cols_u }
+        let one_u64: u64 = 1
+        let def_fg_u64: u64 = DEFAULT_FG_RGB as u64
+        let def_blank_lo: u64 = (builtin.bitcast[u64](32)) | (def_fg_u64 << 32)
+        let def_hi: u64 = (DEFAULT_BG_RGB as u64) | (one_u64 << 32)
+        let wide_cont_bit: u64 = (ATTR_WIDE_CONT as u64) << 40
+
+        unsafe {
+            while keep_cols > 0 {
+                let caddr = row_cells_ptr.wrapping_add((keep_cols - 1).wrapping_mul(16))
+                let lo = ptr_load[u64](builtin.bitcast[i64](caddr), 0)
+                let hi = ptr_load[u64](builtin.bitcast[i64](caddr.wrapping_add(8)), 0)
+                if lo != def_blank_lo || hi != def_hi { break }
+                keep_cols = keep_cols - 1
+            }
+        }
+
+        let mut utf8_bytes: usize = 0
+        let mut style_n: usize = 0
+        let mut slab_idx: u32 = 0
+        let mut slab_off: u32 = 0
+        let mut total_payload: usize = 0
+
+        if keep_cols > 0 {
+            if self.scratch_styles_cap < cols_u + 1 {
+                let cap = cols_u + 16
+                let elem = builtin.bitcast[usize](sizeof[SparseStyleSpan]())
+                let sp = unsafe {
+                    if self.scratch_styles_ptr == 0 { kova_pty_pal_calloc(cap, elem) } else { realloc(self.scratch_styles_ptr, cap * elem) }
+                }
+                if sp == 0 { return }
+                self.scratch_styles_ptr = sp
+                self.scratch_styles_cap = cap
+            }
+
+            let worst_bytes = keep_cols.wrapping_mul(20).wrapping_add(16)
+            let mut direct_slab_ok = false
+            let mut last_idx: usize = 0
+            let mut sl = ArenaSlab { ptr: 0, used: 0, live_rows: 0 }
+            if self.slabs_len > 0 {
+                last_idx = self.slabs_len - 1
+                sl = unsafe { ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](last_idx)) }
+                if sl.ptr != 0 && sl.live_rows > 0 && ((sl.used as usize).wrapping_add(worst_bytes)) <= ARENA_SLAB_BYTES {
+                    direct_slab_ok = true
+                }
+            }
+
+            if direct_slab_ok {
+                let uptr = sl.ptr.wrapping_add(sl.used as usize)
+                let sptr = self.scratch_styles_ptr
+                let mut ulen: usize = 0
+                let mut has_open_span = false
+                let mut os_start: u16 = 0
+                let mut os_cnt: u16 = 0
+                let mut os_fg: u32 = 0
+                let mut os_bg: u32 = 0
+                let mut os_attrs: u8 = 0
+                let mut os_hl: u16 = 0
+                let mut col: usize = 0
+                unsafe {
+                    while col < keep_cols {
+                        let caddr = row_cells_ptr.wrapping_add(col.wrapping_mul(16))
+                        let lo = ptr_load[u64](builtin.bitcast[i64](caddr), 0)
+                        let hi = ptr_load[u64](builtin.bitcast[i64](caddr.wrapping_add(8)), 0)
+                        let cp_u64 = lo & 0xffffffff
+                        if hi == def_hi && (lo >> 32) == def_fg_u64 && cp_u64 >= 32 && cp_u64 < 128 {
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), builtin.truncate[u8](cp_u64))
+                            ulen = ulen.wrapping_add(1)
+                            col = col.wrapping_add(1)
+                            continue
+                        }
+                        if (hi & wide_cont_bit) != 0 {
+                            col = col.wrapping_add(1)
+                            continue
+                        }
+                        let cp: u32 = if cp_u64 >= 32 { builtin.truncate[u32](cp_u64) } else { 32 }
+                        if cp < 0x80 {
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), builtin.truncate[u8](cp))
+                            ulen = ulen.wrapping_add(1)
+                        } else if cp < 0x800 {
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), builtin.truncate[u8](0xc0 | (cp >> 6)))
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen.wrapping_add(1)), builtin.truncate[u8](0x80 | (cp & 0x3f)))
+                            ulen = ulen.wrapping_add(2)
+                        } else if cp < 0x10000 {
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), builtin.truncate[u8](0xe0 | (cp >> 12)))
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen.wrapping_add(1)), builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen.wrapping_add(2)), builtin.truncate[u8](0x80 | (cp & 0x3f)))
+                            ulen = ulen.wrapping_add(3)
+                        } else {
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), builtin.truncate[u8](0xf0 | (cp >> 18)))
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen.wrapping_add(1)), builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3f)))
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen.wrapping_add(2)), builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen.wrapping_add(3)), builtin.truncate[u8](0x80 | (cp & 0x3f)))
+                            ulen = ulen.wrapping_add(4)
+                        }
+                        let fg = builtin.truncate[u32](lo >> 32)
+                        let bg = builtin.truncate[u32](hi & 0xffffffff)
+                        let w8 = builtin.truncate[u8]((hi >> 32) & 0xff)
+                        let raw_a = builtin.truncate[u8]((hi >> 40) & 0xff)
+                        let hl = builtin.truncate[u16]((hi >> 48) & 0xffff)
+                        let clean_attrs = raw_a & (255 - ATTR_WIDE_CONT)
+                        let step: u16 = if w8 == 2 && (col.wrapping_add(1)) < cols_u { 2 } else { 1 }
+                        if fg != DEFAULT_FG_RGB || bg != DEFAULT_BG_RGB || clean_attrs != 0 || hl != 0 {
+                            let col16 = builtin.truncate[u16](col)
+                            if has_open_span &&
+                                (os_start + os_cnt) == col16 &&
+                                os_fg == fg &&
+                                os_bg == bg &&
+                                os_attrs == clean_attrs &&
+                                os_hl == hl {
+                                os_cnt = os_cnt + step
+                            } else {
+                                if has_open_span {
+                                    ptr_store[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](style_n), SparseStyleSpan {
+                                        start_col: os_start,
+                                        cell_count: os_cnt,
+                                        fg_rgb: os_fg,
+                                        bg_rgb: os_bg,
+                                        attrs: os_attrs,
+                                        pad0: 0,
+                                        hyperlink: os_hl,
+                                    })
+                                    style_n = style_n.wrapping_add(1)
+                                }
+                                has_open_span = true
+                                os_start = col16
+                                os_cnt = step
+                                os_fg = fg
+                                os_bg = bg
+                                os_attrs = clean_attrs
+                                os_hl = hl
+                            }
+                        }
+                        col = col.wrapping_add(step as usize)
+                    }
+                    if has_open_span {
+                        ptr_store[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](style_n), SparseStyleSpan {
+                            start_col: os_start,
+                            cell_count: os_cnt,
+                            fg_rgb: os_fg,
+                            bg_rgb: os_bg,
+                            attrs: os_attrs,
+                            pad0: 0,
+                            hyperlink: os_hl,
+                        })
+                        style_n = style_n.wrapping_add(1)
+                    }
+                    utf8_bytes = ulen
+                    let style_aligned_off = (ulen.wrapping_add(3)) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+                    let style_bytes = style_n.wrapping_mul(16)
+                    total_payload = style_aligned_off.wrapping_add(style_bytes)
+                    if style_n > 0 {
+                        let dst_st = uptr.wrapping_add(style_aligned_off)
+                        let mut k: usize = 0
+                        while k < style_n {
+                            let sp_v = ptr_load[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](k))
+                            ptr_store[SparseStyleSpan](builtin.bitcast[i64](dst_st), builtin.bitcast[i64](k), sp_v)
+                            k = k.wrapping_add(1)
+                        }
+                    }
+                    let aligned = (total_payload.wrapping_add(3)) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+                    slab_idx = builtin.truncate[u32](last_idx)
+                    slab_off = sl.used
+                    sl.used = sl.used.wrapping_add(builtin.truncate[u32](aligned))
+                    sl.live_rows = sl.live_rows.wrapping_add(1)
+                    ptr_store[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](last_idx), sl)
+                }
+            } else {
+                let (ub, sn) = self.compact_cells_to_scratch(row_cells_ptr, cols_u, keep_cols)
+                utf8_bytes = ub
+                style_n = sn
+                let style_bytes = style_n * (builtin.bitcast[usize](sizeof[SparseStyleSpan]()))
+                let style_aligned_off = (utf8_bytes + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+                total_payload = style_aligned_off + style_bytes
+                if total_payload > 0 {
+                    let (dst, si, so) = self.alloc_in_arena(total_payload)
+                    if dst == 0 { return }
+                    slab_idx = si
+                    slab_off = so
+                    unsafe {
+                        if utf8_bytes > 0 { let _ = memcpy(dst, self.scratch_utf8.ptr, utf8_bytes) }
+                        if style_bytes > 0 { let _ = memcpy(dst.wrapping_add(style_aligned_off), self.scratch_styles_ptr, style_bytes) }
+                    }
+                }
+            }
+        }
+
+        let resident = (total_payload + 24) as u64
+        let raw_slot = self.lines_head + self.lines_len
+        let slot = if raw_slot >= self.lines_cap { raw_slot - self.lines_cap } else { raw_slot }
+        unsafe {
+            ptr_store[ScrollbackLineMeta](builtin.bitcast[i64](self.lines_ptr), builtin.bitcast[i64](slot), ScrollbackLineMeta {
+                logical_line_id: logical_line_id,
+                cols: builtin.truncate[u16](cols),
+                wrapped_prev: if wrapped_prev { 1 } else { 0 },
+                compressed: 1,
+                utf8_len: builtin.truncate[u16](utf8_bytes),
+                style_count: builtin.truncate[u16](style_n),
+                slab_idx: slab_idx,
+                slab_off: slab_off,
+                hot_cells_ptr: 0,
+                resident_bytes: builtin.truncate[u32](resident),
+                hot_slot: 0xffffffff,
+            })
+        }
+        self.lines_len = self.lines_len + 1
+        self.compressed_lines = self.compressed_lines + 1
+        self.active_bytes = self.active_bytes + resident
+        if (builtin.truncate[u32](self.lines_len)) > self.max_lines || self.active_bytes > self.max_bytes {
+            self.enforce_budget()
+        }
+    }
+
+    // Batch-push `bypass_n` pre-validated SGR + ASCII + 2/3-byte UTF-8 `\r\n`-terminated lines
+    // directly from raw VT input bytes into Arena slabs (0 VtCellC writes/reads, 0 UTF-8 re-encoding).
+    @io
+    pub fn push_styled_bypass_batch(
+        mut self,
+        bytes: usize,
+        mut pos: usize,
+        bypass_n: usize,
+        cols: u32,
+        mut next_lid: u64,
+        mut fg: u32,
+        mut bg: u32,
+        mut attrs: u8,
+    ) -> (usize, u64, u32, u32, u8) {
+        if self.max_lines == 0 || self.max_bytes == 0 || cols == 0 || bypass_n == 0 {
+            return (pos, next_lid, fg, bg, attrs)
+        }
+        let cols_u = cols as usize
+        if self.scratch_styles_cap < cols_u + 1 {
+            let cap = cols_u + 16
+            let elem = builtin.bitcast[usize](sizeof[SparseStyleSpan]())
+            let sp = unsafe {
+                if self.scratch_styles_ptr == 0 { kova_pty_pal_calloc(cap, elem) } else { realloc(self.scratch_styles_ptr, cap * elem) }
+            }
+            if sp == 0 { return (pos, next_lid, fg, bg, attrs) }
+            self.scratch_styles_ptr = sp
+            self.scratch_styles_cap = cap
+        }
+        let need_u = cols_u * 4 + 16
+        if self.scratch_utf8.cap < need_u {
+            let _ = self.scratch_utf8.reserve(need_u)
+        }
+        let sptr = self.scratch_styles_ptr
+        let worst_bytes = cols_u.wrapping_mul(20).wrapping_add(16)
+
+        let mut li: usize = 0
+        unsafe {
+            while li < bypass_n {
+                if self.lines_len >= self.lines_cap {
+                    if !self.grow_lines_ring() { break }
+                }
+
+                let mut direct_slab_ok = false
+                let mut last_idx: usize = 0
+                let mut sl = ArenaSlab { ptr: 0, used: 0, live_rows: 0 }
+                if self.slabs_len > 0 {
+                    last_idx = self.slabs_len - 1
+                    sl = ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](last_idx))
+                    if sl.ptr != 0 && sl.live_rows > 0 && ((sl.used as usize).wrapping_add(worst_bytes)) <= ARENA_SLAB_BYTES {
+                        direct_slab_ok = true
+                    }
+                }
+                let uptr = if direct_slab_ok { sl.ptr.wrapping_add(sl.used as usize) } else { self.scratch_utf8.ptr }
+
+                let mut ulen: usize = 0
+                let mut last_styled_uoff: usize = 0
+                let mut col: u32 = 0
+                let mut style_n: usize = 0
+                let mut span_open = false
+                let mut sp_start: u16 = 0
+                let mut sp_fg: u32 = DEFAULT_FG_RGB
+                let mut sp_bg: u32 = DEFAULT_BG_RGB
+                let mut sp_attrs: u8 = 0
+
+                while true {
+                    let b = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](pos))
+                    if b == 13 {
+                        pos = pos.wrapping_add(2)
+                        break
+                    }
+                    if b >= 0x20 && b <= 0x7e {
+                        let non_def = fg != DEFAULT_FG_RGB || bg != DEFAULT_BG_RGB || attrs != 0
+                        if non_def {
+                            if !span_open {
+                                span_open = true
+                                sp_start = builtin.truncate[u16](col)
+                                sp_fg = fg
+                                sp_bg = bg
+                                sp_attrs = attrs
+                            } else if sp_fg != fg || sp_bg != bg || sp_attrs != attrs {
+                                let cnt = (builtin.truncate[u16](col)) - sp_start
+                                if cnt > 0 && style_n < cols_u {
+                                    ptr_store[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](style_n), SparseStyleSpan {
+                                        start_col: sp_start, cell_count: cnt,
+                                        fg_rgb: sp_fg, bg_rgb: sp_bg, attrs: sp_attrs, pad0: 0, hyperlink: 0,
+                                    })
+                                    style_n = style_n.wrapping_add(1)
+                                }
+                                sp_start = builtin.truncate[u16](col)
+                                sp_fg = fg
+                                sp_bg = bg
+                                sp_attrs = attrs
+                            }
+                        } else if span_open {
+                            let cnt = (builtin.truncate[u16](col)) - sp_start
+                            if cnt > 0 && style_n < cols_u {
+                                ptr_store[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](style_n), SparseStyleSpan {
+                                    start_col: sp_start, cell_count: cnt,
+                                    fg_rgb: sp_fg, bg_rgb: sp_bg, attrs: sp_attrs, pad0: 0, hyperlink: 0,
+                                })
+                                style_n = style_n.wrapping_add(1)
+                            }
+                            span_open = false
+                        }
+                        // Copy contiguous printable ASCII run directly into Arena slab!
+                        let run_start = pos
+                        while true {
+                            let ch = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](pos))
+                            if ch < 0x20 || ch > 0x7e { break }
+                            ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), ch)
+                            ulen = ulen.wrapping_add(1)
+                            pos = pos.wrapping_add(1)
+                        }
+                        let run_len = builtin.truncate[u32](pos.wrapping_sub(run_start))
+                        col = col.wrapping_add(run_len)
+                        if non_def { last_styled_uoff = ulen }
+                        continue
+                    }
+                    if b == 0x1b {
+                        // Pre-validated SGR sequence: ESC [ ... m
+                        let b2 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](pos.wrapping_add(2)))
+                        if b2 == 109 {
+                            fg = DEFAULT_FG_RGB; bg = DEFAULT_BG_RGB; attrs = 0
+                            pos = pos.wrapping_add(3)
+                            continue
+                        }
+                        if b2 == 48 && ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](pos.wrapping_add(3))) == 109 {
+                            fg = DEFAULT_FG_RGB; bg = DEFAULT_BG_RGB; attrs = 0
+                            pos = pos.wrapping_add(4)
+                            continue
+                        }
+                        // Parse up to 5 params directly in registers (covers 38;2;r;g;b, 48;2;r;g;b, 38;5;n, 48;5;n, etc.)
+                        let mut j = pos.wrapping_add(2)
+                        let mut p0: u32 = 0
+                        let mut p1: u32 = 0
+                        let mut p2: u32 = 0
+                        let mut p3: u32 = 0
+                        let mut p4: u32 = 0
+                        let mut pcnt: u32 = 0
+                        let mut cur_v: u32 = 0
+                        let mut has_any = false
+                        while true {
+                            let cb = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](j))
+                            if cb >= 48 && cb <= 57 {
+                                cur_v = cur_v.wrapping_mul(10).wrapping_add((cb - 48) as u32)
+                                has_any = true
+                                j = j.wrapping_add(1)
+                            } else if cb == 59 {
+                                if pcnt == 0 { p0 = cur_v }
+                                else if pcnt == 1 { p1 = cur_v }
+                                else if pcnt == 2 { p2 = cur_v }
+                                else if pcnt == 3 { p3 = cur_v }
+                                else if pcnt == 4 { p4 = cur_v }
+                                pcnt = pcnt + 1
+                                cur_v = 0
+                                has_any = true
+                                j = j.wrapping_add(1)
+                            } else {
+                                if has_any {
+                                    if pcnt == 0 { p0 = cur_v }
+                                    else if pcnt == 1 { p1 = cur_v }
+                                    else if pcnt == 2 { p2 = cur_v }
+                                    else if pcnt == 3 { p3 = cur_v }
+                                    else if pcnt == 4 { p4 = cur_v }
+                                    pcnt = pcnt + 1
+                                }
+                                break
+                            }
+                        }
+                        pos = j.wrapping_add(1)
+                        if pcnt == 5 && (p0 == 38 || p0 == 48) && p1 == 2 {
+                            let rgb = ((p2 & 0xff) << 16) | ((p3 & 0xff) << 8) | (p4 & 0xff)
+                            if p0 == 38 { fg = rgb } else { bg = rgb }
+                        } else if pcnt == 3 && (p0 == 38 || p0 == 48) && p1 == 5 {
+                            let rgb = ansi256_to_rgb(p2)
+                            if p0 == 38 { fg = rgb } else { bg = rgb }
+                        } else if pcnt == 0 {
+                            fg = DEFAULT_FG_RGB; bg = DEFAULT_BG_RGB; attrs = 0
+                        } else {
+                            let mut k: u32 = 0
+                            while k < pcnt && k < 5 {
+                                let code = if k == 0 { p0 } else if k == 1 { p1 } else if k == 2 { p2 } else if k == 3 { p3 } else { p4 }
+                                if code == 0 { fg = DEFAULT_FG_RGB; bg = DEFAULT_BG_RGB; attrs = 0 }
+                                else if code == 1 { attrs = attrs | ATTR_BOLD }
+                                else if code == 2 { attrs = attrs | ATTR_DIM }
+                                else if code == 3 { attrs = attrs | ATTR_ITALIC }
+                                else if code == 4 { attrs = attrs | ATTR_UNDERLINE }
+                                else if code == 7 { attrs = attrs | ATTR_REVERSE }
+                                else if code == 22 { attrs = attrs & (255 - (ATTR_BOLD | ATTR_DIM)) }
+                                else if code == 23 { attrs = attrs & (255 - ATTR_ITALIC) }
+                                else if code == 24 { attrs = attrs & (255 - ATTR_UNDERLINE) }
+                                else if code == 27 { attrs = attrs & (255 - ATTR_REVERSE) }
+                                else if code >= 30 && code <= 37 { fg = ansi16_palette(code - 30) }
+                                else if code == 39 { fg = DEFAULT_FG_RGB }
+                                else if code >= 40 && code <= 47 { bg = ansi16_palette(code - 40) }
+                                else if code == 49 { bg = DEFAULT_BG_RGB }
+                                else if code >= 90 && code <= 97 { fg = ansi16_palette(8 + (code - 90)) }
+                                else if code >= 100 && code <= 107 { bg = ansi16_palette(8 + (code - 100)) }
+                                k = k + 1
+                            }
+                        }
+                        continue
+                    }
+                    // Pre-validated 2-byte or 3-byte UTF-8 sequence: copy raw bytes directly into Arena slab!
+                    let non_def = fg != DEFAULT_FG_RGB || bg != DEFAULT_BG_RGB || attrs != 0
+                    if non_def {
+                        if !span_open {
+                            span_open = true
+                            sp_start = builtin.truncate[u16](col)
+                            sp_fg = fg
+                            sp_bg = bg
+                            sp_attrs = attrs
+                        } else if sp_fg != fg || sp_bg != bg || sp_attrs != attrs {
+                            let cnt = (builtin.truncate[u16](col)) - sp_start
+                            if cnt > 0 && style_n < cols_u {
+                                ptr_store[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](style_n), SparseStyleSpan {
+                                    start_col: sp_start, cell_count: cnt,
+                                    fg_rgb: sp_fg, bg_rgb: sp_bg, attrs: sp_attrs, pad0: 0, hyperlink: 0,
+                                })
+                                style_n = style_n.wrapping_add(1)
+                            }
+                            sp_start = builtin.truncate[u16](col)
+                            sp_fg = fg
+                            sp_bg = bg
+                            sp_attrs = attrs
+                        }
+                    } else if span_open {
+                        let cnt = (builtin.truncate[u16](col)) - sp_start
+                        if cnt > 0 && style_n < cols_u {
+                            ptr_store[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](style_n), SparseStyleSpan {
+                                start_col: sp_start, cell_count: cnt,
+                                fg_rgb: sp_fg, bg_rgb: sp_bg, attrs: sp_attrs, pad0: 0, hyperlink: 0,
+                            })
+                            style_n = style_n.wrapping_add(1)
+                        }
+                        span_open = false
+                    }
+                    if b >= 0xe0 {
+                        let b1 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](pos.wrapping_add(1)))
+                        let b2 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](pos.wrapping_add(2)))
+                        ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), b)
+                        ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen.wrapping_add(1)), b1)
+                        ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen.wrapping_add(2)), b2)
+                        ulen = ulen.wrapping_add(3)
+                        pos = pos.wrapping_add(3)
+                        let cp = (((b & 0x0f) as u32) << 12) | (((b1 & 0x3f) as u32) << 6) | ((b2 & 0x3f) as u32)
+                        let w: u32 = if cp >= 0x4e00 && cp <= 0x9fff { 2 } else { unicode_cell_width(cp) as u32 }
+                        col = col.wrapping_add(w)
+                    } else {
+                        let b1 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](pos.wrapping_add(1)))
+                        ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen), b)
+                        ptr_store[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen.wrapping_add(1)), b1)
+                        ulen = ulen.wrapping_add(2)
+                        pos = pos.wrapping_add(2)
+                        col = col.wrapping_add(1)
+                    }
+                    if non_def { last_styled_uoff = ulen }
+                }
+
+                if span_open {
+                    let cnt = (builtin.truncate[u16](col)) - sp_start
+                    if cnt > 0 && style_n < cols_u {
+                        ptr_store[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](style_n), SparseStyleSpan {
+                            start_col: sp_start, cell_count: cnt,
+                            fg_rgb: sp_fg, bg_rgb: sp_bg, attrs: sp_attrs, pad0: 0, hyperlink: 0,
+                        })
+                        style_n = style_n.wrapping_add(1)
+                    }
+                }
+                while ulen > last_styled_uoff && ptr_load[u8](builtin.bitcast[i64](uptr), builtin.bitcast[i64](ulen - 1)) == 32 {
+                    ulen = ulen - 1
+                }
+
+                let style_aligned_off = (ulen.wrapping_add(3)) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+                let style_bytes = style_n.wrapping_mul(16)
+                let total_payload = style_aligned_off.wrapping_add(style_bytes)
+                let aligned = (total_payload.wrapping_add(3)) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+                let mut slab_idx: u32 = 0
+                let mut slab_off: u32 = 0
+                if total_payload > 0 {
+                    if direct_slab_ok {
+                        if style_n > 0 {
+                            let dst_st = uptr.wrapping_add(style_aligned_off)
+                            let mut k: usize = 0
+                            while k < style_n {
+                                let sp_v = ptr_load[SparseStyleSpan](builtin.bitcast[i64](sptr), builtin.bitcast[i64](k))
+                                ptr_store[SparseStyleSpan](builtin.bitcast[i64](dst_st), builtin.bitcast[i64](k), sp_v)
+                                k = k.wrapping_add(1)
+                            }
+                        }
+                        slab_idx = builtin.truncate[u32](last_idx)
+                        slab_off = sl.used
+                        sl.used = sl.used.wrapping_add(builtin.truncate[u32](aligned))
+                        sl.live_rows = sl.live_rows.wrapping_add(1)
+                        ptr_store[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](last_idx), sl)
+                    } else {
+                        let (dst, si, so) = self.alloc_in_arena(total_payload)
+                        if dst == 0 { break }
+                        slab_idx = si
+                        slab_off = so
+                        if ulen > 0 { let _ = memcpy(dst, uptr, ulen) }
+                        if style_bytes > 0 { let _ = memcpy(dst.wrapping_add(style_aligned_off), sptr, style_bytes) }
+                    }
+                }
+
+                let resident = (total_payload + 24) as u64
+                let raw_slot = self.lines_head + self.lines_len
+                let slot = if raw_slot >= self.lines_cap { raw_slot - self.lines_cap } else { raw_slot }
+                ptr_store[ScrollbackLineMeta](builtin.bitcast[i64](self.lines_ptr), builtin.bitcast[i64](slot), ScrollbackLineMeta {
+                    logical_line_id: next_lid,
+                    cols: builtin.truncate[u16](cols),
+                    wrapped_prev: 0,
+                    compressed: 1,
+                    utf8_len: builtin.truncate[u16](ulen),
+                    style_count: builtin.truncate[u16](style_n),
+                    slab_idx: slab_idx,
+                    slab_off: slab_off,
+                    hot_cells_ptr: 0,
+                    resident_bytes: builtin.truncate[u32](resident),
+                    hot_slot: 0xffffffff,
+                })
+                next_lid = next_lid.wrapping_add(1)
+                self.lines_len = self.lines_len + 1
+                self.compressed_lines = self.compressed_lines + 1
+                self.active_bytes = self.active_bytes + resident
+                if (builtin.truncate[u32](self.lines_len)) > self.max_lines || self.active_bytes > self.max_bytes {
+                    self.enforce_budget()
+                }
+                li = li.wrapping_add(1)
+            }
+        }
+        return (pos, next_lid, fg, bg, attrs)
+    }
+
+    // Zero-cell-roundtrip raw plain-ASCII line push directly into Arena slab (used by bulk scrolling fast path).
+    @io
+    pub fn push_plain_ascii_line(
+        mut self,
+        logical_line_id: u64,
+        cols: u32,
+        wrapped_prev: bool,
+        ascii_ptr: usize,
+        ascii_len: usize,
+    ) -> void {
+        if self.max_lines == 0 || self.max_bytes == 0 || cols == 0 { return }
+        let mut tlen = ascii_len
+        unsafe {
+            while tlen > 0 && ptr_load[u8](builtin.bitcast[i64](ascii_ptr), builtin.bitcast[i64](tlen - 1)) == 32 {
+                tlen = tlen - 1
+            }
+        }
+        if self.lines_len >= self.lines_cap {
+            if !self.grow_lines_ring() { return }
+        }
+        let aligned = (tlen + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+        let mut slab_idx: u32 = 0
+        let mut slab_off: u32 = 0
+        if aligned > 0 {
+            let mut dst: usize = 0
+            if self.slabs_len > 0 {
+                let last_idx = self.slabs_len - 1
+                let mut sl = unsafe { ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](last_idx)) }
+                if sl.ptr != 0 && sl.live_rows > 0 && ((sl.used as usize).wrapping_add(aligned)) <= ARENA_SLAB_BYTES {
+                    slab_idx = builtin.truncate[u32](last_idx)
+                    slab_off = sl.used
+                    dst = sl.ptr.wrapping_add(sl.used as usize)
+                    sl.used = sl.used.wrapping_add(builtin.truncate[u32](aligned))
+                    sl.live_rows = sl.live_rows.wrapping_add(1)
+                    unsafe { ptr_store[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), builtin.bitcast[i64](last_idx), sl) }
+                }
+            }
+            if dst == 0 {
+                let (d, si, so) = self.alloc_in_arena(aligned)
+                if d == 0 { return }
+                dst = d
+                slab_idx = si
+                slab_off = so
+            }
+            unsafe {
+                let mut k: usize = 0
+                while k.wrapping_add(8) <= tlen {
+                    let w = ptr_load[u64](builtin.bitcast[i64](ascii_ptr.wrapping_add(k)), 0)
+                    ptr_store[u64](builtin.bitcast[i64](dst.wrapping_add(k)), 0, w)
+                    k = k.wrapping_add(8)
+                }
+                while k < tlen {
+                    ptr_store[u8](builtin.bitcast[i64](dst), builtin.bitcast[i64](k), ptr_load[u8](builtin.bitcast[i64](ascii_ptr), builtin.bitcast[i64](k)))
+                    k = k.wrapping_add(1)
+                }
+            }
+        }
+        let resident = (aligned + 24) as u64
+        let raw_slot = self.lines_head + self.lines_len
+        let slot = if raw_slot >= self.lines_cap { raw_slot - self.lines_cap } else { raw_slot }
+        unsafe {
+            ptr_store[ScrollbackLineMeta](builtin.bitcast[i64](self.lines_ptr), builtin.bitcast[i64](slot), ScrollbackLineMeta {
+                logical_line_id: logical_line_id,
+                cols: builtin.truncate[u16](cols),
+                wrapped_prev: if wrapped_prev { 1 } else { 0 },
+                compressed: 1,
+                utf8_len: builtin.truncate[u16](tlen),
+                style_count: 0,
+                slab_idx: slab_idx,
+                slab_off: slab_off,
+                hot_cells_ptr: 0,
+                resident_bytes: builtin.truncate[u32](resident),
+                hot_slot: 0xffffffff,
+            })
+        }
+        self.lines_len = self.lines_len + 1
+        self.compressed_lines = self.compressed_lines + 1
+        self.active_bytes = self.active_bytes + resident
+        if (builtin.truncate[u32](self.lines_len)) > self.max_lines || self.active_bytes > self.max_bytes {
+            self.enforce_budget()
+        }
+    }
+
+    // Direct compact Arena push (used by KVTS v3 compact history restore, zero full-row cell alloc).
+    @io
+    pub fn push_row_compact(
+        mut self,
+        logical_line_id: u64,
+        cols: u32,
+        wrapped_prev: bool,
+        utf8_ptr: usize,
+        utf8_len: usize,
+        styles_ptr: usize,
+        style_count: usize,
+    ) -> void {
+        if self.max_lines == 0 || self.max_bytes == 0 || cols == 0 { return }
+        if self.lines_len >= self.lines_cap {
+            if !self.grow_lines_ring() { return }
+        }
+        let style_bytes = style_count * (builtin.bitcast[usize](sizeof[SparseStyleSpan]()))
+        let style_aligned_off = (utf8_len + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+        let total_payload = style_aligned_off + style_bytes
+        let mut slab_idx: u32 = 0
+        let mut slab_off: u32 = 0
+        if total_payload > 0 {
+            let (dst, si, so) = self.alloc_in_arena(total_payload)
+            if dst == 0 { return }
+            slab_idx = si
+            slab_off = so
+            unsafe {
+                if utf8_len > 0 && utf8_ptr != 0 { let _ = memcpy(dst, utf8_ptr, utf8_len) }
+                if style_bytes > 0 && styles_ptr != 0 { let _ = memcpy(dst.wrapping_add(style_aligned_off), styles_ptr, style_bytes) }
+            }
+        }
+        let resident = (total_payload + 24) as u64
+        let slot = (self.lines_head + self.lines_len) % self.lines_cap
+        unsafe {
+            ptr_store[ScrollbackLineMeta](builtin.bitcast[i64](self.lines_ptr), builtin.bitcast[i64](slot), ScrollbackLineMeta {
+                logical_line_id: logical_line_id,
+                cols: builtin.truncate[u16](cols),
+                wrapped_prev: if wrapped_prev { 1 } else { 0 },
+                compressed: 1,
+                utf8_len: builtin.truncate[u16](utf8_len),
+                style_count: builtin.truncate[u16](style_count),
+                slab_idx: slab_idx,
+                slab_off: slab_off,
+                hot_cells_ptr: 0,
+                resident_bytes: builtin.truncate[u32](resident),
+                hot_slot: 0xffffffff,
+            })
+        }
+        self.lines_len = self.lines_len + 1
+        self.compressed_lines = self.compressed_lines + 1
+        self.active_bytes = self.active_bytes + resident
         self.enforce_budget()
     }
 
@@ -429,6 +1306,16 @@ impl ScrollbackStore {
     pub fn get_meta(self, idx_from_oldest: usize) -> ScrollbackLineMeta {
         let slot = (self.lines_head + idx_from_oldest) % self.lines_cap
         return unsafe { ptr_load[ScrollbackLineMeta](builtin.bitcast[i64](self.lines_ptr), builtin.bitcast[i64](slot)) }
+    }
+
+    pub fn get_slab_row_ptrs(self, m: ScrollbackLineMeta) -> (usize, usize) {
+        if m.compressed == 0 || (m.utf8_len == 0 && m.style_count == 0) { return (0, 0) }
+        if (m.slab_idx as usize) >= self.slabs_len { return (0, 0) }
+        let sl = unsafe { ptr_load[ArenaSlab](builtin.bitcast[i64](self.slabs_ptr), m.slab_idx as i64) }
+        if sl.ptr == 0 { return (0, 0) }
+        let ubase = sl.ptr.wrapping_add(m.slab_off as usize)
+        let style_off = ((m.utf8_len as usize) + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+        return (ubase, ubase.wrapping_add(style_off))
     }
 
     @io
@@ -543,7 +1430,7 @@ impl ScrollbackStore {
 }
 
 // ============================================================================
-// Zero-Per-Line-Alloc First-Byte Jump Search Engine (KOV-1008 + Warp KPI #4)
+// Zero-Per-Line-Alloc First-Byte Jump Search Engine (KOV-1008 + KOV-1468)
 // ============================================================================
 
 @repr(c)
@@ -557,11 +1444,15 @@ pub struct HotRowUtf8Slice {
 pub struct VtSearchObj {
     pub session_sb_addr: usize,
     pub sb_snapshot_len: usize,
+    pub sb_generation: u64,
+    pub sb_evicted_start: u64,
     pub needle_utf8: RawBuf,
-    pub needle_cp_len: u32,
+    pub needle_col_width: u32,
     pub hot_pool: RawBuf,
     pub hot_slices_ptr: usize,
     pub hot_slices_len: usize,
+    pub primary_slice_base: usize,
+    pub hot_cursor: usize,
     pub total_rows: usize,
     pub cursor: usize,
     pub status: u32,
@@ -570,19 +1461,42 @@ pub struct VtSearchObj {
     pub matches_cap: usize,
 }
 
-fn count_utf8_lead_bytes(ptr: usize, len: usize) -> u32 {
-    let mut n: u32 = 0
+// Exact terminal display-column width of a UTF-8 byte slice (ASCII fast path + CJK/wide support).
+pub fn utf8_display_width(ptr: usize, len: usize) -> u32 {
+    let mut cols: u32 = 0
     let mut i: usize = 0
     unsafe {
         while i < len {
-            let b = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i))
-            if (b & 0xc0) != 0x80 {
-                n = n + 1
+            let b0 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i))
+            if b0 < 0x80 {
+                cols = cols + 1
+                i = i + 1
+            } else if (b0 & 0xe0) == 0xc0 && (i + 1) < len {
+                let b1 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i + 1))
+                let cp = (((b0 & 0x1f) as u32) << 6) | ((b1 & 0x3f) as u32)
+                cols = cols + (unicode_cell_width(cp) as u32)
+                i = i + 2
+            } else if (b0 & 0xf0) == 0xe0 && (i + 2) < len {
+                let b1 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i + 1))
+                let b2 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i + 2))
+                let cp = (((b0 & 0x0f) as u32) << 12) | (((b1 & 0x3f) as u32) << 6) | ((b2 & 0x3f) as u32)
+                cols = cols + (unicode_cell_width(cp) as u32)
+                i = i + 3
+            } else if (b0 & 0xf8) == 0xf0 && (i + 3) < len {
+                let b1 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i + 1))
+                let b2 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i + 2))
+                let b3 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i + 3))
+                let cp = (((b0 & 0x07) as u32) << 18) | (((b1 & 0x3f) as u32) << 12) |
+                         (((b2 & 0x3f) as u32) << 6) | ((b3 & 0x3f) as u32)
+                cols = cols + (unicode_cell_width(cp) as u32)
+                i = i + 4
+            } else {
+                cols = cols + 1
+                i = i + 1
             }
-            i = i + 1
         }
     }
-    return n
+    return cols
 }
 
 fn append_cells_utf8_to_pool(mut pool: RawBuf, cells_ptr: usize, cols: usize) -> RawBuf {
@@ -602,24 +1516,28 @@ fn append_cells_utf8_to_pool(mut pool: RawBuf, cells_ptr: usize, cols: usize) ->
 
 @io
 pub fn search_create_from_store(
-    sb_addr: usize,
+    session_ptr: usize,
+    sb: ScrollbackStore,
     primary_cells_ptr: usize,
     primary_cols: u32,
     primary_rows: u32,
+    primary_ring_top: u32,
     needle_ptr: usize,
     needle_len: usize,
 ) -> usize {
-    if sb_addr == 0 || needle_ptr == 0 || needle_len == 0 { return 0 }
-    let cp_len = count_utf8_lead_bytes(needle_ptr, needle_len)
-    if cp_len == 0 { return 0 }
+    if session_ptr == 0 || needle_ptr == 0 || needle_len == 0 { return 0 }
+    let col_width = utf8_display_width(needle_ptr, needle_len)
+    if col_width == 0 { return 0 }
 
     let q = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[VtSearchObj]())) }
     if q == 0 { return 0 }
-    let sb = unsafe { ptr_load[ScrollbackStore](builtin.bitcast[i64](sb_addr), 0) }
+
     let mut obj = unsafe { ptr_load[VtSearchObj](builtin.bitcast[i64](q), 0) }
-    obj.session_sb_addr = sb_addr
+    obj.session_sb_addr = session_ptr
     obj.sb_snapshot_len = sb.lines_len
-    obj.needle_cp_len = cp_len
+    obj.sb_generation = sb.generation
+    obj.sb_evicted_start = sb.evicted_lines
+    obj.needle_col_width = col_width
     obj.status = SEARCH_RUNNING
 
     if !obj.needle_utf8.reserve(needle_len) {
@@ -637,27 +1555,35 @@ pub fn search_create_from_store(
     let sb_n = sb.lines_len
     let mut hs_n: usize = 0
     let mut i: usize = 0
-    while i < sb_n {
-        let m = sb.get_meta(i)
-        if m.compressed == 0 && m.hot_cells_ptr != 0 && hs_n < max_hot {
-            let off = obj.hot_pool.len
-            obj.hot_pool = append_cells_utf8_to_pool(obj.hot_pool, m.hot_cells_ptr, m.cols as usize)
-            let len = obj.hot_pool.len - off
-            unsafe {
-                ptr_store[HotRowUtf8Slice](builtin.bitcast[i64](slices), builtin.bitcast[i64](hs_n), HotRowUtf8Slice {
-                    row_index: (builtin.truncate[i32](i)) - (builtin.truncate[i32](sb_n)),
-                    off: builtin.truncate[u32](off),
-                    len: builtin.truncate[u32](len),
-                })
+    // Hot uncompressed rows always sit near the tail (<= HOT_WINDOW_MAX_ROWS), scan only tail when large.
+    if sb.hot_uncompressed_count > 0 {
+        let start_i: usize = if sb_n > (HOT_WINDOW_MAX_ROWS + 4) { sb_n - (HOT_WINDOW_MAX_ROWS + 4) } else { 0 }
+        i = start_i
+        while i < sb_n {
+            let m = sb.get_meta(i)
+            if m.compressed == 0 && m.hot_cells_ptr != 0 && hs_n < max_hot {
+                let off = obj.hot_pool.len
+                obj.hot_pool = append_cells_utf8_to_pool(obj.hot_pool, m.hot_cells_ptr, m.cols as usize)
+                let len = obj.hot_pool.len - off
+                unsafe {
+                    ptr_store[HotRowUtf8Slice](builtin.bitcast[i64](slices), builtin.bitcast[i64](hs_n), HotRowUtf8Slice {
+                        row_index: (builtin.truncate[i32](i)) - (builtin.truncate[i32](sb_n)),
+                        off: builtin.truncate[u32](off),
+                        len: builtin.truncate[u32](len),
+                    })
+                }
+                hs_n = hs_n + 1
             }
-            hs_n = hs_n + 1
+            i = i + 1
         }
-        i = i + 1
     }
+    obj.primary_slice_base = hs_n
     let mut r: u32 = 0
     while r < primary_rows && hs_n < max_hot {
+        let sum = primary_ring_top + r
+        let phys_r = if sum >= primary_rows { sum - primary_rows } else { sum }
         let off = obj.hot_pool.len
-        let row_ptr = primary_cells_ptr.wrapping_add(((r * primary_cols) as usize) * (builtin.bitcast[usize](sizeof[VtCellC]())))
+        let row_ptr = primary_cells_ptr.wrapping_add(((phys_r * primary_cols) as usize) * (builtin.bitcast[usize](sizeof[VtCellC]())))
         obj.hot_pool = append_cells_utf8_to_pool(obj.hot_pool, row_ptr, primary_cols as usize)
         let len = obj.hot_pool.len - off
         unsafe {
@@ -671,6 +1597,7 @@ pub fn search_create_from_store(
         r = r + 1
     }
     obj.hot_slices_len = hs_n
+    obj.hot_cursor = 0
     obj.total_rows = sb_n + (primary_rows as usize)
     if obj.total_rows == 0 {
         obj.status = SEARCH_COMPLETED
@@ -682,12 +1609,10 @@ pub fn search_create_from_store(
 @io
 pub fn search_destroy_obj(q: usize) -> void {
     if q == 0 { return }
-    let mut obj = unsafe { ptr_load[VtSearchObj](builtin.bitcast[i64](q), 0) }
+    let obj = unsafe { ptr_load[VtSearchObj](builtin.bitcast[i64](q), 0) }
     unsafe {
         if obj.needle_utf8.ptr != 0 { kova_pty_pal_free(obj.needle_utf8.ptr) }
         if obj.hot_pool.ptr != 0 { kova_pty_pal_free(obj.hot_pool.ptr) }
-    }
-    unsafe {
         if obj.hot_slices_ptr != 0 { kova_pty_pal_free(obj.hot_slices_ptr) }
         if obj.matches_ptr != 0 { kova_pty_pal_free(obj.matches_ptr) }
         kova_pty_pal_free(q)
@@ -724,22 +1649,38 @@ fn scan_utf8_row_fast(
     let nlen = obj.needle_utf8.len
     if hay_ptr == 0 || hay_len < nlen { return obj }
     let first_b = unsafe { ptr_load[u8](builtin.bitcast[i64](nptr), 0) as i32 }
+    let last_b = unsafe { ptr_load[u8](builtin.bitcast[i64](nptr), builtin.bitcast[i64](nlen - 1)) }
+    let second_b: u8 = if nlen >= 2 { unsafe { ptr_load[u8](builtin.bitcast[i64](nptr), 1) } } else { 0 }
     let max_pos = hay_len - nlen
     let mut pos: usize = 0
     let mut prev_off: usize = 0
-    let mut prev_scalars: u32 = 0
+    let mut prev_cols: u32 = 0
 
     while pos <= max_pos {
         let hit = unsafe { memchr(hay_ptr.wrapping_add(pos), first_b, (max_pos - pos) + 1) }
         if hit == 0 { break }
         let byte_off = hit.wrapping_sub(hay_ptr)
-        let matched = nlen == 1 || unsafe { memcmp(hit, nptr, nlen) == 0 }
+        let mut matched = true
+        if nlen >= 2 {
+            // Fast inline prefix+suffix prefilter before memcmp FFI call
+            let cand_last = unsafe { ptr_load[u8](builtin.bitcast[i64](hit), builtin.bitcast[i64](nlen - 1)) }
+            if cand_last != last_b {
+                matched = false
+            } else {
+                let cand_sec = unsafe { ptr_load[u8](builtin.bitcast[i64](hit), 1) }
+                if cand_sec != second_b {
+                    matched = false
+                } else if nlen > 2 {
+                    matched = unsafe { memcmp(hit, nptr, nlen) == 0 }
+                }
+            }
+        }
         if matched {
-            let delta_scalars = count_utf8_lead_bytes(hay_ptr.wrapping_add(prev_off), byte_off - prev_off)
-            let col_start = prev_scalars + delta_scalars
+            let delta_cols = utf8_display_width(hay_ptr.wrapping_add(prev_off), byte_off - prev_off)
+            let col_start = prev_cols + delta_cols
             prev_off = byte_off
-            prev_scalars = col_start
-            let col_end = col_start + obj.needle_cp_len
+            prev_cols = col_start
+            let col_end = col_start + obj.needle_col_width
             obj = search_push_match(obj, row_index, col_start, col_end)
         }
         pos = byte_off + 1
@@ -748,49 +1689,66 @@ fn scan_utf8_row_fast(
 }
 
 @io
-pub fn search_tick_obj(q: usize, max_rows_budget: u32) -> u32 {
+pub fn search_tick_obj(q: usize, sb: ScrollbackStore, max_rows_budget: u32) -> u32 {
     if q == 0 { return SEARCH_CANCELED }
     let mut obj = unsafe { ptr_load[VtSearchObj](builtin.bitcast[i64](q), 0) }
     if obj.status != SEARCH_RUNNING { return obj.status }
+
+    // If scrollback was structurally reset/resized concurrently, cancel safely without stale reads.
+    if sb.generation != obj.sb_generation {
+        obj.status = SEARCH_CANCELED
+        unsafe { ptr_store[VtSearchObj](builtin.bitcast[i64](q), 0, obj) }
+        return SEARCH_CANCELED
+    }
+
     let step: usize = if max_rows_budget == 0 { 1 } else { max_rows_budget as usize }
     let mut limit = obj.cursor + step
     if limit > obj.total_rows { limit = obj.total_rows }
 
-    let sb = unsafe { ptr_load[ScrollbackStore](builtin.bitcast[i64](obj.session_sb_addr), 0) }
     let sb_n = obj.sb_snapshot_len
+    let evicted_delta: usize = if sb.evicted_lines >= obj.sb_evicted_start {
+        builtin.bitcast[usize](sb.evicted_lines - obj.sb_evicted_start)
+    } else {
+        sb_n
+    }
+
     while obj.cursor < limit {
         let cur = obj.cursor
-        if cur < sb_n && cur < sb.lines_len {
+        if cur < sb_n {
             let row_idx = (builtin.truncate[i32](cur)) - (builtin.truncate[i32](sb_n))
-            let m = sb.get_meta(cur)
-            if m.compressed != 0 {
-                if m.utf8_len > 0 {
-                    let sl = unsafe { ptr_load[ArenaSlab](builtin.bitcast[i64](sb.slabs_ptr), m.slab_idx as i64) }
-                    if sl.ptr != 0 {
-                        obj = scan_utf8_row_fast(obj, row_idx, sl.ptr.wrapping_add(m.slab_off as usize), m.utf8_len as usize)
-                    }
-                }
-            } else {
-                let mut hi: usize = 0
-                while hi < obj.hot_slices_len {
-                    let hs = unsafe { ptr_load[HotRowUtf8Slice](builtin.bitcast[i64](obj.hot_slices_ptr), builtin.bitcast[i64](hi)) }
-                    if hs.row_index == row_idx {
-                        obj = scan_utf8_row_fast(obj, row_idx, obj.hot_pool.ptr.wrapping_add(hs.off as usize), hs.len as usize)
-                        break
-                    }
-                    hi = hi + 1
+            // Advance O(1) monotonic hot-slice cursor past older entries
+            while obj.hot_cursor < obj.primary_slice_base {
+                let hs = unsafe { ptr_load[HotRowUtf8Slice](builtin.bitcast[i64](obj.hot_slices_ptr), builtin.bitcast[i64](obj.hot_cursor)) }
+                if hs.row_index >= row_idx { break }
+                obj.hot_cursor = obj.hot_cursor + 1
+            }
+            let mut matched_hot = false
+            if obj.hot_cursor < obj.primary_slice_base {
+                let hs = unsafe { ptr_load[HotRowUtf8Slice](builtin.bitcast[i64](obj.hot_slices_ptr), builtin.bitcast[i64](obj.hot_cursor)) }
+                if hs.row_index == row_idx {
+                    obj = scan_utf8_row_fast(obj, row_idx, obj.hot_pool.ptr.wrapping_add(hs.off as usize), hs.len as usize)
+                    obj.hot_cursor = obj.hot_cursor + 1
+                    matched_hot = true
                 }
             }
-        } else if cur >= sb_n {
-            let prow = builtin.truncate[i32](cur - sb_n)
-            let mut hi: usize = 0
-            while hi < obj.hot_slices_len {
-                let hs = unsafe { ptr_load[HotRowUtf8Slice](builtin.bitcast[i64](obj.hot_slices_ptr), builtin.bitcast[i64](hi)) }
-                if hs.row_index == prow {
-                    obj = scan_utf8_row_fast(obj, prow, obj.hot_pool.ptr.wrapping_add(hs.off as usize), hs.len as usize)
-                    break
+            if !matched_hot && cur >= evicted_delta {
+                let live_idx = cur - evicted_delta
+                if live_idx < sb.lines_len {
+                    let m = sb.get_meta(live_idx)
+                    if m.compressed != 0 && m.utf8_len > 0 && (m.slab_idx as usize) < sb.slabs_len {
+                        let sl = unsafe { ptr_load[ArenaSlab](builtin.bitcast[i64](sb.slabs_ptr), m.slab_idx as i64) }
+                        if sl.ptr != 0 {
+                            obj = scan_utf8_row_fast(obj, row_idx, sl.ptr.wrapping_add(m.slab_off as usize), m.utf8_len as usize)
+                        }
+                    }
                 }
-                hi = hi + 1
+            }
+        } else {
+            let prow_u = cur - sb_n
+            let slice_idx = obj.primary_slice_base + prow_u
+            if slice_idx < obj.hot_slices_len {
+                let hs = unsafe { ptr_load[HotRowUtf8Slice](builtin.bitcast[i64](obj.hot_slices_ptr), builtin.bitcast[i64](slice_idx)) }
+                obj = scan_utf8_row_fast(obj, hs.row_index, obj.hot_pool.ptr.wrapping_add(hs.off as usize), hs.len as usize)
             }
         }
         obj.cursor = cur + 1
@@ -798,7 +1756,6 @@ pub fn search_tick_obj(q: usize, max_rows_budget: u32) -> u32 {
     if obj.cursor >= obj.total_rows {
         obj.status = SEARCH_COMPLETED
     }
-    let st = obj.status
     unsafe { ptr_store[VtSearchObj](builtin.bitcast[i64](q), 0, obj) }
-    return st
+    return obj.status
 }

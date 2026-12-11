@@ -152,15 +152,21 @@ void test_kov1016_opt_in_recording_and_kvts_active_first_snapshot() {
     check(kova_vt_recorder_event_count(rec) == 0 && kova_vt_recorder_used_bytes(rec) == 0);
     kova_vt_recorder_destroy(rec);
 
-    // Build a session with 40 scrollback lines + active screen text "ACTIVE_FRAME_V3"
+    // Build a session with 40 scrollback lines (including TrueColor & CJK) + active screen text "ACTIVE_FRAME_V3"
     kova_vt_session_t* src = kova_vt_session_create(30, 4);
     for (int i = 0; i < 44; ++i) {
-        feed_str(src, "HIST_LINE_" + std::to_string(i) + "\r\n");
+        if ((i & 1) == 0) {
+            feed_str(src, "\x1b[38;2;200;100;50mHIST_LINE_" + std::to_string(i) + " 你好\x1b[0m\r\n");
+        } else {
+            feed_str(src, "HIST_LINE_" + std::to_string(i) + "\r\n");
+        }
     }
     feed_str(src, "ACTIVE_FRAME_V3");
 
     const size_t blob_len = kova_vt_snapshot_serialize(src, /*owner_uid=*/1000u, nullptr, 0);
     check(blob_len > 64);
+    // Compact Arena KVTS v3 snapshot MUST be much smaller than raw 16-byte-per-cell dump!
+    check(blob_len < 44u * 30u * 16u, "compact KVTS v3 snapshot must shrink scrollback vs raw cells");
     std::vector<uint8_t> blob(blob_len);
     check(kova_vt_snapshot_serialize(src, 1000u, blob.data(), blob.size()) == blob_len);
 
@@ -207,6 +213,16 @@ void test_kov1016_opt_in_recording_and_kvts_active_first_snapshot() {
     check(kova_vt_snapshot_restore_history_chunk(blob.data(), blob.size(), 1000u, 16, 100, dst, &loaded2) ==
           KOVA_SNAPSHOT_OK);
     check(loaded1 + loaded2 == rinfo.total_scrollback_rows);
+
+    // Verify restored scrollback rows carry exact text, CJK wide cells, and TrueColor fg_rgb!
+    std::vector<kova_vt_cell_c_t> hist0(30), hist1(30);
+    check(kova_vt_session_read_scrollback_row(dst, 0, hist0.data(), 30));
+    check(hist0[0].codepoint == 'H' && hist0[10].codepoint == '0' && hist0[0].fg_rgb == 0x00c86432u &&
+              hist0[12].codepoint == 0x4f60u && hist0[12].width == 2u,
+          "compact KVTS v3 restored styled CJK scrollback row 0 losslessly");
+    check(kova_vt_session_read_scrollback_row(dst, 1, hist1.data(), 30));
+    check(hist1[0].codepoint == 'H' && hist1[10].codepoint == '1',
+          "compact KVTS v3 restored plain scrollback row 1 losslessly");
 
     kova_vt_session_destroy(dst);
     kova_vt_session_destroy(src);
