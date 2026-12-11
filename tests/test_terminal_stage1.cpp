@@ -105,6 +105,14 @@ void test_vt_session_conformance_and_chunk_splits() {
 
 /* KOV-1000: Real POSIX PTY Shell Lifecycle, Bounded Backpressure, Resize & Ctrl-C / Zero Zombies */
 void test_real_posix_pty_actor_lifecycle() {
+#if defined(_WIN32)
+    // Windows ConPTY: same scripted flow via the Win32 console test child.
+    const char* argv[] = {KOVA_PTY_TEST_CHILD, "hello", nullptr};
+    kova_pty_actor_t* actor = kova_pty_actor_spawn(KOVA_PTY_TEST_CHILD, argv, 80, 24, 512);
+    check(actor != nullptr, "spawn real console child over Windows ConPTY");
+    // Enter key as a terminal sends it (conhost cooked input terminates lines on CR).
+    const std::string_view input = "kova_v1\r";
+#else
     const char* argv[] = {"/bin/sh", "-c",
                           "printf '\\033[32mPTY_HELLO\\033[0m\\n'; "
                           "read line; "
@@ -112,6 +120,8 @@ void test_real_posix_pty_actor_lifecycle() {
                           nullptr};
     kova_pty_actor_t* actor = kova_pty_actor_spawn("/bin/sh", argv, 80, 24, 512);
     check(actor != nullptr, "spawn real /bin/sh over POSIX PTY");
+    const std::string_view input = "kova_v1\n";
+#endif
 
     // Wait for PTY_HELLO using small 64-byte batched pumps to exercise bounded ring backpressure
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -131,7 +141,6 @@ void test_real_posix_pty_actor_lifecycle() {
     // Live resize PTY to 100x30 (TIOCSWINSZ) and write interactive input
     check(kova_pty_actor_resize(actor, 100, 30), "live PTY resize to 100x30");
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const std::string_view input = "kova_v1\n";
     check(kova_pty_actor_write(actor, reinterpret_cast<const uint8_t*>(input.data()), input.size()),
           "write command line to PTY");
 

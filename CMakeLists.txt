@@ -30,10 +30,10 @@ set(KOVA_TERMINAL_KOVA_BIN "" CACHE FILEPATH "Path to the kova compiler executab
 if(NOT KOVA_TERMINAL_KOVA_BIN)
     if(KOVA_UI_KOVA_BIN AND EXISTS "${KOVA_UI_KOVA_BIN}")
         set(KOVA_TERMINAL_KOVA_BIN "${KOVA_UI_KOVA_BIN}")
-    elseif(DEFINED KOVA_SDK_DIR AND EXISTS "${KOVA_SDK_DIR}/bin/kova")
-        set(KOVA_TERMINAL_KOVA_BIN "${KOVA_SDK_DIR}/bin/kova")
-    elseif(NOT "$ENV{KOVA_SDK_DIR}" STREQUAL "" AND EXISTS "$ENV{KOVA_SDK_DIR}/bin/kova")
-        set(KOVA_TERMINAL_KOVA_BIN "$ENV{KOVA_SDK_DIR}/bin/kova")
+    elseif(DEFINED KOVA_SDK_DIR AND EXISTS "${KOVA_SDK_DIR}/bin/kova${CMAKE_EXECUTABLE_SUFFIX}")
+        set(KOVA_TERMINAL_KOVA_BIN "${KOVA_SDK_DIR}/bin/kova${CMAKE_EXECUTABLE_SUFFIX}")
+    elseif(NOT "$ENV{KOVA_SDK_DIR}" STREQUAL "" AND EXISTS "$ENV{KOVA_SDK_DIR}/bin/kova${CMAKE_EXECUTABLE_SUFFIX}")
+        set(KOVA_TERMINAL_KOVA_BIN "$ENV{KOVA_SDK_DIR}/bin/kova${CMAKE_EXECUTABLE_SUFFIX}")
     else()
         find_program(KOVA_TERMINAL_KOVA_BIN NAMES kova)
     endif()
@@ -47,15 +47,28 @@ endif()
 
 # Ensure mod.kova path dependency deps/kova-ui is linked during configure.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/deps")
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui")
-    file(CREATE_LINK "${KOVA_UI_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui" SYMBOLIC)
-endif()
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/x/ui")
-    file(CREATE_LINK "${KOVA_UI_DIR}/x/ui" "${CMAKE_CURRENT_SOURCE_DIR}/x/ui" SYMBOLIC)
-endif()
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/x/infra")
-    file(CREATE_LINK "${KOVA_UI_DIR}/x/infra" "${CMAKE_CURRENT_SOURCE_DIR}/x/infra" SYMBOLIC)
-endif()
+function(_kova_terminal_link_dir _target _link)
+    if(EXISTS "${_link}")
+        return()
+    endif()
+    if(WIN32)
+        file(TO_NATIVE_PATH "${_target}" _native_target)
+        file(TO_NATIVE_PATH "${_link}" _native_link)
+        execute_process(
+            COMMAND cmd /c mklink /J "${_native_link}" "${_native_target}"
+            RESULT_VARIABLE _jres
+            OUTPUT_QUIET ERROR_QUIET
+        )
+        if(NOT _jres EQUAL 0)
+            file(CREATE_LINK "${_target}" "${_link}" SYMBOLIC)
+        endif()
+    else()
+        file(CREATE_LINK "${_target}" "${_link}" SYMBOLIC)
+    endif()
+endfunction()
+_kova_terminal_link_dir("${KOVA_UI_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui")
+_kova_terminal_link_dir("${KOVA_UI_DIR}/x/ui" "${CMAKE_CURRENT_SOURCE_DIR}/x/ui")
+_kova_terminal_link_dir("${KOVA_UI_DIR}/x/infra" "${CMAKE_CURRENT_SOURCE_DIR}/x/infra")
 
 set(_saved_build_testing "${BUILD_TESTING}")
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -77,6 +90,12 @@ target_include_directories(kova_terminal_pal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}
 set_target_properties(kova_terminal_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(UNIX AND NOT APPLE)
     target_link_libraries(kova_terminal_pal PUBLIC util)
+elseif(WIN32)
+    # kova_terminal_pal is linked into the standalone Pure-Kova CLI (`kova build`, static CRT).
+    set_target_properties(kova_terminal_pal PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+        target_compile_options(kova_terminal_pal PRIVATE /experimental:c11atomics)
+    endif()
 endif()
 
 # 2. Pure-Kova Terminal Engine compiled via `kova build --emit-obj --export-only --release`.
@@ -111,6 +130,8 @@ target_link_libraries(kova_terminal PUBLIC kova_ui kova_kview_rt kova_ui_runtime
 set_target_properties(kova_terminal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(UNIX AND NOT APPLE)
     target_link_libraries(kova_terminal PUBLIC util)
+elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+    target_compile_options(kova_terminal PRIVATE /experimental:c11atomics)
 endif()
 
 # 3. Standalone Pure-Kova CLI binary (`cmd/kova_terminal/main.kova`).
@@ -150,6 +171,17 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_stage3_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_stage3_tests COMMAND kova_terminal_stage3_tests)
 
+    if(WIN32)
+        # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
+        # console child over ConPTY instead of `/bin/sh -c` scripts.
+        add_executable(kova_terminal_pty_test_child tests/win/pty_test_child.cpp)
+        foreach(_pty_test kova_terminal_stage1_tests kova_terminal_stage2_tests)
+            add_dependencies(${_pty_test} kova_terminal_pty_test_child)
+            target_compile_definitions(${_pty_test} PRIVATE
+                "KOVA_PTY_TEST_CHILD=\"$<TARGET_FILE:kova_terminal_pty_test_child>\"")
+        endforeach()
+    endif()
+
     add_executable(kova_terminal_warp_bench benchmarks/bench_terminal_warp.cpp)
     target_include_directories(kova_terminal_warp_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
     target_link_libraries(kova_terminal_warp_bench PRIVATE kova_terminal)
@@ -158,7 +190,8 @@ if(BUILD_TESTING)
     add_test(NAME kova_terminal_cli_smoke COMMAND "${KOVA_TERMINAL_CLI_BIN}" --version)
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
-    if(Python3_Interpreter_FOUND)
+    # The Python E2E suites exercise the POSIX pty/termios/fcntl modules directly.
+    if(Python3_Interpreter_FOUND AND NOT WIN32)
         add_test(
             NAME kova_terminal_pty_e2e
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

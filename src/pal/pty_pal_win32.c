@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #define KOVA_WIN32_PTY_SPSC_CAP 262144u
+/* Weak fallback for standalone CLI builds without render_pal (mirrors pty_pal_posix.c). */
+void kova_pal_mono_font_destroy_stub(void* f) { (void)f; }
+#pragma comment(linker, "/alternatename:kova_pal_mono_font_destroy=kova_pal_mono_font_destroy_stub")
 typedef HRESULT(WINAPI* pfn_CreatePseudoConsole)(COORD, HANDLE, HANDLE, DWORD, HPCON*);
 typedef HRESULT(WINAPI* pfn_ResizePseudoConsole)(HPCON, COORD);
 typedef void(WINAPI* pfn_ClosePseudoConsole)(HPCON);
@@ -39,6 +42,7 @@ struct kova_pal_pty {
     _Atomic uint32_t rx_tail;
     _Atomic bool rx_eof;
     _Atomic bool stop_flag;
+    bool child_done;
     bool exited;
     int32_t exit_code;
     uint8_t rx_ring[KOVA_WIN32_PTY_SPSC_CAP];
@@ -46,14 +50,18 @@ struct kova_pal_pty {
 static DWORD WINAPI conpty_reader_main(LPVOID arg) {
     kova_pal_pty_t* p = (kova_pal_pty_t*)arg;
     uint8_t chunk[65536];
-    while (!atomic_load_explicit(&p->stop_flag, memory_order_relaxed)) {
+    for (;;) {
         DWORD got = 0;
         if (!ReadFile(p->pipe_out_read, chunk, sizeof(chunk), &got, NULL) || got == 0) {
             atomic_store_explicit(&p->rx_eof, true, memory_order_release);
             break;
         }
+        if (atomic_load_explicit(&p->stop_flag, memory_order_acquire)) {
+            /* Keep draining pipe until ClosePseudoConsole closes the write end to avoid deadlock. */
+            continue;
+        }
         uint32_t off = 0;
-        while (off < got && !atomic_load_explicit(&p->stop_flag, memory_order_relaxed)) {
+        while (off < got && !atomic_load_explicit(&p->stop_flag, memory_order_acquire)) {
             uint32_t head = atomic_load_explicit(&p->rx_head, memory_order_relaxed);
             uint32_t tail = atomic_load_explicit(&p->rx_tail, memory_order_acquire);
             uint32_t used = head - tail;
@@ -80,6 +88,94 @@ static wchar_t* utf8_to_wide(const char* s) {
     wchar_t* w = (wchar_t*)calloc((size_t)n, sizeof(wchar_t));
     if (w) MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
     return w;
+}
+static size_t wlen(const wchar_t* s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    return n;
+}
+static bool is_term_env_entry(const wchar_t* p) {
+    return (p[0] == L'T' || p[0] == L't') && (p[1] == L'E' || p[1] == L'e') &&
+           (p[2] == L'R' || p[2] == L'r') && (p[3] == L'M' || p[3] == L'm') && p[4] == L'=';
+}
+static void append_quoted_w(wchar_t** buf, size_t* len, size_t* cap, const wchar_t* arg) {
+    size_t alen = wlen(arg);
+    size_t need = *len + alen * 2 + 8;
+    if (need > *cap) {
+        size_t ncap = (*cap == 0) ? 256 : *cap;
+        while (ncap < need) ncap *= 2;
+        wchar_t* nb = (wchar_t*)realloc(*buf, ncap * sizeof(wchar_t));
+        if (!nb) return;
+        *buf = nb;
+        *cap = ncap;
+    }
+    if (*len > 0) (*buf)[(*len)++] = L' ';
+    bool quote = (alen == 0);
+    for (size_t i = 0; !quote && i < alen; ++i) {
+        wchar_t ch = arg[i];
+        if (ch == L' ' || ch == L'\t' || ch == L'\n' || ch == L'\v' || ch == L'"') quote = true;
+    }
+    if (!quote) {
+        memcpy(*buf + *len, arg, alen * sizeof(wchar_t));
+        *len += alen;
+        (*buf)[*len] = L'\0';
+        return;
+    }
+    (*buf)[(*len)++] = L'"';
+    size_t bs = 0;
+    for (size_t i = 0; i < alen; ++i) {
+        if (arg[i] == L'\\') { ++bs; continue; }
+        if (arg[i] == L'"') {
+            for (size_t k = 0; k < bs * 2 + 1; ++k) (*buf)[(*len)++] = L'\\';
+        } else {
+            for (size_t k = 0; k < bs; ++k) (*buf)[(*len)++] = L'\\';
+        }
+        bs = 0;
+        (*buf)[(*len)++] = arg[i];
+    }
+    for (size_t k = 0; k < bs * 2; ++k) (*buf)[(*len)++] = L'\\';
+    (*buf)[(*len)++] = L'"';
+    (*buf)[*len] = L'\0';
+}
+static wchar_t* build_env_with_term(void) {
+    LPWCH env = GetEnvironmentStringsW();
+    size_t total = 0;
+    if (env) {
+        for (const wchar_t* p = env; *p; p += wlen(p) + 1) {
+            if (is_term_env_entry(p)) continue;
+            total += wlen(p) + 1;
+        }
+    }
+    const wchar_t* term = L"TERM=xterm-256color";
+    size_t tlen = wlen(term) + 1;
+    wchar_t* out = (wchar_t*)calloc(total + tlen + 2, sizeof(wchar_t));
+    if (out) {
+        size_t pos = 0;
+        if (env) {
+            for (const wchar_t* p = env; *p; p += wlen(p) + 1) {
+                if (is_term_env_entry(p)) continue;
+                size_t l = wlen(p) + 1;
+                memcpy(out + pos, p, l * sizeof(wchar_t));
+                pos += l;
+            }
+        }
+        memcpy(out + pos, term, tlen * sizeof(wchar_t));
+        pos += tlen;
+        out[pos] = L'\0';
+    }
+    if (env) FreeEnvironmentStringsW(env);
+    return out;
+}
+static void close_conpty_and_join(kova_pal_pty_t* p, bool discard_remaining) {
+    if (discard_remaining) atomic_store_explicit(&p->stop_flag, true, memory_order_release);
+    if (p->pipe_in_write) { CloseHandle(p->pipe_in_write); p->pipe_in_write = NULL; }
+    if (p->hpc && g_conpty.close_fn) { g_conpty.close_fn(p->hpc); p->hpc = NULL; }
+    if (p->reader_thread) {
+        WaitForSingleObject(p->reader_thread, discard_remaining ? 1000 : 2000);
+        CloseHandle(p->reader_thread);
+        p->reader_thread = NULL;
+    }
+    if (p->pipe_out_read) { CloseHandle(p->pipe_out_read); p->pipe_out_read = NULL; }
 }
 void* kova_pty_pal_calloc(size_t n, size_t s) { return calloc(n, s); }
 void kova_pty_pal_free(void* p) { free(p); }
@@ -109,37 +205,39 @@ kova_pal_pty_t* kova_pal_pty_spawn(const char* prog, const char* const* argv, ui
     STARTUPINFOEXW si;
     memset(&si, 0, sizeof(si));
     si.StartupInfo.cb = sizeof(si);
+    /* Explicit null std handles prevent redirected CI/CTest pipes from overriding ConPTY. */
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.lpAttributeList = attr;
-    if (!attr || !InitializeProcThreadAttributeList(attr, 1, 0, &attr_sz) ||
+    bool attr_init = attr && InitializeProcThreadAttributeList(attr, 1, 0, &attr_sz);
+    if (!attr_init ||
         !UpdateProcThreadAttribute(attr, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc, sizeof(hpc), NULL, NULL)) {
+        if (attr_init) DeleteProcThreadAttributeList(attr);
         free(attr);
         g_conpty.close_fn(hpc);
         CloseHandle(in_w);
         CloseHandle(out_r);
         return NULL;
     }
-    size_t cmd_cap = strlen(prog) + 64;
-    if (argv) {
-        for (size_t i = 0; argv[i]; ++i) cmd_cap += strlen(argv[i]) + 4;
+    wchar_t* cmd_w = NULL;
+    size_t cmd_len = 0, cmd_cap = 0;
+    wchar_t* prog_w = utf8_to_wide(prog);
+    if (prog_w) {
+        append_quoted_w(&cmd_w, &cmd_len, &cmd_cap, prog_w);
+        free(prog_w);
     }
-    char* cmd_utf8 = (char*)calloc(cmd_cap, 1);
     if (argv && argv[0]) {
-        for (size_t i = 0; argv[i]; ++i) {
-            if (i > 0) strcat(cmd_utf8, " ");
-            strcat(cmd_utf8, "\"");
-            strcat(cmd_utf8, argv[i]);
-            strcat(cmd_utf8, "\"");
+        for (size_t i = 1; argv[i]; ++i) {
+            wchar_t* aw = utf8_to_wide(argv[i]);
+            if (aw) { append_quoted_w(&cmd_w, &cmd_len, &cmd_cap, aw); free(aw); }
         }
-    } else {
-        strcpy(cmd_utf8, prog);
     }
-    wchar_t* cmd_w = utf8_to_wide(cmd_utf8);
-    free(cmd_utf8);
+    wchar_t* env_w = build_env_with_term();
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
     BOOL ok = cmd_w && CreateProcessW(NULL, cmd_w, NULL, NULL, FALSE,
-                                      EXTENDED_STARTUPINFO_PRESENT, NULL, NULL,
-                                      &si.StartupInfo, &pi);
+                                      EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                                      env_w, NULL, &si.StartupInfo, &pi);
+    free(env_w);
     free(cmd_w);
     DeleteProcThreadAttributeList(attr);
     free(attr);
@@ -160,16 +258,12 @@ kova_pal_pty_t* kova_pal_pty_spawn(const char* prog, const char* const* argv, ui
 }
 void kova_pal_pty_destroy(kova_pal_pty_t* pty) {
     if (!pty) return;
-    atomic_store_explicit(&pty->stop_flag, true, memory_order_release);
-    if (pty->hpc && g_conpty.close_fn) g_conpty.close_fn(pty->hpc);
-    if (pty->pipe_in_write) CloseHandle(pty->pipe_in_write);
-    if (pty->pipe_out_read) CloseHandle(pty->pipe_out_read);
-    if (pty->reader_thread) {
-        WaitForSingleObject(pty->reader_thread, 500);
-        CloseHandle(pty->reader_thread);
-    }
+    close_conpty_and_join(pty, true);
     if (pty->child_proc) {
-        if (WaitForSingleObject(pty->child_proc, 50) == WAIT_TIMEOUT) TerminateProcess(pty->child_proc, 1);
+        if (WaitForSingleObject(pty->child_proc, 100) == WAIT_TIMEOUT) {
+            TerminateProcess(pty->child_proc, 1);
+            WaitForSingleObject(pty->child_proc, 1000);
+        }
         CloseHandle(pty->child_proc);
     }
     free(pty);
@@ -205,11 +299,20 @@ bool kova_pal_pty_resize(kova_pal_pty_t* pty, uint16_t cols, uint16_t rows) {
 }
 bool kova_pal_pty_poll_exit(kova_pal_pty_t* pty, int32_t* out_exit_code) {
     if (!pty) return true;
-    if (!pty->exited && pty->child_proc) {
+    if (!pty->child_done && pty->child_proc) {
         if (WaitForSingleObject(pty->child_proc, 0) == WAIT_OBJECT_0) {
             DWORD code = 0;
             GetExitCodeProcess(pty->child_proc, &code);
             pty->exit_code = (int32_t)code;
+            pty->child_done = true;
+        }
+    }
+    if (pty->child_done && !pty->exited) {
+        uint32_t used = atomic_load_explicit(&pty->rx_head, memory_order_acquire) -
+                        atomic_load_explicit(&pty->rx_tail, memory_order_relaxed);
+        /* Flush conhost's final rendered bytes once SPSC ring has headroom so callers draining after exit see all output. */
+        if (used < (KOVA_WIN32_PTY_SPSC_CAP / 2u)) {
+            close_conpty_and_join(pty, false);
             pty->exited = true;
         }
     }

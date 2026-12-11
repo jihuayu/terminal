@@ -65,7 +65,11 @@ void test_pty_dsr_reply_and_owner_encoders() {
           "UTF-8 bracketed paste strips embedded ESC breakout");
     kova_vt_session_destroy(s);
 
-    // 2. Real POSIX PTY subprocess querying DSR (\x1b[6n) cursor coordinates and receiving exact reply
+    // 2. Real PTY subprocess querying DSR (\x1b[6n) cursor coordinates and receiving exact reply
+#if defined(_WIN32)
+    const char* argv[] = {KOVA_PTY_TEST_CHILD, "dsr", nullptr};
+    kova_pty_actor_t* actor = kova_pty_actor_spawn(KOVA_PTY_TEST_CHILD, argv, 80, 24, 4096);
+#else
     const char* argv[] = {
         "/bin/sh",
         "-c",
@@ -73,6 +77,7 @@ void test_pty_dsr_reply_and_owner_encoders() {
         "dd bs=1 count=6 2>/dev/null | tr '\\033' '^'; printf '\\r\\n'",
         nullptr};
     kova_pty_actor_t* actor = kova_pty_actor_spawn("/bin/sh", argv, 80, 24, 4096);
+#endif
     check(actor != nullptr, "spawn real PTY for DSR query roundtrip");
 
     int exit_code = -1;
@@ -309,6 +314,15 @@ void test_layout_hit_test_url_ime_and_a11y() {
 
 /* KOV-1006 & KOV-1010: Real POSIX PTY shell integration blocks, password stty -echo disable & TUI fallback */
 void test_real_pty_shell_integration_blocks_and_native_editor_gating() {
+#if defined(_WIN32)
+    const char* argv[] = {KOVA_PTY_TEST_CHILD, "shell", nullptr};
+    kova_pty_actor_t* actor = kova_pty_actor_spawn(KOVA_PTY_TEST_CHILD, argv, 80, 24, 8192);
+    check(actor != nullptr, "spawn real ConPTY console child for OSC 133/633 & native editor test");
+    // Enter key as a terminal sends it (conhost cooked input terminates lines on CR).
+    const std::string_view cmd1 = "kova build\r";
+    const std::string_view pw = "secret\r";
+    const std::string_view finish = "q\r";
+#else
     const char* argv[] = {
         "/bin/sh",
         "-c",
@@ -325,6 +339,10 @@ void test_real_pty_shell_integration_blocks_and_native_editor_gating() {
 
     kova_pty_actor_t* actor = kova_pty_actor_spawn("/bin/sh", argv, 80, 24, 8192);
     check(actor != nullptr, "spawn real /bin/sh PTY for OSC 133/633 & native editor test");
+    const std::string_view cmd1 = "kova build\n";
+    const std::string_view pw = "secret\n";
+    const std::string_view finish = "q\n";
+#endif
     kova_vt_session_t* vt = kova_pty_actor_vt_session(actor);
     kova_vt_session_set_shell_integration(vt, true);
     kova_vt_session_set_clock_ms(vt, 5000);
@@ -346,7 +364,6 @@ void test_real_pty_shell_integration_blocks_and_native_editor_gating() {
 
     // 2. Submit command from native editor -> executes in real shell -> enters password prompt (stty -echo)
     kova_vt_session_set_clock_ms(vt, 5050);
-    const std::string_view cmd1 = "kova build\n";
     check(kova_pty_actor_write(actor, reinterpret_cast<const uint8_t*>(cmd1.data()), cmd1.size()),
           "submit command 1 to PTY");
 
@@ -376,7 +393,6 @@ void test_real_pty_shell_integration_blocks_and_native_editor_gating() {
           "native command editor strictly disabled during no-echo password prompt!");
 
     // 3. Send password -> command 2 fails with exit 42 -> enters ?1049h TUI -> auto raw fallback!
-    const std::string_view pw = "secret\n";
     (void)kova_pty_actor_write(actor, reinterpret_cast<const uint8_t*>(pw.data()), pw.size());
     kova_vt_state_snapshot_c_t snap{};
     while (std::chrono::steady_clock::now() < deadline) {
@@ -393,7 +409,6 @@ void test_real_pty_shell_integration_blocks_and_native_editor_gating() {
               !kova_vt_session_can_use_native_editor(vt, true),
           "entering fullscreen TUI (?1049h) automatically falls back to raw terminal mode");
 
-    const std::string_view finish = "q\n";
     (void)kova_pty_actor_write(actor, reinterpret_cast<const uint8_t*>(finish.data()), finish.size());
     int exit_code = -1;
     while (std::chrono::steady_clock::now() < deadline) {
