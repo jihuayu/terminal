@@ -1,0 +1,457 @@
+//! Multi-Host Agentic Inbox State Rollup Engine (`Pane -> Tab -> Workspace -> Global`),
+//! Monotonic `completion_seq` vs Human-Only `seen_seq`, Jump-to-Most-Urgent Arbiter,
+//! Subagent Completion Suppression & 2000ms Per-Pane Notification Debounce (TERMINA-27).
+
+package x.terminal.agent.inbox_rollup
+
+import std.collections.{Vec}
+import std.text.{byte_len}
+import x.terminal.agent.program_status.{BlockedKind, ProgramState}
+
+pub const INBOX_NOTIFICATION_DEBOUNCE_MS: u64 = 2000
+
+pub const ATTENTION_RING_NONE_RGB: u32 = 0x000000
+pub const ATTENTION_RING_WORKING_RGB: u32 = 0x58a6ff
+pub const ATTENTION_RING_UNSEEN_DONE_RGB: u32 = 0x3fb950
+pub const ATTENTION_RING_BLOCKED_RGB: u32 = 0xd29922
+pub const ATTENTION_RING_ERROR_RGB: u32 = 0xf85149
+
+pub enum InboxUrgencyLevel {
+    NoneLevel,
+    Idle,
+    Working,
+    UnseenDone,
+    Error,
+    Blocked,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn urgency_rank(u: InboxUrgencyLevel) -> u32 {
+    if u == InboxUrgencyLevel.Blocked { return 5 }
+    if u == InboxUrgencyLevel.Error { return 4 }
+    if u == InboxUrgencyLevel.UnseenDone { return 3 }
+    if u == InboxUrgencyLevel.Working { return 2 }
+    if u == InboxUrgencyLevel.Idle { return 1 }
+    return 0
+}
+
+@pure
+@no_suspend
+pub fn urgency_level_name(u: InboxUrgencyLevel) -> String {
+    if u == InboxUrgencyLevel.Blocked { return "blocked" }
+    if u == InboxUrgencyLevel.Error { return "error" }
+    if u == InboxUrgencyLevel.UnseenDone { return "unseen_done" }
+    if u == InboxUrgencyLevel.Working { return "working" }
+    if u == InboxUrgencyLevel.Idle { return "idle" }
+    return "none"
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn attention_ring_rgb_for_urgency(u: InboxUrgencyLevel) -> u32 {
+    if u == InboxUrgencyLevel.Blocked { return ATTENTION_RING_BLOCKED_RGB }
+    if u == InboxUrgencyLevel.Error { return ATTENTION_RING_ERROR_RGB }
+    if u == InboxUrgencyLevel.UnseenDone { return ATTENTION_RING_UNSEEN_DONE_RGB }
+    if u == InboxUrgencyLevel.Working { return ATTENTION_RING_WORKING_RGB }
+    return ATTENTION_RING_NONE_RGB
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn blocked_kind_subrank(k: BlockedKind) -> u32 {
+    if k == BlockedKind.Auth { return 3 }
+    if k == BlockedKind.Permission { return 2 }
+    if k == BlockedKind.Question { return 1 }
+    return 0
+}
+
+pub struct AgentPaneInboxEntry {
+    pub workspace_id: u32 = 1,
+    pub tab_id: u32 = 1,
+    pub pane_id: u32 = 0,
+    pub parent_pane_id: u32 = 0,
+    pub host: String = "localhost",
+    pub cwd: String = "~",
+    pub agent_id: String = "",
+    pub summary: String = "",
+    pub state: ProgramState = ProgramState.Idle,
+    pub blocked_kind: BlockedKind = BlockedKind.NoneKind,
+    pub has_progress: bool = false,
+    pub progress: u8 = 0,
+    pub completion_seq: u64 = 0,
+    pub seen_seq: u64 = 0,
+    pub last_programmatic_read_seq: u64 = 0,
+    pub state_changed_ms: u64 = 0,
+    pub last_completed_ms: u64 = 0,
+    pub last_notified_ms: u64 = 0,
+    pub is_human_focused: bool = false,
+}
+
+pub struct NotificationDispatch {
+    pub should_notify: bool = false,
+    pub suppressed_subagent_completion: bool = false,
+    pub suppressed_by_debounce: bool = false,
+    pub workspace_id: u32 = 0,
+    pub tab_id: u32 = 0,
+    pub pane_id: u32 = 0,
+    pub urgency: InboxUrgencyLevel = InboxUrgencyLevel.NoneLevel,
+    pub title: String = "",
+    pub body: String = "",
+}
+
+pub struct RollupBadgeSummary {
+    pub scope_id: u32 = 0,
+    pub highest_urgency: InboxUrgencyLevel = InboxUrgencyLevel.NoneLevel,
+    pub attention_ring_rgb: u32 = ATTENTION_RING_NONE_RGB,
+    pub blocked_count: u32 = 0,
+    pub error_count: u32 = 0,
+    pub unseen_done_count: u32 = 0,
+    pub working_count: u32 = 0,
+    pub total_agents: u32 = 0,
+}
+
+pub struct UrgentJumpTarget {
+    pub found: bool = false,
+    pub workspace_id: u32 = 0,
+    pub tab_id: u32 = 0,
+    pub pane_id: u32 = 0,
+    pub urgency: InboxUrgencyLevel = InboxUrgencyLevel.NoneLevel,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_pane_urgency(entry: AgentPaneInboxEntry) -> InboxUrgencyLevel {
+    if entry.state == ProgramState.Blocked {
+        return InboxUrgencyLevel.Blocked
+    }
+    if entry.state == ProgramState.Error {
+        return InboxUrgencyLevel.Error
+    }
+    if entry.state == ProgramState.Working {
+        return InboxUrgencyLevel.Working
+    }
+    if entry.completion_seq > entry.seen_seq {
+        return InboxUrgencyLevel.UnseenDone
+    }
+    return InboxUrgencyLevel.Idle
+}
+
+/// Mutable state store backed by `Vec[AgentPaneInboxEntry]` + a monotonic global completion sequence counter.
+pub struct AgenticInboxStore {
+    pub entries: Vec[AgentPaneInboxEntry],
+    pub global_completion_counter: u64 = 0,
+}
+
+impl AgenticInboxStore {
+    pub fn create() -> AgenticInboxStore {
+        return AgenticInboxStore {
+            entries: Vec[AgentPaneInboxEntry].new(),
+            global_completion_counter: 0,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let AgenticInboxStore { entries, .. } = self
+        entries.destroy()
+    }
+
+    fn find_pane_index(self, pane_id: u32) -> i64 {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.get(i) ?? { break }
+            if e.pane_id == pane_id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    pub fn get_pane_entry(self, pane_id: u32) -> Option[AgentPaneInboxEntry] {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return None }
+        return self.entries.get(idx)
+    }
+
+    /// Registers or updates an Agent pane's live state and returns `(updated_store, notification_dispatch)`.
+    /// Rules:
+    /// - `completion_seq` increments ONLY on `Working -> Idle` or `Working -> Done` when `!is_restore_or_cold_start`.
+    /// - If `is_human_focused` is true at completion time, `seen_seq` advances immediately; otherwise `UnseenDone` lights up.
+    /// - Subagent (`parent_pane_id != 0`) completion notifications are suppressed (while `Blocked`/`Error` still alert!).
+    /// - Per-pane notifications are debounced by `INBOX_NOTIFICATION_DEBOUNCE_MS` (2000 ms).
+    pub fn upsert_pane_state(
+        self,
+        workspace_id: u32,
+        tab_id: u32,
+        pane_id: u32,
+        parent_pane_id: u32,
+        host: String,
+        cwd: String,
+        agent_id: String,
+        summary: String,
+        new_state: ProgramState,
+        blocked_kind: BlockedKind,
+        has_progress: bool,
+        progress: u8,
+        now_ms: u64,
+        is_restore_or_cold_start: bool,
+    ) -> (AgenticInboxStore, NotificationDispatch) {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 {
+            let entry = AgentPaneInboxEntry {
+                workspace_id: workspace_id,
+                tab_id: tab_id,
+                pane_id: pane_id,
+                parent_pane_id: parent_pane_id,
+                host: if byte_len(host) > 0 { host } else { "localhost" },
+                cwd: cwd,
+                agent_id: agent_id,
+                summary: summary,
+                state: new_state,
+                blocked_kind: blocked_kind,
+                has_progress: has_progress,
+                progress: progress,
+                completion_seq: 0,
+                seen_seq: 0,
+                last_programmatic_read_seq: 0,
+                state_changed_ms: now_ms,
+                last_completed_ms: 0,
+                last_notified_ms: 0,
+                is_human_focused: false,
+            }
+            self.entries.push(entry)
+
+            // Cold start / first registration: only notify if immediately entering Blocked/Error and not snapshot restore
+            let mut disp = NotificationDispatch {
+                workspace_id: workspace_id,
+                tab_id: tab_id,
+                pane_id: pane_id,
+                urgency: compute_pane_urgency(entry),
+            }
+            if !is_restore_or_cold_start && (new_state == ProgramState.Blocked || new_state == ProgramState.Error) {
+                let mut updated = entry
+                updated.last_notified_ms = if now_ms == 0 { 1 } else { now_ms }
+                let _ = self.entries.set(self.entries.len() - 1, updated)
+                disp.should_notify = true
+                disp.title = "[" + updated.host + "] " + agent_id + " requires attention"
+                disp.body = summary
+            }
+            return (self, disp)
+        }
+
+        let prev = self.entries.get(idx) ?? { return (self, NotificationDispatch {}) }
+        let transitioned_from_working_to_complete =
+            !is_restore_or_cold_start &&
+            prev.state == ProgramState.Working &&
+            (new_state == ProgramState.Done || new_state == ProgramState.Idle)
+
+        let mut next_counter = self.global_completion_counter
+        let mut next_comp_seq = prev.completion_seq
+        let mut next_seen_seq = prev.seen_seq
+        let mut next_comp_ms = prev.last_completed_ms
+
+        if transitioned_from_working_to_complete {
+            next_counter = self.global_completion_counter + 1
+            next_comp_seq = next_counter
+            next_comp_ms = now_ms
+            if prev.is_human_focused {
+                next_seen_seq = next_comp_seq
+            }
+        }
+
+        let state_changed = prev.state != new_state || prev.blocked_kind != blocked_kind
+        let mut next_entry = AgentPaneInboxEntry {
+            workspace_id: workspace_id,
+            tab_id: tab_id,
+            pane_id: pane_id,
+            parent_pane_id: parent_pane_id,
+            host: if byte_len(host) > 0 { host } else { prev.host },
+            cwd: if byte_len(cwd) > 0 { cwd } else { prev.cwd },
+            agent_id: if byte_len(agent_id) > 0 { agent_id } else { prev.agent_id },
+            summary: if byte_len(summary) > 0 { summary } else { prev.summary },
+            state: new_state,
+            blocked_kind: blocked_kind,
+            has_progress: has_progress,
+            progress: progress,
+            completion_seq: next_comp_seq,
+            seen_seq: next_seen_seq,
+            last_programmatic_read_seq: prev.last_programmatic_read_seq,
+            state_changed_ms: if state_changed { now_ms } else { prev.state_changed_ms },
+            last_completed_ms: next_comp_ms,
+            last_notified_ms: prev.last_notified_ms,
+            is_human_focused: prev.is_human_focused,
+        }
+
+        let urg = compute_pane_urgency(next_entry)
+        let mut disp = NotificationDispatch {
+            workspace_id: workspace_id,
+            tab_id: tab_id,
+            pane_id: pane_id,
+            urgency: urg,
+        }
+
+        let entered_blocked_or_err = !is_restore_or_cold_start && state_changed &&
+            (new_state == ProgramState.Blocked || new_state == ProgramState.Error)
+        let wants_alert = (entered_blocked_or_err || transitioned_from_working_to_complete) && !next_entry.is_human_focused
+
+        if wants_alert {
+            let is_subagent = next_entry.parent_pane_id != 0
+            if is_subagent && transitioned_from_working_to_complete && !entered_blocked_or_err {
+                // Subagent completion toast suppressed until top-level parent completes!
+                disp.suppressed_subagent_completion = true
+            } else if next_entry.last_notified_ms > 0 && now_ms < next_entry.last_notified_ms + INBOX_NOTIFICATION_DEBOUNCE_MS {
+                disp.suppressed_by_debounce = true
+            } else {
+                next_entry.last_notified_ms = if now_ms == 0 { 1 } else { now_ms }
+                disp.should_notify = true
+                disp.title = "[" + next_entry.host + "] " + next_entry.agent_id + " (" + urgency_level_name(urg) + ")"
+                disp.body = next_entry.summary
+            }
+        }
+
+        let _ = self.entries.set(idx, next_entry)
+        return (AgenticInboxStore { entries: self.entries, global_completion_counter: next_counter }, disp)
+    }
+
+    /// Programmatic `kt agent read`: updates orchestrator telemetry `last_programmatic_read_seq`,
+    /// WITHOUT advancing human `seen_seq` (human UnseenDone badge & Attention Ring remain lit!).
+    pub fn mark_programmatic_agent_read(self, pane_id: u32) -> AgenticInboxStore {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return self }
+        let mut e = self.entries.get(idx) ?? { return self }
+        e.last_programmatic_read_seq = e.completion_seq
+        let _ = self.entries.set(idx, e)
+        return self
+    }
+
+    /// Human GUI focus or keyboard input: advances `seen_seq = completion_seq` and clears UnseenDone attention!
+    pub fn mark_human_pane_focus_or_input(self, focused_pane_id: u32) -> AgenticInboxStore {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let mut e = self.entries.get(i) ?? { break }
+            if e.pane_id == focused_pane_id {
+                e.is_human_focused = true
+                e.seen_seq = e.completion_seq
+            } else if e.is_human_focused {
+                e.is_human_focused = false
+            }
+            let _ = self.entries.set(i, e)
+            i = i + 1
+        }
+        return self
+    }
+
+    pub fn rollup_for_tab(self, workspace_id: u32, tab_id: u32) -> RollupBadgeSummary {
+        return compute_filtered_rollup(self.entries, workspace_id, tab_id)
+    }
+
+    pub fn rollup_for_workspace(self, workspace_id: u32) -> RollupBadgeSummary {
+        return compute_filtered_rollup(self.entries, workspace_id, 0)
+    }
+
+    pub fn rollup_global_dock(self) -> RollupBadgeSummary {
+        return compute_filtered_rollup(self.entries, 0, 0)
+    }
+
+    /// Selects the single most urgent pane for one-keystroke Jump-to-Urgent (`Blocked` > `Error` > newest `UnseenDone`).
+    pub fn find_most_urgent_jump_target(self) -> UrgentJumpTarget {
+        let mut best = UrgentJumpTarget { found: false }
+        let mut best_rank: u32 = 0
+        let mut best_subrank: u32 = 0
+        let mut best_seq: u64 = 0
+        let mut best_wait_ms: u64 = 0xffffffffffffffff
+
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.get(i) ?? { break }
+            let urg = compute_pane_urgency(e)
+            let r = urgency_rank(urg)
+            // Only jump to actionable attention states: Blocked (5), Error (4), UnseenDone (3)
+            if r >= 3 {
+                let sub = if urg == InboxUrgencyLevel.Blocked { blocked_kind_subrank(e.blocked_kind) } else { 0 as u32 }
+                let mut take = false
+                if !best.found || r > best_rank {
+                    take = true
+                } else if r == best_rank {
+                    if urg == InboxUrgencyLevel.Blocked {
+                        // Higher blocked severity (auth > permission > question), then longest waiting pane
+                        if sub > best_subrank || (sub == best_subrank && e.state_changed_ms < best_wait_ms) {
+                            take = true
+                        }
+                    } else if urg == InboxUrgencyLevel.UnseenDone {
+                        // Newest unseen completion first!
+                        if e.completion_seq > best_seq {
+                            take = true
+                        }
+                    } else if e.state_changed_ms < best_wait_ms {
+                        take = true
+                    }
+                }
+                if take {
+                    best = UrgentJumpTarget {
+                        found: true,
+                        workspace_id: e.workspace_id,
+                        tab_id: e.tab_id,
+                        pane_id: e.pane_id,
+                        urgency: urg,
+                    }
+                    best_rank = r
+                    best_subrank = sub
+                    best_seq = e.completion_seq
+                    best_wait_ms = e.state_changed_ms
+                }
+            }
+            i = i + 1
+        }
+        return best
+    }
+}
+
+fn compute_filtered_rollup(
+    entries: Vec[AgentPaneInboxEntry],
+    filter_ws: u32,
+    filter_tab: u32,
+) -> RollupBadgeSummary {
+    let mut highest = InboxUrgencyLevel.NoneLevel
+    let mut blocked_c: u32 = 0
+    let mut err_c: u32 = 0
+    let mut unseen_c: u32 = 0
+    let mut work_c: u32 = 0
+    let mut total_c: u32 = 0
+
+    let mut i: i64 = 0
+    while i < entries.len() {
+        let e = entries.get(i) ?? { break }
+        let ws_ok = filter_ws == 0 || e.workspace_id == filter_ws
+        let tab_ok = filter_tab == 0 || e.tab_id == filter_tab
+        if ws_ok && tab_ok {
+            total_c = total_c + 1
+            let urg = compute_pane_urgency(e)
+            if urgency_rank(urg) > urgency_rank(highest) {
+                highest = urg
+            }
+            if urg == InboxUrgencyLevel.Blocked { blocked_c = blocked_c + 1 }
+            else if urg == InboxUrgencyLevel.Error { err_c = err_c + 1 }
+            else if urg == InboxUrgencyLevel.UnseenDone { unseen_c = unseen_c + 1 }
+            else if urg == InboxUrgencyLevel.Working { work_c = work_c + 1 }
+        }
+        i = i + 1
+    }
+
+    let scope_id: u32 = if filter_tab != 0 { filter_tab } else { filter_ws }
+    return RollupBadgeSummary {
+        scope_id: scope_id,
+        highest_urgency: highest,
+        attention_ring_rgb: attention_ring_rgb_for_urgency(highest),
+        blocked_count: blocked_c,
+        error_count: err_c,
+        unseen_done_count: unseen_c,
+        working_count: work_c,
+        total_agents: total_c,
+    }
+}
