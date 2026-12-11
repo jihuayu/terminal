@@ -4,6 +4,7 @@
 package x.terminal.view.interaction_a11y
 
 import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice}
 import x.infra.render.{RectF}
 import x.terminal.core.input_encoder.{MouseActionKind, encode_owner_sgr_1006_mouse}
 import x.terminal.core.vt_session.{VtModeFlags}
@@ -298,4 +299,400 @@ pub fn compute_scrollbar_geometry(
         thumb_rect: RectF { x: track_x, y: thumb_y, w: bar_w, h: thumb_h },
         scroll_ratio: ratio,
     }
+}
+
+// ============================================================================
+// TERMINA-16: Smart Multi-Granularity Selection & Zero-Alloc On-Demand Hover Scanner
+// ============================================================================
+
+pub enum SelectionGranularity {
+    Char,
+    Word,
+    LogicalLine,
+    Rectangular,
+}
+
+pub struct WordBoundaryConfig {
+    pub include_path_chars: bool = true,
+    pub include_url_chars: bool = true,
+}
+
+pub struct CellColSpan {
+    pub col_start: u32,
+    pub col_end: u32,
+}
+
+pub struct RectangularSelectionBox {
+    pub top_row: i32,
+    pub bottom_row: i32,
+    pub left_col: u32,
+    pub right_col: u32,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn normalize_rectangular_selection(
+    anchor_row: i32,
+    anchor_col: u32,
+    active_row: i32,
+    active_col: u32,
+) -> RectangularSelectionBox {
+    let top_row = if anchor_row <= active_row { anchor_row } else { active_row }
+    let bottom_row = if anchor_row >= active_row { anchor_row } else { active_row }
+    let left_col = if anchor_col <= active_col { anchor_col } else { active_col }
+    let right_col = if anchor_col >= active_col { anchor_col } else { active_col }
+    return RectangularSelectionBox {
+        top_row: top_row,
+        bottom_row: bottom_row,
+        left_col: left_col,
+        right_col: right_col,
+    }
+}
+
+// Classifies a scalar for double-click word-boundary selection:
+// 0 = whitespace, 1 = word/identifier/path/URL segment, 2 = punctuation/delimiter.
+@pure
+@no_alloc
+@no_suspend
+pub fn classify_word_char_class(cp: u32, cfg: WordBoundaryConfig) -> u8 {
+    if cp <= 32 { return 0 }
+    if (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95 {
+        return 1
+    }
+    if cp >= 128 {
+        return 1
+    }
+    if cfg.include_path_chars {
+        // '/' (47), '\' (92), '.' (46), '-' (45), ':' (58), '~' (126)
+        if cp == 47 || cp == 92 || cp == 46 || cp == 45 || cp == 58 || cp == 126 {
+            return 1
+        }
+    }
+    if cfg.include_url_chars {
+        // '?' (63), '=' (61), '&' (38), '%' (37), '#' (35), '+' (43), '@' (64)
+        if cp == 63 || cp == 61 || cp == 38 || cp == 37 || cp == 35 || cp == 43 || cp == 64 {
+            return 1
+        }
+    }
+    return 2
+}
+
+pub fn select_word_span_in_ascii_line(line: String, col: u32, cfg: WordBoundaryConfig) -> CellColSpan {
+    let n = byte_len(line)
+    if n <= 0 || (col as i64) >= n {
+        return CellColSpan { col_start: col, col_end: col }
+    }
+    let ci = col as i64
+    let cls = classify_word_char_class(builtin.truncate[u32](byte_at(line, ci)), cfg)
+    let mut s = ci
+    while s > 0 {
+        let prev_cls = classify_word_char_class(builtin.truncate[u32](byte_at(line, s - 1)), cfg)
+        if prev_cls != cls { break }
+        s = s - 1
+    }
+    let mut e = ci + 1
+    while e < n {
+        let next_cls = classify_word_char_class(builtin.truncate[u32](byte_at(line, e)), cfg)
+        if next_cls != cls { break }
+        e = e + 1
+    }
+    // Trim trailing sentence punctuation '.' or ':' from word spans unless it is a root path/drive
+    if cls == 1 {
+        while e > (s + 1) {
+            let tail = byte_at(line, e - 1)
+            if tail == 46 || tail == 58 {
+                e = e - 1
+            } else {
+                break
+            }
+        }
+    }
+    return CellColSpan {
+        col_start: builtin.truncate[u32](s),
+        col_end: builtin.truncate[u32](e),
+    }
+}
+
+// Viewport edge auto-scroll delta during pointer selection drag:
+// > 0 scrolls up into older scrollback; < 0 scrolls down toward live bottom; 0 inside viewport.
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_drag_edge_autoscroll(
+    pointer_y: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    cell_height_px: f32,
+    max_lines_per_tick: i32,
+) -> i32 {
+    if max_lines_per_tick <= 0 || viewport_bottom <= viewport_top {
+        return 0
+    }
+    let ch: f32 = if cell_height_px > 1.0 { cell_height_px } else { 17.0 }
+    if pointer_y < viewport_top {
+        let over = viewport_top - pointer_y
+        let steps = 1 + builtin.lossy_to[i32](over / ch)
+        return if steps > max_lines_per_tick { max_lines_per_tick } else { steps }
+    }
+    if pointer_y > viewport_bottom {
+        let over = pointer_y - viewport_bottom
+        let steps = 1 + builtin.lossy_to[i32](over / ch)
+        let clamped = if steps > max_lines_per_tick { max_lines_per_tick } else { steps }
+        return 0 - clamped
+    }
+    return 0
+}
+
+// Zero-alloc on-demand hover scanner: explicit OSC 8, implicit https?:// URLs,
+// and compiler error coordinates (path/file.kova:128:15, file.cpp(42,8), file.rs:10:5).
+pub enum HoverTargetKind {
+    None,
+    ExplicitOsc8Url,
+    ImplicitUrl,
+    FileLineCol,
+}
+
+pub struct HoverTargetMatch {
+    pub kind: HoverTargetKind = HoverTargetKind.None,
+    pub col_start: u32 = 0,
+    pub col_end: u32 = 0,
+    pub target: String = "",
+    pub line: u32 = 0,
+    pub column: u32 = 0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn hover_is_token_delim(b: i64) -> bool {
+    return b <= 32 || b == 34 || b == 39 || b == 60 || b == 62 || b == 91 || b == 93 || b == 123 || b == 125
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn hover_is_digit(b: i64) -> bool {
+    return b >= 48 && b <= 57
+}
+
+fn hover_parse_u32_range(s: String, start: i64, end: i64) -> Option[u32] {
+    if start >= end || (end - start) > 9 { return None }
+    let mut val: u64 = 0
+    let mut i = start
+    while i < end {
+        let b = byte_at(s, i)
+        if !hover_is_digit(b) { return None }
+        val = (val * 10) + builtin.bitcast[u64](b - 48)
+        i = i + 1
+    }
+    if val == 0 || val > 99999999 { return None }
+    return Some(builtin.truncate[u32](val))
+}
+
+fn hover_looks_like_file_path(s: String, start: i64, end: i64) -> bool {
+    if end <= start { return false }
+    let mut has_dot_or_sep = false
+    let mut has_alpha = false
+    let mut i = start
+    while i < end {
+        let b = byte_at(s, i)
+        if b == 46 || b == 47 || b == 92 { has_dot_or_sep = true }
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { has_alpha = true }
+        i = i + 1
+    }
+    return has_dot_or_sep && has_alpha
+}
+
+fn hover_starts_with_http(s: String, start: i64, end: i64) -> bool {
+    let n = end - start
+    if n >= 8 &&
+        byte_at(s, start) == 104 && byte_at(s, start + 1) == 116 &&
+        byte_at(s, start + 2) == 116 && byte_at(s, start + 3) == 112 &&
+        byte_at(s, start + 4) == 115 && byte_at(s, start + 5) == 58 &&
+        byte_at(s, start + 6) == 47 && byte_at(s, start + 7) == 47 {
+        return true
+    }
+    if n >= 7 &&
+        byte_at(s, start) == 104 && byte_at(s, start + 1) == 116 &&
+        byte_at(s, start + 2) == 116 && byte_at(s, start + 3) == 112 &&
+        byte_at(s, start + 4) == 58 && byte_at(s, start + 5) == 47 &&
+        byte_at(s, start + 6) == 47 {
+        return true
+    }
+    return false
+}
+
+pub fn scan_hover_target_in_text(line_text: String, hover_col: u32) -> HoverTargetMatch {
+    let n = byte_len(line_text)
+    let hc = hover_col as i64
+    if n <= 0 || hc >= n { return HoverTargetMatch {} }
+    if hover_is_token_delim(byte_at(line_text, hc)) { return HoverTargetMatch {} }
+
+    let mut s = hc
+    while s > 0 && !hover_is_token_delim(byte_at(line_text, s - 1)) {
+        s = s - 1
+    }
+    let mut e = hc + 1
+    while e < n && !hover_is_token_delim(byte_at(line_text, e)) {
+        e = e + 1
+    }
+    // Strip leading '(' if token is parenthesized, e.g. "(https://example.com)"
+    while s < e && byte_at(line_text, s) == 40 {
+        s = s + 1
+    }
+    // Trim trailing punctuation ',', ';', '!', '?', '.', ':' (keep ')' temporarily for MSVC (line,col))
+    while e > s {
+        let tb = byte_at(line_text, e - 1)
+        if tb == 44 || tb == 59 || tb == 33 || tb == 63 || tb == 46 || tb == 58 {
+            e = e - 1
+        } else {
+            break
+        }
+    }
+    if e <= s || hc < s || hc >= e { return HoverTargetMatch {} }
+
+    // 1. Implicit https:// or http:// URL
+    if hover_starts_with_http(line_text, s, e) {
+        let mut ue = e
+        while ue > s {
+            let tb = byte_at(line_text, ue - 1)
+            if tb == 41 || tb == 46 || tb == 44 || tb == 59 {
+                ue = ue - 1
+            } else {
+                break
+            }
+        }
+        if ue > s && hc < ue {
+            return HoverTargetMatch {
+                kind: HoverTargetKind.ImplicitUrl,
+                col_start: builtin.truncate[u32](s),
+                col_end: builtin.truncate[u32](ue),
+                target: byte_slice(line_text, s, ue),
+                line: 0,
+                column: 0,
+            }
+        }
+    }
+
+    // 2. MSVC error coordinate: path\file.cpp(42,8) or file.cpp(42)
+    if (e - s) >= 4 && byte_at(line_text, e - 1) == 41 {
+        let mut lp = e - 2
+        while lp > s && byte_at(line_text, lp) != 40 {
+            lp = lp - 1
+        }
+        if lp > s && byte_at(line_text, lp) == 40 && hover_looks_like_file_path(line_text, s, lp) {
+            let mut comma: i64 = -1
+            let mut ci = lp + 1
+            while ci < (e - 1) {
+                if byte_at(line_text, ci) == 44 { comma = ci; break }
+                ci = ci + 1
+            }
+            if comma > (lp + 1) {
+                let ln_opt = hover_parse_u32_range(line_text, lp + 1, comma)
+                let col_opt = hover_parse_u32_range(line_text, comma + 1, e - 1)
+                let ln = ln_opt ?? 0
+                let cl = col_opt ?? 0
+                if ln > 0 && cl > 0 {
+                    return HoverTargetMatch {
+                        kind: HoverTargetKind.FileLineCol,
+                        col_start: builtin.truncate[u32](s),
+                        col_end: builtin.truncate[u32](e),
+                        target: byte_slice(line_text, s, lp),
+                        line: ln,
+                        column: cl,
+                    }
+                }
+            } else {
+                let ln = hover_parse_u32_range(line_text, lp + 1, e - 1) ?? 0
+                if ln > 0 {
+                    return HoverTargetMatch {
+                        kind: HoverTargetKind.FileLineCol,
+                        col_start: builtin.truncate[u32](s),
+                        col_end: builtin.truncate[u32](e),
+                        target: byte_slice(line_text, s, lp),
+                        line: ln,
+                        column: 0,
+                    }
+                }
+            }
+        }
+    }
+
+    // Strip any unmatched trailing ')' for colon-separated formats like "(src/foo.rs:10:5)"
+    let mut ce = e
+    while ce > s && byte_at(line_text, ce - 1) == 41 {
+        ce = ce - 1
+    }
+
+    // 3. Colon-separated compiler error coordinate: path/to/file.kova:128:15 or file.rs:10
+    let mut last_colon: i64 = -1
+    let mut prev_colon: i64 = -1
+    let mut i = ce - 1
+    while i > s {
+        if byte_at(line_text, i) == 58 {
+            if last_colon < 0 {
+                last_colon = i
+            } else {
+                prev_colon = i
+                break
+            }
+        }
+        i = i - 1
+    }
+    if last_colon > s {
+        // Check file:line:col first (preserving Windows drive prefix like D:\path:10:5)
+        if prev_colon > (s + 1) {
+            let ln = hover_parse_u32_range(line_text, prev_colon + 1, last_colon) ?? 0
+            let cl = hover_parse_u32_range(line_text, last_colon + 1, ce) ?? 0
+            if ln > 0 && cl > 0 && hover_looks_like_file_path(line_text, s, prev_colon) {
+                return HoverTargetMatch {
+                    kind: HoverTargetKind.FileLineCol,
+                    col_start: builtin.truncate[u32](s),
+                    col_end: builtin.truncate[u32](ce),
+                    target: byte_slice(line_text, s, prev_colon),
+                    line: ln,
+                    column: cl,
+                }
+            }
+        }
+        // Fallback: file:line
+        if last_colon > (s + 1) {
+            let ln = hover_parse_u32_range(line_text, last_colon + 1, ce) ?? 0
+            if ln > 0 && hover_looks_like_file_path(line_text, s, last_colon) {
+                return HoverTargetMatch {
+                    kind: HoverTargetKind.FileLineCol,
+                    col_start: builtin.truncate[u32](s),
+                    col_end: builtin.truncate[u32](ce),
+                    target: byte_slice(line_text, s, last_colon),
+                    line: ln,
+                    column: 0,
+                }
+            }
+        }
+    }
+
+    return HoverTargetMatch {}
+}
+
+pub fn resolve_hover_click_action(
+    osc8_url: String,
+    line_text: String,
+    hover_col: u32,
+    cmd_or_ctrl_held: bool,
+) -> HoverTargetMatch {
+    if !cmd_or_ctrl_held {
+        return HoverTargetMatch {}
+    }
+    if byte_len(osc8_url) > 0 {
+        return HoverTargetMatch {
+            kind: HoverTargetKind.ExplicitOsc8Url,
+            col_start: hover_col,
+            col_end: hover_col + 1,
+            target: osc8_url,
+            line: 0,
+            column: 0,
+        }
+    }
+    return scan_hover_target_in_text(line_text, hover_col)
 }

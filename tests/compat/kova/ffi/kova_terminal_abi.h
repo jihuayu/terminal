@@ -762,6 +762,143 @@ bool kova_terminal_renderer_v2_set_glyph_opts(kova_terminal_renderer_v2_t* rende
                                               bool custom_glyphs,
                                               bool ligatures);
 
+/* ========================================================================== */
+/* TERMINA-16: Recursive Split Tree, Tabs, Zoom, Close Guard, CWD Inheritance, */
+/*             Smart Selection & Zero-Alloc On-Demand Hover Scanner           */
+/* ========================================================================== */
+
+typedef struct kova_terminal_split_wb kova_terminal_split_wb_t;
+
+typedef enum {
+    KOVA_SPLIT_DIR_HORIZONTAL = 0,
+    KOVA_SPLIT_DIR_VERTICAL = 1,
+} kova_terminal_split_dir_c_t;
+
+typedef enum {
+    KOVA_FOCUS_DIR_LEFT = 0,
+    KOVA_FOCUS_DIR_RIGHT = 1,
+    KOVA_FOCUS_DIR_UP = 2,
+    KOVA_FOCUS_DIR_DOWN = 3,
+} kova_terminal_focus_dir_c_t;
+
+typedef enum {
+    KOVA_CLOSE_PANE_OK = 0,
+    KOVA_CLOSE_PANE_BLOCKED_FOREGROUND = 1,
+    KOVA_CLOSE_PANE_NOT_FOUND = 2,
+} kova_terminal_close_pane_status_c_t;
+
+typedef enum {
+    KOVA_HOVER_TARGET_NONE = 0,
+    KOVA_HOVER_TARGET_EXPLICIT_OSC8_URL = 1,
+    KOVA_HOVER_TARGET_IMPLICIT_URL = 2,
+    KOVA_HOVER_TARGET_FILE_LINE_COL = 3,
+} kova_terminal_hover_kind_c_t;
+
+typedef struct {
+    uint32_t pane_id;
+    uint32_t tab_id;
+    float x;
+    float y;
+    float w;
+    float h;
+    uint32_t cols;
+    uint32_t rows;
+    bool zoomed;
+} kova_terminal_pane_layout_c_t;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t col_start;
+    uint32_t col_end;
+    uint32_t line;
+    uint32_t column;
+    uint32_t target_len;
+} kova_terminal_hover_target_c_t;
+
+kova_terminal_split_wb_t* kova_terminal_split_wb_create(void);
+void kova_terminal_split_wb_destroy(kova_terminal_split_wb_t* wb);
+bool kova_terminal_split_wb_open_tab(kova_terminal_split_wb_t* wb,
+                                     uint32_t tab_id,
+                                     uint32_t pane_id,
+                                     kova_vt_session_t* session,
+                                     const char* initial_cwd_or_null);
+bool kova_terminal_split_wb_split_pane(kova_terminal_split_wb_t* wb,
+                                       uint32_t target_pane_id,
+                                       uint32_t new_pane_id,
+                                       kova_vt_session_t* new_session,
+                                       uint32_t split_dir,
+                                       uint32_t ratio_x1000,
+                                       uint32_t* out_split_node_id);
+bool kova_terminal_split_wb_resize_splitter(kova_terminal_split_wb_t* wb,
+                                            uint32_t split_node_id,
+                                            uint32_t new_ratio_x1000);
+size_t kova_terminal_split_wb_compute_layout(kova_terminal_split_wb_t* wb,
+                                             uint32_t tab_id,
+                                             float viewport_w,
+                                             float viewport_h,
+                                             float cell_w,
+                                             float cell_h,
+                                             float padding_px,
+                                             float splitter_px,
+                                             bool apply_vt_resize,
+                                             kova_terminal_pane_layout_c_t* out_rects,
+                                             size_t max_rects);
+bool kova_terminal_split_wb_focus_pane(kova_terminal_split_wb_t* wb, uint32_t pane_id);
+bool kova_terminal_split_wb_switch_tab(kova_terminal_split_wb_t* wb, uint32_t tab_id);
+uint32_t kova_terminal_split_wb_active_tab(const kova_terminal_split_wb_t* wb);
+uint32_t kova_terminal_split_wb_focused_pane(const kova_terminal_split_wb_t* wb);
+uint32_t kova_terminal_split_wb_toggle_zoom(kova_terminal_split_wb_t* wb);
+uint32_t kova_terminal_split_wb_zoomed_pane(const kova_terminal_split_wb_t* wb, uint32_t tab_id);
+uint32_t kova_terminal_split_wb_focus_direction(kova_terminal_split_wb_t* wb,
+                                                uint32_t direction,
+                                                float viewport_w,
+                                                float viewport_h,
+                                                float cell_w,
+                                                float cell_h,
+                                                float padding_px,
+                                                float splitter_px);
+uint32_t kova_terminal_split_wb_close_pane(kova_terminal_split_wb_t* wb,
+                                           uint32_t pane_id,
+                                           bool has_foreground_process,
+                                           bool user_confirmed);
+size_t kova_terminal_split_wb_pane_cwd(const kova_terminal_split_wb_t* wb,
+                                       uint32_t pane_id,
+                                       char* out_buf,
+                                       size_t buf_cap);
+uint32_t kova_terminal_multipane_sync_split_wb_visibility(kova_terminal_multipane_t* mp,
+                                                          const kova_terminal_split_wb_t* wb);
+
+bool kova_terminal_select_word_at(const kova_vt_session_t* session,
+                                  uint32_t col,
+                                  uint32_t row,
+                                  bool include_path_chars,
+                                  bool include_url_chars,
+                                  uint32_t* out_col_start,
+                                  uint32_t* out_col_end);
+bool kova_terminal_select_logical_line_at(const kova_vt_session_t* session,
+                                          uint32_t row,
+                                          uint32_t* out_start_row,
+                                          uint32_t* out_end_row);
+size_t kova_terminal_extract_rect_selection_utf8(const kova_vt_session_t* session,
+                                                 uint32_t start_row,
+                                                 uint32_t start_col,
+                                                 uint32_t end_row,
+                                                 uint32_t end_col,
+                                                 char* out_utf8,
+                                                 size_t buf_cap);
+int32_t kova_terminal_drag_edge_autoscroll(float pointer_y,
+                                           float viewport_top,
+                                           float viewport_bottom,
+                                           float cell_height_px,
+                                           int32_t max_lines_per_tick);
+bool kova_terminal_scan_hover_at(const kova_vt_session_t* session,
+                                 uint32_t col,
+                                 uint32_t row,
+                                 bool cmd_or_ctrl_held,
+                                 kova_terminal_hover_target_c_t* out_meta,
+                                 char* out_target_buf,
+                                 size_t target_cap);
+
 #ifdef __cplusplus
 }
 #endif

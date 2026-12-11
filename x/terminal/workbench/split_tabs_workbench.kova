@@ -505,3 +505,706 @@ pub fn SplitTabsTerminalWorkbench(props: SplitWorkbenchViewProps) -> UiNode {
         children: UiChildren.from_slice([tab_bar, split_grid, history_footer]),
     })
 }
+
+// ============================================================================
+// TERMINA-16: Recursive Binary Split Tree, Multi-Tab Bar, Zoom, Close Guard & CWD Inheritance
+// ============================================================================
+
+pub enum FocusDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+pub enum ClosePaneOutcome {
+    Closed,
+    BlockedForegroundProcess,
+    PaneNotFound,
+}
+
+pub enum SplitTreeNodeKind {
+    Leaf,
+    Split,
+}
+
+pub struct SplitTreeNode {
+    pub node_id: u32,
+    pub tab_id: u32,
+    pub kind: SplitTreeNodeKind,
+    pub pane_id: u32 = 0,
+    pub split_dir: SplitDirection = SplitDirection.HorizontalLeftRight,
+    pub ratio_x1000: u32 = 500,
+    pub left_node_id: u32 = 0,
+    pub right_node_id: u32 = 0,
+    pub parent_node_id: u32 = 0,
+}
+
+pub struct TabDescriptor {
+    pub tab_id: u32,
+    pub title: String,
+    pub root_node_id: u32,
+    pub focused_pane_id: u32,
+    pub zoomed_pane_id: u32 = 0,
+}
+
+pub struct PaneLayoutRect {
+    pub pane_id: u32,
+    pub tab_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub cols: u32,
+    pub rows: u32,
+    pub zoomed: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn clamp_split_ratio_x1000(ratio_x1000: u32) -> u32 {
+    if ratio_x1000 < 100 { return 100 }
+    if ratio_x1000 > 900 { return 900 }
+    return ratio_x1000
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn derive_pane_grid_cells(
+    pane_w: f32,
+    pane_h: f32,
+    cell_w: f32,
+    cell_h: f32,
+    padding_px: f32,
+) -> (u32, u32) {
+    let cw: f32 = if cell_w > 1.0 { cell_w } else { 8.0 }
+    let ch: f32 = if cell_h > 1.0 { cell_h } else { 17.0 }
+    let pad: f32 = if padding_px > 0.0 { padding_px } else { 0.0 }
+    let usable_w: f32 = if pane_w > (pad * 2.0) { pane_w - (pad * 2.0) } else { cw * 2.0 }
+    let usable_h: f32 = if pane_h > (pad * 2.0) { pane_h - (pad * 2.0) } else { ch }
+    let raw_c = builtin.lossy_to[u32](usable_w / cw)
+    let raw_r = builtin.lossy_to[u32](usable_h / ch)
+    let cols: u32 = if raw_c < 2 { 2 } else { raw_c }
+    let rows: u32 = if raw_r < 1 { 1 } else { raw_r }
+    return (cols, rows)
+}
+
+pub struct RecursiveSplitWorkbench {
+    pub active_tab_id: u32 = 0,
+    pub active_input_owner_pane_id: u32 = 0,
+    pub next_node_id: u32 = 1,
+    pub tabs: Vec[TabDescriptor],
+    pub nodes: Vec[SplitTreeNode],
+    pub panes: Vec[WorkbenchPaneDescriptor],
+}
+
+impl RecursiveSplitWorkbench {
+    pub fn create() -> RecursiveSplitWorkbench {
+        return RecursiveSplitWorkbench {
+            active_tab_id: 0,
+            active_input_owner_pane_id: 0,
+            next_node_id: 1,
+            tabs: Vec[TabDescriptor].new(),
+            nodes: Vec[SplitTreeNode].new(),
+            panes: Vec[WorkbenchPaneDescriptor].new(),
+        }
+    }
+
+    pub fn destroy(self) {
+        let RecursiveSplitWorkbench { tabs, nodes, panes, .. } = self
+        tabs.destroy()
+        nodes.destroy()
+        panes.destroy()
+    }
+
+    fn find_tab_index(self, tab_id: u32) -> i64 {
+        let mut i: i64 = 0
+        while i < self.tabs.len() {
+            let t = self.tabs.get(i) ?? { break }
+            if t.tab_id == tab_id { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn find_node_index(self, node_id: u32) -> i64 {
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let n = self.nodes.get(i) ?? { break }
+            if n.node_id == node_id { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn find_leaf_node_index_for_pane(self, pane_id: u32) -> i64 {
+        let mut i: i64 = 0
+        while i < self.nodes.len() {
+            let n = self.nodes.get(i) ?? { break }
+            if n.kind == SplitTreeNodeKind.Leaf && n.pane_id == pane_id { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn find_pane_index(self, pane_id: u32) -> i64 {
+        let mut i: i64 = 0
+        while i < self.panes.len() {
+            let p = self.panes.get(i) ?? { break }
+            if p.pane_id == pane_id { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    pub fn get_pane_cwd(self, pane_id: u32) -> String {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return "~" }
+        let p = self.panes.get(idx) ?? { return "~" }
+        return p.cwd
+    }
+
+    pub fn set_pane_cwd(mut self, pane_id: u32, cwd: String) -> bool {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return false }
+        let p = self.panes.get(idx) ?? { return false }
+        let _ = self.panes.set(idx, WorkbenchPaneDescriptor {
+            pane_id: p.pane_id,
+            tab_id: p.tab_id,
+            session_id: p.session_id,
+            mirror_of_pane_id: p.mirror_of_pane_id,
+            split_dir: p.split_dir,
+            ratio_x100: p.ratio_x100,
+            cwd: cwd,
+            rx_bytes: p.rx_bytes,
+        })
+        return true
+    }
+
+    pub fn open_tab(mut self, tab_id: u32, title: String, pane_id: u32, session_id: u64, cwd: String) -> bool {
+        if tab_id == 0 || pane_id == 0 || self.find_tab_index(tab_id) >= 0 || self.find_pane_index(pane_id) >= 0 {
+            return false
+        }
+        let nid = self.next_node_id
+        self.next_node_id = self.next_node_id + 1
+        self.nodes.push(SplitTreeNode {
+            node_id: nid,
+            tab_id: tab_id,
+            kind: SplitTreeNodeKind.Leaf,
+            pane_id: pane_id,
+        })
+        self.tabs.push(TabDescriptor {
+            tab_id: tab_id,
+            title: title,
+            root_node_id: nid,
+            focused_pane_id: pane_id,
+            zoomed_pane_id: 0,
+        })
+        self.panes.push(WorkbenchPaneDescriptor {
+            pane_id: pane_id,
+            tab_id: tab_id,
+            session_id: session_id,
+            cwd: cwd,
+        })
+        self.active_tab_id = tab_id
+        self.active_input_owner_pane_id = pane_id
+        return true
+    }
+
+    // Opens a new tab inheriting the currently focused pane's OSC 7 working directory.
+    pub fn open_tab_inheriting_cwd(mut self, tab_id: u32, title: String, pane_id: u32, session_id: u64) -> bool {
+        let inherited = if self.active_input_owner_pane_id != 0 {
+            self.get_pane_cwd(self.active_input_owner_pane_id)
+        } else {
+            "~"
+        }
+        return self.open_tab(tab_id, title, pane_id, session_id, inherited)
+    }
+
+    // Recursively splits `target_pane_id` into a binary split node (left=target, right=new_pane),
+    // inheriting target's OSC 7 cwd. Returns new split node_id (0 on error).
+    pub fn split_pane(
+        mut self,
+        target_pane_id: u32,
+        new_pane_id: u32,
+        new_session_id: u64,
+        dir: SplitDirection,
+        ratio_x1000: u32,
+    ) -> u32 {
+        if target_pane_id == 0 || new_pane_id == 0 || self.find_pane_index(new_pane_id) >= 0 {
+            return 0
+        }
+        let leaf_idx = self.find_leaf_node_index_for_pane(target_pane_id)
+        if leaf_idx < 0 { return 0 }
+        let old_leaf = self.nodes.get(leaf_idx) ?? { return 0 }
+        let tab_idx = self.find_tab_index(old_leaf.tab_id)
+        if tab_idx < 0 { return 0 }
+        let inherited_cwd = self.get_pane_cwd(target_pane_id)
+        let clamped_ratio = clamp_split_ratio_x1000(ratio_x1000)
+
+        let split_id = self.next_node_id
+        let new_leaf_id = split_id + 1
+        self.next_node_id = split_id + 2
+
+        let old_parent_id = old_leaf.parent_node_id
+        // Re-parent old_leaf under split_id
+        let _ = self.nodes.set(leaf_idx, SplitTreeNode {
+            node_id: old_leaf.node_id,
+            tab_id: old_leaf.tab_id,
+            kind: SplitTreeNodeKind.Leaf,
+            pane_id: old_leaf.pane_id,
+            split_dir: old_leaf.split_dir,
+            ratio_x1000: old_leaf.ratio_x1000,
+            left_node_id: 0,
+            right_node_id: 0,
+            parent_node_id: split_id,
+        })
+        // Add new_leaf under split_id
+        self.nodes.push(SplitTreeNode {
+            node_id: new_leaf_id,
+            tab_id: old_leaf.tab_id,
+            kind: SplitTreeNodeKind.Leaf,
+            pane_id: new_pane_id,
+            parent_node_id: split_id,
+        })
+        // Add split node replacing old_leaf at old_parent_id (or tab root)
+        self.nodes.push(SplitTreeNode {
+            node_id: split_id,
+            tab_id: old_leaf.tab_id,
+            kind: SplitTreeNodeKind.Split,
+            pane_id: 0,
+            split_dir: dir,
+            ratio_x1000: clamped_ratio,
+            left_node_id: old_leaf.node_id,
+            right_node_id: new_leaf_id,
+            parent_node_id: old_parent_id,
+        })
+
+        if old_parent_id == 0 {
+            let tab = self.tabs.get(tab_idx) ?? { return 0 }
+            let _ = self.tabs.set(tab_idx, TabDescriptor {
+                tab_id: tab.tab_id,
+                title: tab.title,
+                root_node_id: split_id,
+                focused_pane_id: new_pane_id,
+                zoomed_pane_id: 0,
+            })
+        } else {
+            let pidx = self.find_node_index(old_parent_id)
+            if pidx >= 0 {
+                let pnode = self.nodes.get(pidx) ?? { return 0 }
+                let nl = if pnode.left_node_id == old_leaf.node_id { split_id } else { pnode.left_node_id }
+                let nr = if pnode.right_node_id == old_leaf.node_id { split_id } else { pnode.right_node_id }
+                let _ = self.nodes.set(pidx, SplitTreeNode {
+                    node_id: pnode.node_id,
+                    tab_id: pnode.tab_id,
+                    kind: pnode.kind,
+                    pane_id: pnode.pane_id,
+                    split_dir: pnode.split_dir,
+                    ratio_x1000: pnode.ratio_x1000,
+                    left_node_id: nl,
+                    right_node_id: nr,
+                    parent_node_id: pnode.parent_node_id,
+                })
+            }
+            let tab = self.tabs.get(tab_idx) ?? { return 0 }
+            let _ = self.tabs.set(tab_idx, TabDescriptor {
+                tab_id: tab.tab_id,
+                title: tab.title,
+                root_node_id: tab.root_node_id,
+                focused_pane_id: new_pane_id,
+                zoomed_pane_id: 0,
+            })
+        }
+
+        self.panes.push(WorkbenchPaneDescriptor {
+            pane_id: new_pane_id,
+            tab_id: old_leaf.tab_id,
+            session_id: new_session_id,
+            split_dir: dir,
+            ratio_x100: clamped_ratio / 10,
+            cwd: inherited_cwd,
+        })
+        self.active_tab_id = old_leaf.tab_id
+        self.active_input_owner_pane_id = new_pane_id
+        return split_id
+    }
+
+    pub fn resize_splitter(mut self, split_node_id: u32, new_ratio_x1000: u32) -> bool {
+        let idx = self.find_node_index(split_node_id)
+        if idx < 0 { return false }
+        let n = self.nodes.get(idx) ?? { return false }
+        if n.kind != SplitTreeNodeKind.Split { return false }
+        let _ = self.nodes.set(idx, SplitTreeNode {
+            node_id: n.node_id,
+            tab_id: n.tab_id,
+            kind: SplitTreeNodeKind.Split,
+            pane_id: 0,
+            split_dir: n.split_dir,
+            ratio_x1000: clamp_split_ratio_x1000(new_ratio_x1000),
+            left_node_id: n.left_node_id,
+            right_node_id: n.right_node_id,
+            parent_node_id: n.parent_node_id,
+        })
+        return true
+    }
+
+    pub fn switch_tab(mut self, tab_id: u32) -> bool {
+        let idx = self.find_tab_index(tab_id)
+        if idx < 0 { return false }
+        let tab = self.tabs.get(idx) ?? { return false }
+        self.active_tab_id = tab_id
+        self.active_input_owner_pane_id = tab.focused_pane_id
+        return true
+    }
+
+    pub fn focus_pane(mut self, pane_id: u32) -> bool {
+        let pidx = self.find_pane_index(pane_id)
+        if pidx < 0 { return false }
+        let p = self.panes.get(pidx) ?? { return false }
+        let tidx = self.find_tab_index(p.tab_id)
+        if tidx < 0 { return false }
+        let tab = self.tabs.get(tidx) ?? { return false }
+        let next_zoom = if tab.zoomed_pane_id != 0 { pane_id } else { 0 }
+        let _ = self.tabs.set(tidx, TabDescriptor {
+            tab_id: tab.tab_id,
+            title: tab.title,
+            root_node_id: tab.root_node_id,
+            focused_pane_id: pane_id,
+            zoomed_pane_id: next_zoom,
+        })
+        self.active_tab_id = p.tab_id
+        self.active_input_owner_pane_id = pane_id
+        return true
+    }
+
+    pub fn toggle_zoom_focused_pane(mut self) -> u32 {
+        let tidx = self.find_tab_index(self.active_tab_id)
+        if tidx < 0 { return 0 }
+        let tab = self.tabs.get(tidx) ?? { return 0 }
+        let next_zoom: u32 = if tab.zoomed_pane_id == 0 { tab.focused_pane_id } else { 0 }
+        let _ = self.tabs.set(tidx, TabDescriptor {
+            tab_id: tab.tab_id,
+            title: tab.title,
+            root_node_id: tab.root_node_id,
+            focused_pane_id: tab.focused_pane_id,
+            zoomed_pane_id: next_zoom,
+        })
+        return next_zoom
+    }
+
+    pub fn zoomed_pane_in_tab(self, tab_id: u32) -> u32 {
+        let tidx = self.find_tab_index(tab_id)
+        if tidx < 0 { return 0 }
+        let tab = self.tabs.get(tidx) ?? { return 0 }
+        return tab.zoomed_pane_id
+    }
+
+    fn first_leaf_pane_under(self, node_id: u32) -> u32 {
+        let mut cur = node_id
+        let mut guard: u32 = 0
+        while cur != 0 && guard < 128 {
+            let idx = self.find_node_index(cur)
+            if idx < 0 { return 0 }
+            let n = self.nodes.get(idx) ?? { return 0 }
+            if n.kind == SplitTreeNodeKind.Leaf { return n.pane_id }
+            cur = n.left_node_id
+            guard = guard + 1
+        }
+        return 0
+    }
+
+    fn collect_layout_recursive(
+        self,
+        node_id: u32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cell_w: f32,
+        cell_h: f32,
+        padding_px: f32,
+        splitter_px: f32,
+        out: Vec[PaneLayoutRect],
+    ) -> void {
+        let idx = self.find_node_index(node_id)
+        if idx < 0 { return }
+        let n = self.nodes.get(idx) ?? { return }
+        if n.kind == SplitTreeNodeKind.Leaf {
+            let (cols, rows) = derive_pane_grid_cells(w, h, cell_w, cell_h, padding_px)
+            out.push(PaneLayoutRect {
+                pane_id: n.pane_id,
+                tab_id: n.tab_id,
+                x: x,
+                y: y,
+                w: w,
+                h: h,
+                cols: cols,
+                rows: rows,
+                zoomed: false,
+            })
+            return
+        }
+        let sp: f32 = if splitter_px > 0.0 { splitter_px } else { 0.0 }
+        let frac: f32 = (builtin.lossy_to[f32](clamp_split_ratio_x1000(n.ratio_x1000))) / 1000.0
+        if n.split_dir == SplitDirection.HorizontalLeftRight {
+            let avail = if w > sp { w - sp } else { 0.0 }
+            let lw = avail * frac
+            let rw = avail - lw
+            self.collect_layout_recursive(n.left_node_id, x, y, lw, h, cell_w, cell_h, padding_px, sp, out)
+            self.collect_layout_recursive(n.right_node_id, x + lw + sp, y, rw, h, cell_w, cell_h, padding_px, sp, out)
+        } else {
+            let avail = if h > sp { h - sp } else { 0.0 }
+            let th = avail * frac
+            let bh = avail - th
+            self.collect_layout_recursive(n.left_node_id, x, y, w, th, cell_w, cell_h, padding_px, sp, out)
+            self.collect_layout_recursive(n.right_node_id, x, y + th + sp, w, bh, cell_w, cell_h, padding_px, sp, out)
+        }
+    }
+
+    pub fn compute_tab_layout(
+        self,
+        tab_id: u32,
+        viewport_w: f32,
+        viewport_h: f32,
+        cell_w: f32,
+        cell_h: f32,
+        padding_px: f32,
+        splitter_px: f32,
+    ) -> Vec[PaneLayoutRect] {
+        let out = Vec[PaneLayoutRect].new()
+        let tidx = self.find_tab_index(tab_id)
+        if tidx < 0 { return out }
+        let tab = self.tabs.get(tidx) ?? { return out }
+        if tab.zoomed_pane_id != 0 {
+            let (cols, rows) = derive_pane_grid_cells(viewport_w, viewport_h, cell_w, cell_h, padding_px)
+            out.push(PaneLayoutRect {
+                pane_id: tab.zoomed_pane_id,
+                tab_id: tab_id,
+                x: 0.0,
+                y: 0.0,
+                w: viewport_w,
+                h: viewport_h,
+                cols: cols,
+                rows: rows,
+                zoomed: true,
+            })
+            return out
+        }
+        self.collect_layout_recursive(
+            tab.root_node_id, 0.0, 0.0, viewport_w, viewport_h,
+            cell_w, cell_h, padding_px, splitter_px, out,
+        )
+        return out
+    }
+
+    pub fn focus_direction(
+        mut self,
+        dir: FocusDirection,
+        viewport_w: f32,
+        viewport_h: f32,
+        cell_w: f32,
+        cell_h: f32,
+        padding_px: f32,
+        splitter_px: f32,
+    ) -> u32 {
+        let rects = self.compute_tab_layout(
+            self.active_tab_id, viewport_w, viewport_h, cell_w, cell_h, padding_px, splitter_px,
+        )
+        defer rects.destroy()
+        let cur_pane = self.active_input_owner_pane_id
+        let mut cur_idx: i64 = -1
+        let mut i: i64 = 0
+        while i < rects.len() {
+            let r = rects.get(i) ?? { break }
+            if r.pane_id == cur_pane { cur_idx = i; break }
+            i = i + 1
+        }
+        if cur_idx < 0 { return cur_pane }
+        let cur = rects.get(cur_idx) ?? { return cur_pane }
+        let cur_cx = cur.x + (cur.w * 0.5)
+        let cur_cy = cur.y + (cur.h * 0.5)
+
+        let mut best_pane: u32 = cur_pane
+        let mut best_score: f32 = 1000000000.0
+        let mut j: i64 = 0
+        while j < rects.len() {
+            if j != cur_idx {
+                let c = rects.get(j) ?? { break }
+                let cx = c.x + (c.w * 0.5)
+                let cy = c.y + (c.h * 0.5)
+                let mut valid = false
+                let mut primary_dist: f32 = 0.0
+                let mut ortho_dist: f32 = 0.0
+                if dir == FocusDirection.Right {
+                    if cx > cur_cx && c.x >= (cur.x + cur.w - 2.0) {
+                        valid = true
+                        primary_dist = c.x - (cur.x + cur.w)
+                        ortho_dist = if cy >= cur_cy { cy - cur_cy } else { cur_cy - cy }
+                    }
+                } else if dir == FocusDirection.Left {
+                    if cx < cur_cx && (c.x + c.w) <= (cur.x + 2.0) {
+                        valid = true
+                        primary_dist = cur.x - (c.x + c.w)
+                        ortho_dist = if cy >= cur_cy { cy - cur_cy } else { cur_cy - cy }
+                    }
+                } else if dir == FocusDirection.Down {
+                    if cy > cur_cy && c.y >= (cur.y + cur.h - 2.0) {
+                        valid = true
+                        primary_dist = c.y - (cur.y + cur.h)
+                        ortho_dist = if cx >= cur_cx { cx - cur_cx } else { cur_cx - cx }
+                    }
+                } else {
+                    if cy < cur_cy && (c.y + c.h) <= (cur.y + 2.0) {
+                        valid = true
+                        primary_dist = cur.y - (c.y + c.h)
+                        ortho_dist = if cx >= cur_cx { cx - cur_cx } else { cur_cx - cx }
+                    }
+                }
+                if valid {
+                    let zero_f: f32 = 0.0
+                    let four_f: f32 = 4.0
+                    let pd: f32 = if primary_dist < zero_f { zero_f } else { primary_dist }
+                    let score: f32 = (pd * four_f) + ortho_dist
+                    if score < best_score {
+                        best_score = score
+                        best_pane = c.pane_id
+                    }
+                }
+            }
+            j = j + 1
+        }
+        if best_pane != cur_pane {
+            let _ = self.focus_pane(best_pane)
+        }
+        return best_pane
+    }
+
+    // Active-process close guard + binary tree collapse on leaf removal.
+    pub fn request_close_pane(
+        mut self,
+        pane_id: u32,
+        has_foreground_process: bool,
+        user_confirmed: bool,
+    ) -> ClosePaneOutcome {
+        let leaf_idx = self.find_leaf_node_index_for_pane(pane_id)
+        if leaf_idx < 0 { return ClosePaneOutcome.PaneNotFound }
+        if has_foreground_process && !user_confirmed {
+            return ClosePaneOutcome.BlockedForegroundProcess
+        }
+        let leaf = self.nodes.get(leaf_idx) ?? { return ClosePaneOutcome.PaneNotFound }
+        let tidx = self.find_tab_index(leaf.tab_id)
+        if tidx < 0 { return ClosePaneOutcome.PaneNotFound }
+        let tab = self.tabs.get(tidx) ?? { return ClosePaneOutcome.PaneNotFound }
+
+        // Mark pane_id removed in panes vector by setting pane_id = 0, tab_id = 0
+        let pidx = self.find_pane_index(pane_id)
+        if pidx >= 0 {
+            let _ = self.panes.set(pidx, WorkbenchPaneDescriptor {
+                pane_id: 0,
+                tab_id: 0,
+                session_id: 0,
+            })
+        }
+
+        if leaf.parent_node_id == 0 {
+            // Closing the last pane in this tab: mark tab root_node_id = 0, tab_id = 0
+            let _ = self.nodes.set(leaf_idx, SplitTreeNode {
+                node_id: 0,
+                tab_id: 0,
+                kind: SplitTreeNodeKind.Leaf,
+                pane_id: 0,
+            })
+            let _ = self.tabs.set(tidx, TabDescriptor {
+                tab_id: 0,
+                title: "",
+                root_node_id: 0,
+                focused_pane_id: 0,
+                zoomed_pane_id: 0,
+            })
+            if self.active_tab_id == leaf.tab_id {
+                self.active_tab_id = 0
+                self.active_input_owner_pane_id = 0
+                let mut k: i64 = 0
+                while k < self.tabs.len() {
+                    let ot = self.tabs.get(k) ?? { break }
+                    if ot.tab_id != 0 {
+                        self.active_tab_id = ot.tab_id
+                        self.active_input_owner_pane_id = ot.focused_pane_id
+                        break
+                    }
+                    k = k + 1
+                }
+            }
+            return ClosePaneOutcome.Closed
+        }
+
+        // Collapse parent binary split node and promote sibling subtree
+        let parent_idx = self.find_node_index(leaf.parent_node_id)
+        if parent_idx < 0 { return ClosePaneOutcome.Closed }
+        let parent = self.nodes.get(parent_idx) ?? { return ClosePaneOutcome.Closed }
+        let sib_id = if parent.left_node_id == leaf.node_id { parent.right_node_id } else { parent.left_node_id }
+        let sib_idx = self.find_node_index(sib_id)
+        if sib_idx >= 0 {
+            let sib = self.nodes.get(sib_idx) ?? { return ClosePaneOutcome.Closed }
+            let _ = self.nodes.set(sib_idx, SplitTreeNode {
+                node_id: sib.node_id,
+                tab_id: sib.tab_id,
+                kind: sib.kind,
+                pane_id: sib.pane_id,
+                split_dir: sib.split_dir,
+                ratio_x1000: sib.ratio_x1000,
+                left_node_id: sib.left_node_id,
+                right_node_id: sib.right_node_id,
+                parent_node_id: parent.parent_node_id,
+            })
+        }
+
+        let mut next_root = tab.root_node_id
+        if parent.parent_node_id == 0 {
+            next_root = sib_id
+        } else {
+            let gp_idx = self.find_node_index(parent.parent_node_id)
+            if gp_idx >= 0 {
+                let gp = self.nodes.get(gp_idx) ?? { return ClosePaneOutcome.Closed }
+                let nl = if gp.left_node_id == parent.node_id { sib_id } else { gp.left_node_id }
+                let nr = if gp.right_node_id == parent.node_id { sib_id } else { gp.right_node_id }
+                let _ = self.nodes.set(gp_idx, SplitTreeNode {
+                    node_id: gp.node_id,
+                    tab_id: gp.tab_id,
+                    kind: gp.kind,
+                    pane_id: gp.pane_id,
+                    split_dir: gp.split_dir,
+                    ratio_x1000: gp.ratio_x1000,
+                    left_node_id: nl,
+                    right_node_id: nr,
+                    parent_node_id: gp.parent_node_id,
+                })
+            }
+        }
+
+        // Tombstone closed leaf & collapsed parent split node
+        let _ = self.nodes.set(leaf_idx, SplitTreeNode { node_id: 0, tab_id: 0, kind: SplitTreeNodeKind.Leaf, pane_id: 0 })
+        let _ = self.nodes.set(parent_idx, SplitTreeNode { node_id: 0, tab_id: 0, kind: SplitTreeNodeKind.Leaf, pane_id: 0 })
+
+        let next_focus = if tab.focused_pane_id == pane_id {
+            self.first_leaf_pane_under(sib_id)
+        } else {
+            tab.focused_pane_id
+        }
+        let next_zoom: u32 = if tab.zoomed_pane_id == pane_id { 0 } else { tab.zoomed_pane_id }
+        let _ = self.tabs.set(tidx, TabDescriptor {
+            tab_id: tab.tab_id,
+            title: tab.title,
+            root_node_id: next_root,
+            focused_pane_id: next_focus,
+            zoomed_pane_id: next_zoom,
+        })
+        if self.active_tab_id == leaf.tab_id {
+            self.active_input_owner_pane_id = next_focus
+        }
+        return ClosePaneOutcome.Closed
+    }
+}
