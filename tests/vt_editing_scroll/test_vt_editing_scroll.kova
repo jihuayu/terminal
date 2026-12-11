@@ -1,0 +1,105 @@
+//! Pure-Kova unit tests for TERMINA-6 (ICH/DCH/ECH/REP, IL/DL, VPA/CNL/CPL/VPR/HPR, RI/SD/IND/NEL).
+
+package tests.vt_editing_scroll
+
+import x.terminal.core.raw_mem.{ATTR_WIDE_CONT, RawBuf, VtCellC, kova_pty_pal_free}
+import x.terminal.core.vt_engine.{
+    VtSessionObj, plane_phys_row, vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast,
+}
+
+@io
+fn feed_lit(s: usize, lit: string) -> void {
+    let mut b = RawBuf.empty()
+    let _ = b.set_lit(lit)
+    let ok = vt_session_feed_fast(s, b.ptr, b.len)
+    if b.ptr != 0 { unsafe { kova_pty_pal_free(b.ptr) } }
+    assert(ok)
+}
+
+fn read_cell(s: usize, row: u32, col: u32) -> VtCellC {
+    let obj = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s), 0) }
+    let p = if obj.use_alternate { obj.alternate } else { obj.primary }
+    let pr = plane_phys_row(p, row)
+    return unsafe { ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), ((pr * obj.cols) + col) as i64) }
+}
+
+@io
+fn test_pure_kova_editing_and_reverse_scroll() -> void {
+    let s = vt_session_create_obj(12, 5)
+    assert(s != 0)
+
+    // 1. ICH / DCH / ECH / REP with CJK boundary cleanup
+    feed_lit(s, "A中B")
+    // Move to col 2 (right half of '中') and ICH 1 -> blanks col 1 & 2, shifts 'B' to col 4
+    feed_lit(s, "\x1b[1;3H\x1b[@")
+    assert_eq(read_cell(s, 0, 0).codepoint, 65) // 'A'
+    assert_eq(read_cell(s, 0, 1).codepoint, 32) // sanitized lead half
+    assert_eq(read_cell(s, 0, 2).codepoint, 32) // inserted blank
+    assert_eq(read_cell(s, 0, 3).codepoint, 32) // shifted blanked right half
+    assert_eq(read_cell(s, 0, 4).codepoint, 66) // 'B'
+    assert_eq(read_cell(s, 0, 2).attrs & ATTR_WIDE_CONT, 0)
+
+    // DCH 3 at col 1 -> 'B' shifts back to col 1
+    feed_lit(s, "\x1b[1;2H\x1b[3P")
+    assert_eq(read_cell(s, 0, 0).codepoint, 65)
+    assert_eq(read_cell(s, 0, 1).codepoint, 66)
+
+    // REP after graphic char
+    feed_lit(s, "\x1b[2;1HX\x1b[4b")
+    assert_eq(read_cell(s, 1, 0).codepoint, 88)
+    assert_eq(read_cell(s, 1, 4).codepoint, 88)
+
+    // ECH preserves cursor
+    feed_lit(s, "\x1b[2;2H\x1b[2X")
+    let obj1 = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s), 0) }
+    assert_eq(obj1.primary.cursor_row, 1)
+    assert_eq(obj1.primary.cursor_col, 1)
+    assert_eq(read_cell(s, 1, 1).codepoint, 32)
+    assert_eq(read_cell(s, 1, 2).codepoint, 32)
+    assert_eq(read_cell(s, 1, 3).codepoint, 88)
+
+    // 2. VPA / CNL / CPL / VPR / HPR
+    feed_lit(s, "\x1b[4d\x1b[3a") // row 3, col 4
+    let obj2 = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s), 0) }
+    assert_eq(obj2.primary.cursor_row, 3)
+    assert_eq(obj2.primary.cursor_col, 4)
+    feed_lit(s, "\x1b[2F\x1b[2e") // CPL 2 -> (1, 0), VPR 2 -> (3, 0)
+    let obj3 = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s), 0) }
+    assert_eq(obj3.primary.cursor_row, 3)
+    assert_eq(obj3.primary.cursor_col, 0)
+    feed_lit(s, "\x1b[1E") // CNL 1 -> (4, 0)
+    let obj4 = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s), 0) }
+    assert_eq(obj4.primary.cursor_row, 4)
+    assert_eq(obj4.primary.cursor_col, 0)
+
+    // 3. O(1) reverse ring_top rotation via RI (ESC M) & SD (CSI T) + IND (ESC D) & NEL (ESC E)
+    feed_lit(s, "\x1bcL0\r\nL1\r\nL2\r\nL3\r\nL4")
+    feed_lit(s, "\x1b[1;1H\x1bM") // RI at row 0 -> ring_top rotates backward to 4
+    let obj5 = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s), 0) }
+    assert_eq(obj5.primary.ring_top, 4)
+    assert_eq(read_cell(s, 0, 0).codepoint, 32)
+    assert_eq(read_cell(s, 1, 0).codepoint, 76) // 'L'
+    assert_eq(read_cell(s, 1, 1).codepoint, 48) // '0'
+
+    // IL / DL inside DECSTBM [2..4] (0-based 1..3)
+    feed_lit(s, "\x1b[2;4r\x1b[2;1H\x1b[1L")
+    assert_eq(read_cell(s, 1, 0).codepoint, 32)
+    assert_eq(read_cell(s, 2, 1).codepoint, 48) // '0' shifted down inside margin
+    feed_lit(s, "\x1b[2;1H\x1b[1M")
+    assert_eq(read_cell(s, 1, 1).codepoint, 48) // '0' shifted back up
+
+    // IND & NEL at bottom of margin
+    feed_lit(s, "\x1b[4;3H\x1bD")
+    assert_eq(read_cell(s, 1, 1).codepoint, 49) // '1'
+    feed_lit(s, "\x1b[4;3H\x1bE")
+    let obj6 = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s), 0) }
+    assert_eq(obj6.primary.cursor_row, 3)
+    assert_eq(obj6.primary.cursor_col, 0)
+
+    vt_session_destroy_obj(s)
+}
+
+@io
+pub fn main() -> void {
+    test_pure_kova_editing_and_reverse_scroll()
+}

@@ -151,6 +151,7 @@ pub struct VtSessionObj {
     pub utf8_acc: u32,
     pub utf8_expected: u8,
     pub utf8_seen: u8,
+    pub last_printed_cp: u32,
 
     pub dirty_rows_ptr: usize,
     pub row_generations_ptr: usize,
@@ -482,24 +483,52 @@ fn pin_viewport_after_scroll_push(mut s: VtSessionObj, pushed_lines: usize) -> V
     return s
 }
 
-fn scroll_plane_up_impl(
+fn sanitize_split_wide_at(p: ScreenPlaneRaw, phys_r: u32, col: u32, blank: VtCellC) -> void {
+    if col >= p.cols { return }
+    let row_base = (phys_r * p.cols) as usize
+    unsafe {
+        let cell = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + (col as usize)))
+        if (cell.attrs & ATTR_WIDE_CONT) != 0 {
+            ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + (col as usize)), blank)
+            if col > 0 {
+                ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + ((col - 1) as usize)), blank)
+            }
+        }
+    }
+}
+
+fn sanitize_right_margin_wide(p: ScreenPlaneRaw, phys_r: u32, blank: VtCellC) -> void {
+    if p.cols == 0 { return }
+    let last_col = p.cols - 1
+    let idx = ((phys_r * p.cols) + last_col) as usize
+    unsafe {
+        let cell = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](idx))
+        if cell.width == 2 {
+            ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](idx), blank)
+        }
+    }
+}
+
+fn scroll_region_up_impl(
     mut s: VtSessionObj,
     mut p: ScreenPlaneRaw,
+    top: u32,
+    bot: u32,
     lines: u32,
     bg_rgb: u32,
-    is_primary: bool,
+    push_sb: bool,
     bottom_is_wrapped_cont: bool,
 ) -> (VtSessionObj, ScreenPlaneRaw) {
-    if p.scroll_top >= p.scroll_bottom || p.scroll_bottom >= p.rows {
+    if top > bot || bot >= p.rows || lines == 0 {
         return (s, p)
     }
-    let span = (p.scroll_bottom - p.scroll_top) + 1
+    let span = (bot - top) + 1
     let n: u32 = if lines < span { lines } else { span }
     let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
     let row_bytes = (p.cols as usize) * cell_sz
-    let full_screen = p.scroll_top == 0 && p.scroll_bottom == (p.rows - 1)
+    let full_screen = top == 0 && bot == (p.rows - 1)
 
-    if is_primary && full_screen {
+    if push_sb && full_screen {
         let mut sb = s.sb
         let mut y: u32 = 0
         while y < n {
@@ -519,9 +548,9 @@ fn scroll_plane_up_impl(
         let next_top = p.ring_top + n
         p.ring_top = if next_top >= p.rows { next_top % p.rows } else { next_top }
     } else {
-        let mut y = p.scroll_top
+        let mut y = top
         unsafe {
-            while (y + n) <= p.scroll_bottom {
+            while (y + n) <= bot {
                 let dst_py = plane_phys_row(p, y)
                 let src_py = plane_phys_row(p, y + n)
                 let dst = p.cells_ptr.wrapping_add((dst_py as usize) * row_bytes)
@@ -531,6 +560,10 @@ fn scroll_plane_up_impl(
                 let wp = ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), src_py as i64)
                 ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), dst_py as i64, lid)
                 ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), dst_py as i64, wp)
+                if p.row_used_cols_ptr != 0 {
+                    let ru = ptr_load[u32](builtin.bitcast[i64](p.row_used_cols_ptr), src_py as i64)
+                    ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), dst_py as i64, ru)
+                }
                 y = y + 1
             }
         }
@@ -538,15 +571,19 @@ fn scroll_plane_up_impl(
 
     unsafe {
         let blank = make_blank_cell(DEFAULT_FG_RGB, bg_rgb)
-        let first_clear = (p.scroll_bottom + 1) - n
+        let first_clear = (bot + 1) - n
+        let clear_used: u32 = if bg_rgb == DEFAULT_BG_RGB { 0 } else { p.cols }
         let mut cy = first_clear
-        while cy <= p.scroll_bottom {
+        while cy <= bot {
             let pcy = plane_phys_row(p, cy)
             let base_idx = (pcy * p.cols) as usize
             let mut x: usize = 0
             while x < (p.cols as usize) {
                 ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](base_idx + x), blank)
                 x = x + 1
+            }
+            if p.row_used_cols_ptr != 0 {
+                ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), pcy as i64, clear_used)
             }
             if bottom_is_wrapped_cont && cy > 0 && cy == first_clear {
                 let prev_py = plane_phys_row(p, cy - 1)
@@ -562,6 +599,88 @@ fn scroll_plane_up_impl(
         }
     }
     return (s, p)
+}
+
+fn scroll_region_down_impl(
+    mut s: VtSessionObj,
+    mut p: ScreenPlaneRaw,
+    top: u32,
+    bot: u32,
+    lines: u32,
+    bg_rgb: u32,
+) -> (VtSessionObj, ScreenPlaneRaw) {
+    if top > bot || bot >= p.rows || lines == 0 {
+        return (s, p)
+    }
+    let span = (bot - top) + 1
+    let n: u32 = if lines < span { lines } else { span }
+    let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+    let row_bytes = (p.cols as usize) * cell_sz
+    let full_screen = top == 0 && bot == (p.rows - 1)
+
+    if full_screen {
+        // O(1) physical reverse ring rotation: zero full-screen memcpy!
+        let shift = n % p.rows
+        p.ring_top = if p.ring_top >= shift { p.ring_top - shift } else { (p.ring_top + p.rows) - shift }
+    } else if n < span {
+        let mut y = bot
+        unsafe {
+            while y >= (top + n) {
+                let dst_py = plane_phys_row(p, y)
+                let src_py = plane_phys_row(p, y - n)
+                let dst = p.cells_ptr.wrapping_add((dst_py as usize) * row_bytes)
+                let src = p.cells_ptr.wrapping_add((src_py as usize) * row_bytes)
+                let _ = memcpy(dst, src, row_bytes)
+                let lid = ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), src_py as i64)
+                let wp = ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), src_py as i64)
+                ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), dst_py as i64, lid)
+                ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), dst_py as i64, wp)
+                if p.row_used_cols_ptr != 0 {
+                    let ru = ptr_load[u32](builtin.bitcast[i64](p.row_used_cols_ptr), src_py as i64)
+                    ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), dst_py as i64, ru)
+                }
+                if y == (top + n) { break }
+                y = y - 1
+            }
+        }
+    }
+
+    unsafe {
+        let blank = make_blank_cell(DEFAULT_FG_RGB, bg_rgb)
+        let clear_used: u32 = if bg_rgb == DEFAULT_BG_RGB { 0 } else { p.cols }
+        let mut cy = top
+        while cy < (top + n) {
+            let pcy = plane_phys_row(p, cy)
+            let base_idx = (pcy * p.cols) as usize
+            let mut x: usize = 0
+            while x < (p.cols as usize) {
+                ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](base_idx + x), blank)
+                x = x + 1
+            }
+            if p.row_used_cols_ptr != 0 {
+                ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), pcy as i64, clear_used)
+            }
+            ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), pcy as i64, s.next_logical_line_id)
+            s.next_logical_line_id = s.next_logical_line_id + 1
+            ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), pcy as i64, 0)
+            cy = cy + 1
+        }
+    }
+    return (s, p)
+}
+
+fn scroll_plane_up_impl(
+    s: VtSessionObj,
+    p: ScreenPlaneRaw,
+    lines: u32,
+    bg_rgb: u32,
+    is_primary: bool,
+    bottom_is_wrapped_cont: bool,
+) -> (VtSessionObj, ScreenPlaneRaw) {
+    if p.scroll_top >= p.scroll_bottom || p.scroll_bottom >= p.rows {
+        return (s, p)
+    }
+    return scroll_region_up_impl(s, p, p.scroll_top, p.scroll_bottom, lines, bg_rgb, is_primary, bottom_is_wrapped_cont)
 }
 
 fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_primary: bool) -> (VtSessionObj, ScreenPlaneRaw) {
@@ -589,9 +708,10 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
     let phys_r = plane_phys_row(p, p.cursor_row)
     let idx = ((phys_r * s.cols) + p.cursor_col) as i64
     unsafe {
+        let blank = make_blank_cell(s.cur_fg, s.cur_bg)
         let old = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx)
         if (old.attrs & ATTR_WIDE_CONT) != 0 && p.cursor_col > 0 {
-            ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx - 1, make_blank_cell(s.cur_fg, s.cur_bg))
+            ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx - 1, blank)
         }
         ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx, VtCellC {
             codepoint: cp,
@@ -610,8 +730,20 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
                 attrs: s.cur_attrs | ATTR_WIDE_CONT,
                 reserved: s.cur_hyperlink_slot,
             })
+            if (p.cursor_col + 2) < s.cols {
+                let after = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx + 2)
+                if (after.attrs & ATTR_WIDE_CONT) != 0 {
+                    ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx + 2, blank)
+                }
+            }
+        } else if (p.cursor_col + 1) < s.cols {
+            let after = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx + 1)
+            if (after.attrs & ATTR_WIDE_CONT) != 0 {
+                ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx + 1, blank)
+            }
         }
     }
+    s.last_printed_cp = cp
     mark_row_dirty_raw(s, p.cursor_row)
     if (p.cursor_col + (w as u32)) >= s.cols {
         p.cursor_col = s.cols - 1
@@ -774,23 +906,63 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
     }
 
     let mut p = if s.use_alternate { s.alternate } else { s.primary }
-    if final_b == 65 { // 'A'
+    if final_b == 64 { // '@' ICH (Insert Blank Characters, shifting right with CJK boundary cleanup)
+        p.pending_wrap = false
+        let avail = if p.cursor_col < s.cols { s.cols - p.cursor_col } else { 0 }
+        let n_req = csi_arg_or(s, 0, 1)
+        let n = if n_req < avail { n_req } else { avail }
+        if n > 0 {
+            let pr = plane_phys_row(p, p.cursor_row)
+            let row_base = (pr * s.cols) as usize
+            let blank = make_blank_cell(DEFAULT_FG_RGB, s.cur_bg)
+            sanitize_split_wide_at(p, pr, p.cursor_col, blank)
+            unsafe {
+                let mut c = s.cols - 1
+                while c >= (p.cursor_col + n) {
+                    let src = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + ((c - n) as usize)))
+                    ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + (c as usize)), src)
+                    if c == (p.cursor_col + n) { break }
+                    c = c - 1
+                }
+                let mut k: u32 = 0
+                while k < n {
+                    ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + ((p.cursor_col + k) as usize)), blank)
+                    k = k + 1
+                }
+                if p.row_used_cols_ptr != 0 {
+                    ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), pr as i64, s.cols)
+                }
+            }
+            sanitize_right_margin_wide(p, pr, blank)
+            mark_row_dirty_raw(s, p.cursor_row)
+        }
+    } else if final_b == 65 { // 'A' CUU
         let d = csi_arg_or(s, 0, 1)
         p.cursor_row = if p.cursor_row > d { p.cursor_row - d } else { 0 }
         p.pending_wrap = false
-    } else if final_b == 66 { // 'B'
+    } else if final_b == 66 { // 'B' CUD
         let d = csi_arg_or(s, 0, 1)
         p.cursor_row = if (p.cursor_row + d) < s.rows { p.cursor_row + d } else { s.rows - 1 }
         p.pending_wrap = false
-    } else if final_b == 67 { // 'C'
+    } else if final_b == 67 { // 'C' CUF
         let d = csi_arg_or(s, 0, 1)
         p.cursor_col = if (p.cursor_col + d) < s.cols { p.cursor_col + d } else { s.cols - 1 }
         p.pending_wrap = false
-    } else if final_b == 68 { // 'D'
+    } else if final_b == 68 { // 'D' CUB
         let d = csi_arg_or(s, 0, 1)
         p.cursor_col = if p.cursor_col > d { p.cursor_col - d } else { 0 }
         p.pending_wrap = false
-    } else if final_b == 71 { // 'G'
+    } else if final_b == 69 { // 'E' CNL (Cursor Next Line)
+        let d = csi_arg_or(s, 0, 1)
+        p.cursor_row = if (p.cursor_row + d) < s.rows { p.cursor_row + d } else { s.rows - 1 }
+        p.cursor_col = 0
+        p.pending_wrap = false
+    } else if final_b == 70 { // 'F' CPL (Cursor Preceding Line)
+        let d = csi_arg_or(s, 0, 1)
+        p.cursor_row = if p.cursor_row > d { p.cursor_row - d } else { 0 }
+        p.cursor_col = 0
+        p.pending_wrap = false
+    } else if final_b == 71 { // 'G' CHA
         let col1 = csi_arg_or(s, 0, 1)
         p.cursor_col = if (col1 - 1) < s.cols { col1 - 1 } else { s.cols - 1 }
         p.pending_wrap = false
@@ -857,6 +1029,11 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
             s.cols
         }
         let blank = make_blank_cell(s.cur_fg, s.cur_bg)
+        if mode == 0 {
+            sanitize_split_wide_at(p, pr, start, blank)
+        } else if mode == 1 {
+            sanitize_split_wide_at(p, pr, end, blank)
+        }
         let mut x = start
         unsafe {
             while x < end {
@@ -865,12 +1042,119 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
             }
         }
         mark_row_dirty_raw(s, p.cursor_row)
-    } else if final_b == 83 { // 'S'
+    } else if final_b == 76 { // 'L' IL (Insert Lines within scroll region)
+        if p.cursor_row >= p.scroll_top && p.cursor_row <= p.scroll_bottom {
+            p.pending_wrap = false
+            p.cursor_col = 0
+            let lines = csi_arg_or(s, 0, 1)
+            let (s1, p1) = scroll_region_down_impl(s, p, p.cursor_row, p.scroll_bottom, lines, s.cur_bg)
+            s = s1
+            p = p1
+            mark_all_dirty_raw(s)
+        }
+    } else if final_b == 77 { // 'M' DL (Delete Lines within scroll region, never pushes scrollback)
+        if p.cursor_row >= p.scroll_top && p.cursor_row <= p.scroll_bottom {
+            p.pending_wrap = false
+            p.cursor_col = 0
+            let lines = csi_arg_or(s, 0, 1)
+            let (s1, p1) = scroll_region_up_impl(s, p, p.cursor_row, p.scroll_bottom, lines, s.cur_bg, false, false)
+            s = s1
+            p = p1
+            mark_all_dirty_raw(s)
+        }
+    } else if final_b == 80 { // 'P' DCH (Delete Characters shifting left with CJK boundary cleanup)
+        p.pending_wrap = false
+        let avail = if p.cursor_col < s.cols { s.cols - p.cursor_col } else { 0 }
+        let n_req = csi_arg_or(s, 0, 1)
+        let n = if n_req < avail { n_req } else { avail }
+        if n > 0 {
+            let pr = plane_phys_row(p, p.cursor_row)
+            let row_base = (pr * s.cols) as usize
+            let blank = make_blank_cell(DEFAULT_FG_RGB, s.cur_bg)
+            sanitize_split_wide_at(p, pr, p.cursor_col, blank)
+            sanitize_split_wide_at(p, pr, p.cursor_col + n, blank)
+            unsafe {
+                let mut c = p.cursor_col
+                while (c + n) < s.cols {
+                    let src = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + ((c + n) as usize)))
+                    ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + (c as usize)), src)
+                    c = c + 1
+                }
+                while c < s.cols {
+                    ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + (c as usize)), blank)
+                    c = c + 1
+                }
+                if p.row_used_cols_ptr != 0 {
+                    ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), pr as i64, s.cols)
+                }
+            }
+            mark_row_dirty_raw(s, p.cursor_row)
+        }
+    } else if final_b == 83 { // 'S' SU (Scroll Up)
+        p.pending_wrap = false
         let lines = csi_arg_or(s, 0, 1)
         let (s1, p1) = scroll_plane_up_impl(s, p, lines, s.cur_bg, !s.use_alternate, false)
         s = s1
         p = p1
         mark_all_dirty_raw(s)
+    } else if final_b == 84 { // 'T' SD (Scroll Down within scroll region; ignore 5-param mouse highlight tracking)
+        if s.csi_count <= 1 {
+            p.pending_wrap = false
+            let lines = csi_arg_or(s, 0, 1)
+            let (s1, p1) = scroll_region_down_impl(s, p, p.scroll_top, p.scroll_bottom, lines, s.cur_bg)
+            s = s1
+            p = p1
+            mark_all_dirty_raw(s)
+        }
+    } else if final_b == 88 { // 'X' ECH (Erase Characters with current bg, no cursor move, CJK boundary cleanup)
+        p.pending_wrap = false
+        let avail = if p.cursor_col < s.cols { s.cols - p.cursor_col } else { 0 }
+        let n_req = csi_arg_or(s, 0, 1)
+        let n = if n_req < avail { n_req } else { avail }
+        if n > 0 {
+            let pr = plane_phys_row(p, p.cursor_row)
+            let row_base = (pr * s.cols) as usize
+            let blank = make_blank_cell(DEFAULT_FG_RGB, s.cur_bg)
+            sanitize_split_wide_at(p, pr, p.cursor_col, blank)
+            sanitize_split_wide_at(p, pr, p.cursor_col + n, blank)
+            unsafe {
+                let mut k: u32 = 0
+                while k < n {
+                    ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + ((p.cursor_col + k) as usize)), blank)
+                    k = k + 1
+                }
+                if p.row_used_cols_ptr != 0 {
+                    ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), pr as i64, s.cols)
+                }
+            }
+            mark_row_dirty_raw(s, p.cursor_row)
+        }
+    } else if final_b == 97 { // 'a' HPR (Character Position Relative)
+        let d = csi_arg_or(s, 0, 1)
+        p.cursor_col = if (p.cursor_col + d) < s.cols { p.cursor_col + d } else { s.cols - 1 }
+        p.pending_wrap = false
+    } else if final_b == 98 { // 'b' REP (Repeat Preceding Graphic Character)
+        if s.use_alternate { s.alternate = p } else { s.primary = p }
+        let cp = s.last_printed_cp
+        if cp >= 32 {
+            let max_rep = s.cols * s.rows
+            let n_req = csi_arg_or(s, 0, 1)
+            let n = if n_req < max_rep { n_req } else { max_rep }
+            let mut k: u32 = 0
+            while k < n {
+                s = session_put_scalar(s, cp)
+                k = k + 1
+            }
+        }
+        return s
+    } else if final_b == 100 { // 'd' VPA (Line Position Absolute)
+        let r1 = csi_arg_or(s, 0, 1)
+        p.cursor_row = if (r1 - 1) < s.rows { r1 - 1 } else { s.rows - 1 }
+        p.pending_wrap = false
+    } else if final_b == 101 { // 'e' VPR (Line Position Relative)
+        let d = csi_arg_or(s, 0, 1)
+        p.cursor_row = if (p.cursor_row + d) < s.rows { p.cursor_row + d } else { s.rows - 1 }
+        p.pending_wrap = false
     } else if final_b == 114 { // 'r'
         let top1 = csi_arg_or(s, 0, 1)
         let bot1 = csi_arg_or(s, 1, s.rows)
@@ -1590,6 +1874,50 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
                 s.primary.cursor_row = if s.primary.saved_row < s.rows { s.primary.saved_row } else { s.rows - 1 }
             }
             s.parse_state = PARSE_GROUND
+        } else if b == 68 { // 'D' IND (Index: move down or scroll up at scroll_bottom)
+            let mut p = if s.use_alternate { s.alternate } else { s.primary }
+            p.pending_wrap = false
+            if p.cursor_row == p.scroll_bottom {
+                let (s1, p1) = scroll_plane_up_impl(s, p, 1, s.cur_bg, !s.use_alternate, false)
+                s = s1
+                p = p1
+                mark_all_dirty_raw(s)
+            } else if (p.cursor_row + 1) < s.rows {
+                p.cursor_row = p.cursor_row + 1
+                let pr = plane_phys_row(p, p.cursor_row)
+                unsafe { ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), pr as i64, 0) }
+            }
+            if s.use_alternate { s.alternate = p } else { s.primary = p }
+            s.parse_state = PARSE_GROUND
+        } else if b == 69 { // 'E' NEL (Next Line: col 0 + IND)
+            let mut p = if s.use_alternate { s.alternate } else { s.primary }
+            p.cursor_col = 0
+            p.pending_wrap = false
+            if p.cursor_row == p.scroll_bottom {
+                let (s1, p1) = scroll_plane_up_impl(s, p, 1, s.cur_bg, !s.use_alternate, false)
+                s = s1
+                p = p1
+                mark_all_dirty_raw(s)
+            } else if (p.cursor_row + 1) < s.rows {
+                p.cursor_row = p.cursor_row + 1
+                let pr = plane_phys_row(p, p.cursor_row)
+                unsafe { ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), pr as i64, 0) }
+            }
+            if s.use_alternate { s.alternate = p } else { s.primary = p }
+            s.parse_state = PARSE_GROUND
+        } else if b == 77 { // 'M' RI (Reverse Index: move up or scroll down at scroll_top)
+            let mut p = if s.use_alternate { s.alternate } else { s.primary }
+            p.pending_wrap = false
+            if p.cursor_row == p.scroll_top {
+                let (s1, p1) = scroll_region_down_impl(s, p, p.scroll_top, p.scroll_bottom, 1, s.cur_bg)
+                s = s1
+                p = p1
+                mark_all_dirty_raw(s)
+            } else if p.cursor_row > 0 {
+                p.cursor_row = p.cursor_row - 1
+            }
+            if s.use_alternate { s.alternate = p } else { s.primary = p }
+            s.parse_state = PARSE_GROUND
         } else if b == 99 { // 'c' RIS
             let (p0, id1) = plane_init(s.primary, s.cols, s.rows, s.next_logical_line_id)
             s.primary = p0
@@ -1597,7 +1925,11 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             s.alternate = a0
             s.next_logical_line_id = id2
             s.use_alternate = false
+            s.cur_fg = DEFAULT_FG_RGB
+            s.cur_bg = DEFAULT_BG_RGB
+            s.cur_attrs = 0
             s.cur_hyperlink_slot = 0
+            s.last_printed_cp = 0
             mark_all_dirty_raw(s)
             s.parse_state = PARSE_GROUND
         } else {
@@ -1796,6 +2128,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     let gens_ptr = s.row_generations_ptr
     let csi_params = s.csi_params_ptr
     let mut total_rx = s.total_rx_bytes
+    let mut last_cp = s.last_printed_cp
     let mut scrolled_all_dirty = false
     let mut fast_sb_pushed: usize = 0
     let mut sb = s.sb
@@ -1923,6 +2256,9 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                                 ptr_store[u64](builtin.bitcast[i64](dst_a), 0, blank_lo)
                                 ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(8)), 0, blank_hi)
                                 dst_a = dst_a.wrapping_add(16)
+                            }
+                            if llen > 0 {
+                                last_cp = ptr_load[u8](builtin.bitcast[i64](src_a), builtin.bitcast[i64](llen - 1)) as u32
                             }
                             ptr_store[u32](builtin.bitcast[i64](used_ptr), vr as i64, builtin.truncate[u32](llen))
                             ptr_store[u64](builtin.bitcast[i64](lids_ptr), vr as i64, next_lid)
@@ -2189,6 +2525,9 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                     } else {
                         cur_col = end_col
                     }
+                    if run > 0 {
+                        last_cp = ptr_load[u8](builtin.bitcast[i64](src_addr), builtin.bitcast[i64](run - 1)) as u32
+                    }
                     total_rx = total_rx.wrapping_add(run as u64)
                     i = i.wrapping_add(run)
                     continue
@@ -2327,6 +2666,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                             }
                         }
                         wrote_any = true
+                        last_cp = cp
                         let end_col = cur_col.wrapping_add(w as u32)
                         if end_col > row_used { row_used = end_col }
                         if end_col >= cols {
@@ -2472,6 +2812,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
             s.cur_attrs = attrs
             s.cur_hyperlink_slot = hlink
             s.total_rx_bytes = total_rx
+            s.last_printed_cp = last_cp
             s.sb = sb
             if fast_sb_pushed > 0 {
                 s = pin_viewport_after_scroll_push(s, fast_sb_pushed)
@@ -2487,6 +2828,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
             feed_single_byte_at(session_ptr, b)
             s = ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0)
             sb = s.sb
+            last_cp = s.last_printed_cp
 
             cols = s.cols
             rows = s.rows
@@ -2529,6 +2871,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     s.cur_attrs = attrs
     s.cur_hyperlink_slot = hlink
     s.total_rx_bytes = total_rx
+    s.last_printed_cp = last_cp
     s.sb = sb
     if fast_sb_pushed > 0 {
         s = pin_viewport_after_scroll_push(s, fast_sb_pushed)
