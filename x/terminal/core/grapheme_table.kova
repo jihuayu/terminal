@@ -1,0 +1,611 @@
+//! UAX #29 Multi-Codepoint Grapheme Cluster Side-Table (TERMINA-11).
+//! Keeps VtCellC strictly 16 bytes compact: inline single-codepoint cells use 0 bytes of side-table;
+//! multi-codepoint clusters (Emoji ZWJ, VS15/VS16, skin tones, Regional Indicator flags, combining marks,
+//! Hangul Jamo) store tagged handles (GRAPHEME_TAG | slot_id) inside VtCellC.codepoint.
+
+package x.terminal.core.grapheme_table
+
+import x.terminal.core.raw_mem.{
+    RawBuf, encode_utf8_to_ptr, kova_pty_pal_calloc, kova_pty_pal_free, memcpy, realloc,
+    unicode_cell_width,
+}
+
+pub const GRAPHEME_TAG: u32 = 0x80000000
+pub const GRAPHEME_ID_MASK: u32 = 0x7fffffff
+pub const GRAPHEME_MAX_BYTES: usize = 64
+pub const GRAPHEME_MAX_CPS: u8 = 16
+pub const GRAPHEME_MAX_SLOTS: u32 = 16384
+
+pub const GF_ENDS_WITH_ZWJ: u8 = 1
+pub const GF_RI_ODD: u8 = 2
+pub const GF_HANGUL_L: u8 = 4
+pub const GF_HANGUL_V: u8 = 8
+pub const GF_HANGUL_T: u8 = 16
+pub const GF_EXT_PICT: u8 = 32
+pub const GF_KEYCAP_BASE: u8 = 64
+
+// 72-byte fixed inline grapheme cluster entry (0 per-cluster heap allocations!)
+@repr(c)
+pub struct GraphemeEntry {
+    pub len: u8,
+    pub cp_count: u8,
+    pub flags: u8,
+    pub width: u8,
+    pub first_cp: u32,
+    pub b0: u64,
+    pub b1: u64,
+    pub b2: u64,
+    pub b3: u64,
+    pub b4: u64,
+    pub b5: u64,
+    pub b6: u64,
+    pub b7: u64,
+}
+
+@repr(c)
+pub struct GraphemeTableObj {
+    pub entries_ptr: usize,
+    pub len: u32,
+    pub cap: u32,
+    pub next_slot: u32,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_grapheme_handle(cp: u32) -> bool {
+    return (cp & GRAPHEME_TAG) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn grapheme_slot_id(cp: u32) -> u32 {
+    return cp & GRAPHEME_ID_MASK
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn make_grapheme_handle(slot_id: u32) -> u32 {
+    return GRAPHEME_TAG | (slot_id & GRAPHEME_ID_MASK)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_combining_mark_cp(cp: u32) -> bool {
+    if cp < 0x0300 { return false }
+    if cp <= 0x036f { return true } // Combining Diacritical Marks
+    if cp >= 0x0483 && cp <= 0x0489 { return true }
+    if cp >= 0x0591 && cp <= 0x05bd { return true }
+    if cp == 0x05bf || cp == 0x05c1 || cp == 0x05c2 || cp == 0x05c4 || cp == 0x05c5 || cp == 0x05c7 { return true }
+    if cp >= 0x0610 && cp <= 0x061a { return true }
+    if cp >= 0x064b && cp <= 0x065f { return true }
+    if cp == 0x0670 || (cp >= 0x06d6 && cp <= 0x06dc) || (cp >= 0x06df && cp <= 0x06e4) ||
+       cp == 0x06e7 || cp == 0x06e8 || (cp >= 0x06ea && cp <= 0x06ed) { return true }
+    if cp >= 0x0900 && cp <= 0x0903 { return true }
+    if cp >= 0x093a && cp <= 0x094f { return true }
+    if cp >= 0x0951 && cp <= 0x0957 { return true }
+    if cp == 0x0962 || cp == 0x0963 { return true }
+    if cp == 0x0e31 || (cp >= 0x0e34 && cp <= 0x0e3a) || (cp >= 0x0e47 && cp <= 0x0e4e) { return true }
+    if cp >= 0x1ab0 && cp <= 0x1aff { return true } // Combining Diacritical Marks Extended
+    if cp >= 0x1dc0 && cp <= 0x1dff { return true } // Combining Diacritical Marks Supplement
+    if cp >= 0x20d0 && cp <= 0x20ff { return true } // Combining Marks for Symbols (incl. U+20E3 Keycap)
+    if cp == 0x3099 || cp == 0x309a { return true } // Katakana-Hiragana Voiced Sound Marks
+    if cp >= 0xfe20 && cp <= 0xfe2f { return true } // Combining Half Marks
+    return false
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_variation_selector_cp(cp: u32) -> bool {
+    return (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_zwj_cp(cp: u32) -> bool {
+    return cp == 0x200d
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_skin_tone_cp(cp: u32) -> bool {
+    return cp >= 0x1f3fb && cp <= 0x1f3ff
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_regional_indicator_cp(cp: u32) -> bool {
+    return cp >= 0x1f1e6 && cp <= 0x1f1ff
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_keycap_base_cp(cp: u32) -> bool {
+    return (cp >= 48 && cp <= 57) || cp == 35 || cp == 42
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_hangul_l_cp(cp: u32) -> bool {
+    return (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0xa960 && cp <= 0xa97c)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_hangul_v_cp(cp: u32) -> bool {
+    return (cp >= 0x1160 && cp <= 0x11a7) || (cp >= 0xd7b0 && cp <= 0xd7c6)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_hangul_t_cp(cp: u32) -> bool {
+    return (cp >= 0x11a8 && cp <= 0x11ff) || (cp >= 0xd7cb && cp <= 0xd7fb)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_hangul_lv_cp(cp: u32) -> bool {
+    return cp >= 0xac00 && cp <= 0xd7a3 && ((cp - 0xac00) % 28) == 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_hangul_lvt_cp(cp: u32) -> bool {
+    return cp >= 0xac00 && cp <= 0xd7a3 && ((cp - 0xac00) % 28) != 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_extended_pictographic_cp(cp: u32) -> bool {
+    if cp >= 0x1f000 && cp <= 0x1faff { return true }
+    if cp >= 0x2600 && cp <= 0x27bf { return true }
+    if cp >= 0x231a && cp <= 0x23fa { return true }
+    if cp >= 0x2b05 && cp <= 0x2b55 { return true }
+    if cp == 0x00a9 || cp == 0x00ae || cp == 0x203c || cp == 0x2049 ||
+       cp == 0x2122 || cp == 0x2139 || (cp >= 0x2194 && cp <= 0x21aa) ||
+       cp == 0x2934 || cp == 0x2935 || cp == 0x3030 || cp == 0x303d ||
+       cp == 0x3297 || cp == 0x3299 {
+        return true
+    }
+    return false
+}
+
+// Fast check: could `cp` ever attach to a preceding cell as a grapheme continuation?
+@pure
+@no_alloc
+@no_suspend
+pub fn is_potential_grapheme_continuation(cp: u32) -> bool {
+    if cp < 0x0300 { return false }
+    return is_combining_mark_cp(cp) ||
+           is_variation_selector_cp(cp) ||
+           is_zwj_cp(cp) ||
+           is_skin_tone_cp(cp) ||
+           is_regional_indicator_cp(cp) ||
+           is_hangul_l_cp(cp) ||
+           is_hangul_v_cp(cp) ||
+           is_hangul_t_cp(cp) ||
+           is_extended_pictographic_cp(cp)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn initial_grapheme_flags(cp: u32) -> u8 {
+    let mut f: u8 = 0
+    if is_regional_indicator_cp(cp) { f = f | GF_RI_ODD }
+    if is_hangul_l_cp(cp) { f = f | GF_HANGUL_L }
+    if is_hangul_v_cp(cp) || is_hangul_lv_cp(cp) { f = f | GF_HANGUL_V }
+    if is_hangul_t_cp(cp) || is_hangul_lvt_cp(cp) { f = f | GF_HANGUL_T }
+    if is_extended_pictographic_cp(cp) { f = f | GF_EXT_PICT }
+    if is_keycap_base_cp(cp) { f = f | GF_KEYCAP_BASE }
+    return f
+}
+
+// UAX #29 cluster join decision:
+// Returns (should_join, updated_flags, width_override) where width_override: 0=keep, 1=force 1-col, 2=force 2-col.
+@pure
+@no_alloc
+@no_suspend
+pub fn grapheme_join_step(prev_flags: u8, next_cp: u32) -> (bool, u8, u8) {
+    // 1. After ZWJ (GB11): Extended_Pictographic joins!
+    if (prev_flags & GF_ENDS_WITH_ZWJ) != 0 {
+        if is_extended_pictographic_cp(next_cp) {
+            let nf: u8 = (prev_flags & (255 - GF_ENDS_WITH_ZWJ)) | GF_EXT_PICT
+            return (true, nf, 2)
+        }
+    }
+
+    // 2. ZWJ (GB9)
+    if is_zwj_cp(next_cp) {
+        let nf: u8 = (prev_flags & (255 - GF_RI_ODD)) | GF_ENDS_WITH_ZWJ
+        return (true, nf, 0)
+    }
+
+    // 3. Variation Selectors (GB9): VS16 upgrades pictograph/keycap to 2-col; VS15 forces 1-col text presentation
+    if is_variation_selector_cp(next_cp) {
+        let nf: u8 = prev_flags & (255 - GF_ENDS_WITH_ZWJ)
+        if next_cp == 0xfe0f {
+            let w_ov: u8 = if (prev_flags & (GF_EXT_PICT | GF_KEYCAP_BASE)) != 0 { 2 } else { 0 }
+            return (true, nf, w_ov)
+        }
+        if next_cp == 0xfe0e {
+            let w_ov: u8 = if (prev_flags & GF_EXT_PICT) != 0 { 1 } else { 0 }
+            return (true, nf, w_ov)
+        }
+        return (true, nf, 0)
+    }
+
+    // 4. Combining Marks (GB9) + Keycap Enclosing U+20E3
+    if is_combining_mark_cp(next_cp) {
+        let nf: u8 = prev_flags & (255 - GF_ENDS_WITH_ZWJ)
+        let w_ov: u8 = if next_cp == 0x20e3 { 2 } else { 0 }
+        return (true, nf, w_ov)
+    }
+
+    // 5. Emoji Skin-Tone Modifier (GB9 / Emoji_Modifier_Sequence)
+    if is_skin_tone_cp(next_cp) && (prev_flags & GF_EXT_PICT) != 0 {
+        let nf: u8 = (prev_flags & (255 - GF_ENDS_WITH_ZWJ)) | GF_EXT_PICT
+        return (true, nf, 2)
+    }
+
+    // 6. Regional Indicator pair (GB12/GB13): 2nd RI completes 2-col flag and clears GF_RI_ODD!
+    if is_regional_indicator_cp(next_cp) && (prev_flags & GF_RI_ODD) != 0 {
+        let nf: u8 = prev_flags & (255 - (GF_RI_ODD | GF_ENDS_WITH_ZWJ))
+        return (true, nf, 2)
+    }
+
+    // 7. Hangul Jamo (GB6/GB7/GB8)
+    if (prev_flags & GF_HANGUL_L) != 0 {
+        if is_hangul_l_cp(next_cp) { return (true, GF_HANGUL_L, 2) }
+        if is_hangul_v_cp(next_cp) || is_hangul_lv_cp(next_cp) { return (true, GF_HANGUL_V, 2) }
+        if is_hangul_lvt_cp(next_cp) { return (true, GF_HANGUL_T, 2) }
+    }
+    if (prev_flags & GF_HANGUL_V) != 0 {
+        if is_hangul_v_cp(next_cp) { return (true, GF_HANGUL_V, 2) }
+        if is_hangul_t_cp(next_cp) { return (true, GF_HANGUL_T, 2) }
+    }
+    if (prev_flags & GF_HANGUL_T) != 0 {
+        if is_hangul_t_cp(next_cp) { return (true, GF_HANGUL_T, 2) }
+    }
+
+    return (false, 0, 0)
+}
+
+@io
+pub fn grapheme_table_create() -> usize {
+    return unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GraphemeTableObj]())) }
+}
+
+@io
+pub fn grapheme_table_destroy(table_ptr: usize) -> void {
+    if table_ptr == 0 { return }
+    let t = unsafe { ptr_load[GraphemeTableObj](builtin.bitcast[i64](table_ptr), 0) }
+    unsafe {
+        if t.entries_ptr != 0 { kova_pty_pal_free(t.entries_ptr) }
+        kova_pty_pal_free(table_ptr)
+    }
+}
+
+@io
+pub fn grapheme_table_clear(table_ptr: usize) -> void {
+    if table_ptr == 0 { return }
+    let mut t = unsafe { ptr_load[GraphemeTableObj](builtin.bitcast[i64](table_ptr), 0) }
+    t.len = 0
+    t.next_slot = 0
+    unsafe { ptr_store[GraphemeTableObj](builtin.bitcast[i64](table_ptr), 0, t) }
+}
+
+@no_alloc
+@no_suspend
+pub fn grapheme_table_count(table_ptr: usize) -> u32 {
+    if table_ptr == 0 { return 0 }
+    return unsafe { ptr_load[GraphemeTableObj](builtin.bitcast[i64](table_ptr), 0) }.len
+}
+
+// Returns pointer to the GraphemeEntry inside table (0 if invalid)
+@no_alloc
+@no_suspend
+pub fn grapheme_entry_ptr(table_ptr: usize, handle_or_id: u32) -> usize {
+    if table_ptr == 0 { return 0 }
+    let slot_id = handle_or_id & GRAPHEME_ID_MASK
+    if slot_id == 0 { return 0 }
+    let t = unsafe { ptr_load[GraphemeTableObj](builtin.bitcast[i64](table_ptr), 0) }
+    if t.entries_ptr == 0 || slot_id > t.len { return 0 }
+    let esz = builtin.bitcast[usize](sizeof[GraphemeEntry]())
+    return t.entries_ptr.wrapping_add(((slot_id - 1) as usize) * esz)
+}
+
+@no_alloc
+@no_suspend
+pub fn grapheme_entry_utf8_ptr(entry_ptr: usize) -> usize {
+    // UTF-8 inline bytes start at byte offset 8 inside GraphemeEntry (after len/cp_count/flags/width/first_cp)
+    return entry_ptr.wrapping_add(8)
+}
+
+@io
+fn grapheme_table_alloc_slot(table_ptr: usize) -> u32 {
+    if table_ptr == 0 { return 0 }
+    let mut t = unsafe { ptr_load[GraphemeTableObj](builtin.bitcast[i64](table_ptr), 0) }
+    let esz = builtin.bitcast[usize](sizeof[GraphemeEntry]())
+    if t.len < GRAPHEME_MAX_SLOTS {
+        if t.len >= t.cap {
+            let mut next_cap: u32 = if t.cap == 0 { 32 } else { t.cap.wrapping_mul(2) }
+            if next_cap > GRAPHEME_MAX_SLOTS { next_cap = GRAPHEME_MAX_SLOTS }
+            let np = unsafe {
+                if t.entries_ptr == 0 {
+                    kova_pty_pal_calloc(next_cap as usize, esz)
+                } else {
+                    realloc(t.entries_ptr, (next_cap as usize) * esz)
+                }
+            }
+            if np == 0 { return 0 }
+            t.entries_ptr = np
+            t.cap = next_cap
+        }
+        t.len = t.len + 1
+        let slot_id = t.len
+        t.next_slot = slot_id
+        unsafe { ptr_store[GraphemeTableObj](builtin.bitcast[i64](table_ptr), 0, t) }
+        return slot_id
+    }
+    // Bounded ring reuse at GRAPHEME_MAX_SLOTS so adversarial fuzzing never OOMs
+    let slot_id: u32 = (t.next_slot % GRAPHEME_MAX_SLOTS) + 1
+    t.next_slot = slot_id
+    unsafe { ptr_store[GraphemeTableObj](builtin.bitcast[i64](table_ptr), 0, t) }
+    return slot_id
+}
+
+@io
+pub fn grapheme_create_from_base_and_ext(
+    table_ptr: usize,
+    base_cp: u32,
+    ext_cp: u32,
+    new_flags: u8,
+    width: u8,
+) -> u32 {
+    let slot_id = grapheme_table_alloc_slot(table_ptr)
+    if slot_id == 0 { return 0 }
+    let eptr = grapheme_entry_ptr(table_ptr, slot_id)
+    if eptr == 0 { return 0 }
+    unsafe {
+        ptr_store[GraphemeEntry](builtin.bitcast[i64](eptr), 0, GraphemeEntry {
+            len: 0,
+            cp_count: 0,
+            flags: new_flags,
+            width: width,
+            first_cp: base_cp,
+            b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0, b6: 0, b7: 0,
+        })
+        let dst = grapheme_entry_utf8_ptr(eptr)
+        let n1 = encode_utf8_to_ptr(dst, base_cp)
+        let n2 = encode_utf8_to_ptr(dst.wrapping_add(n1), ext_cp)
+        let mut e = ptr_load[GraphemeEntry](builtin.bitcast[i64](eptr), 0)
+        e.len = builtin.truncate[u8](n1 + n2)
+        e.cp_count = 2
+        ptr_store[GraphemeEntry](builtin.bitcast[i64](eptr), 0, e)
+    }
+    return make_grapheme_handle(slot_id)
+}
+
+// Appends a continuation codepoint in-place into an existing grapheme entry (O(1) bounded!).
+pub fn grapheme_append_cp_inplace(
+    table_ptr: usize,
+    handle: u32,
+    ext_cp: u32,
+    new_flags: u8,
+    width_override: u8,
+) -> bool {
+    let eptr = grapheme_entry_ptr(table_ptr, handle)
+    if eptr == 0 { return false }
+    unsafe {
+        let cur_len = ptr_load[u8](builtin.bitcast[i64](eptr), 0)
+        let cur_cnt = ptr_load[u8](builtin.bitcast[i64](eptr), 1)
+        let need: usize = if ext_cp < 0x80 { 1 } else if ext_cp < 0x800 { 2 } else if ext_cp < 0x10000 { 3 } else { 4 }
+        if cur_cnt < GRAPHEME_MAX_CPS && ((cur_len as usize) + need) <= GRAPHEME_MAX_BYTES {
+            let dst = grapheme_entry_utf8_ptr(eptr).wrapping_add(cur_len as usize)
+            let nw = encode_utf8_to_ptr(dst, ext_cp)
+            ptr_store[u8](builtin.bitcast[i64](eptr), 0, builtin.truncate[u8]((cur_len as usize) + nw))
+            ptr_store[u8](builtin.bitcast[i64](eptr), 1, cur_cnt + 1)
+        }
+        ptr_store[u8](builtin.bitcast[i64](eptr), 2, new_flags)
+        if width_override != 0 {
+            ptr_store[u8](builtin.bitcast[i64](eptr), 3, width_override)
+        }
+    }
+    return true
+}
+
+@io
+pub fn grapheme_intern_utf8(
+    table_ptr: usize,
+    utf8_ptr: usize,
+    utf8_len: usize,
+    first_cp: u32,
+    cp_count: u8,
+    flags: u8,
+    width: u8,
+) -> u32 {
+    if table_ptr == 0 || utf8_ptr == 0 || utf8_len == 0 { return first_cp }
+    let slot_id = grapheme_table_alloc_slot(table_ptr)
+    if slot_id == 0 { return first_cp }
+    let eptr = grapheme_entry_ptr(table_ptr, slot_id)
+    if eptr == 0 { return first_cp }
+    let copy_len: usize = if utf8_len <= GRAPHEME_MAX_BYTES { utf8_len } else { GRAPHEME_MAX_BYTES }
+    unsafe {
+        ptr_store[GraphemeEntry](builtin.bitcast[i64](eptr), 0, GraphemeEntry {
+            len: builtin.truncate[u8](copy_len),
+            cp_count: cp_count,
+            flags: flags,
+            width: width,
+            first_cp: first_cp,
+            b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0, b6: 0, b7: 0,
+        })
+        let _ = memcpy(grapheme_entry_utf8_ptr(eptr), utf8_ptr, copy_len)
+    }
+    return make_grapheme_handle(slot_id)
+}
+
+@io
+pub fn grapheme_restore_at_slot(
+    table_ptr: usize,
+    slot_id: u32,
+    utf8_ptr: usize,
+    utf8_len: u8,
+    first_cp: u32,
+    cp_count: u8,
+    flags: u8,
+    width: u8,
+) -> bool {
+    if table_ptr == 0 || slot_id == 0 || slot_id > GRAPHEME_MAX_SLOTS { return false }
+    let mut t = unsafe { ptr_load[GraphemeTableObj](builtin.bitcast[i64](table_ptr), 0) }
+    let esz = builtin.bitcast[usize](sizeof[GraphemeEntry]())
+    if slot_id > t.cap {
+        let mut next_cap: u32 = if t.cap == 0 { 32 } else { t.cap }
+        while next_cap < slot_id { next_cap = next_cap.wrapping_mul(2) }
+        if next_cap > GRAPHEME_MAX_SLOTS { next_cap = GRAPHEME_MAX_SLOTS }
+        let np = unsafe {
+            if t.entries_ptr == 0 {
+                kova_pty_pal_calloc(next_cap as usize, esz)
+            } else {
+                realloc(t.entries_ptr, (next_cap as usize) * esz)
+            }
+        }
+        if np == 0 { return false }
+        t.entries_ptr = np
+        t.cap = next_cap
+    }
+    if slot_id > t.len { t.len = slot_id }
+    if slot_id > t.next_slot { t.next_slot = slot_id }
+    unsafe { ptr_store[GraphemeTableObj](builtin.bitcast[i64](table_ptr), 0, t) }
+
+    let eptr = grapheme_entry_ptr(table_ptr, slot_id)
+    if eptr == 0 { return false }
+    let copy_len: usize = if (utf8_len as usize) <= GRAPHEME_MAX_BYTES { utf8_len as usize } else { GRAPHEME_MAX_BYTES }
+    unsafe {
+        ptr_store[GraphemeEntry](builtin.bitcast[i64](eptr), 0, GraphemeEntry {
+            len: builtin.truncate[u8](copy_len),
+            cp_count: cp_count,
+            flags: flags,
+            width: width,
+            first_cp: first_cp,
+            b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0, b6: 0, b7: 0,
+        })
+        if copy_len > 0 && utf8_ptr != 0 {
+            let _ = memcpy(grapheme_entry_utf8_ptr(eptr), utf8_ptr, copy_len)
+        }
+    }
+    return true
+}
+
+@io
+pub fn append_cell_utf8(table_ptr: usize, cp: u32, mut out: RawBuf) -> RawBuf {
+    if is_grapheme_handle(cp) {
+        let eptr = grapheme_entry_ptr(table_ptr, cp)
+        if eptr != 0 {
+            let e = unsafe { ptr_load[GraphemeEntry](builtin.bitcast[i64](eptr), 0) }
+            if e.len > 0 {
+                let _ = out.append_bytes(grapheme_entry_utf8_ptr(eptr), e.len as usize)
+                return out
+            }
+        }
+        let _ = out.push_u8(32)
+        return out
+    }
+    let clean_cp: u32 = if cp >= 32 { cp } else { 32 }
+    let _ = out.append_utf8_cp(clean_cp)
+    return out
+}
+
+// Decode one UTF-8 scalar at `ptr[pos..end]`, returning (codepoint, next_pos)
+@no_alloc
+@no_suspend
+pub fn decode_utf8_one(ptr: usize, pos: usize, end: usize) -> (u32, usize) {
+    if pos >= end { return (0, end) }
+    unsafe {
+        let b0 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos))
+        if b0 < 0x80 {
+            return (b0 as u32, pos + 1)
+        }
+        if (b0 & 0xe0) == 0xc0 && (pos + 1) < end {
+            let b1 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 1))
+            let cp = (((b0 & 0x1f) as u32) << 6) | ((b1 & 0x3f) as u32)
+            return (cp, pos + 2)
+        }
+        if (b0 & 0xf0) == 0xe0 && (pos + 2) < end {
+            let b1 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 1))
+            let b2 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 2))
+            let cp = (((b0 & 0x0f) as u32) << 12) | (((b1 & 0x3f) as u32) << 6) | ((b2 & 0x3f) as u32)
+            return (cp, pos + 3)
+        }
+        if (b0 & 0xf8) == 0xf0 && (pos + 3) < end {
+            let b1 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 1))
+            let b2 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 2))
+            let b3 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 3))
+            let cp = (((b0 & 0x07) as u32) << 18) | (((b1 & 0x3f) as u32) << 12) |
+                     (((b2 & 0x3f) as u32) << 6) | ((b3 & 0x3f) as u32)
+            return (cp, pos + 4)
+        }
+        return (0xfffd, pos + 1)
+    }
+}
+
+// Decode ONE full UAX #29 grapheme cluster from `ptr[pos..end]`:
+// Returns (next_pos, first_cp, cp_count, flags, display_width).
+@no_alloc
+@no_suspend
+pub fn decode_next_grapheme_cluster(ptr: usize, pos: usize, end: usize) -> (usize, u32, u8, u8, u8) {
+    let (cp0, mut cur) = decode_utf8_one(ptr, pos, end)
+    let mut flags = initial_grapheme_flags(cp0)
+    let w0 = unicode_cell_width(cp0)
+    let mut width: u8 = if w0 == 2 { 2 } else { 1 }
+    let mut cp_cnt: u8 = 1
+    while cur < end {
+        let (next_cp, next_pos) = decode_utf8_one(ptr, cur, end)
+        let (join, nf, w_ov) = grapheme_join_step(flags, next_cp)
+        if !join { break }
+        flags = nf
+        if w_ov != 0 { width = w_ov }
+        if cp_cnt < GRAPHEME_MAX_CPS { cp_cnt = cp_cnt + 1 }
+        cur = next_pos
+    }
+    return (cur, cp0, cp_cnt, flags, width)
+}
+
+// Exact UAX #29 display-column width of a UTF-8 byte slice (ASCII fast path + CJK + grapheme clusters).
+@no_alloc
+@no_suspend
+pub fn utf8_grapheme_display_width(ptr: usize, len: usize) -> u32 {
+    let mut cols: u32 = 0
+    let mut i: usize = 0
+    unsafe {
+        while i < len {
+            let b0 = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i))
+            if b0 < 0x80 {
+                // Fast ASCII check: only slow-path if next byte is non-ASCII (e.g. combining mark / VS16 after ASCII!)
+                if (i + 1) >= len || ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i + 1)) < 0x80 {
+                    cols = cols + 1
+                    i = i + 1
+                    continue
+                }
+            }
+            let (next_i, _cp0, _cnt, _fl, w) = decode_next_grapheme_cluster(ptr, i, len)
+            cols = cols + (w as u32)
+            i = if next_i > i { next_i } else { i + 1 }
+        }
+    }
+    return cols
+}

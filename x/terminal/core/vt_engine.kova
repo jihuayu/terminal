@@ -3,6 +3,17 @@
 
 package x.terminal.core.vt_engine
 
+import x.terminal.core.grapheme_table.{
+    GF_ENDS_WITH_ZWJ, GF_HANGUL_L, GF_HANGUL_V, GF_KEYCAP_BASE,
+    GRAPHEME_ID_MASK, GRAPHEME_MAX_BYTES, GRAPHEME_TAG,
+    GraphemeEntry,
+    grapheme_append_cp_inplace, grapheme_create_from_base_and_ext, grapheme_entry_ptr,
+    grapheme_entry_utf8_ptr, grapheme_join_step, grapheme_restore_at_slot,
+    grapheme_table_clear, grapheme_table_create, grapheme_table_destroy,
+    initial_grapheme_flags, is_combining_mark_cp, is_extended_pictographic_cp,
+    is_grapheme_handle, is_hangul_t_cp, is_hangul_v_cp,
+    is_variation_selector_cp, is_zwj_cp,
+}
 import x.terminal.core.raw_mem.{
     ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_ITALIC, ATTR_REVERSE, ATTR_STRIKETHROUGH, ATTR_UNDERLINE, ATTR_WIDE_CONT,
     DEFAULT_BG_RGB, DEFAULT_CURSOR_RGB, DEFAULT_FG_RGB,
@@ -56,6 +67,10 @@ pub struct ScreenPlaneRaw {
     pub row_used_cols_ptr: usize = 0,
     pub ext_decor_ptr: usize = 0,
     pub phys_row_gens_ptr: usize = 0,
+    pub last_cell_row: u32 = 0,
+    pub last_cell_col: u32 = 0,
+    pub last_cell_valid: bool = false,
+    pub last_cell_flags: u8 = 0,
 }
 
 @pure
@@ -338,6 +353,7 @@ pub struct VtSessionObj {
     pub last_dsr_query_byte: u64,
 
     pub sb: ScrollbackStore,
+    pub grapheme_table_ptr: usize,
 
     pub has_tracked_selection: bool,
     pub sel_start_anchor: TrackedAnchorRaw,
@@ -547,6 +563,8 @@ pub fn plane_init(mut p: ScreenPlaneRaw, cols: u32, rows: u32, mut next_id: u64)
     p.ring_top = 0
     p.scroll_seq = 0
     p.pending_wrap = false
+    p.last_cell_valid = false
+    p.last_cell_flags = 0
 
     let total_cells = (cols as usize) * (rows as usize)
     let cells = unsafe { kova_pty_pal_calloc(total_cells, builtin.bitcast[usize](sizeof[VtCellC]())) }
@@ -719,6 +737,18 @@ pub fn vt_session_create_obj(cols: u32, rows: u32) -> usize {
 }
 
 @io
+fn ensure_session_grapheme_table(mut s: VtSessionObj) -> VtSessionObj {
+    if s.grapheme_table_ptr == 0 {
+        let gp = grapheme_table_create()
+        s.grapheme_table_ptr = gp
+        s.sb.grapheme_table_ptr = gp
+    } else if s.sb.grapheme_table_ptr != s.grapheme_table_ptr {
+        s.sb.grapheme_table_ptr = s.grapheme_table_ptr
+    }
+    return s
+}
+
+@io
 pub fn vt_session_destroy_obj(ptr: usize) -> void {
     if ptr == 0 { return }
     let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](ptr), 0) }
@@ -739,6 +769,10 @@ pub fn vt_session_destroy_obj(ptr: usize) -> void {
     let mut sb = s.sb
     sb.destroy()
     s.sb = ScrollbackStore {}
+    if s.grapheme_table_ptr != 0 {
+        grapheme_table_destroy(s.grapheme_table_ptr)
+        s.grapheme_table_ptr = 0
+    }
     s.authorized_clipboard = free_rawbuf_ptr(s.authorized_clipboard)
     s.ime_preedit = free_rawbuf_ptr(s.ime_preedit)
     s.current_cwd = free_rawbuf_ptr(s.current_cwd)
@@ -917,6 +951,7 @@ fn scroll_region_up_impl(
         s = pin_viewport_after_scroll_push(s, n as usize)
     }
 
+    p.last_cell_valid = false
     if full_screen {
         // O(1) physical ring advance: zero full-screen memcpy!
         let next_top = p.ring_top + n
@@ -1006,6 +1041,7 @@ fn scroll_region_down_impl(
     let row_bytes = (p.cols as usize) * cell_sz
     let full_screen = top == 0 && bot == (p.rows - 1)
 
+    p.last_cell_valid = false
     if full_screen {
         // O(1) physical reverse ring rotation: zero full-screen memcpy!
         let shift = n % p.rows
@@ -1183,6 +1219,98 @@ fn reset_default_tab_stops(s: VtSessionObj, cols: u32) -> usize {
 }
 
 fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_primary: bool) -> (VtSessionObj, ScreenPlaneRaw) {
+    // 1. UAX #29 Grapheme Cluster continuation check against the immediately preceding primary cell
+    // Inline fast-path guard: neither cp < 0x0300 (except U+00A9/U+00AE after ZWJ) nor CJK 0x4E00..0x9FFF can continue a cluster.
+    if p.last_cell_valid && !(cp >= 0x4e00 && cp <= 0x9fff) &&
+       (cp >= 0x0300 || (p.last_cell_flags & GF_ENDS_WITH_ZWJ) != 0) &&
+       p.last_cell_row < s.rows && p.last_cell_col < s.cols {
+        let (should_join, new_flags, w_ov) = grapheme_join_step(p.last_cell_flags, cp)
+        if should_join {
+            s = ensure_session_grapheme_table(s)
+            let l_phys = plane_phys_row(p, p.last_cell_row)
+            let l_idx = ((l_phys * s.cols) + p.last_cell_col) as i64
+            let mut prev_cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), l_idx) }
+            let old_w = prev_cell.width
+            let mut new_w: u8 = if w_ov != 0 { w_ov } else { old_w }
+            if new_w == 2 && (p.last_cell_col + 1) >= s.cols {
+                new_w = 1
+            }
+            if is_grapheme_handle(prev_cell.codepoint) {
+                let _ = grapheme_append_cp_inplace(s.grapheme_table_ptr, prev_cell.codepoint, cp, new_flags, new_w)
+            } else {
+                let handle = grapheme_create_from_base_and_ext(
+                    s.grapheme_table_ptr, prev_cell.codepoint, cp, new_flags, new_w,
+                )
+                if handle != 0 {
+                    prev_cell.codepoint = handle
+                }
+            }
+            unsafe {
+                if old_w == 1 && new_w == 2 && (p.last_cell_col + 1) < s.cols {
+                    prev_cell.width = 2
+                    ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), l_idx, prev_cell)
+                    ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), l_idx + 1, VtCellC {
+                        codepoint: 0,
+                        fg_rgb: prev_cell.fg_rgb,
+                        bg_rgb: prev_cell.bg_rgb,
+                        width: 0,
+                        attrs: prev_cell.attrs | ATTR_WIDE_CONT,
+                        reserved: prev_cell.reserved,
+                    })
+                    if p.ext_decor_ptr != 0 {
+                        let dprev = ptr_load[u32](builtin.bitcast[i64](p.ext_decor_ptr), l_idx)
+                        ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), l_idx + 1, dprev)
+                    }
+                    if (p.last_cell_col + 2) < s.cols {
+                        let after = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), l_idx + 2)
+                        if (after.attrs & ATTR_WIDE_CONT) != 0 {
+                            ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), l_idx + 2, make_blank_cell(prev_cell.fg_rgb, prev_cell.bg_rgb))
+                            if p.ext_decor_ptr != 0 {
+                                ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), l_idx + 2, 0)
+                            }
+                        }
+                    }
+                    if p.cursor_row == p.last_cell_row {
+                        if (p.last_cell_col + 2) >= s.cols {
+                            p.cursor_col = s.cols - 1
+                            p.pending_wrap = s.decawm
+                        } else {
+                            p.cursor_col = p.last_cell_col + 2
+                            p.pending_wrap = false
+                        }
+                    }
+                } else if old_w == 2 && new_w == 1 {
+                    prev_cell.width = 1
+                    ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), l_idx, prev_cell)
+                    if (p.last_cell_col + 1) < s.cols {
+                        ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), l_idx + 1, make_blank_cell(s.dyn_fg_rgb, s.cur_bg))
+                        if p.ext_decor_ptr != 0 {
+                            ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), l_idx + 1, 0)
+                        }
+                    }
+                    if p.cursor_row == p.last_cell_row {
+                        p.cursor_col = if (p.last_cell_col + 1) < s.cols { p.last_cell_col + 1 } else { s.cols - 1 }
+                        p.pending_wrap = false
+                    }
+                } else {
+                    ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), l_idx, prev_cell)
+                }
+            }
+            p.last_cell_flags = new_flags
+            mark_row_dirty_raw(s, p.last_cell_row)
+            bump_phys_row_gen(p, l_phys)
+            return (s, p)
+        }
+    }
+
+    // Drop orphan zero-width combining/ZWJ/VS/Hangul-V/T scalars when no valid base cell precedes them
+    if cp >= 0x0300 && !(cp >= 0x4e00 && cp <= 0x9fff) {
+        if is_combining_mark_cp(cp) || is_zwj_cp(cp) || is_variation_selector_cp(cp) ||
+           is_hangul_v_cp(cp) || is_hangul_t_cp(cp) {
+            return (s, p)
+        }
+    }
+
     let w = unicode_cell_width(cp)
     if w == 0 { return (s, p) }
     let w32 = w as u32
@@ -1289,7 +1417,20 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
             }
         }
     }
+    let written_col = p.cursor_col
     s.last_printed_cp = cp
+    p.last_cell_row = p.cursor_row
+    p.last_cell_col = written_col
+    p.last_cell_valid = true
+    p.last_cell_flags = if cp >= 0x4e00 && cp <= 0x9fff {
+        0
+    } else if cp < 0x00a9 {
+        if (cp >= 48 && cp <= 57) || cp == 35 || cp == 42 { GF_KEYCAP_BASE } else { 0 }
+    } else if cp < 0x1100 && cp != 0x00a9 && cp != 0x00ae {
+        0
+    } else {
+        initial_grapheme_flags(cp)
+    }
     if p.cursor_row < s.rows {
         unsafe {
             ptr_store[u8](builtin.bitcast[i64](s.dirty_rows_ptr), p.cursor_row as i64, 1)
@@ -1870,6 +2011,7 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
     }
 
     let mut p = if s.use_alternate { s.alternate } else { s.primary }
+    p.last_cell_valid = false
     if final_b == 64 { // '@' ICH (Insert Blank Characters, shifting right with CJK boundary cleanup)
         p.pending_wrap = false
         let avail = if p.cursor_col < s.cols { s.cols - p.cursor_col } else { 0 }
@@ -3915,6 +4057,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             s.active_gl = 0
             s.esc_intermediate = 0
             s.tab_stops_ptr = reset_default_tab_stops(s, s.cols)
+            if s.grapheme_table_ptr != 0 { grapheme_table_clear(s.grapheme_table_ptr) }
             s = apply_sgr_reset(s)
             s.cur_hyperlink_slot = 0
             s.last_printed_cp = 0
@@ -3985,15 +4128,18 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
         if s.use_alternate {
             s.alternate.cursor_col = 0
             s.alternate.pending_wrap = false
+            s.alternate.last_cell_valid = false
         } else {
             s.primary.cursor_col = 0
             s.primary.pending_wrap = false
+            s.primary.last_cell_valid = false
         }
         return s
     }
     if b == 10 || b == 11 || b == 12 { // '\n', '\v', '\f'
         let mut p = if s.use_alternate { s.alternate } else { s.primary }
         p.pending_wrap = false
+        p.last_cell_valid = false
         if p.cursor_row == p.scroll_bottom {
             let (s1, p1) = scroll_plane_up_impl(s, p, 1, s.cur_bg, !s.use_alternate, false)
             s = s1
@@ -4009,12 +4155,14 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
     }
     if b == 8 { // '\b' BS: from pending_wrap clears pending_wrap without moving left; otherwise moves left 1
         if s.use_alternate {
+            s.alternate.last_cell_valid = false
             if s.alternate.pending_wrap {
                 s.alternate.pending_wrap = false
             } else if s.alternate.cursor_col > 0 {
                 s.alternate.cursor_col = s.alternate.cursor_col - 1
             }
         } else {
+            s.primary.last_cell_valid = false
             if s.primary.pending_wrap {
                 s.primary.pending_wrap = false
             } else if s.primary.cursor_col > 0 {
@@ -4026,9 +4174,11 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
     if b == 9 { // '\t' HT using dynamic tab-stop bitmap
         if s.use_alternate {
             s.alternate.pending_wrap = false
+            s.alternate.last_cell_valid = false
             s.alternate.cursor_col = next_tab_stop(s, s.alternate.cursor_col)
         } else {
             s.primary.pending_wrap = false
+            s.primary.last_cell_valid = false
             s.primary.cursor_col = next_tab_stop(s, s.primary.cursor_col)
         }
         return s
@@ -4152,6 +4302,10 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     let mut cur_col = if use_alt { s.alternate.cursor_col } else { s.primary.cursor_col }
     let mut cur_row = if use_alt { s.alternate.cursor_row } else { s.primary.cursor_row }
     let mut pwrap = if use_alt { s.alternate.pending_wrap } else { s.primary.pending_wrap }
+    let mut lc_valid = if use_alt { s.alternate.last_cell_valid } else { s.primary.last_cell_valid }
+    let mut lc_row = if use_alt { s.alternate.last_cell_row } else { s.primary.last_cell_row }
+    let mut lc_col = if use_alt { s.alternate.last_cell_col } else { s.primary.last_cell_col }
+    let mut lc_flags = if use_alt { s.alternate.last_cell_flags } else { s.primary.last_cell_flags }
 
     let mut fg = s.cur_fg
     let mut bg = s.cur_bg
@@ -4586,6 +4740,10 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                     }
                     if run > 0 {
                         last_cp = ptr_load[u8](builtin.bitcast[i64](src_addr), builtin.bitcast[i64](run - 1)) as u32
+                        lc_valid = true
+                        lc_row = cur_row
+                        lc_col = end_col.wrapping_sub(1)
+                        lc_flags = if (last_cp >= 48 && last_cp <= 57) || last_cp == 35 || last_cp == 42 { GF_KEYCAP_BASE } else { 0 }
                     }
                     total_rx = total_rx.wrapping_add(run as u64)
                     i = i.wrapping_add(run)
@@ -4596,6 +4754,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                 if b0 == 13 {
                     cur_col = 0
                     pwrap = false
+                    lc_valid = false
                     total_rx = total_rx.wrapping_add(1)
                     i = i.wrapping_add(1)
                     continue
@@ -4605,6 +4764,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                 if b0 == 10 {
                     if cur_row < scroll_bot && (cur_row + 1) < rows {
                         pwrap = false
+                        lc_valid = false
                         cur_row = cur_row + 1
                         let nsum = ring_top + cur_row
                         let nphys = if nsum >= rows { nsum - rows } else { nsum }
@@ -4614,6 +4774,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                         continue
                     } else if simple_text && cur_row == scroll_bot && scroll_top == 0 && scroll_bot == (rows - 1) && rows > 1 {
                         pwrap = false
+                        lc_valid = false
                         let old_top = ring_top
                         let row_bytes = (cols as usize).wrapping_mul(16)
                         let old_top_ptr = cells_ptr.wrapping_add((old_top as usize).wrapping_mul(row_bytes))
@@ -4685,11 +4846,29 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                         } else {
                             break
                         }
-                        let w: u8 = if cp >= 0x4e00 && cp <= 0x9fff { 2 } else { unicode_cell_width(cp) }
+                        let is_cjk = cp >= 0x4e00 && cp <= 0x9fff
+                        if !is_cjk {
+                            if cp < 0x0300 {
+                                if lc_valid && (lc_flags & GF_ENDS_WITH_ZWJ) != 0 && (cp == 0x00a9 || cp == 0x00ae) {
+                                    break
+                                }
+                            } else {
+                                if (lc_valid && (lc_flags & GF_ENDS_WITH_ZWJ) != 0) ||
+                                   (lc_valid && (lc_flags & (GF_HANGUL_L | GF_HANGUL_V)) != 0 &&
+                                    ((cp >= 0x1100 && cp <= 0x11ff) || (cp >= 0xac00 && cp <= 0xd7fb))) ||
+                                   cp == 0x200d ||
+                                   (cp >= 0xfe00 && cp <= 0xfe0f) ||
+                                   (cp >= 0x1160 && cp <= 0x11ff) ||
+                                   (cp >= 0xd7b0 && cp <= 0xd7fb) ||
+                                   ((cp <= 0x20ff || cp == 0x3099 || cp == 0x309a || (cp >= 0xfe20 && cp <= 0xfe2f)) &&
+                                    is_combining_mark_cp(cp)) {
+                                    break
+                                }
+                            }
+                        }
+                        let w: u8 = if is_cjk { 2 } else { unicode_cell_width(cp) }
                         if w == 0 {
-                            i = i.wrapping_add(ustep)
-                            total_rx = total_rx.wrapping_add(ustep as u64)
-                            continue
+                            break
                         }
                         if cur_col.wrapping_add(w as u32) > cols { break }
                         let dst_addr = row_base_addr.wrapping_add((cur_col as usize).wrapping_mul(16))
@@ -4731,6 +4910,14 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                         }
                         wrote_any = true
                         last_cp = cp
+                        lc_valid = true
+                        lc_row = cur_row
+                        lc_col = cur_col
+                        lc_flags = if is_cjk || (cp < 0x1100 && cp != 0x00a9 && cp != 0x00ae) {
+                            0
+                        } else {
+                            initial_grapheme_flags(cp)
+                        }
                         let end_col = cur_col.wrapping_add(w as u32)
                         if end_col > row_used { row_used = end_col }
                         if end_col >= cols {
@@ -4867,6 +5054,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                             cur_row = if (r1 - 1) < rows { r1 - 1 } else { rows - 1 }
                             cur_col = if (c1 - 1) < cols { c1 - 1 } else { cols - 1 }
                             pwrap = false
+                            lc_valid = false
                             let consumed = (j.wrapping_sub(i)).wrapping_add(1)
                             total_rx = total_rx.wrapping_add(consumed as u64)
                             i = j.wrapping_add(1)
@@ -4883,12 +5071,20 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                 s.alternate.ring_top = ring_top
                 s.alternate.scroll_seq = scroll_seq
                 s.alternate.pending_wrap = pwrap
+                s.alternate.last_cell_valid = lc_valid
+                s.alternate.last_cell_row = lc_row
+                s.alternate.last_cell_col = lc_col
+                s.alternate.last_cell_flags = lc_flags
             } else {
                 s.primary.cursor_col = cur_col
                 s.primary.cursor_row = cur_row
                 s.primary.ring_top = ring_top
                 s.primary.scroll_seq = scroll_seq
                 s.primary.pending_wrap = pwrap
+                s.primary.last_cell_valid = lc_valid
+                s.primary.last_cell_row = lc_row
+                s.primary.last_cell_col = lc_col
+                s.primary.last_cell_flags = lc_flags
             }
             s.cur_fg = fg
             s.cur_bg = bg
@@ -4935,6 +5131,10 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
             cur_col = if use_alt { s.alternate.cursor_col } else { s.primary.cursor_col }
             cur_row = if use_alt { s.alternate.cursor_row } else { s.primary.cursor_row }
             pwrap = if use_alt { s.alternate.pending_wrap } else { s.primary.pending_wrap }
+            lc_valid = if use_alt { s.alternate.last_cell_valid } else { s.primary.last_cell_valid }
+            lc_row = if use_alt { s.alternate.last_cell_row } else { s.primary.last_cell_row }
+            lc_col = if use_alt { s.alternate.last_cell_col } else { s.primary.last_cell_col }
+            lc_flags = if use_alt { s.alternate.last_cell_flags } else { s.primary.last_cell_flags }
             fg = s.cur_fg
             bg = s.cur_bg
             attrs = s.cur_attrs
@@ -4958,12 +5158,20 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
         s.alternate.ring_top = ring_top
         s.alternate.scroll_seq = scroll_seq
         s.alternate.pending_wrap = pwrap
+        s.alternate.last_cell_valid = lc_valid
+        s.alternate.last_cell_row = lc_row
+        s.alternate.last_cell_col = lc_col
+        s.alternate.last_cell_flags = lc_flags
     } else {
         s.primary.cursor_col = cur_col
         s.primary.cursor_row = cur_row
         s.primary.ring_top = ring_top
         s.primary.scroll_seq = scroll_seq
         s.primary.pending_wrap = pwrap
+        s.primary.last_cell_valid = lc_valid
+        s.primary.last_cell_row = lc_row
+        s.primary.last_cell_col = lc_col
+        s.primary.last_cell_flags = lc_flags
     }
     s.cur_fg = fg
     s.cur_bg = bg
@@ -5538,6 +5746,8 @@ fn resolve_reflow_anchor(
 const KVTS_HEADER_BYTES: usize = 40
 const KVTS_CELL_BYTES: usize = 16
 const KVTS_COMPACT_ROW_HDR: usize = 8
+const KVTS_GRPH_MAGIC: u32 = 0x47525048 // "GRPH"
+const KVTS_GRPH_FOOTER_BYTES: usize = 12
 
 fn pack_cell_16_at(dst: usize, c: VtCellC) -> void {
     write_u32_le_ptr(dst, c.codepoint)
@@ -5588,7 +5798,36 @@ pub fn vt_snapshot_serialize_obj(session_ptr: usize, owner_uid: u32, out_blob: u
         r = r + 1
     }
     let offsets_bytes = (sb_rows as usize) * 4
-    let needed = KVTS_HEADER_BYTES + active_bytes + offsets_bytes + hist_data_bytes
+
+    // Compute optional GRPH trailer bytes ONLY when active primary cells contain grapheme handles
+    let mut grph_count: u32 = 0
+    let mut grph_data_bytes: usize = 0
+    if s.grapheme_table_ptr != 0 {
+        let mut gp_r: u32 = 0
+        unsafe {
+            while gp_r < s.rows {
+                let phys_r = plane_phys_row(s.primary, gp_r)
+                let row_base = (phys_r * s.cols) as usize
+                let mut gp_c: usize = 0
+                while gp_c < (s.cols as usize) {
+                    let cell = ptr_load[VtCellC](builtin.bitcast[i64](s.primary.cells_ptr), builtin.bitcast[i64](row_base + gp_c))
+                    if (cell.attrs & ATTR_WIDE_CONT) == 0 && is_grapheme_handle(cell.codepoint) {
+                        let eptr = grapheme_entry_ptr(s.grapheme_table_ptr, cell.codepoint)
+                        if eptr != 0 {
+                            let e = ptr_load[GraphemeEntry](builtin.bitcast[i64](eptr), 0)
+                            let elen_al = ((e.len as usize) + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+                            grph_data_bytes = grph_data_bytes + 12 + elen_al
+                            grph_count = grph_count + 1
+                        }
+                    }
+                    gp_c = gp_c + 1
+                }
+                gp_r = gp_r + 1
+            }
+        }
+    }
+    let grph_total_bytes: usize = if grph_count > 0 { grph_data_bytes + KVTS_GRPH_FOOTER_BYTES } else { 0 }
+    let needed = KVTS_HEADER_BYTES + active_bytes + offsets_bytes + hist_data_bytes + grph_total_bytes
     if out_blob == 0 { return needed }
     if buf_cap < needed { return 0 }
 
@@ -5651,6 +5890,47 @@ pub fn vt_snapshot_serialize_obj(session_ptr: usize, owner_uid: u32, out_blob: u
             rel_off = rel_off + KVTS_COMPACT_ROW_HDR + u_aligned + sbytes
             r = r + 1
         }
+    }
+
+    if grph_count > 0 && s.grapheme_table_ptr != 0 {
+        let grph_off = KVTS_HEADER_BYTES + active_bytes + offsets_bytes + hist_data_bytes
+        let mut goff = grph_off
+        let mut gp_r: u32 = 0
+        unsafe {
+            while gp_r < s.rows {
+                let phys_r = plane_phys_row(s.primary, gp_r)
+                let row_base = (phys_r * s.cols) as usize
+                let mut gp_c: usize = 0
+                while gp_c < (s.cols as usize) {
+                    let cell = ptr_load[VtCellC](builtin.bitcast[i64](s.primary.cells_ptr), builtin.bitcast[i64](row_base + gp_c))
+                    if (cell.attrs & ATTR_WIDE_CONT) == 0 && is_grapheme_handle(cell.codepoint) {
+                        let eptr = grapheme_entry_ptr(s.grapheme_table_ptr, cell.codepoint)
+                        if eptr != 0 {
+                            let e = ptr_load[GraphemeEntry](builtin.bitcast[i64](eptr), 0)
+                            let elen = e.len as usize
+                            let elen_al = (elen + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+                            let slot_id = cell.codepoint & GRAPHEME_ID_MASK
+                            let meta = (e.len as u32) | ((e.cp_count as u32) << 8) | ((e.flags as u32) << 16) | ((e.width as u32) << 24)
+                            write_u32_le_ptr(out_blob.wrapping_add(goff), slot_id)
+                            write_u32_le_ptr(out_blob.wrapping_add(goff + 4), meta)
+                            write_u32_le_ptr(out_blob.wrapping_add(goff + 8), e.first_cp)
+                            if elen > 0 {
+                                let _ = memcpy(out_blob.wrapping_add(goff + 12), grapheme_entry_utf8_ptr(eptr), elen)
+                            }
+                            if elen_al > elen {
+                                let _ = memset(out_blob.wrapping_add(goff + 12 + elen), 0, elen_al - elen)
+                            }
+                            goff = goff + 12 + elen_al
+                        }
+                    }
+                    gp_c = gp_c + 1
+                }
+                gp_r = gp_r + 1
+            }
+        }
+        write_u32_le_ptr(out_blob.wrapping_add(goff), builtin.truncate[u32](grph_off))
+        write_u32_le_ptr(out_blob.wrapping_add(goff + 4), grph_count)
+        write_u32_le_ptr(out_blob.wrapping_add(goff + 8), KVTS_GRPH_MAGIC)
     }
 
     let crc = crc32_bytes_raw(out_blob, 32) ^ crc32_bytes_raw(out_blob.wrapping_add(36), needed - 36)
@@ -5725,6 +6005,44 @@ pub fn vt_snapshot_restore_active_obj(
     let mut sb = s.sb
     sb.clear()
     s.sb = sb
+    if s.grapheme_table_ptr != 0 {
+        grapheme_table_clear(s.grapheme_table_ptr)
+    }
+
+    // Restore optional GRPH trailer in O(1) via 12-byte footer at end of blob
+    let expected = read_u32_le_ptr(blob.wrapping_add(36)) as usize
+    let active_bytes_r = (cols as usize) * (rows as usize) * KVTS_CELL_BYTES
+    let min_end = KVTS_HEADER_BYTES + active_bytes_r + (sb_rows as usize) * 4
+    if expected >= (min_end + KVTS_GRPH_FOOTER_BYTES) {
+        let foot = blob.wrapping_add(expected - KVTS_GRPH_FOOTER_BYTES)
+        if read_u32_le_ptr(foot.wrapping_add(8)) == KVTS_GRPH_MAGIC {
+            let grph_off = read_u32_le_ptr(foot) as usize
+            let grph_cnt = read_u32_le_ptr(foot.wrapping_add(4))
+            let foot_off = expected - KVTS_GRPH_FOOTER_BYTES
+            if grph_off >= min_end && grph_off <= foot_off && grph_cnt > 0 {
+                s = ensure_session_grapheme_table(s)
+                let mut goff = grph_off
+                let mut gi: u32 = 0
+                while gi < grph_cnt && (goff + 12) <= foot_off {
+                    let slot_id = read_u32_le_ptr(blob.wrapping_add(goff))
+                    let meta = read_u32_le_ptr(blob.wrapping_add(goff + 4))
+                    let first_cp = read_u32_le_ptr(blob.wrapping_add(goff + 8))
+                    let elen = builtin.truncate[u8](meta & 0xff)
+                    let cp_cnt = builtin.truncate[u8]((meta >> 8) & 0xff)
+                    let gflags = builtin.truncate[u8]((meta >> 16) & 0xff)
+                    let gw = builtin.truncate[u8]((meta >> 24) & 0xff)
+                    let elen_al = ((elen as usize) + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+                    if (goff + 12 + elen_al) > foot_off { break }
+                    let _ = grapheme_restore_at_slot(
+                        s.grapheme_table_ptr, slot_id, blob.wrapping_add(goff + 12),
+                        elen, first_cp, cp_cnt, gflags, gw,
+                    )
+                    goff = goff + 12 + elen_al
+                    gi = gi + 1
+                }
+            }
+        }
+    }
 
     let active_cells = (cols as usize) * (rows as usize)
     let mut i: usize = 0
@@ -5769,6 +6087,9 @@ pub fn vt_snapshot_restore_history_obj(
     if st != SNAPSHOT_OK { return st }
 
     let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](target_session_ptr), 0) }
+    if sb_rows > 0 && s.grapheme_table_ptr == 0 {
+        s = ensure_session_grapheme_table(s)
+    }
     let active_bytes = (cols as usize) * (rows as usize) * KVTS_CELL_BYTES
     let off_table_base = blob.wrapping_add(KVTS_HEADER_BYTES + active_bytes)
     let data_base = off_table_base.wrapping_add((sb_rows as usize) * 4)
