@@ -305,6 +305,16 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_command_editor_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_command_editor_tests COMMAND kova_terminal_command_editor_tests)
 
+    add_executable(kova_terminal_sdk_tests tests/sdk/test_terminal_sdk.cpp)
+    target_include_directories(kova_terminal_sdk_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_compile_definitions(kova_terminal_sdk_tests PRIVATE
+        "KOVA_TERMINAL_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
+    target_link_libraries(kova_terminal_sdk_tests PRIVATE kova_terminal)
+    if(WIN32)
+        target_link_libraries(kova_terminal_sdk_tests PRIVATE psapi)
+    endif()
+    add_test(NAME kova_terminal_sdk_tests COMMAND kova_terminal_sdk_tests)
+
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
         # console child over ConPTY instead of `/bin/sh -c` scripts.
