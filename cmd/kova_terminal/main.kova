@@ -118,6 +118,20 @@ extern "c" fn kova_vt_session_encode_key(
     out_bytes: usize,
     buf_cap: usize,
 ) -> usize
+extern "c" fn kova_vt_session_encode_mouse_sgr(
+    session: usize,
+    button: u8,
+    action: u8,
+    col_zero_based: u32,
+    row_zero_based: u32,
+    modifiers: u8,
+    out_bytes: usize,
+    buf_cap: usize,
+) -> usize
+extern "c" fn kova_vt_session_scroll_offset(session: usize) -> u32
+extern "c" fn kova_vt_session_set_scroll_offset(session: usize, offset_lines: u32) -> u32
+extern "c" fn kova_vt_session_scroll_viewport(session: usize, delta_lines: i32) -> u32
+extern "c" fn kova_vt_session_snap_to_bottom(session: usize) -> bool
 extern "c" fn kova_pty_actor_spawn(
     prog: usize,
     argv: usize,
@@ -222,6 +236,8 @@ extern "c" fn kova_term_window_poll_resize(
     out_dpi_scale: usize,
 ) -> bool
 extern "c" fn kova_term_window_poll_key(win: usize, out_key_code: usize, out_modifiers: usize) -> bool
+extern "c" fn kova_term_window_poll_wheel(win: usize, out_delta_lines: usize, out_x: usize, out_y: usize) -> bool
+extern "c" fn kova_term_window_poll_click(win: usize, out_x: usize, out_y: usize) -> bool
 extern "c" fn kova_term_window_present_rgba(
     win: usize,
     rgba_pixels: usize,
@@ -783,6 +799,8 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     let mut last_cfg_poll_ms: u64 = 0
     let mut last_ime_col: u32 = 0xffffffff
     let mut last_ime_row: u32 = 0xffffffff
+    let wheel_box = unsafe { kova_pty_pal_calloc(12, 1) }
+    let vt_state_box = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[VtStateSnapshotC]())) }
 
     let mut rgba_cap: usize = (cur_w as usize) * (cur_h as usize) * 4
     let mut rgba_buf: usize = unsafe { kova_pty_pal_calloc(rgba_cap, 1) }
@@ -796,15 +814,35 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
 
     // 6. Frame-synced event loop: Input -> Coalesced Resize -> PTY Drain -> Render -> Idle Wait
     while running {
-        // 6a. Drain OS keyboard & IME input -> encode via VT mode -> route through WorkbenchV3 -> PTY write
+        // 6a. Drain OS keyboard & IME input: Shift+PageUp/PageDown/Home/End scroll viewport; normal keys snap-to-bottom -> PTY
         if win != 0 && key_code_box != 0 && key_out_buf != 0 {
             while unsafe {
                 kova_term_window_poll_key(win, key_code_box, key_code_box.wrapping_add(4))
             } {
                 let kc = unsafe { ptr_load[u32](builtin.bitcast[i64](key_code_box), 0) }
                 let mods = unsafe { ptr_load[u8](builtin.bitcast[i64](key_code_box), 4) }
+                let shift_only = (mods & 0x01) != 0 && (mods & 0x06) == 0
+                if shift_only && kc == 0x11000e { // Shift+PageUp
+                    let step = if sync_state.rows > 1 { builtin.bitcast[i32](sync_state.rows - 1) } else { 1 }
+                    let _ = unsafe { kova_vt_session_scroll_viewport(vt, step) }
+                    continue
+                }
+                if shift_only && kc == 0x11000f { // Shift+PageDown
+                    let step = if sync_state.rows > 1 { builtin.bitcast[i32](sync_state.rows - 1) } else { 1 }
+                    let _ = unsafe { kova_vt_session_scroll_viewport(vt, -step) }
+                    continue
+                }
+                if shift_only && kc == 0x110010 { // Shift+Home (scroll to oldest)
+                    let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 0x7fffffff) }
+                    continue
+                }
+                if shift_only && kc == 0x110011 { // Shift+End (snap to live bottom)
+                    let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
+                    continue
+                }
                 let enc_n = unsafe { kova_vt_session_encode_key(vt, kc, mods, key_out_buf, 32) }
                 if enc_n > 0 {
+                    let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
                     let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, key_out_buf, enc_n) }
                 }
             }
@@ -855,6 +893,70 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
                     }
                 } else {
                     println("kova-terminal config hot-reload error: " + parsed.error_message)
+                }
+            }
+        }
+
+        // 6a-2. Drain OS mouse wheel/trackpad scrolling & scrollbar Jump-to-Bottom clicks
+        if win != 0 && wheel_box != 0 && vt_state_box != 0 {
+            if unsafe {
+                kova_term_window_poll_wheel(
+                    win,
+                    wheel_box,
+                    wheel_box.wrapping_add(4),
+                    wheel_box.wrapping_add(8),
+                )
+            } {
+                let delta = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 0) }
+                let wx = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 1) }
+                let wy = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 2) }
+                if delta != 0 && unsafe { kova_vt_session_snapshot_state(vt, vt_state_box) } {
+                    let st = unsafe { ptr_load[VtStateSnapshotC](builtin.bitcast[i64](vt_state_box), 0) }
+                    if st.mouse_sgr_1006 && key_out_buf != 0 {
+                        let cw: f32 = if metrics.cell_width_px > 1.0 { metrics.cell_width_px } else { 8.0 }
+                        let ch: f32 = if metrics.cell_height_px > 1.0 { metrics.cell_height_px } else { 17.0 }
+                        let rx: f32 = if (builtin.lossy_to[f32](wx)) > sync_state.padding_px {
+                            (builtin.lossy_to[f32](wx)) - sync_state.padding_px
+                        } else { 0.0 }
+                        let ry: f32 = if (builtin.lossy_to[f32](wy)) > sync_state.padding_px {
+                            (builtin.lossy_to[f32](wy)) - sync_state.padding_px
+                        } else { 0.0 }
+                        let mut col = builtin.lossy_to[u32](rx / cw)
+                        let mut row = builtin.lossy_to[u32](ry / ch)
+                        if col >= st.cols && st.cols > 0 { col = st.cols - 1 }
+                        if row >= st.rows && st.rows > 0 { row = st.rows - 1 }
+                        let act: u8 = if delta > 0 { 3 } else { 4 }
+                        let enc_n = unsafe { kova_vt_session_encode_mouse_sgr(vt, 0, act, col, row, 0, key_out_buf, 32) }
+                        if enc_n > 0 {
+                            let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, key_out_buf, enc_n) }
+                        }
+                    } else if st.alternate_screen && key_out_buf != 0 {
+                        let arrow_kc: u32 = if delta > 0 { 0x11000c } else { 0x11000d }
+                        let steps: i32 = if delta > 0 { delta } else { -delta }
+                        let clamped_steps: i32 = if steps > 8 { 8 } else { steps }
+                        let mut si: i32 = 0
+                        while si < clamped_steps {
+                            let enc_n = unsafe { kova_vt_session_encode_key(vt, arrow_kc, 0, key_out_buf, 32) }
+                            if enc_n > 0 {
+                                let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, key_out_buf, enc_n) }
+                            }
+                            si = si + 1
+                        }
+                    } else {
+                        let _ = unsafe { kova_vt_session_scroll_viewport(vt, delta) }
+                    }
+                }
+            }
+            if unsafe { kova_term_window_poll_click(win, wheel_box, wheel_box.wrapping_add(4)) } {
+                let cx = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 0) }
+                let cy = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 1) }
+                let cur_off = unsafe { kova_vt_session_scroll_offset(vt) }
+                if cur_off > 0 && cur_w >= 24 && cur_h >= 48 {
+                    let hit_right_edge = cx >= builtin.bitcast[i32](cur_w - 18)
+                    let hit_bottom_zone = cy >= builtin.bitcast[i32](cur_h - 48)
+                    if hit_right_edge && hit_bottom_zone {
+                        let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
+                    }
                 }
             }
         }
@@ -1097,6 +1199,8 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
         if vt_snap_box != 0 { kova_pty_pal_free(vt_snap_box) }
         if ime_len_box != 0 { kova_pty_pal_free(ime_len_box) }
         if ime_buf != 0 { kova_pty_pal_free(ime_buf) }
+        if vt_state_box != 0 { kova_pty_pal_free(vt_state_box) }
+        if wheel_box != 0 { kova_pty_pal_free(wheel_box) }
         if exit_code_box != 0 { kova_pty_pal_free(exit_code_box) }
         if prev_title_buf != 0 { kova_pty_pal_free(prev_title_buf) }
         if title_buf != 0 { kova_pty_pal_free(title_buf) }

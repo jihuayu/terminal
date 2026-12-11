@@ -61,6 +61,13 @@ typedef struct kova_term_window {
     bool ime_preedit_dirty;
     char ime_commit[1024];
     size_t ime_commit_len;
+    int32_t wheel_accum;
+    int32_t pending_wheel_lines;
+    int32_t wheel_x;
+    int32_t wheel_y;
+    bool click_pending;
+    int32_t click_x;
+    int32_t click_y;
 } kova_term_window_t;
 
 static bool str_contains_ci(const char* haystack, const char* needle) {
@@ -541,6 +548,18 @@ static LRESULT CALLBACK kova_term_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 case VK_DOWN:
                     push_key_event(win, 0x11000du, mods);
                     return 0;
+                case VK_PRIOR:
+                    push_key_event(win, 0x11000eu, mods);
+                    return 0;
+                case VK_NEXT:
+                    push_key_event(win, 0x11000fu, mods);
+                    return 0;
+                case VK_HOME:
+                    push_key_event(win, 0x110010u, mods);
+                    return 0;
+                case VK_END:
+                    push_key_event(win, 0x110011u, mods);
+                    return 0;
                 default:
                     if (ctrl && !alt && wp >= 'A' && wp <= 'Z') {
                         push_key_event(win, (uint32_t)('a' + (wp - 'A')), mods);
@@ -606,6 +625,32 @@ static LRESULT CALLBACK kova_term_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             win->ime_preedit_len = 0;
             win->ime_preedit_dirty = true;
             return 0;
+        case WM_MOUSEWHEEL: {
+            int32_t delta = (int32_t)(int16_t)HIWORD(wp);
+            win->wheel_accum += delta;
+            /* 3 lines per standard 120-unit detent; accumulates sub-notch trackpad scrolls smoothly */
+            while (win->wheel_accum >= 40) {
+                win->pending_wheel_lines += 1;
+                win->wheel_accum -= 40;
+            }
+            while (win->wheel_accum <= -40) {
+                win->pending_wheel_lines -= 1;
+                win->wheel_accum += 40;
+            }
+            POINT pt;
+            pt.x = (LONG)(int16_t)LOWORD(lp);
+            pt.y = (LONG)(int16_t)HIWORD(lp);
+            ScreenToClient(hwnd, &pt);
+            win->wheel_x = (int32_t)pt.x;
+            win->wheel_y = (int32_t)pt.y;
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            win->click_x = (int32_t)(int16_t)LOWORD(lp);
+            win->click_y = (int32_t)(int16_t)HIWORD(lp);
+            win->click_pending = true;
+            return 0;
+        }
         default:
             break;
     }
@@ -781,6 +826,28 @@ bool kova_term_window_poll_key(kova_term_window_t* win,
     win->key_head = (win->key_head + 1u) & 255u;
     if (out_key_code) *out_key_code = ev.key_code;
     if (out_modifiers) *out_modifiers = ev.modifiers;
+    return true;
+}
+
+bool kova_term_window_poll_wheel(kova_term_window_t* win,
+                                 int32_t* out_delta_lines,
+                                 int32_t* out_x,
+                                 int32_t* out_y) {
+    if (!win || win->pending_wheel_lines == 0) return false;
+    if (out_delta_lines) *out_delta_lines = win->pending_wheel_lines;
+    if (out_x) *out_x = win->wheel_x;
+    if (out_y) *out_y = win->wheel_y;
+    win->pending_wheel_lines = 0;
+    return true;
+}
+
+bool kova_term_window_poll_click(kova_term_window_t* win,
+                                 int32_t* out_x,
+                                 int32_t* out_y) {
+    if (!win || !win->click_pending) return false;
+    win->click_pending = false;
+    if (out_x) *out_x = win->click_x;
+    if (out_y) *out_y = win->click_y;
     return true;
 }
 
