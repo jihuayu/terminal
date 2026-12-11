@@ -400,11 +400,36 @@ if(BUILD_TESTING)
     add_test(NAME kova_terminal_mux_daemon_tests COMMAND kova_terminal_mux_daemon_tests)
     add_test(NAME kova_terminal_mux_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_mux> --version)
 
+    set(KOVA_TERMINAL_SOAK_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_soak_workload${CMAKE_C_OUTPUT_EXTENSION}")
+    add_custom_command(
+        OUTPUT "${KOVA_TERMINAL_SOAK_OBJ}"
+        COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
+            "${KOVA_TERMINAL_KOVA_BIN}" build
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/soak/terminal_soak_workload.kova"
+            --emit-obj --export-only --release
+            -o "${KOVA_TERMINAL_SOAK_OBJ}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/soak/terminal_soak_workload.kova"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        VERBATIM
+    )
+    set_source_files_properties("${KOVA_TERMINAL_SOAK_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    add_executable(kova_terminal_soak_tests
+        tests/soak/test_terminal_soak_runner.c
+        "${KOVA_TERMINAL_SOAK_OBJ}"
+    )
+    target_include_directories(kova_terminal_soak_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_soak_tests PRIVATE kova_terminal)
+    if(WIN32)
+        target_link_libraries(kova_terminal_soak_tests PRIVATE psapi user32)
+    endif()
+    add_test(NAME kova_terminal_soak_smoke COMMAND kova_terminal_soak_tests --duration-sec=2)
+    set_tests_properties(kova_terminal_soak_smoke PROPERTIES LABELS "soak")
+
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
         # console child over ConPTY instead of `/bin/sh -c` scripts.
         add_executable(kova_terminal_pty_test_child tests/win/pty_test_child.cpp)
-        foreach(_pty_test kova_terminal_stage1_tests kova_terminal_stage2_tests kova_terminal_a01_host_tests kova_terminal_command_editor_tests kova_terminal_mux_daemon_tests)
+        foreach(_pty_test kova_terminal_stage1_tests kova_terminal_stage2_tests kova_terminal_a01_host_tests kova_terminal_command_editor_tests kova_terminal_mux_daemon_tests kova_terminal_soak_tests)
             add_dependencies(${_pty_test} kova_terminal_pty_test_child)
             target_compile_definitions(${_pty_test} PRIVATE
                 "KOVA_PTY_TEST_CHILD=\"$<TARGET_FILE:kova_terminal_pty_test_child>\"")

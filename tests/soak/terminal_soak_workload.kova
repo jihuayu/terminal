@@ -1,0 +1,1017 @@
+//! Pure-Kova Multi-Subsystem Configurable-Duration Soak & Memory-Stability Gate Engine.
+//! Drives VT + Unicode UAX #29 + Rich SGR + Dynamic Palette + Blocks + Alt-Screen,
+//! GPU Incremental Render + Scroll-Blit + Multi-Font Color Emoji + Sticky Header + Vi/Quick Hints,
+//! Kitty PNG/zlib Graphics + 64 MiB LRU Churn + Bomb Rejects,
+//! 100k Scrollback + Random Resize Reflow + CJK Search + Semantic Data Lens + Inspector + KVTS Snapshot,
+//! and Real OS ConPTY/PTY Child Lifecycle Churn with 6 fixed hard stability gates.
+
+package tests.soak.terminal_soak_workload
+
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len}
+
+const MAX_KITTY_CACHE_BYTES: u64 = 67108864 // 64 MiB
+const MAX_GRAPHEME_SLOTS: u32 = 16384
+const GATE_MAX_STEADY_RSS_DELTA_MIB: f64 = 32.0
+const GATE_MAX_STEADY_PRIV_DELTA_MIB: f64 = 32.0
+const GATE_MAX_LEAK_SLOPE_MIB_PER_MIN: f64 = 2.0
+const GATE_MAX_STEADY_HANDLE_DELTA: i64 = 16
+const GATE_MAX_STEADY_GDI_DELTA: i64 = 8
+const GATE_MAX_STEADY_USER_DELTA: i64 = 8
+const GATE_MAX_RENDER_P99_MS: f64 = 8.33
+
+const LAT_RING_CAP: usize = 4096
+const MAX_SAMPLES: usize = 4096
+const SCRATCH_CAP: usize = 131072
+const SNAP_CAP: usize = 524288
+
+@repr(c)
+struct SoakOsMetricsC {
+    rss_bytes: u64,
+    private_bytes: u64,
+    handle_count: u32,
+    gdi_objects: u32,
+    user_objects: u32,
+    reserved: u32,
+}
+
+@repr(c)
+struct SoakSampleRecord {
+    elapsed_ms: u64,
+    waves: u64,
+    pty_cycles: u64,
+    rss_bytes: u64,
+    private_bytes: u64,
+    handle_count: u32,
+    gdi_objects: u32,
+    user_objects: u32,
+    render_p50_us: u64,
+    render_p99_us: u64,
+    kitty_bytes: u64,
+    grapheme_slots: u32,
+    in_steady_state: bool,
+}
+
+@repr(c)
+struct GpuTextureHandleC {
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    width: u32,
+    height: u32,
+}
+
+@repr(c)
+struct TerminalRenderOptsC {
+    cell_width_px: f32,
+    cell_height_px: f32,
+    font_size_px: f32,
+    padding_px: f32,
+    sel_start_col: i32,
+    sel_start_row: i32,
+    sel_end_col: i32,
+    sel_end_row: i32,
+}
+
+@repr(c)
+struct TerminalRenderV2StatsC {
+    bg_span_draws: u32,
+    glyph_draws: u32,
+    dirty_rows_painted: u32,
+    staging_slot_used: u32,
+    skipped_idle: bool,
+    held_by_sync_2026: bool,
+}
+
+@repr(c)
+struct StickyHeaderStateC {
+    visible: bool,
+    block_id: u64,
+    prompt_row: i32,
+    exit_code: i32,
+    duration_ms: u64,
+    finished: bool,
+    collapsed: bool,
+}
+
+@repr(c)
+struct SnapshotRestoreInfoC {
+    active_frame_restored: bool,
+    has_live_broker_process: bool,
+    total_scrollback_rows: u32,
+    restored_scrollback_rows: u32,
+}
+
+// Thin C11 OS telemetry & file helpers (test_terminal_soak_runner.c)
+extern "c" fn kova_soak_now_us() -> u64
+extern "c" fn kova_soak_sleep_ms(ms: u32) -> void
+extern "c" fn kova_soak_sample_os_metrics(out_metrics: usize) -> bool
+extern "c" fn kova_soak_write_file(path_cstr: usize, data_ptr: usize, data_len: usize) -> bool
+extern "c" fn kova_soak_spawn_pty_child() -> usize
+
+// Terminal Engine & UI Host C ABI (linked from kova_terminal.lib)
+extern "c" fn kova_pty_pal_calloc(nmemb: usize, size: usize) -> usize
+extern "c" fn kova_pty_pal_free(ptr: usize) -> void
+
+extern "c" fn kova_ui_host_create(width: f32, height: f32) -> usize
+extern "c" fn kova_ui_host_destroy(host: usize) -> void
+extern "c" fn kova_gpu_device_create_for_host(host: usize) -> usize
+extern "c" fn kova_gpu_device_destroy(dev: usize) -> void
+extern "c" fn kova_glyph_atlas_create(w: u32, h: u32) -> usize
+extern "c" fn kova_glyph_atlas_destroy(atlas: usize) -> void
+extern "c" fn kova_gpu_texture_create(dev: usize, w: u32, h: u32, out_handle: usize) -> bool
+extern "c" fn kova_gpu_texture_release(dev: usize, handle: GpuTextureHandleC) -> void
+
+extern "c" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
+extern "c" fn kova_vt_session_destroy(session: usize) -> void
+extern "c" fn kova_vt_session_feed(session: usize, bytes: usize, len: usize) -> bool
+extern "c" fn kova_vt_session_resize(session: usize, cols: u32, rows: u32) -> bool
+extern "c" fn kova_vt_session_set_clock_ms(session: usize, now_ms: u64) -> void
+extern "c" fn kova_vt_session_set_shell_integration(session: usize, opt_in: bool) -> void
+extern "c" fn kova_vt_session_set_scroll_offset(session: usize, offset: u32) -> u32
+extern "c" fn kova_vt_session_snap_to_bottom(session: usize) -> bool
+extern "c" fn kova_vt_session_sticky_header_state(session: usize, out_state: usize, out_cmd: usize, cap: usize) -> bool
+extern "c" fn kova_vt_session_kitty_resident_bytes(session: usize) -> u64
+extern "c" fn kova_vt_session_grapheme_count(session: usize) -> u32
+
+extern "c" fn kova_vt_search_create(session: usize, needle: usize, needle_len: usize) -> usize
+extern "c" fn kova_vt_search_tick(search: usize, max_rows: u32) -> u32
+extern "c" fn kova_vt_search_destroy(search: usize) -> void
+
+extern "c" fn kova_vt_snapshot_serialize_active_only(session: usize, uid: u32, out_blob: usize, cap: usize) -> usize
+extern "c" fn kova_vt_snapshot_restore_active_first(blob: usize, blob_len: usize, uid: u32, live: bool, target: usize, out_info: usize) -> u32
+extern "c" fn kova_vt_snapshot_serialize_ext_state_v1(session: usize, out_tlv: usize, cap: usize) -> usize
+extern "c" fn kova_vt_snapshot_restore_ext_state_v1(tlv: usize, tlv_len: usize, target: usize) -> bool
+
+extern "c" fn kova_terminal_renderer_v2_create() -> usize
+extern "c" fn kova_terminal_renderer_v2_destroy(renderer: usize) -> void
+extern "c" fn kova_terminal_renderer_v2_set_glyph_opts(renderer: usize, custom_glyphs: bool, ligatures: bool) -> bool
+extern "c" fn kova_terminal_renderer_v2_set_quick_hints(renderer: usize, hints: usize) -> bool
+extern "c" fn kova_terminal_renderer_v2_render_incremental(
+    renderer: usize,
+    dev: usize,
+    tex: GpuTextureHandleC,
+    atlas: usize,
+    session: usize,
+    opts: usize,
+    now_ms: u64,
+    sync_timeout_ms: u64,
+    completed_fence: u64,
+    submit_fence: u64,
+    out_stats: usize,
+) -> bool
+
+extern "c" fn kova_terminal_vi_copy_create() -> usize
+extern "c" fn kova_terminal_vi_copy_destroy(vi: usize) -> void
+extern "c" fn kova_terminal_vi_copy_enter(vi: usize, session: usize) -> bool
+extern "c" fn kova_terminal_vi_copy_exit(vi: usize, session: usize) -> void
+extern "c" fn kova_terminal_vi_copy_handle_key(vi: usize, session: usize, key: u32, mods: u8) -> u32
+
+extern "c" fn kova_terminal_quick_hints_create() -> usize
+extern "c" fn kova_terminal_quick_hints_destroy(hints: usize) -> void
+extern "c" fn kova_terminal_quick_hints_scan(hints: usize, session: usize) -> u32
+extern "c" fn kova_terminal_quick_hints_exit(hints: usize) -> void
+
+extern "c" fn kova_terminal_lens_create() -> usize
+extern "c" fn kova_terminal_lens_destroy(lens: usize) -> void
+extern "c" fn kova_terminal_lens_analyze_session(lens: usize, session: usize, max_lines: u32) -> u32
+extern "c" fn kova_terminal_lens_sort(lens: usize, col: u32, asc: bool) -> bool
+extern "c" fn kova_terminal_lens_set_filter(lens: usize, query: usize, qlen: usize) -> u32
+
+extern "c" fn kova_terminal_inspector_create(max_traces: u32) -> usize
+extern "c" fn kova_terminal_inspector_destroy(ins: usize) -> void
+extern "c" fn kova_terminal_inspector_set_open(ins: usize, open: bool) -> void
+extern "c" fn kova_terminal_inspector_inspect_cell(session: usize, col: u32, row: u32, out_cell: usize, out_link: usize, link_cap: usize) -> bool
+extern "c" fn kova_terminal_inspector_snapshot_modes(session: usize, kitty_flags: u32, out_modes: usize) -> bool
+extern "c" fn kova_terminal_inspector_record_trace(ins: usize, session: usize, dir: u8, bytes: usize, len: usize, ts_ms: u64, echo_on: bool) -> bool
+extern "c" fn kova_terminal_inspector_record_perf(ins: usize, session: usize, dirty: u32, glyphs: u32, hits: u64, misses: u64, parse_us: u32, render_us: u32) -> bool
+
+extern "c" fn kova_pty_actor_destroy(actor: usize) -> void
+extern "c" fn kova_pty_actor_write(actor: usize, bytes: usize, len: usize) -> bool
+extern "c" fn kova_pty_actor_pump(actor: usize, max_batch: usize) -> usize
+extern "c" fn kova_pty_actor_has_exited(actor: usize, out_exit: usize) -> bool
+
+fn xorshift64(mut x: u64) -> u64 {
+    if x == 0 { x = 0x9e3779b97f4a7c15 }
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    return x.wrapping_mul(0x2545f4914f6cdd1d)
+}
+
+@io
+fn write_str_to_buf(buf_ptr: usize, cap: usize, s: String) -> usize {
+    let n_i64 = byte_len(s)
+    if n_i64 <= 0 || buf_ptr == 0 || cap == 0 { return 0 }
+    let mut n = builtin.bitcast[usize](n_i64)
+    if n > cap { n = cap }
+    let mut i: usize = 0
+    while i < n {
+        let b = builtin.truncate[u8](byte_at(s, builtin.bitcast[i64](i)))
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf_ptr), builtin.bitcast[i64](i), b) }
+        i = i + 1
+    }
+    return n
+}
+
+@io
+fn buf_append_lit(buf_ptr: usize, cap: usize, cur_len: usize, s: String) -> usize {
+    let n_i64 = byte_len(s)
+    if n_i64 <= 0 || buf_ptr == 0 || cur_len >= cap { return cur_len }
+    let mut n = builtin.bitcast[usize](n_i64)
+    if cur_len + n > cap { n = cap - cur_len }
+    let mut i: usize = 0
+    while i < n {
+        let b = builtin.truncate[u8](byte_at(s, builtin.bitcast[i64](i)))
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf_ptr), builtin.bitcast[i64](cur_len + i), b) }
+        i = i + 1
+    }
+    return cur_len + n
+}
+
+@io
+fn buf_append_u64(buf_ptr: usize, cap: usize, cur_len: usize, val: u64) -> usize {
+    if buf_ptr == 0 || cur_len >= cap { return cur_len }
+    if val == 0 {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf_ptr), builtin.bitcast[i64](cur_len), 48) }
+        return cur_len + 1
+    }
+    let mut len = cur_len
+    let start = cur_len
+    let mut v = val
+    while v > 0 && len < cap {
+        let d = builtin.truncate[u8](v % 10) + 48
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf_ptr), builtin.bitcast[i64](len), d) }
+        len = len + 1
+        v = v / 10
+    }
+    let mut lo = start
+    let mut hi = len - 1
+    while lo < hi {
+        let a = unsafe { ptr_load[u8](builtin.bitcast[i64](buf_ptr), builtin.bitcast[i64](lo)) }
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](buf_ptr), builtin.bitcast[i64](hi)) }
+        unsafe {
+            ptr_store[u8](builtin.bitcast[i64](buf_ptr), builtin.bitcast[i64](lo), b)
+            ptr_store[u8](builtin.bitcast[i64](buf_ptr), builtin.bitcast[i64](hi), a)
+        }
+        lo = lo + 1
+        hi = hi - 1
+    }
+    return len
+}
+
+@io
+fn feed_lit(vt: usize, scratch: usize, s: String) -> bool {
+    let n = write_str_to_buf(scratch, SCRATCH_CAP, s)
+    if n == 0 { return true }
+    return unsafe { kova_vt_session_feed(vt, scratch, n) }
+}
+
+@io
+fn write_report_string(path_cstr: usize, content: String) -> bool {
+    if path_cstr == 0 { return true }
+    let n_i64 = byte_len(content)
+    if n_i64 <= 0 { return true }
+    let n = builtin.bitcast[usize](n_i64)
+    let buf = unsafe { kova_pty_pal_calloc(n + 1, 1) }
+    if buf == 0 { return false }
+    let written = write_str_to_buf(buf, n, content)
+    let ok = unsafe { kova_soak_write_file(path_cstr, buf, written) }
+    unsafe { kova_pty_pal_free(buf) }
+    return ok
+}
+
+fn fmt_f64_2(v: f64) -> String {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = builtin.lossy_to[i64](a * 100.0 + 0.5)
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let pad = if frac < 10 { "0" } else { "" }
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    return sign + fmt_i64(whole) + "." + pad + fmt_i64(frac)
+}
+
+fn fmt_f64_3(v: f64) -> String {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = builtin.lossy_to[i64](a * 1000.0 + 0.5)
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    return sign + fmt_i64(whole) + "." + pad + fmt_i64(frac)
+}
+
+@io
+fn sort_u64_slice(ptr: usize, n: usize) -> void {
+    // Simple shell sort — O(N log N) worst-case tiny for N <= 4096
+    let mut gap = n / 2
+    while gap > 0 {
+        let mut i = gap
+        while i < n {
+            let temp = unsafe { ptr_load[u64](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i)) }
+            let mut j = i
+            while j >= gap {
+                let prev = unsafe { ptr_load[u64](builtin.bitcast[i64](ptr), builtin.bitcast[i64](j - gap)) }
+                if prev <= temp { break }
+                unsafe { ptr_store[u64](builtin.bitcast[i64](ptr), builtin.bitcast[i64](j), prev) }
+                j = j - gap
+            }
+            unsafe { ptr_store[u64](builtin.bitcast[i64](ptr), builtin.bitcast[i64](j), temp) }
+            i = i + 1
+        }
+        gap = gap / 2
+    }
+}
+
+@io
+fn compute_percentiles(ring_ptr: usize, count: usize, scratch_sort: usize) -> (u64, u64) {
+    if count == 0 { return (0, 0) }
+    let n = if count < LAT_RING_CAP { count } else { LAT_RING_CAP }
+    let mut i: usize = 0
+    while i < n {
+        let v = unsafe { ptr_load[u64](builtin.bitcast[i64](ring_ptr), builtin.bitcast[i64](i)) }
+        unsafe { ptr_store[u64](builtin.bitcast[i64](scratch_sort), builtin.bitcast[i64](i), v) }
+        i = i + 1
+    }
+    sort_u64_slice(scratch_sort, n)
+    let idx50 = (n * 50) / 100
+    let mut idx99 = (n * 99) / 100
+    if idx99 >= n { idx99 = n - 1 }
+    let p50 = unsafe { ptr_load[u64](builtin.bitcast[i64](scratch_sort), builtin.bitcast[i64](idx50)) }
+    let p99 = unsafe { ptr_load[u64](builtin.bitcast[i64](scratch_sort), builtin.bitcast[i64](idx99)) }
+    return (p50, p99)
+}
+
+@io
+fn run_one_soak_wave(
+    wave_idx: u64,
+    frame_seq: u64,
+    rng: u64,
+    vt: usize,
+    renderer: usize,
+    dev: usize,
+    tex: GpuTextureHandleC,
+    atlas: usize,
+    vi: usize,
+    hints: usize,
+    lens: usize,
+    ins: usize,
+    scratch: usize,
+    snap_buf: usize,
+    opts_ptr: usize,
+    stats_ptr: usize,
+    sticky_ptr: usize,
+    cmd_buf: usize,
+    misc_buf: usize,
+    now_ms: u64,
+    do_pty_cycle: bool,
+) -> (u64, u64, u64, u32) {
+    let mut r = xorshift64(rng)
+    let mut inv_fails: u64 = 0
+    let mut pty_done: u64 = 0
+    let mut render_us: u64 = 0
+
+    unsafe { kova_vt_session_set_clock_ms(vt, now_ms) }
+
+    // ------------------------------------------------------------------------
+    // Wave 1: VT + Unicode UAX #29 + Rich SGR + Dynamic Palette + Blocks + Alt-Screen
+    // Zero String+ allocations: compose directly into pre-allocated `scratch` buffer!
+    // ------------------------------------------------------------------------
+    let mut slen: usize = 0
+    slen = buf_append_lit(scratch, SCRATCH_CAP, slen, "\x1b]7;file://soakhost/workspace/kova\x07\x1b]133;A\x07$ \x1b]133;B\x07soak_wave_")
+    slen = buf_append_u64(scratch, SCRATCH_CAP, slen, wave_idx)
+    slen = buf_append_lit(scratch, SCRATCH_CAP, slen, "\x1b]633;E;soak_wave_")
+    slen = buf_append_u64(scratch, SCRATCH_CAP, slen, wave_idx)
+    slen = buf_append_lit(scratch, SCRATCH_CAP, slen, "\x07\x1b]133;C\x07\r\n")
+    if !unsafe { kova_vt_session_feed(vt, scratch, slen) } { inv_fails = inv_fails + 1 }
+
+    // TrueColor + CJK + UAX #29 ZWJ/Flag/SkinTone + Color Emoji + Colon SGR Undercurl/Strike/Overline + OSC 8
+    slen = 0
+    let mut ln: u32 = 0
+    while ln < 8 {
+        slen = buf_append_lit(scratch, SCRATCH_CAP, slen, "\x1b[38;2;88;166;255;48;2;13;17;23m[W")
+        slen = buf_append_u64(scratch, SCRATCH_CAP, slen, wave_idx)
+        slen = buf_append_lit(scratch, SCRATCH_CAP, slen, "] 终端压力测试 \x1b[4:3;58:2::255;85;85m👨‍👩‍👧‍👦 🧑‍💻 🇨🇳 👍🏽 😀🚀🔥\x1b[24;59m \x1b[4:2;9;53mRICH_SGR\x1b[0m \x1b]8;;https://kova.dev/soak/")
+        slen = buf_append_u64(scratch, SCRATCH_CAP, slen, wave_idx % 256)
+        slen = buf_append_lit(scratch, SCRATCH_CAP, slen, "\x07link_")
+        slen = buf_append_u64(scratch, SCRATCH_CAP, slen, wave_idx)
+        slen = buf_append_lit(scratch, SCRATCH_CAP, slen, "\x1b]8;;\x07\r\n")
+        ln = ln + 1
+    }
+    if !unsafe { kova_vt_session_feed(vt, scratch, slen) } { inv_fails = inv_fails + 1 }
+
+    // Dynamic palette + Kitty keyboard push/pop
+    if (wave_idx % 4) == 0 {
+        if !feed_lit(vt, scratch, "\x1b]4;1;#ff5555\x07\x1b]10;#e6edf3\x07\x1b]11;#0d1117\x07\x1b[>5u\x1b[<1u\x1b]104;1\x07\x1b]110\x07\x1b]111\x07") {
+            inv_fails = inv_fails + 1
+        }
+    }
+
+    // MySQL box table for Semantic Data Lens (Wave 4)
+    if (wave_idx % 3) == 0 {
+        if !feed_lit(vt, scratch, "+----+----------+--------+\r\n| id | service  | lat_ms |\r\n+----+----------+--------+\r\n|  1 | kova-vt  |   0.18 |\r\n|  2 | kova-gpu |   0.42 |\r\n|  3 | kova-mux |   1.15 |\r\n+----+----------+--------+\r\n") {
+            inv_fails = inv_fails + 1
+        }
+    }
+
+    // Close command block
+    if !feed_lit(vt, scratch, "\x1b]133;D;0\x07") { inv_fails = inv_fails + 1 }
+
+    // Periodic Alt-Screen TUI flip (?1049h -> draw -> ?1049l)
+    if (wave_idx % 5) == 0 {
+        slen = 0
+        slen = buf_append_lit(scratch, SCRATCH_CAP, slen, "\x1b[?1049h\x1b[>3u\x1b[H\x1b[38;2;80;250;123mALT_TUI_WAVE_")
+        slen = buf_append_u64(scratch, SCRATCH_CAP, slen, wave_idx)
+        slen = buf_append_lit(scratch, SCRATCH_CAP, slen, " 🚀 终端\x1b[0m\x1b[<1u\x1b[?1049l")
+        if !unsafe { kova_vt_session_feed(vt, scratch, slen) } { inv_fails = inv_fails + 1 }
+    }
+
+    // Sticky header query + scrollback offset sweep
+    let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 6) }
+    let _ = unsafe { kova_vt_session_sticky_header_state(vt, sticky_ptr, cmd_buf, 256) }
+    let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
+
+    // ------------------------------------------------------------------------
+    // Wave 2: Live GPU Incremental Render + Scroll-Blit + Quick Hints + Vi Copy
+    // ------------------------------------------------------------------------
+    let use_hints = (wave_idx % 7) == 0
+    if use_hints {
+        let _ = unsafe { kova_terminal_quick_hints_scan(hints, vt) }
+        let _ = unsafe { kova_terminal_renderer_v2_set_quick_hints(renderer, hints) }
+    }
+
+    let t0 = unsafe { kova_soak_now_us() }
+    let ok_r = unsafe {
+        kova_terminal_renderer_v2_render_incremental(
+            renderer, dev, tex, atlas, vt, opts_ptr,
+            now_ms, 50, frame_seq, frame_seq + 1, stats_ptr,
+        )
+    }
+    let t1 = unsafe { kova_soak_now_us() }
+    render_us = if t1 >= t0 { t1 - t0 } else { 0 }
+    if !ok_r {
+        inv_fails = inv_fails + 1
+    }
+
+    if use_hints {
+        unsafe { kova_terminal_quick_hints_exit(hints) }
+        let _ = unsafe { kova_terminal_renderer_v2_set_quick_hints(renderer, 0) }
+    }
+
+    if (wave_idx % 9) == 0 {
+        if unsafe { kova_terminal_vi_copy_enter(vi, vt) } {
+            let _ = unsafe { kova_terminal_vi_copy_handle_key(vi, vt, 107, 0) } // 'k'
+            let _ = unsafe { kova_terminal_vi_copy_handle_key(vi, vt, 119, 0) } // 'w'
+            let _ = unsafe { kova_terminal_vi_copy_handle_key(vi, vt, 71, 0) }  // 'G'
+            unsafe { kova_terminal_vi_copy_exit(vi, vt) }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave 3: Kitty PNG/zlib Graphics + 64 MiB LRU Churn + Bomb Rejects
+    // ------------------------------------------------------------------------
+    if (wave_idx % 2) == 0 {
+        slen = 0
+        slen = buf_append_lit(scratch, SCRATCH_CAP, slen, "\x1b_Ga=T,f=100,i=")
+        slen = buf_append_u64(scratch, SCRATCH_CAP, slen, (wave_idx % 2048) + 1)
+        slen = buf_append_lit(scratch, SCRATCH_CAP, slen, ",q=2;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\x1b\\")
+        let _ = unsafe { kova_vt_session_feed(vt, scratch, slen) }
+        // Oversized dimension bomb must be safely rejected without leaking or growing cache
+        let _ = feed_lit(vt, scratch, "\x1b_Ga=T,f=32,s=99999,v=99999,q=2;AAAA\x1b\\")
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave 4: Resize Reflow + CJK Search + Semantic Lens + Inspector + KVTS Snapshot
+    // ------------------------------------------------------------------------
+    if (wave_idx % 8) == 0 {
+        r = xorshift64(r)
+        let mode = r % 4
+        let nc: u32 = if mode == 0 { 40 } else if mode == 1 { 80 } else if mode == 2 { 160 } else { 240 }
+        let nr: u32 = if mode == 0 { 12 } else if mode == 1 { 24 } else if mode == 2 { 48 } else { 80 }
+        if !unsafe { kova_vt_session_resize(vt, nc, nr) } {
+            inv_fails = inv_fails + 1
+        }
+    }
+
+    if (wave_idx % 6) == 0 {
+        let qn = write_str_to_buf(cmd_buf, 256, "终端")
+        let srch = unsafe { kova_vt_search_create(vt, cmd_buf, qn) }
+        if srch != 0 {
+            let _ = unsafe { kova_vt_search_tick(srch, 4096) }
+            unsafe { kova_vt_search_destroy(srch) }
+        }
+    }
+
+    if (wave_idx % 6) == 3 {
+        let _ = unsafe { kova_terminal_lens_analyze_session(lens, vt, 256) }
+        let _ = unsafe { kova_terminal_lens_sort(lens, 0, true) }
+        let fn_len = write_str_to_buf(cmd_buf, 256, "kova")
+        let _ = unsafe { kova_terminal_lens_set_filter(lens, cmd_buf, fn_len) }
+        let _ = unsafe { kova_terminal_lens_set_filter(lens, 0, 0) }
+    }
+
+    if (wave_idx % 4) == 1 {
+        unsafe { kova_terminal_inspector_set_open(ins, true) }
+        let _ = unsafe { kova_terminal_inspector_inspect_cell(vt, 0, 0, misc_buf, cmd_buf, 256) }
+        let _ = unsafe { kova_terminal_inspector_snapshot_modes(vt, 0, misc_buf) }
+        let tn = write_str_to_buf(cmd_buf, 256, "\x1b[38;2;1;2;3mSOAK")
+        let _ = unsafe { kova_terminal_inspector_record_trace(ins, vt, 1, cmd_buf, tn, now_ms, true) }
+        let _ = unsafe { kova_terminal_inspector_record_perf(ins, vt, 4, 64, 1000, 12, 80, builtin.truncate[u32](render_us)) }
+        unsafe { kova_terminal_inspector_set_open(ins, false) }
+    }
+
+    if (wave_idx % 12) == 0 {
+        let blob_n = unsafe { kova_vt_snapshot_serialize_active_only(vt, 1000, snap_buf, SNAP_CAP) }
+        if blob_n > 0 && blob_n <= SNAP_CAP {
+            let tmp_vt = unsafe { kova_vt_session_create(80, 24) }
+            if tmp_vt != 0 {
+                let st = unsafe { kova_vt_snapshot_restore_active_first(snap_buf, blob_n, 1000, false, tmp_vt, misc_buf) }
+                if st != 0 {
+                    inv_fails = inv_fails + 1
+                }
+                let tlv_n = unsafe { kova_vt_snapshot_serialize_ext_state_v1(vt, snap_buf, SNAP_CAP) }
+                if tlv_n > 0 && tlv_n <= SNAP_CAP {
+                    let _ = unsafe { kova_vt_snapshot_restore_ext_state_v1(snap_buf, tlv_n, tmp_vt) }
+                }
+                unsafe { kova_vt_session_destroy(tmp_vt) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave 5: Real OS ConPTY / PTY Child Lifecycle Churn
+    // ------------------------------------------------------------------------
+    if do_pty_cycle {
+        let actor = unsafe { kova_soak_spawn_pty_child() }
+        if actor == 0 {
+            inv_fails = inv_fails + 1
+        } else {
+            let pn = write_str_to_buf(cmd_buf, 256, "SOAK_PTY_PING\r\n")
+            let _ = unsafe { kova_pty_actor_write(actor, cmd_buf, pn) }
+            let mut tries: u32 = 0
+            while tries < 25 {
+                let _ = unsafe { kova_pty_actor_pump(actor, 8192) }
+                if unsafe { kova_pty_actor_has_exited(actor, misc_buf) } { break }
+                unsafe { kova_soak_sleep_ms(4) }
+                tries = tries + 1
+            }
+            unsafe { kova_pty_actor_destroy(actor) }
+            pty_done = 1
+        }
+    }
+
+    // Check bounded cache / side-table invariants on every wave!
+    let kitty_b = unsafe { kova_vt_session_kitty_resident_bytes(vt) }
+    let graph_n = unsafe { kova_vt_session_grapheme_count(vt) }
+    if kitty_b > MAX_KITTY_CACHE_BYTES {
+        inv_fails = inv_fails + 1
+    }
+    if graph_n > MAX_GRAPHEME_SLOTS {
+        inv_fails = inv_fails + 1
+    }
+
+    return (r, inv_fails, pty_done, builtin.truncate[u32](render_us))
+}
+
+@io
+fn compute_linear_slope_mib_per_min(samples_ptr: usize, n: usize, use_private: bool) -> f64 {
+    let mut cnt: i64 = 0
+    let mut sum_x: f64 = 0.0
+    let mut sum_y: f64 = 0.0
+    let mut i: usize = 0
+    while i < n {
+        let s = unsafe { ptr_load[SoakSampleRecord](builtin.bitcast[i64](samples_ptr), builtin.bitcast[i64](i)) }
+        if s.in_steady_state {
+            let x = (builtin.lossy_to[f64](s.elapsed_ms)) / 60000.0
+            let bytes = if use_private { s.private_bytes } else { s.rss_bytes }
+            let y = (builtin.lossy_to[f64](bytes)) / 1048576.0
+            sum_x = sum_x + x
+            sum_y = sum_y + y
+            cnt = cnt + 1
+        }
+        i = i + 1
+    }
+    if cnt < 2 { return 0.0 }
+    let mean_x = sum_x / (builtin.lossy_to[f64](cnt))
+    let mean_y = sum_y / (builtin.lossy_to[f64](cnt))
+    let mut num: f64 = 0.0
+    let mut den: f64 = 0.0
+    i = 0
+    while i < n {
+        let s = unsafe { ptr_load[SoakSampleRecord](builtin.bitcast[i64](samples_ptr), builtin.bitcast[i64](i)) }
+        if s.in_steady_state {
+            let x = (builtin.lossy_to[f64](s.elapsed_ms)) / 60000.0
+            let bytes = if use_private { s.private_bytes } else { s.rss_bytes }
+            let y = (builtin.lossy_to[f64](bytes)) / 1048576.0
+            let dx = x - mean_x
+            num = num + dx * (y - mean_y)
+            den = den + dx * dx
+        }
+        i = i + 1
+    }
+    if den < 0.0000001 { return 0.0 }
+    return num / den
+}
+
+@export
+@io
+pub fn kova_soak_run(
+    duration_sec: u32,
+    sample_interval_sec: u32,
+    seed: u64,
+    skip_mux: bool,
+    csv_path_cstr: usize,
+    json_path_cstr: usize,
+) -> i32 {
+    let dur_s: u32 = if duration_sec == 0 { 2 } else { duration_sec }
+    let mut intv_s: u32 = if sample_interval_sec == 0 { 5 } else { sample_interval_sec }
+    if dur_s < 10 && intv_s > 1 { intv_s = 1 }
+    let mut warmup_s: u32 = (dur_s * 20) / 100
+    if warmup_s > 30 { warmup_s = 30 }
+
+    println("=== Kova Terminal Complex Soak & Memory-Stability Gate ===")
+    println("  duration_sec=" + fmt_u64(dur_s as u64) +
+        " | sample_interval_sec=" + fmt_u64(intv_s as u64) +
+        " | warmup_sec=" + fmt_u64(warmup_s as u64) +
+        " | seed=" + fmt_u64(seed) +
+        " | skip_mux=" + (if skip_mux { "true" } else { "false" }))
+
+    // Allocate live terminal + GPU + workbench subsystems
+    let host = unsafe { kova_ui_host_create(1280.0, 720.0) }
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    let atlas = unsafe { kova_glyph_atlas_create(1024, 1024) }
+    let tex_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    let tex_ok = unsafe { kova_gpu_texture_create(dev, 1280, 720, tex_ptr) }
+    let vt = unsafe { kova_vt_session_create(120, 36) }
+    let renderer = unsafe { kova_terminal_renderer_v2_create() }
+    let vi = unsafe { kova_terminal_vi_copy_create() }
+    let hints = unsafe { kova_terminal_quick_hints_create() }
+    let lens = unsafe { kova_terminal_lens_create() }
+    let ins = unsafe { kova_terminal_inspector_create(128) }
+
+    let scratch = unsafe { kova_pty_pal_calloc(SCRATCH_CAP, 1) }
+    let snap_buf = unsafe { kova_pty_pal_calloc(SNAP_CAP, 1) }
+    let opts_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    let stats_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+    let sticky_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[StickyHeaderStateC]())) }
+    let metrics_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[SoakOsMetricsC]())) }
+    let cmd_buf = unsafe { kova_pty_pal_calloc(512, 1) }
+    let misc_buf = unsafe { kova_pty_pal_calloc(512, 1) }
+    let lat_ring = unsafe { kova_pty_pal_calloc(LAT_RING_CAP, 8) }
+    let lat_sort = unsafe { kova_pty_pal_calloc(LAT_RING_CAP, 8) }
+    let samples_ptr = unsafe { kova_pty_pal_calloc(MAX_SAMPLES, builtin.bitcast[usize](sizeof[SoakSampleRecord]())) }
+
+    if host == 0 || dev == 0 || atlas == 0 || !tex_ok || vt == 0 || renderer == 0 ||
+        vi == 0 || hints == 0 || lens == 0 || ins == 0 || scratch == 0 || snap_buf == 0 ||
+        opts_ptr == 0 || stats_ptr == 0 || sticky_ptr == 0 || metrics_ptr == 0 ||
+        cmd_buf == 0 || misc_buf == 0 || lat_ring == 0 || lat_sort == 0 || samples_ptr == 0 {
+        println("[SOAK FAIL] failed to initialize soak subsystems")
+        return 1
+    }
+
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_ptr), 0) }
+    unsafe {
+        kova_vt_session_set_shell_integration(vt, true)
+        let _ = kova_terminal_renderer_v2_set_glyph_opts(renderer, true, true)
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_ptr), 0, TerminalRenderOptsC {
+            cell_width_px: 8.0,
+            cell_height_px: 18.0,
+            font_size_px: 14.0,
+            padding_px: 8.0,
+            sel_start_col: -1,
+            sel_start_row: -1,
+            sel_end_col: -1,
+            sel_end_row: -1,
+        })
+    }
+
+    // Pre-warmup pass: prime bounded scrollback (10k lines), blocks (2048), hyperlinks, grapheme table,
+    // DirectWrite/D2D/Emoji glyph cache, PNG decoder, Lens, Inspector, Snapshot & 1 real PTY so steady-state
+    // eviction/recycling runs immediately from t=0 even on short 15s soaks.
+    let mut rng: u64 = seed
+    let mut inv_fails: u64 = 0
+    let mut pty_cycles: u64 = 0
+    let mut frame_seq: u64 = 1
+    let mut prime_i: u64 = 0
+    while prime_i < 2100 {
+        let mut sl: usize = 0
+        sl = buf_append_lit(scratch, SCRATCH_CAP, sl, "\x1b]133;A\x07$ \x1b]133;B\x07p")
+        sl = buf_append_u64(scratch, SCRATCH_CAP, sl, prime_i)
+        sl = buf_append_lit(scratch, SCRATCH_CAP, sl, "\x1b]133;C\x07\r\nline1 终端 👨‍👩‍👧‍👦 🧑‍💻 🇨🇳 👍🏽 \x1b]8;;https://kova.dev/p/")
+        sl = buf_append_u64(scratch, SCRATCH_CAP, sl, prime_i)
+        sl = buf_append_lit(scratch, SCRATCH_CAP, sl, "\x07h\x1b]8;;\x07\r\nline2 👨‍👩‍👧‍👦 🧑‍💻 🇨🇳 👍🏽\r\nline3\r\nline4\r\nline5\r\n\x1b]133;D;0\x07")
+        let _ = unsafe { kova_vt_session_feed(vt, scratch, sl) }
+        prime_i = prime_i + 1
+    }
+    // Prime max viewport (240x80) render & glyph/renderer buffers before timed soak begins
+    let _ = unsafe { kova_vt_session_resize(vt, 240, 80) }
+    let _ = unsafe {
+        kova_terminal_renderer_v2_render_incremental(
+            renderer, dev, tex, atlas, vt, opts_ptr,
+            0, 50, frame_seq, frame_seq + 1, stats_ptr,
+        )
+    }
+    frame_seq = frame_seq + 1
+    let mut pre_w: u64 = 0
+    while pre_w < 16 {
+        let (nrng, nf, np, _) = run_one_soak_wave(
+            pre_w, frame_seq, rng, vt, renderer, dev, tex, atlas, vi, hints, lens, ins,
+            scratch, snap_buf, opts_ptr, stats_ptr, sticky_ptr, cmd_buf, misc_buf,
+            pre_w * 10, pre_w == 0,
+        )
+        rng = nrng
+        inv_fails = inv_fails + nf
+        pty_cycles = pty_cycles + np
+        frame_seq = frame_seq + 1
+        pre_w = pre_w + 1
+    }
+    // Restore canonical 120x36 size before timed soak begins
+    let _ = unsafe { kova_vt_session_resize(vt, 120, 36) }
+
+    let start_us = unsafe { kova_soak_now_us() }
+    let dur_us: u64 = (dur_s as u64) * 1000000
+    let warmup_us: u64 = (warmup_s as u64) * 1000000
+    let intv_us: u64 = (intv_s as u64) * 1000000
+
+    let mut next_sample_us: u64 = 0
+    let mut next_pty_us: u64 = 500000
+    let mut waves: u64 = 0
+    let mut lat_count: usize = 0
+    let mut sample_count: usize = 0
+    let mut max_kitty_bytes: u64 = 0
+    let mut max_grapheme_slots: u32 = 0
+
+    let mut has_steady_base = false
+    let mut base_rss: u64 = 0
+    let mut base_priv: u64 = 0
+    let mut base_handles: u32 = 0
+    let mut base_gdi: u32 = 0
+    let mut base_user: u32 = 0
+
+    let mut max_steady_rss_delta: i64 = 0
+    let mut max_steady_priv_delta: i64 = 0
+    let mut max_steady_hnd_delta: i64 = 0
+    let mut max_steady_gdi_delta: i64 = 0
+    let mut max_steady_usr_delta: i64 = 0
+
+    while true {
+        let now_us = unsafe { kova_soak_now_us() }
+        let elapsed_us = if now_us >= start_us { now_us - start_us } else { 0 }
+        let do_pty = elapsed_us >= next_pty_us
+        if do_pty { next_pty_us = elapsed_us + 750000 }
+
+        let (nrng, nf, np, r_us) = run_one_soak_wave(
+            waves, frame_seq, rng, vt, renderer, dev, tex, atlas, vi, hints, lens, ins,
+            scratch, snap_buf, opts_ptr, stats_ptr, sticky_ptr, cmd_buf, misc_buf,
+            elapsed_us / 1000, do_pty,
+        )
+        rng = nrng
+        inv_fails = inv_fails + nf
+        pty_cycles = pty_cycles + np
+        frame_seq = frame_seq + 1
+        waves = waves + 1
+
+        let slot = lat_count % LAT_RING_CAP
+        unsafe { ptr_store[u64](builtin.bitcast[i64](lat_ring), builtin.bitcast[i64](slot), r_us as u64) }
+        lat_count = lat_count + 1
+
+        let kb = unsafe { kova_vt_session_kitty_resident_bytes(vt) }
+        let gn = unsafe { kova_vt_session_grapheme_count(vt) }
+        if kb > max_kitty_bytes { max_kitty_bytes = kb }
+        if gn > max_grapheme_slots { max_grapheme_slots = gn }
+
+        let post_us = unsafe { kova_soak_now_us() }
+        let post_elapsed_us = if post_us >= start_us { post_us - start_us } else { 0 }
+        let done_now = post_elapsed_us >= dur_us
+
+        if post_elapsed_us >= next_sample_us || done_now {
+            if unsafe { kova_soak_sample_os_metrics(metrics_ptr) } {
+                let m = unsafe { ptr_load[SoakOsMetricsC](builtin.bitcast[i64](metrics_ptr), 0) }
+                let (p50_us, p99_us) = compute_percentiles(lat_ring, lat_count, lat_sort)
+                let steady = post_elapsed_us >= warmup_us
+                if steady {
+                    if !has_steady_base {
+                        has_steady_base = true
+                        base_rss = m.rss_bytes
+                        base_priv = m.private_bytes
+                        base_handles = m.handle_count
+                        base_gdi = m.gdi_objects
+                        base_user = m.user_objects
+                    }
+                    let drss = builtin.bitcast[i64](m.rss_bytes) - builtin.bitcast[i64](base_rss)
+                    let dpriv = builtin.bitcast[i64](m.private_bytes) - builtin.bitcast[i64](base_priv)
+                    let dhnd = (m.handle_count as i64) - (base_handles as i64)
+                    let dgdi = (m.gdi_objects as i64) - (base_gdi as i64)
+                    let dusr = (m.user_objects as i64) - (base_user as i64)
+                    if drss > max_steady_rss_delta { max_steady_rss_delta = drss }
+                    if dpriv > max_steady_priv_delta { max_steady_priv_delta = dpriv }
+                    if dhnd > max_steady_hnd_delta { max_steady_hnd_delta = dhnd }
+                    if dgdi > max_steady_gdi_delta { max_steady_gdi_delta = dgdi }
+                    if dusr > max_steady_usr_delta { max_steady_usr_delta = dusr }
+                }
+
+                if sample_count < MAX_SAMPLES {
+                    unsafe {
+                        ptr_store[SoakSampleRecord](
+                            builtin.bitcast[i64](samples_ptr),
+                            builtin.bitcast[i64](sample_count),
+                            SoakSampleRecord {
+                                elapsed_ms: post_elapsed_us / 1000,
+                                waves: waves,
+                                pty_cycles: pty_cycles,
+                                rss_bytes: m.rss_bytes,
+                                private_bytes: m.private_bytes,
+                                handle_count: m.handle_count,
+                                gdi_objects: m.gdi_objects,
+                                user_objects: m.user_objects,
+                                render_p50_us: p50_us,
+                                render_p99_us: p99_us,
+                                kitty_bytes: kb,
+                                grapheme_slots: gn,
+                                in_steady_state: steady,
+                            },
+                        )
+                    }
+                    sample_count = sample_count + 1
+                }
+
+                let t_sec = (builtin.lossy_to[f64](post_elapsed_us)) / 1000000.0
+                let rss_mib = (builtin.lossy_to[f64](m.rss_bytes)) / 1048576.0
+                let priv_mib = (builtin.lossy_to[f64](m.private_bytes)) / 1048576.0
+                let p99_ms = (builtin.lossy_to[f64](p99_us)) / 1000.0
+                println("[soak] t=" + fmt_f64_2(t_sec) + "s | waves=" + fmt_u64(waves) +
+                    " | ptys=" + fmt_u64(pty_cycles) +
+                    " | rss=" + fmt_f64_2(rss_mib) + " MiB" +
+                    " | priv=" + fmt_f64_2(priv_mib) + " MiB" +
+                    " | hnd=" + fmt_u64(m.handle_count as u64) +
+                    " | gdi=" + fmt_u64(m.gdi_objects as u64) +
+                    " | usr=" + fmt_u64(m.user_objects as u64) +
+                    " | p99=" + fmt_f64_3(p99_ms) + " ms" +
+                    " | kitty=" + fmt_u64(kb / 1024) + " KiB" +
+                    " | graph=" + fmt_u64(gn as u64) +
+                    (if steady { " [steady]" } else { " [warmup]" }))
+            }
+            next_sample_us = post_elapsed_us + intv_us
+        }
+
+        if done_now { break }
+    }
+
+    let (final_p50_us, final_p99_us) = compute_percentiles(lat_ring, lat_count, lat_sort)
+    let final_p50_ms = (builtin.lossy_to[f64](final_p50_us)) / 1000.0
+    let final_p99_ms = (builtin.lossy_to[f64](final_p99_us)) / 1000.0
+    let steady_rss_delta_mib = (builtin.lossy_to[f64](max_steady_rss_delta)) / 1048576.0
+    let steady_priv_delta_mib = (builtin.lossy_to[f64](max_steady_priv_delta)) / 1048576.0
+    let rss_slope = compute_linear_slope_mib_per_min(samples_ptr, sample_count, false)
+    let priv_slope = compute_linear_slope_mib_per_min(samples_ptr, sample_count, true)
+    let max_slope = if rss_slope > priv_slope { rss_slope } else { priv_slope }
+    let mut first_steady_ms: u64 = 0
+    let mut last_steady_ms: u64 = 0
+    let mut has_first_steady = false
+    let mut si_span: usize = 0
+    while si_span < sample_count {
+        let s = unsafe { ptr_load[SoakSampleRecord](builtin.bitcast[i64](samples_ptr), builtin.bitcast[i64](si_span)) }
+        if s.in_steady_state {
+            if !has_first_steady {
+                first_steady_ms = s.elapsed_ms
+                has_first_steady = true
+            }
+            last_steady_ms = s.elapsed_ms
+        }
+        si_span = si_span + 1
+    }
+    let steady_span_ms: u64 = if has_first_steady && last_steady_ms >= first_steady_ms {
+        last_steady_ms - first_steady_ms
+    } else {
+        0
+    }
+    let slope_pure_enforced = steady_span_ms >= 30000
+    let short_span_within_noise = steady_rss_delta_mib <= 4.0 && steady_priv_delta_mib <= 4.0
+
+    // Evaluate all 6 fixed hard stability gates
+    let g1 = inv_fails == 0 && max_kitty_bytes <= MAX_KITTY_CACHE_BYTES && max_grapheme_slots <= MAX_GRAPHEME_SLOTS
+    let g2 = steady_rss_delta_mib <= GATE_MAX_STEADY_RSS_DELTA_MIB && steady_priv_delta_mib <= GATE_MAX_STEADY_PRIV_DELTA_MIB
+    let g3 = if slope_pure_enforced {
+        max_slope <= GATE_MAX_LEAK_SLOPE_MIB_PER_MIN
+    } else {
+        max_slope <= GATE_MAX_LEAK_SLOPE_MIB_PER_MIN || short_span_within_noise
+    }
+    let g4 = max_steady_hnd_delta <= GATE_MAX_STEADY_HANDLE_DELTA
+    let g5 = max_steady_gdi_delta <= GATE_MAX_STEADY_GDI_DELTA && max_steady_usr_delta <= GATE_MAX_STEADY_USER_DELTA
+    let g6 = final_p99_ms <= GATE_MAX_RENDER_P99_MS
+
+    let mut passed_gates: u32 = 0
+    if g1 { passed_gates = passed_gates + 1 }
+    if g2 { passed_gates = passed_gates + 1 }
+    if g3 { passed_gates = passed_gates + 1 }
+    if g4 { passed_gates = passed_gates + 1 }
+    if g5 { passed_gates = passed_gates + 1 }
+    if g6 { passed_gates = passed_gates + 1 }
+
+    println("--- Soak Stability Gate Verdicts ---")
+    println("  1. zero_crash_and_invariants : inv_fails=" + fmt_u64(inv_fails) +
+        ", max_kitty=" + fmt_u64(max_kitty_bytes) + "B, max_graph=" + fmt_u64(max_grapheme_slots as u64) +
+        (if g1 { " [PASS]" } else { " [FAIL]" }))
+    println("  2. steady_memory_delta       : rss_delta=" + fmt_f64_2(steady_rss_delta_mib) +
+        " MiB, priv_delta=" + fmt_f64_2(steady_priv_delta_mib) + " MiB (gate <= 32.00 MiB)" +
+        (if g2 { " [PASS]" } else { " [FAIL]" }))
+    println("  3. memory_leak_slope         : rss_slope=" + fmt_f64_3(rss_slope) +
+        " MiB/min, priv_slope=" + fmt_f64_3(priv_slope) + " MiB/min " +
+        (if slope_pure_enforced { "(gate <= 2.000 MiB/min)" } else { "(gate <= 2.000 MiB/min or short-span delta <= 4.0 MiB; pure slope >= 30s)" }) +
+        (if g3 { " [PASS]" } else { " [FAIL]" }))
+    println("  4. steady_handle_delta       : delta=" + fmt_i64(max_steady_hnd_delta) + " (gate <= 16)" +
+        (if g4 { " [PASS]" } else { " [FAIL]" }))
+    println("  5. steady_gdi_user_delta     : gdi_delta=" + fmt_i64(max_steady_gdi_delta) +
+        ", user_delta=" + fmt_i64(max_steady_usr_delta) + " (gate <= 8)" +
+        (if g5 { " [PASS]" } else { " [FAIL]" }))
+    println("  6. render_p99_latency        : p50=" + fmt_f64_3(final_p50_ms) +
+        " ms, p99=" + fmt_f64_3(final_p99_ms) + " ms (gate <= 8.330 ms)" +
+        (if g6 { " [PASS]" } else { " [FAIL]" }))
+    println("SOAK GATES: " + fmt_u64(passed_gates as u64) + "/6 " + (if passed_gates == 6 { "PASS" } else { "FAIL" }))
+
+    // Optional CSV report export
+    if csv_path_cstr != 0 {
+        let mut csv = "elapsed_ms,waves,pty_cycles,rss_bytes,private_bytes,handle_count,gdi_objects,user_objects,render_p50_us,render_p99_us,kitty_bytes,grapheme_slots,steady\n"
+        let mut si: usize = 0
+        while si < sample_count {
+            let s = unsafe { ptr_load[SoakSampleRecord](builtin.bitcast[i64](samples_ptr), builtin.bitcast[i64](si)) }
+            csv = csv + fmt_u64(s.elapsed_ms) + "," + fmt_u64(s.waves) + "," + fmt_u64(s.pty_cycles) + "," +
+                fmt_u64(s.rss_bytes) + "," + fmt_u64(s.private_bytes) + "," +
+                fmt_u64(s.handle_count as u64) + "," + fmt_u64(s.gdi_objects as u64) + "," + fmt_u64(s.user_objects as u64) + "," +
+                fmt_u64(s.render_p50_us) + "," + fmt_u64(s.render_p99_us) + "," +
+                fmt_u64(s.kitty_bytes) + "," + fmt_u64(s.grapheme_slots as u64) + "," +
+                (if s.in_steady_state { "1" } else { "0" }) + "\n"
+            si = si + 1
+        }
+        let _ = write_report_string(csv_path_cstr, csv)
+    }
+
+    // Optional JSON report export
+    if json_path_cstr != 0 {
+        let mut js = "{\n"
+        js = js + "  \"duration_sec\": " + fmt_u64(dur_s as u64) + ",\n"
+        js = js + "  \"sample_interval_sec\": " + fmt_u64(intv_s as u64) + ",\n"
+        js = js + "  \"warmup_sec\": " + fmt_u64(warmup_s as u64) + ",\n"
+        js = js + "  \"seed\": " + fmt_u64(seed) + ",\n"
+        js = js + "  \"total_waves\": " + fmt_u64(waves) + ",\n"
+        js = js + "  \"total_pty_cycles\": " + fmt_u64(pty_cycles) + ",\n"
+        js = js + "  \"passed_gates\": " + fmt_u64(passed_gates as u64) + ",\n"
+        js = js + "  \"total_gates\": 6,\n"
+        js = js + "  \"all_passed\": " + (if passed_gates == 6 { "true" } else { "false" }) + ",\n"
+        js = js + "  \"metrics\": {\n"
+        js = js + "    \"invariant_failures\": " + fmt_u64(inv_fails) + ",\n"
+        js = js + "    \"max_kitty_bytes\": " + fmt_u64(max_kitty_bytes) + ",\n"
+        js = js + "    \"max_grapheme_slots\": " + fmt_u64(max_grapheme_slots as u64) + ",\n"
+        js = js + "    \"steady_rss_delta_mib\": " + fmt_f64_3(steady_rss_delta_mib) + ",\n"
+        js = js + "    \"steady_private_delta_mib\": " + fmt_f64_3(steady_priv_delta_mib) + ",\n"
+        js = js + "    \"rss_slope_mib_per_min\": " + fmt_f64_3(rss_slope) + ",\n"
+        js = js + "    \"private_slope_mib_per_min\": " + fmt_f64_3(priv_slope) + ",\n"
+        js = js + "    \"steady_handle_delta\": " + fmt_i64(max_steady_hnd_delta) + ",\n"
+        js = js + "    \"steady_gdi_delta\": " + fmt_i64(max_steady_gdi_delta) + ",\n"
+        js = js + "    \"steady_user_delta\": " + fmt_i64(max_steady_usr_delta) + ",\n"
+        js = js + "    \"render_p50_ms\": " + fmt_f64_3(final_p50_ms) + ",\n"
+        js = js + "    \"render_p99_ms\": " + fmt_f64_3(final_p99_ms) + "\n"
+        js = js + "  },\n"
+        js = js + "  \"gates\": {\n"
+        js = js + "    \"zero_crash_and_invariants\": " + (if g1 { "true" } else { "false" }) + ",\n"
+        js = js + "    \"steady_memory_delta\": " + (if g2 { "true" } else { "false" }) + ",\n"
+        js = js + "    \"memory_leak_slope\": " + (if g3 { "true" } else { "false" }) + ",\n"
+        js = js + "    \"steady_handle_delta\": " + (if g4 { "true" } else { "false" }) + ",\n"
+        js = js + "    \"steady_gdi_user_delta\": " + (if g5 { "true" } else { "false" }) + ",\n"
+        js = js + "    \"render_p99_latency\": " + (if g6 { "true" } else { "false" }) + "\n"
+        js = js + "  },\n"
+        js = js + "  \"sample_count\": " + fmt_u64(sample_count as u64) + "\n"
+        js = js + "}\n"
+        let _ = write_report_string(json_path_cstr, js)
+    }
+
+    // Clean teardown
+    unsafe {
+        kova_terminal_inspector_destroy(ins)
+        kova_terminal_lens_destroy(lens)
+        kova_terminal_quick_hints_destroy(hints)
+        kova_terminal_vi_copy_destroy(vi)
+        kova_terminal_renderer_v2_destroy(renderer)
+        kova_vt_session_destroy(vt)
+        kova_gpu_texture_release(dev, tex)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+        kova_pty_pal_free(tex_ptr)
+        kova_pty_pal_free(scratch)
+        kova_pty_pal_free(snap_buf)
+        kova_pty_pal_free(opts_ptr)
+        kova_pty_pal_free(stats_ptr)
+        kova_pty_pal_free(sticky_ptr)
+        kova_pty_pal_free(metrics_ptr)
+        kova_pty_pal_free(cmd_buf)
+        kova_pty_pal_free(misc_buf)
+        kova_pty_pal_free(lat_ring)
+        kova_pty_pal_free(lat_sort)
+        kova_pty_pal_free(samples_ptr)
+    }
+
+    return if passed_gates == 6 { 0 } else { 1 }
+}
