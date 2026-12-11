@@ -237,6 +237,12 @@ add_executable(kova_terminal_visual_report
 set_target_properties(kova_terminal_visual_report PROPERTIES OUTPUT_NAME "kova-terminal-visual-report")
 target_link_libraries(kova_terminal_visual_report PRIVATE kova_terminal)
 
+option(
+    KOVA_TERMINAL_ENABLE_DOCKER_TUI_TESTS
+    "Register manual Docker Linux TUI visual tests in CTest (requires running Docker daemon)"
+    OFF
+)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(kova_terminal_stage1_tests tests/test_terminal_stage1.cpp)
@@ -462,5 +468,31 @@ if(BUILD_TESTING)
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/test_terminal_stage3_e2e.py" -v
         )
+    endif()
+
+    if(KOVA_TERMINAL_ENABLE_DOCKER_TUI_TESTS)
+        if(WIN32)
+            find_program(KOVA_TERMINAL_PWSH_BIN NAMES pwsh powershell)
+            if(KOVA_TERMINAL_PWSH_BIN)
+                add_test(
+                    NAME kova_terminal_docker_tui_visual_manual
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                    COMMAND "${KOVA_TERMINAL_PWSH_BIN}" -NoLogo -NoProfile -ExecutionPolicy Bypass
+                        -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_docker_tui_visual.ps1"
+                        -BuildDir "${CMAKE_CURRENT_BINARY_DIR}"
+                        -OutDir "${CMAKE_CURRENT_BINARY_DIR}/docker-tui-report"
+                )
+                set_tests_properties(kova_terminal_docker_tui_visual_manual PROPERTIES LABELS "manual;docker")
+            endif()
+        else()
+            add_test(
+                NAME kova_terminal_docker_tui_visual_manual
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_docker_tui_visual.sh"
+                    --build-dir "${CMAKE_CURRENT_BINARY_DIR}"
+                    --out-dir "${CMAKE_CURRENT_BINARY_DIR}/docker-tui-report"
+            )
+            set_tests_properties(kova_terminal_docker_tui_visual_manual PROPERTIES LABELS "manual;docker")
+        endif()
     endif()
 endif()
