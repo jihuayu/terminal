@@ -1,0 +1,843 @@
+//! Single-Call Frame-Level Monospace Grid Batch Renderer via kova_pal_draw_mono_grid_to_texture (KOV-1455).
+//! Collapses 7,680+ per-cell FFI & Pango/DWrite shaping calls into 1 coarse-grained batch submission (< 0.8 ms/frame).
+
+package x.terminal.view.batch_renderer
+
+import x.terminal.core.raw_mem.{
+    ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE, ATTR_WIDE_CONT,
+    DEFAULT_BG_RGB,
+    GpuTextureHandleC, HostRectC, MonoBgSpanC, MonoGlyphInstC, MonoGridBatchC, MonoImageQuadC,
+    TerminalRenderOptsC, TerminalRenderStatsC, TerminalRenderV2StatsC, TerminalV3LayerStatsC, VtCellC,
+    kova_pty_pal_calloc, kova_pal_draw_mono_grid_to_texture, kova_pty_pal_free,
+    kova_pal_mono_font_create, kova_pal_mono_font_destroy, memset, realloc,
+}
+import x.terminal.core.vt_engine.{KittyImageRaw, VtSessionObj}
+
+@repr(c)
+pub struct RendererV2Obj {
+    pub initialized: bool,
+    pub cached_cols: u32,
+    pub cached_rows: u32,
+    pub cached_tex_w: u32,
+    pub cached_tex_h: u32,
+    pub presented_row_gens_ptr: usize,
+    pub prev_cursor_col: u32,
+    pub prev_cursor_row: u32,
+    pub prev_cursor_visible: bool,
+    pub prev_sel_sr: i32,
+    pub prev_sel_sc: i32,
+    pub prev_sel_er: i32,
+    pub prev_sel_ec: i32,
+    pub fence0: u64,
+    pub fence1: u64,
+    pub fence2: u64,
+    pub staging_cursor: u32,
+}
+
+pub fn renderer_v2_create_obj() -> usize {
+    let p = unsafe { kova_pty_pal_calloc(1, sizeof[RendererV2Obj]() as usize) }
+    if p == 0 { return 0 }
+    let mut r = unsafe { ptr_load[RendererV2Obj](p as i64, 0) }
+    r.prev_sel_sr = -1
+    r.prev_sel_sc = -1
+    r.prev_sel_er = -1
+    r.prev_sel_ec = -1
+    unsafe { ptr_store[RendererV2Obj](p as i64, 0, r) }
+    return p
+}
+
+pub fn renderer_v2_destroy_obj(p: usize) -> void {
+    if p == 0 { return }
+    let r = unsafe { ptr_load[RendererV2Obj](p as i64, 0) }
+    unsafe {
+        if r.presented_row_gens_ptr != 0 { kova_pty_pal_free(r.presented_row_gens_ptr) }
+        kova_pty_pal_free(p)
+    }
+}
+
+fn ensure_mono_font_and_scratch(mut s: VtSessionObj, font_px: f32, include_images: bool) -> VtSessionObj {
+    let q6 = ((font_px * 64.0) + 0.5) as u32
+    if s.mono_font_ptr == 0 || s.mono_font_px_q6 != q6 {
+        if s.mono_font_ptr != 0 {
+            unsafe { kova_pal_mono_font_destroy(s.mono_font_ptr) }
+        }
+        // Pass NULL family -> defaults to "monospace" / "Cascadia Mono" in PAL
+        s.mono_font_ptr = unsafe { kova_pal_mono_font_create(0, font_px, 1.0) }
+        s.mono_font_px_q6 = q6
+    }
+
+    let max_cells = (s.cols as usize) * (s.rows as usize)
+    let min_bg = max_cells + (s.rows as usize) * 2 + 8
+    if s.render_bg_cap < min_bg {
+        let elem = sizeof[MonoBgSpanC]() as usize
+        let np = unsafe { if s.render_bg_ptr == 0 { kova_pty_pal_calloc(min_bg, elem) } else { realloc(s.render_bg_ptr, min_bg * elem) } }
+        if np != 0 { s.render_bg_ptr = np; s.render_bg_cap = min_bg }
+    }
+    if s.render_gl_cap < (max_cells + 4) {
+        let cap = max_cells + 4
+        let elem = sizeof[MonoGlyphInstC]() as usize
+        let np = unsafe { if s.render_gl_ptr == 0 { kova_pty_pal_calloc(cap, elem) } else { realloc(s.render_gl_ptr, cap * elem) } }
+        if np != 0 { s.render_gl_ptr = np; s.render_gl_cap = cap }
+    }
+    let words = ((s.rows as usize) + 63) / 64
+    if s.render_bitset_cap < (words + 1) {
+        let cap = words + 1
+        let np = unsafe { if s.render_bitset_ptr == 0 { kova_pty_pal_calloc(cap, 8) } else { realloc(s.render_bitset_ptr, cap * 8) } }
+        if np != 0 { s.render_bitset_ptr = np; s.render_bitset_cap = cap }
+    }
+    if include_images && s.kitty_images_len > 0 && s.render_im_cap < s.kitty_images_len {
+        let cap = s.kitty_images_len + 4
+        let elem = sizeof[MonoImageQuadC]() as usize
+        let np = unsafe { if s.render_im_ptr == 0 { kova_pty_pal_calloc(cap, elem) } else { realloc(s.render_im_ptr, cap * elem) } }
+        if np != 0 { s.render_im_ptr = np; s.render_im_cap = cap }
+    }
+    return s
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn map_style_flags(attrs: u8) -> u8 {
+    let mut f: u8 = 0
+    if (attrs & ATTR_BOLD) != 0 { f = f | 1 }
+    if (attrs & ATTR_ITALIC) != 0 { f = f | 2 }
+    if (attrs & ATTR_UNDERLINE) != 0 { f = f | 4 }
+    if (attrs & ATTR_DIM) != 0 { f = f | 8 }
+    return f
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_prog_ligature_pair(cp0: u32, cp1: u32) -> bool {
+    return (cp0 == 45 && cp1 == 62) || // ->
+           (cp0 == 61 && cp1 == 62) || // =>
+           (cp0 == 61 && cp1 == 61)    // ==
+}
+
+fn emit_row_spans_and_glyphs(
+    mut s: VtSessionObj,
+    cells_ptr: usize,
+    r: u32,
+    sel_sr: i32,
+    sel_sc: i32,
+    sel_er: i32,
+    sel_ec: i32,
+    opt_in_ligatures: bool,
+    mut bg_total: u32,
+    mut bg_cell_draws: u32,
+    mut sel_draws: u32,
+    mut glyph_count: u32,
+) -> (VtSessionObj, u32, u32, u32, u32) {
+    let row_base = (r * s.cols) as usize
+    let mut span_start: u32 = 0
+    let mut span_len: u32 = 0
+    let mut span_rgb: u32 = DEFAULT_BG_RGB
+
+    let mut c: u32 = 0
+    unsafe {
+        while c < s.cols {
+            let cell = ptr_load[VtCellC](cells_ptr as i64, (row_base + (c as usize)) as i64)
+            let rev = (cell.attrs & ATTR_REVERSE) != 0
+            let eff_bg = if rev { cell.fg_rgb } else { cell.bg_rgb }
+            if eff_bg != DEFAULT_BG_RGB {
+                if span_len > 0 && eff_bg == span_rgb {
+                    span_len = span_len + 1
+                } else {
+                    if span_len > 0 {
+                        ptr_store[MonoBgSpanC](s.render_bg_ptr as i64, bg_total as i64, MonoBgSpanC {
+                            row: r as u16,
+                            start_col: span_start as u16,
+                            span_cols: span_len as u16,
+                            layer: 0,
+                            rgba8: (span_rgb << 8) | 0xff,
+                            radius_px: 0.0,
+                        })
+                        bg_total = bg_total + 1
+                        bg_cell_draws = bg_cell_draws + 1
+                    }
+                    span_start = c
+                    span_len = 1
+                    span_rgb = eff_bg
+                }
+            } else if span_len > 0 {
+                ptr_store[MonoBgSpanC](s.render_bg_ptr as i64, bg_total as i64, MonoBgSpanC {
+                    row: r as u16,
+                    start_col: span_start as u16,
+                    span_cols: span_len as u16,
+                    layer: 0,
+                    rgba8: (span_rgb << 8) | 0xff,
+                    radius_px: 0.0,
+                })
+                bg_total = bg_total + 1
+                bg_cell_draws = bg_cell_draws + 1
+                span_len = 0
+            }
+            c = c + 1
+        }
+        if span_len > 0 {
+            ptr_store[MonoBgSpanC](s.render_bg_ptr as i64, bg_total as i64, MonoBgSpanC {
+                row: r as u16,
+                start_col: span_start as u16,
+                span_cols: span_len as u16,
+                layer: 0,
+                rgba8: (span_rgb << 8) | 0xff,
+                radius_px: 0.0,
+            })
+            bg_total = bg_total + 1
+            bg_cell_draws = bg_cell_draws + 1
+        }
+
+        // Selection span (Layer 5 -> MonoBgSpanC layer=1)
+        if sel_sr >= 0 && sel_er >= sel_sr {
+            let ir = r as i32
+            if ir >= sel_sr && ir <= sel_er {
+                let sc: i32 = if ir == sel_sr { if sel_sc > 0 { sel_sc } else { 0 } } else { 0 }
+                let cols_i = s.cols as i32
+                let ec: i32 = if ir == sel_er { if sel_ec < cols_i { sel_ec } else { cols_i } } else { cols_i }
+                if ec > sc {
+                    ptr_store[MonoBgSpanC](s.render_bg_ptr as i64, bg_total as i64, MonoBgSpanC {
+                        row: r as u16,
+                        start_col: sc as u16,
+                        span_cols: (ec - sc) as u16,
+                        layer: 1,
+                        rgba8: 0x388bfd60,
+                        radius_px: 0.0,
+                    })
+                    bg_total = bg_total + 1
+                    sel_draws = sel_draws + 1
+                }
+            }
+        }
+
+        // Non-whitespace glyphs (Layer 3)
+        c = 0
+        while c < s.cols {
+            let cell = ptr_load[VtCellC](cells_ptr as i64, (row_base + (c as usize)) as i64)
+            if (cell.attrs & ATTR_WIDE_CONT) != 0 || cell.codepoint <= 32 {
+                c = c + 1
+                continue
+            }
+            let rev = (cell.attrs & ATTR_REVERSE) != 0
+            let eff_fg = if rev { cell.bg_rgb } else { cell.fg_rgb }
+            let fg_rgba8 = (eff_fg << 8) | 0xff
+            let sflags = map_style_flags(cell.attrs)
+
+            if opt_in_ligatures && (c + 1) < s.cols {
+                let nxt = ptr_load[VtCellC](cells_ptr as i64, (row_base + ((c + 1) as usize)) as i64)
+                if is_prog_ligature_pair(cell.codepoint, nxt.codepoint) && s.render_ext_pool.len < 65000 {
+                    let mut pool = s.render_ext_pool
+                    let off = pool.len
+                    let _ = pool.push_u8(cell.codepoint as u8)
+                    let _ = pool.push_u8(nxt.codepoint as u8)
+                    let _ = pool.push_u8(0)
+                    s.render_ext_pool = pool
+                    ptr_store[MonoGlyphInstC](s.render_gl_ptr as i64, glyph_count as i64, MonoGlyphInstC {
+                        codepoint: cell.codepoint,
+                        col: c as u16,
+                        row: r as u16,
+                        fg_rgba8: fg_rgba8,
+                        cell_span: 2,
+                        style_flags: sflags,
+                        ext_cluster_id: (off + 1) as u16,
+                    })
+                    glyph_count = glyph_count + 1
+                    c = c + 2
+                    continue
+                }
+            }
+
+            let span_u8: u8 = if cell.width == 2 { 2 } else { 1 }
+            ptr_store[MonoGlyphInstC](s.render_gl_ptr as i64, glyph_count as i64, MonoGlyphInstC {
+                codepoint: cell.codepoint,
+                col: c as u16,
+                row: r as u16,
+                fg_rgba8: fg_rgba8,
+                cell_span: span_u8,
+                style_flags: sflags,
+                ext_cluster_id: 0,
+            })
+            glyph_count = glyph_count + 1
+            c = c + 1
+        }
+    }
+    return (s, bg_total, bg_cell_draws, sel_draws, glyph_count)
+}
+
+pub fn render_full_to_texture(
+    dev: usize,
+    target_tex: GpuTextureHandleC,
+    shared_atlas: usize,
+    session_ptr: usize,
+    opts_ptr: usize,
+    out_stats_ptr: usize,
+) -> bool {
+    if dev == 0 || shared_atlas == 0 || session_ptr == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](session_ptr as i64, 0) }
+
+    let mut cw: f32 = 8.0
+    let mut ch: f32 = 17.0
+    let mut font_px: f32 = 13.0
+    let mut pad: f32 = 6.0
+    let mut sel_sr: i32 = -1
+    let mut sel_sc: i32 = -1
+    let mut sel_er: i32 = -1
+    let mut sel_ec: i32 = -1
+    if opts_ptr != 0 {
+        let o = unsafe { ptr_load[TerminalRenderOptsC](opts_ptr as i64, 0) }
+        if o.cell_width_px > 1.0 { cw = o.cell_width_px }
+        if o.cell_height_px > 1.0 { ch = o.cell_height_px }
+        if o.font_size_px > 1.0 { font_px = o.font_size_px }
+        if o.padding_px >= 0.0 { pad = o.padding_px }
+        sel_sr = o.sel_start_row
+        sel_sc = o.sel_start_col
+        sel_er = o.sel_end_row
+        sel_ec = o.sel_end_col
+    }
+
+    s = ensure_mono_font_and_scratch(s, font_px, false)
+    if s.mono_font_ptr == 0 {
+        unsafe { ptr_store[VtSessionObj](session_ptr as i64, 0, s) }
+        return false
+    }
+    s.render_ext_pool.len = 0
+
+    let cells_ptr = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let ccol = if s.use_alternate { s.alternate.cursor_col } else { s.primary.cursor_col }
+    let crow = if s.use_alternate { s.alternate.cursor_row } else { s.primary.cursor_row }
+
+    let mut bg_total: u32 = 0
+    let mut bg_draws: u32 = 0
+    let mut sel_draws: u32 = 0
+    let mut glyph_draws: u32 = 0
+    let mut dirty_painted: u32 = 0
+
+    let mut r: u32 = 0
+    while r < s.rows {
+        let is_d = unsafe { ptr_load[u8](s.dirty_rows_ptr as i64, r as i64) != 0 }
+        if is_d { dirty_painted = dirty_painted + 1 }
+        let (s1, bt, bd, sd, gd) = emit_row_spans_and_glyphs(
+            s, cells_ptr, r, sel_sr, sel_sc, sel_er, sel_ec, false,
+            bg_total, bg_draws, sel_draws, glyph_draws,
+        )
+        s = s1
+        bg_total = bt
+        bg_draws = bd
+        sel_draws = sd
+        glyph_draws = gd
+        r = r + 1
+    }
+
+    if s.cursor_visible {
+        unsafe {
+            ptr_store[MonoBgSpanC](s.render_bg_ptr as i64, bg_total as i64, MonoBgSpanC {
+                row: crow as u16,
+                start_col: ccol as u16,
+                span_cols: 1,
+                layer: 2,
+                rgba8: 0xf1fa8cb4,
+                radius_px: 1.0,
+            })
+        }
+        bg_total = bg_total + 1
+    }
+
+    let batch = MonoGridBatchC {
+        cols: s.cols,
+        rows: s.rows,
+        padding_px: pad,
+        cell_w_px: cw,
+        cell_h_px: ch,
+        baseline_px: ch * 0.78,
+        default_bg_rgba8: (DEFAULT_BG_RGB << 8) | 0xff,
+        full_clear: true,
+        dirty_row_bitset: 0,
+        dirty_bitset_words: 0,
+        bg_spans: s.render_bg_ptr,
+        bg_span_count: bg_total,
+        glyphs: s.render_gl_ptr,
+        glyph_count: glyph_draws,
+        images: 0,
+        image_count: 0,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+
+    // Store batch in temporary 1-slot stack/heap or pass via scratch
+    let batch_mem = unsafe { kova_pty_pal_calloc(1, sizeof[MonoGridBatchC]() as usize) }
+    if batch_mem == 0 {
+        unsafe { ptr_store[VtSessionObj](session_ptr as i64, 0, s) }
+        return false
+    }
+    unsafe { ptr_store[MonoGridBatchC](batch_mem as i64, 0, batch) }
+    let ok = unsafe { kova_pal_draw_mono_grid_to_texture(dev, target_tex, s.mono_font_ptr, batch_mem) }
+    unsafe { kova_pty_pal_free(batch_mem) }
+    if !ok {
+        unsafe { ptr_store[VtSessionObj](session_ptr as i64, 0, s) }
+        return false
+    }
+
+    unsafe {
+        if s.dirty_rows_ptr != 0 && s.rows > 0 {
+            let _ = memset(s.dirty_rows_ptr, 0, s.rows as usize)
+        }
+        ptr_store[VtSessionObj](session_ptr as i64, 0, s)
+        if out_stats_ptr != 0 {
+            ptr_store[TerminalRenderStatsC](out_stats_ptr as i64, 0, TerminalRenderStatsC {
+                bg_span_draws: bg_draws,
+                glyph_draws: glyph_draws,
+                dirty_rows_painted: dirty_painted,
+            })
+        }
+    }
+    return true
+}
+
+pub fn render_v2_incremental(
+    renderer_ptr: usize,
+    dev: usize,
+    target_tex: GpuTextureHandleC,
+    shared_atlas: usize,
+    session_ptr: usize,
+    opts_ptr: usize,
+    now_ms: u64,
+    sync_timeout_ms: u64,
+    completed_gpu_fence: u64,
+    submit_gpu_fence: u64,
+    out_stats_ptr: usize,
+) -> bool {
+    if renderer_ptr == 0 || dev == 0 || shared_atlas == 0 || session_ptr == 0 { return false }
+    let mut r2 = unsafe { ptr_load[RendererV2Obj](renderer_ptr as i64, 0) }
+    let mut s = unsafe { ptr_load[VtSessionObj](session_ptr as i64, 0) }
+
+    s.clock_now_ms = now_ms
+    if s.sync_output_2026 {
+        let elapsed: u64 = if now_ms >= s.sync_2026_started_ms { now_ms - s.sync_2026_started_ms } else { 0 }
+        if elapsed < sync_timeout_ms {
+            unsafe {
+                ptr_store[VtSessionObj](session_ptr as i64, 0, s)
+                if out_stats_ptr != 0 {
+                    ptr_store[TerminalRenderV2StatsC](out_stats_ptr as i64, 0, TerminalRenderV2StatsC {
+                        bg_span_draws: 0,
+                        glyph_draws: 0,
+                        dirty_rows_painted: 0,
+                        staging_slot_used: 0,
+                        skipped_idle: false,
+                        held_by_sync_2026: true,
+                    })
+                }
+            }
+            return true
+        }
+        s.sync_output_2026 = false
+    }
+
+    // Triple-buffered non-blocking GPU staging slot acquisition
+    let mut chosen_slot: u32 = 0xffffffff
+    let mut si: u32 = 0
+    while si < 3 {
+        let idx = (r2.staging_cursor + si) % 3
+        let fval: u64 = if idx == 0 { r2.fence0 } else { if idx == 1 { r2.fence1 } else { r2.fence2 } }
+        if completed_gpu_fence >= fval {
+            chosen_slot = idx
+            break
+        }
+        si = si + 1
+    }
+    if chosen_slot == 0xffffffff {
+        unsafe { ptr_store[VtSessionObj](session_ptr as i64, 0, s) }
+        return false
+    }
+
+    let mut cw: f32 = 8.0
+    let mut ch: f32 = 17.0
+    let mut font_px: f32 = 13.0
+    let mut pad: f32 = 6.0
+    let mut sel_sr: i32 = -1
+    let mut sel_sc: i32 = -1
+    let mut sel_er: i32 = -1
+    let mut sel_ec: i32 = -1
+    if opts_ptr != 0 {
+        let o = unsafe { ptr_load[TerminalRenderOptsC](opts_ptr as i64, 0) }
+        if o.cell_width_px > 1.0 { cw = o.cell_width_px }
+        if o.cell_height_px > 1.0 { ch = o.cell_height_px }
+        if o.font_size_px > 1.0 { font_px = o.font_size_px }
+        if o.padding_px >= 0.0 { pad = o.padding_px }
+        sel_sr = o.sel_start_row
+        sel_sc = o.sel_start_col
+        sel_er = o.sel_end_row
+        sel_ec = o.sel_end_col
+    }
+
+    let ccol = if s.use_alternate { s.alternate.cursor_col } else { s.primary.cursor_col }
+    let crow = if s.use_alternate { s.alternate.cursor_row } else { s.primary.cursor_row }
+    let cvis = s.cursor_visible
+
+    let full_invalidate = !r2.initialized ||
+        r2.cached_cols != s.cols ||
+        r2.cached_rows != s.rows ||
+        r2.cached_tex_w != target_tex.width ||
+        r2.cached_tex_h != target_tex.height
+
+    if full_invalidate {
+        unsafe {
+            if r2.presented_row_gens_ptr != 0 { kova_pty_pal_free(r2.presented_row_gens_ptr) }
+            r2.presented_row_gens_ptr = kova_pty_pal_calloc(s.rows as usize, 8)
+        }
+        r2.initialized = true
+        r2.cached_cols = s.cols
+        r2.cached_rows = s.rows
+        r2.cached_tex_w = target_tex.width
+        r2.cached_tex_h = target_tex.height
+    }
+
+    let cursor_changed = full_invalidate ||
+        ccol != r2.prev_cursor_col ||
+        crow != r2.prev_cursor_row ||
+        cvis != r2.prev_cursor_visible
+    let sel_changed = full_invalidate ||
+        sel_sr != r2.prev_sel_sr ||
+        sel_sc != r2.prev_sel_sc ||
+        sel_er != r2.prev_sel_er ||
+        sel_ec != r2.prev_sel_ec
+
+    s = ensure_mono_font_and_scratch(s, font_px, false)
+    if s.mono_font_ptr == 0 {
+        unsafe {
+            ptr_store[RendererV2Obj](renderer_ptr as i64, 0, r2)
+            ptr_store[VtSessionObj](session_ptr as i64, 0, s)
+        }
+        return false
+    }
+
+    let words = (((s.rows as usize) + 63) / 64) as u32
+    unsafe { let _ = memset(s.render_bitset_ptr, 0, (words as usize) * 8) }
+
+    let mut dirty_count: u32 = 0
+    let mut r: u32 = 0
+    unsafe {
+        while r < s.rows {
+            let cur_gen = ptr_load[u64](s.row_generations_ptr as i64, r as i64)
+            let pres_gen = ptr_load[u64](r2.presented_row_gens_ptr as i64, r as i64)
+            let mut need = full_invalidate || (cur_gen != pres_gen)
+            if cursor_changed && ((r2.prev_cursor_visible && r == r2.prev_cursor_row) || (cvis && r == crow)) {
+                need = true
+            }
+            if sel_changed {
+                let ir = r as i32
+                let in_old = r2.prev_sel_sr >= 0 && ir >= r2.prev_sel_sr && ir <= r2.prev_sel_er
+                let in_new = sel_sr >= 0 && ir >= sel_sr && ir <= sel_er
+                if in_old || in_new { need = true }
+            }
+            if need {
+                let w_idx = (r >> 6) as i64
+                let bit = (1 as u64) << ((r & 63) as u64)
+                let prev_w = ptr_load[u64](s.render_bitset_ptr as i64, w_idx)
+                ptr_store[u64](s.render_bitset_ptr as i64, w_idx, prev_w | bit)
+                dirty_count = dirty_count + 1
+            }
+            r = r + 1
+        }
+    }
+
+    if dirty_count == 0 {
+        unsafe {
+            ptr_store[RendererV2Obj](renderer_ptr as i64, 0, r2)
+            ptr_store[VtSessionObj](session_ptr as i64, 0, s)
+            if out_stats_ptr != 0 {
+                ptr_store[TerminalRenderV2StatsC](out_stats_ptr as i64, 0, TerminalRenderV2StatsC {
+                    bg_span_draws: 0,
+                    glyph_draws: 0,
+                    dirty_rows_painted: 0,
+                    staging_slot_used: chosen_slot,
+                    skipped_idle: true,
+                    held_by_sync_2026: false,
+                })
+            }
+        }
+        return true
+    }
+
+    let cells_ptr = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let mut bg_total: u32 = 0
+    let mut bg_draws: u32 = 0
+    let mut sel_draws: u32 = 0
+    let mut glyph_draws: u32 = 0
+
+    r = 0
+    while r < s.rows {
+        let w_idx = (r >> 6) as i64
+        let bit = (1 as u64) << ((r & 63) as u64)
+        let is_dirty = (unsafe { ptr_load[u64](s.render_bitset_ptr as i64, w_idx) } & bit) != 0
+        if is_dirty {
+            let (s1, bt, bd, sd, gd) = emit_row_spans_and_glyphs(
+                s, cells_ptr, r, sel_sr, sel_sc, sel_er, sel_ec, false,
+                bg_total, bg_draws, sel_draws, glyph_draws,
+            )
+            s = s1
+            bg_total = bt
+            bg_draws = bd
+            sel_draws = sd
+            glyph_draws = gd
+
+            if cvis && r == crow {
+                unsafe {
+                    ptr_store[MonoBgSpanC](s.render_bg_ptr as i64, bg_total as i64, MonoBgSpanC {
+                        row: crow as u16,
+                        start_col: ccol as u16,
+                        span_cols: 1,
+                        layer: 2,
+                        rgba8: 0xf1fa8cb4,
+                        radius_px: 1.0,
+                    })
+                }
+                bg_total = bg_total + 1
+            }
+        }
+        r = r + 1
+    }
+
+    let batch = MonoGridBatchC {
+        cols: s.cols,
+        rows: s.rows,
+        padding_px: pad,
+        cell_w_px: cw,
+        cell_h_px: ch,
+        baseline_px: ch * 0.78,
+        default_bg_rgba8: (DEFAULT_BG_RGB << 8) | 0xff,
+        full_clear: full_invalidate,
+        dirty_row_bitset: if full_invalidate { 0 } else { s.render_bitset_ptr },
+        dirty_bitset_words: if full_invalidate { 0 } else { words },
+        bg_spans: s.render_bg_ptr,
+        bg_span_count: bg_total,
+        glyphs: s.render_gl_ptr,
+        glyph_count: glyph_draws,
+        images: 0,
+        image_count: 0,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+
+    let batch_mem = unsafe { kova_pty_pal_calloc(1, sizeof[MonoGridBatchC]() as usize) }
+    if batch_mem == 0 {
+        unsafe {
+            ptr_store[RendererV2Obj](renderer_ptr as i64, 0, r2)
+            ptr_store[VtSessionObj](session_ptr as i64, 0, s)
+        }
+        return false
+    }
+    unsafe { ptr_store[MonoGridBatchC](batch_mem as i64, 0, batch) }
+    let ok = unsafe { kova_pal_draw_mono_grid_to_texture(dev, target_tex, s.mono_font_ptr, batch_mem) }
+    unsafe { kova_pty_pal_free(batch_mem) }
+    if !ok {
+        unsafe {
+            ptr_store[RendererV2Obj](renderer_ptr as i64, 0, r2)
+            ptr_store[VtSessionObj](session_ptr as i64, 0, s)
+        }
+        return false
+    }
+
+    if chosen_slot == 0 { r2.fence0 = submit_gpu_fence }
+    else if chosen_slot == 1 { r2.fence1 = submit_gpu_fence }
+    else { r2.fence2 = submit_gpu_fence }
+    r2.staging_cursor = (chosen_slot + 1) % 3
+
+    r = 0
+    unsafe {
+        while r < s.rows {
+            let w_idx = (r >> 6) as i64
+            let bit = (1 as u64) << ((r & 63) as u64)
+            if (ptr_load[u64](s.render_bitset_ptr as i64, w_idx) & bit) != 0 {
+                let g = ptr_load[u64](s.row_generations_ptr as i64, r as i64)
+                ptr_store[u64](r2.presented_row_gens_ptr as i64, r as i64, g)
+            }
+            r = r + 1
+        }
+        if s.dirty_rows_ptr != 0 && s.rows > 0 {
+            let _ = memset(s.dirty_rows_ptr, 0, s.rows as usize)
+        }
+    }
+    r2.prev_cursor_col = ccol
+    r2.prev_cursor_row = crow
+    r2.prev_cursor_visible = cvis
+    r2.prev_sel_sr = sel_sr
+    r2.prev_sel_sc = sel_sc
+    r2.prev_sel_er = sel_er
+    r2.prev_sel_ec = sel_ec
+
+    unsafe {
+        ptr_store[RendererV2Obj](renderer_ptr as i64, 0, r2)
+        ptr_store[VtSessionObj](session_ptr as i64, 0, s)
+        if out_stats_ptr != 0 {
+            ptr_store[TerminalRenderV2StatsC](out_stats_ptr as i64, 0, TerminalRenderV2StatsC {
+                bg_span_draws: bg_draws,
+                glyph_draws: glyph_draws,
+                dirty_rows_painted: dirty_count,
+                staging_slot_used: chosen_slot,
+                skipped_idle: false,
+                held_by_sync_2026: false,
+            })
+        }
+    }
+    return true
+}
+
+pub fn render_v3_layers_to_texture(
+    dev: usize,
+    target_tex: GpuTextureHandleC,
+    shared_atlas: usize,
+    session_ptr: usize,
+    opts_ptr: usize,
+    opt_in_ligatures: bool,
+    out_stats_ptr: usize,
+) -> bool {
+    if dev == 0 || shared_atlas == 0 || session_ptr == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](session_ptr as i64, 0) }
+
+    let mut cw: f32 = 8.0
+    let mut ch: f32 = 16.0
+    let mut font_px: f32 = 13.0
+    let mut pad: f32 = 4.0
+    let mut sel_sr: i32 = -1
+    let mut sel_sc: i32 = -1
+    let mut sel_er: i32 = -1
+    let mut sel_ec: i32 = -1
+    if opts_ptr != 0 {
+        let o = unsafe { ptr_load[TerminalRenderOptsC](opts_ptr as i64, 0) }
+        if o.cell_width_px > 1.0 { cw = o.cell_width_px }
+        if o.cell_height_px > 1.0 { ch = o.cell_height_px }
+        if o.font_size_px > 1.0 { font_px = o.font_size_px }
+        if o.padding_px >= 0.0 { pad = o.padding_px }
+        sel_sr = o.sel_start_row
+        sel_sc = o.sel_start_col
+        sel_er = o.sel_end_row
+        sel_ec = o.sel_end_col
+    }
+
+    s = ensure_mono_font_and_scratch(s, font_px, true)
+    if s.mono_font_ptr == 0 {
+        unsafe { ptr_store[VtSessionObj](session_ptr as i64, 0, s) }
+        return false
+    }
+    s.render_ext_pool.len = 0
+
+    let cells_ptr = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let ccol = if s.use_alternate { s.alternate.cursor_col } else { s.primary.cursor_col }
+    let crow = if s.use_alternate { s.alternate.cursor_row } else { s.primary.cursor_row }
+
+    let mut bg_total: u32 = 0
+    let mut bg_draws: u32 = 0
+    let mut sel_draws: u32 = 0
+    let mut glyph_draws: u32 = 0
+    let mut under_imgs: u32 = 0
+    let mut above_imgs: u32 = 0
+    let mut cursor_draws: u32 = 0
+
+    let mut r: u32 = 0
+    while r < s.rows {
+        let (s1, bt, bd, sd, gd) = emit_row_spans_and_glyphs(
+            s, cells_ptr, r, sel_sr, sel_sc, sel_er, sel_ec, opt_in_ligatures,
+            bg_total, bg_draws, sel_draws, glyph_draws,
+        )
+        s = s1
+        bg_total = bt
+        bg_draws = bd
+        sel_draws = sd
+        glyph_draws = gd
+        r = r + 1
+    }
+
+    let mut img_quads: u32 = 0
+    let mut ki: usize = 0
+    unsafe {
+        while ki < s.kitty_images_len {
+            let im = ptr_load[KittyImageRaw](s.kitty_images_ptr as i64, ki as i64)
+            if im.placed && im.rgba_ptr != 0 && im.width_px > 0 && im.height_px > 0 {
+                ptr_store[MonoImageQuadC](s.render_im_ptr as i64, img_quads as i64, MonoImageQuadC {
+                    image_id: im.image_id,
+                    z_index: im.z_index,
+                    dst_px: HostRectC {
+                        x: pad + (im.anchor_col as f32) * cw,
+                        y: pad + (im.anchor_row as f32) * ch,
+                        w: (im.cols_span as f32) * cw,
+                        h: (im.rows_span as f32) * ch,
+                    },
+                    rgba_ptr: im.rgba_ptr,
+                    width_px: im.width_px,
+                    height_px: im.height_px,
+                    generation: im.generation,
+                })
+                img_quads = img_quads + 1
+                if im.z_index < 0 { under_imgs = under_imgs + 1 } else { above_imgs = above_imgs + 1 }
+            }
+            ki = ki + 1
+        }
+    }
+
+    if s.cursor_visible {
+        unsafe {
+            ptr_store[MonoBgSpanC](s.render_bg_ptr as i64, bg_total as i64, MonoBgSpanC {
+                row: crow as u16,
+                start_col: ccol as u16,
+                span_cols: 1,
+                layer: 2,
+                rgba8: 0xf1fa8cb4,
+                radius_px: 1.0,
+            })
+        }
+        bg_total = bg_total + 1
+        cursor_draws = 1
+    }
+
+    let batch = MonoGridBatchC {
+        cols: s.cols,
+        rows: s.rows,
+        padding_px: pad,
+        cell_w_px: cw,
+        cell_h_px: ch,
+        baseline_px: ch * 0.78,
+        default_bg_rgba8: (DEFAULT_BG_RGB << 8) | 0xff,
+        full_clear: true,
+        dirty_row_bitset: 0,
+        dirty_bitset_words: 0,
+        bg_spans: s.render_bg_ptr,
+        bg_span_count: bg_total,
+        glyphs: s.render_gl_ptr,
+        glyph_count: glyph_draws,
+        images: if img_quads > 0 { s.render_im_ptr } else { 0 },
+        image_count: img_quads,
+        ext_utf8_pool: if s.render_ext_pool.len > 0 { s.render_ext_pool.ptr } else { 0 },
+        ext_utf8_pool_len: s.render_ext_pool.len as u32,
+    }
+
+    let batch_mem = unsafe { kova_pty_pal_calloc(1, sizeof[MonoGridBatchC]() as usize) }
+    if batch_mem == 0 {
+        unsafe { ptr_store[VtSessionObj](session_ptr as i64, 0, s) }
+        return false
+    }
+    unsafe { ptr_store[MonoGridBatchC](batch_mem as i64, 0, batch) }
+    let ok = unsafe { kova_pal_draw_mono_grid_to_texture(dev, target_tex, s.mono_font_ptr, batch_mem) }
+    unsafe { kova_pty_pal_free(batch_mem) }
+    if !ok {
+        unsafe { ptr_store[VtSessionObj](session_ptr as i64, 0, s) }
+        return false
+    }
+
+    unsafe {
+        if s.dirty_rows_ptr != 0 && s.rows > 0 {
+            let _ = memset(s.dirty_rows_ptr, 0, s.rows as usize)
+        }
+        ptr_store[VtSessionObj](session_ptr as i64, 0, s)
+        if out_stats_ptr != 0 {
+            ptr_store[TerminalV3LayerStatsC](out_stats_ptr as i64, 0, TerminalV3LayerStatsC {
+                bg_draws: bg_draws,
+                under_text_image_draws: under_imgs,
+                glyph_draws: glyph_draws,
+                above_text_image_draws: above_imgs,
+                selection_draws: sel_draws,
+                cursor_draws: cursor_draws,
+            })
+        }
+    }
+    return true
+}

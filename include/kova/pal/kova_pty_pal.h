@@ -1,0 +1,27 @@
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* 1 = Linux openpty, 2 = macOS openpty, 3 = Windows ConPTY */
+typedef struct kova_pal_pty kova_pal_pty_t;
+void* kova_pty_pal_calloc(size_t nmemb, size_t size);
+void kova_pty_pal_free(void* ptr);
+uint32_t kova_pal_pty_backend_kind(void);
+kova_pal_pty_t* kova_pal_pty_spawn(const char* prog,
+                                   const char* const* argv,
+                                   uint16_t cols,
+                                   uint16_t rows);
+void kova_pal_pty_destroy(kova_pal_pty_t* pty);
+/* Non-blocking: >0 bytes read, 0 would-block/empty, <0 EOF or error */
+int64_t kova_pal_pty_read(kova_pal_pty_t* pty, uint8_t* out_buf, size_t max_len);
+/* Non-blocking: >=0 bytes written, <0 fatal error */
+int64_t kova_pal_pty_write(kova_pal_pty_t* pty, const uint8_t* buf, size_t len);
+bool kova_pal_pty_resize(kova_pal_pty_t* pty, uint16_t cols, uint16_t rows);
+bool kova_pal_pty_poll_exit(kova_pal_pty_t* pty, int32_t* out_exit_code);
+bool kova_pal_pty_is_echo_enabled(const kova_pal_pty_t* pty);
+#ifdef __cplusplus
+}
+#endif

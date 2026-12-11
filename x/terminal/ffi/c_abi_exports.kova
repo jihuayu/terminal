@@ -1,0 +1,2143 @@
+//! Pure-Kova C11 ABI Exports for Kova Terminal (Stage 1 + Stage 2 + Stage 3, KOV-1455).
+//! Replaces 100% of terminal_vt_{abi,v2_abi,v3_abi}.cpp with native @export Pure-Kova implementations.
+
+package x.terminal.ffi.c_abi_exports
+
+import x.terminal.core.raw_mem.{
+    ATTR_WIDE_CONT, KOVA_TERMINAL_ABI_VER,
+    SEARCH_CANCELED, SEARCH_RUNNING,
+    SHELL_PHASE_COMMAND_IDLE, SHELL_PHASE_RAW_FALLBACK,
+    GpuTextureHandleC, HostRectC, KittyBudgetC, KittyImageInfoC, OscSecurityPolicyC,
+    RawBuf, RawRing, ScrollbackStatsC, SshTransportSpecC, TerminalEmbedProfileC,
+    VtCellC, VtSearchMatchC, VtStateSnapshotC,
+    ascii_contains_ci, bytes_eq_lit, bytes_starts_with_lit,
+    copy_to_cbuf_ret_full, copy_to_cbuf_ret_written, cstr_len,
+    find_byte_in_range, kova_pty_pal_calloc, kova_pty_pal_free,
+    kova_pal_pty_backend_kind, kova_pal_pty_destroy, kova_pal_pty_is_echo_enabled,
+    kova_pal_pty_poll_exit, kova_pal_pty_read, kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
+    memcpy, memset, parse_signed_i32_bytes, realloc,
+}
+import x.terminal.core.scrollback_arena.{
+    ScrollbackStore, VtSearchObj, search_create_from_store, search_destroy_obj, search_tick_obj,
+}
+import x.terminal.core.vt_engine.{
+    CommandBlockRaw, HyperlinkSlotRaw, KittyImageRaw, VtSessionObj,
+    compute_logical_anchor_for_primary, mark_all_dirty_raw,
+    vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, vt_session_resize_obj,
+    vt_snapshot_restore_active_obj, vt_snapshot_restore_history_obj, vt_snapshot_serialize_obj,
+}
+import x.terminal.view.batch_renderer.{
+    render_full_to_texture, render_v2_incremental, render_v3_layers_to_texture,
+    renderer_v2_create_obj, renderer_v2_destroy_obj,
+}
+
+// ============================================================================
+// Stage 1: VT Session & 64 KiB Coalescing PTY Actor (KOV-996, KOV-1000, KOV-1001)
+// ============================================================================
+
+@export
+pub fn kova_terminal_abi_version() -> u32 {
+    return KOVA_TERMINAL_ABI_VER
+}
+
+@export
+pub fn kova_vt_session_create(cols: u32, rows: u32) -> usize {
+    return vt_session_create_obj(cols, rows)
+}
+
+@export
+pub fn kova_vt_session_destroy(session: usize) -> void {
+    vt_session_destroy_obj(session)
+}
+
+@export
+pub fn kova_vt_session_feed(session: usize, bytes: usize, len: usize) -> bool {
+    return vt_session_feed_fast(session, bytes, len)
+}
+
+@export
+pub fn kova_vt_session_resize(session: usize, new_cols: u32, new_rows: u32) -> bool {
+    return vt_session_resize_obj(session, new_cols, new_rows)
+}
+
+@export
+pub fn kova_vt_session_snapshot_state(session: usize, out_state: usize) -> bool {
+    if session == 0 || out_state == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let ccol = if s.use_alternate { s.alternate.cursor_col } else { s.primary.cursor_col }
+    let crow = if s.use_alternate { s.alternate.cursor_row } else { s.primary.cursor_row }
+    unsafe {
+        ptr_store[VtStateSnapshotC](out_state as i64, 0, VtStateSnapshotC {
+            cols: s.cols,
+            rows: s.rows,
+            cursor_col: ccol,
+            cursor_row: crow,
+            cursor_visible: s.cursor_visible,
+            alternate_screen: s.use_alternate,
+            app_cursor_keys: s.app_cursor_keys,
+            bracketed_paste: s.bracketed_paste,
+            focus_reporting: s.focus_reporting,
+            mouse_sgr_1006: s.mouse_sgr_1006,
+            sync_output_2026: s.sync_output_2026,
+            frame_generation: s.frame_generation,
+        })
+    }
+    return true
+}
+
+@export
+pub fn kova_vt_session_read_row(session: usize, row: u32, out_cells: usize, max_cells: usize) -> bool {
+    if session == 0 || out_cells == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if row >= s.rows || max_cells < (s.cols as usize) { return false }
+    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let cell_sz = sizeof[VtCellC]() as usize
+    let src = cells.wrapping_add(((row * s.cols) as usize) * cell_sz)
+    unsafe { let _ = memcpy(out_cells, src, (s.cols as usize) * cell_sz) }
+    return true
+}
+
+@export
+pub fn kova_vt_session_is_row_dirty(session: usize, row: u32) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if row >= s.rows || s.dirty_rows_ptr == 0 { return false }
+    return unsafe { ptr_load[u8](s.dirty_rows_ptr as i64, row as i64) != 0 }
+}
+
+@export
+pub fn kova_vt_session_clear_dirty(session: usize) -> void {
+    if session == 0 { return }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if s.dirty_rows_ptr != 0 && s.rows > 0 {
+        unsafe { let _ = memset(s.dirty_rows_ptr, 0, s.rows as usize) }
+    }
+}
+
+@export
+pub fn kova_vt_session_window_title(session: usize, out_buf: usize, buf_cap: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return copy_to_cbuf_ret_full(s.window_title.ptr, s.window_title.len, out_buf, buf_cap)
+}
+
+@export
+pub fn kova_vt_session_bell_count(session: usize) -> u32 {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return s.bell_count
+}
+
+@export
+pub fn kova_vt_session_encode_key(
+    session: usize,
+    key_code: u32,
+    modifiers: u8,
+    out_bytes: usize,
+    buf_cap: usize,
+) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let mut seq = RawBuf.empty()
+    let shift = (modifiers & 0x01) != 0
+    let ctrl = (modifiers & 0x02) != 0
+    let alt = (modifiers & 0x04) != 0
+
+    if ctrl && ((key_code >= 97 && key_code <= 122) || (key_code >= 65 && key_code <= 90)) {
+        if alt { let _ = seq.push_u8(0x1b) }
+        let _ = seq.push_u8((key_code & 0x1f) as u8)
+    } else if key_code == 0x110000 {
+        if alt { let _ = seq.push_u8(0x1b) }
+        let _ = seq.push_u8(13)
+    } else if key_code == 0x110001 {
+        if shift { let _ = seq.append_lit("\x1b[Z") } else { let _ = seq.push_u8(9) }
+    } else if key_code == 0x110002 {
+        let _ = seq.push_u8(0x1b)
+    } else if key_code == 0x110003 {
+        if alt { let _ = seq.push_u8(0x1b) }
+        let _ = seq.push_u8(0x7f)
+    } else if key_code >= 0x11000a && key_code <= 0x11000d {
+        let letter: u8 = if key_code == 0x11000a { 68 } // D
+            else if key_code == 0x11000b { 67 }         // C
+            else if key_code == 0x11000c { 65 }         // A
+            else { 66 }                                 // B
+        let mod_param: u64 = 1 + (if shift { 1 } else { 0 }) + (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 })
+        if mod_param > 1 {
+            let _ = seq.append_lit("\x1b[1;")
+            seq.append_u64_dec(mod_param)
+            let _ = seq.push_u8(letter)
+        } else {
+            if s.app_cursor_keys { let _ = seq.append_lit("\x1bO") } else { let _ = seq.append_lit("\x1b[") }
+            let _ = seq.push_u8(letter)
+        }
+    } else if key_code < 0x110000 {
+        if alt { let _ = seq.push_u8(0x1b) }
+        let _ = seq.append_utf8_cp(key_code)
+    }
+
+    let n = seq.len
+    if out_bytes != 0 && buf_cap >= n && n > 0 {
+        unsafe { let _ = memcpy(out_bytes, seq.ptr, n) }
+    }
+    seq.destroy()
+    return n
+}
+
+@repr(c)
+struct PtyActorObj {
+    pal_pty: usize,
+    child_exited: bool,
+    exit_code: i32,
+    ring_capacity: usize,
+    rx_ring: RawRing,
+    tx_ring: RawRing,
+    io_scratch_ptr: usize,
+    io_scratch_cap: usize,
+    total_fed: u64,
+    dropped_bytes: u64,
+    vt: usize,
+}
+
+fn pty_actor_flush_tx(mut a: PtyActorObj) -> PtyActorObj {
+    if a.pal_pty == 0 || a.tx_ring.len == 0 { return a }
+    while a.tx_ring.len > 0 {
+        let want: usize = if a.tx_ring.len < a.io_scratch_cap { a.tx_ring.len } else { a.io_scratch_cap }
+        // Peek contiguous chunk directly from ring head without extra copy!
+        let first = a.tx_ring.cap - a.tx_ring.head
+        let chunk_n = if first < want { first } else { want }
+        let w = unsafe { kova_pal_pty_write(a.pal_pty, a.tx_ring.ptr.wrapping_add(a.tx_ring.head), chunk_n) }
+        if w > 0 {
+            let mut tr = a.tx_ring
+            let _ = tr.drain(0, w as usize)
+            a.tx_ring = tr
+        } else {
+            break
+        }
+    }
+    return a
+}
+
+fn pty_actor_reap(mut a: PtyActorObj) -> PtyActorObj {
+    if a.pal_pty == 0 || a.child_exited { return a }
+    let code_box = a.io_scratch_ptr // reuse first 4 bytes of io_scratch for exit code
+    if unsafe { kova_pal_pty_poll_exit(a.pal_pty, code_box) } {
+        a.child_exited = true
+        a.exit_code = unsafe { ptr_load[i32](code_box as i64, 0) }
+    }
+    return a
+}
+
+@export
+pub fn kova_pty_actor_spawn(
+    prog: usize,
+    argv: usize,
+    cols: u16,
+    rows: u16,
+    ring_capacity_bytes: usize,
+) -> usize {
+    if prog == 0 || cols == 0 || rows == 0 || ring_capacity_bytes < 64 { return 0 }
+    let pal = unsafe { kova_pal_pty_spawn(prog, argv, cols, rows) }
+    if pal == 0 { return 0 }
+    let vt = vt_session_create_obj(cols as u32, rows as u32)
+    if vt == 0 {
+        unsafe { kova_pal_pty_destroy(pal) }
+        return 0
+    }
+    let ptr = unsafe { kova_pty_pal_calloc(1, sizeof[PtyActorObj]() as usize) }
+    if ptr == 0 {
+        vt_session_destroy_obj(vt)
+        unsafe { kova_pal_pty_destroy(pal) }
+        return 0
+    }
+    let mut a = unsafe { ptr_load[PtyActorObj](ptr as i64, 0) }
+    a.pal_pty = pal
+    a.ring_capacity = ring_capacity_bytes
+    let mut rx = RawRing {}
+    let _ = rx.init(ring_capacity_bytes)
+    a.rx_ring = rx
+    let mut tx = RawRing {}
+    let _ = tx.init(16384)
+    a.tx_ring = tx
+    // 64 KiB syscall read/coalesce scratch buffer (Warp KPI #5!)
+    let scratch_cap: usize = if ring_capacity_bytes > 65536 { ring_capacity_bytes } else { 65536 }
+    a.io_scratch_ptr = unsafe { kova_pty_pal_calloc(1, scratch_cap) }
+    a.io_scratch_cap = scratch_cap
+    a.vt = vt
+    unsafe { ptr_store[PtyActorObj](ptr as i64, 0, a) }
+    return ptr
+}
+
+@export
+pub fn kova_pty_actor_destroy(actor: usize) -> void {
+    if actor == 0 { return }
+    let a = unsafe { ptr_load[PtyActorObj](actor as i64, 0) }
+    unsafe {
+        if a.pal_pty != 0 { kova_pal_pty_destroy(a.pal_pty) }
+        if a.rx_ring.ptr != 0 { kova_pty_pal_free(a.rx_ring.ptr) }
+        if a.tx_ring.ptr != 0 { kova_pty_pal_free(a.tx_ring.ptr) }
+        if a.io_scratch_ptr != 0 { kova_pty_pal_free(a.io_scratch_ptr) }
+    }
+    vt_session_destroy_obj(a.vt)
+    unsafe { kova_pty_pal_free(actor) }
+}
+
+@export
+pub fn kova_pty_actor_write(actor: usize, bytes: usize, len: usize) -> bool {
+    if actor == 0 || (bytes == 0 && len > 0) { return false }
+    let mut a = unsafe { ptr_load[PtyActorObj](actor as i64, 0) }
+    if a.pal_pty == 0 { return false }
+    if len > 0 {
+        let mut tr = a.tx_ring
+        if !tr.push_bytes(bytes, len) { return false }
+        a.tx_ring = tr
+    }
+    a = pty_actor_flush_tx(a)
+    unsafe { ptr_store[PtyActorObj](actor as i64, 0, a) }
+    return true
+}
+
+@export
+pub fn kova_pty_actor_send_sigint(actor: usize) -> bool {
+    if actor == 0 { return false }
+    let a = unsafe { ptr_load[PtyActorObj](actor as i64, 0) }
+    if a.io_scratch_ptr == 0 { return false }
+    unsafe { ptr_store[u8](a.io_scratch_ptr as i64, 0, 0x03) }
+    return kova_pty_actor_write(actor, a.io_scratch_ptr, 1)
+}
+
+@export
+pub fn kova_pty_actor_resize(actor: usize, cols: u16, rows: u16) -> bool {
+    if actor == 0 || cols == 0 || rows == 0 { return false }
+    let a = unsafe { ptr_load[PtyActorObj](actor as i64, 0) }
+    if a.pal_pty == 0 { return false }
+    if !(unsafe { kova_pal_pty_resize(a.pal_pty, cols, rows) }) { return false }
+    return vt_session_resize_obj(a.vt, cols as u32, rows as u32)
+}
+
+@export
+pub fn kova_pty_actor_pump(actor: usize, max_batch_bytes: usize) -> usize {
+    if actor == 0 { return 0 }
+    let mut a = unsafe { ptr_load[PtyActorObj](actor as i64, 0) }
+    if a.vt == 0 { return 0 }
+    a = pty_actor_flush_tx(a)
+
+    // 64 KiB coalesced non-blocking PTY read into bounded ring buffer
+    if a.pal_pty != 0 && a.rx_ring.len < a.ring_capacity {
+        while a.rx_ring.len < a.ring_capacity {
+            let space = a.ring_capacity - a.rx_ring.len
+            let max_chunk: usize = if space < 65536 { space } else { 65536 }
+            let want = if max_chunk < a.io_scratch_cap { max_chunk } else { a.io_scratch_cap }
+            let n = unsafe { kova_pal_pty_read(a.pal_pty, a.io_scratch_ptr, want) }
+            if n > 0 {
+                let mut rr = a.rx_ring
+                let _ = rr.push_bytes(a.io_scratch_ptr, n as usize)
+                a.rx_ring = rr
+            } else {
+                break
+            }
+        }
+    }
+
+    let mut feed_n: usize = if max_batch_bytes < a.rx_ring.len { max_batch_bytes } else { a.rx_ring.len }
+    if feed_n > a.io_scratch_cap { feed_n = a.io_scratch_cap }
+    if feed_n > 0 {
+        let mut rr = a.rx_ring
+        let got = rr.drain(a.io_scratch_ptr, feed_n)
+        a.rx_ring = rr
+        let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
+        a.total_fed = a.total_fed + (got as u64)
+
+        // Flush DSR/DA terminal replies back into PTY master within same owner pump
+        let mut s = unsafe { ptr_load[VtSessionObj](a.vt as i64, 0) }
+        if s.pty_reply_queue.len > 0 {
+            let mut tr = a.tx_ring
+            let _ = tr.push_bytes(s.pty_reply_queue.ptr, s.pty_reply_queue.len)
+            a.tx_ring = tr
+            s.pty_reply_queue.len = 0
+            unsafe { ptr_store[VtSessionObj](a.vt as i64, 0, s) }
+            a = pty_actor_flush_tx(a)
+        }
+        feed_n = got
+    }
+    a = pty_actor_reap(a)
+    unsafe { ptr_store[PtyActorObj](actor as i64, 0, a) }
+    return feed_n
+}
+
+@export
+pub fn kova_pty_actor_vt_session(actor: usize) -> usize {
+    if actor == 0 { return 0 }
+    let a = unsafe { ptr_load[PtyActorObj](actor as i64, 0) }
+    return a.vt
+}
+
+@export
+pub fn kova_pty_actor_has_exited(actor: usize, out_exit_code: usize) -> bool {
+    if actor == 0 { return true }
+    let mut a = unsafe { ptr_load[PtyActorObj](actor as i64, 0) }
+    a = pty_actor_reap(a)
+    unsafe {
+        ptr_store[PtyActorObj](actor as i64, 0, a)
+        if a.child_exited && out_exit_code != 0 {
+            ptr_store[i32](out_exit_code as i64, 0, a.exit_code)
+        }
+    }
+    return a.child_exited
+}
+
+@export
+pub fn kova_pty_actor_total_bytes_fed(actor: usize) -> u64 {
+    if actor == 0 { return 0 }
+    let a = unsafe { ptr_load[PtyActorObj](actor as i64, 0) }
+    return a.total_fed
+}
+
+@export
+pub fn kova_pty_actor_dropped_bytes(actor: usize) -> u64 {
+    if actor == 0 { return 0 }
+    let a = unsafe { ptr_load[PtyActorObj](actor as i64, 0) }
+    return a.dropped_bytes
+}
+
+@export
+pub fn kova_terminal_render_to_texture(
+    dev: usize,
+    target_tex: GpuTextureHandleC,
+    shared_atlas: usize,
+    session: usize,
+    opts: usize,
+    out_stats: usize,
+) -> bool {
+    return render_full_to_texture(dev, target_tex, shared_atlas, session, opts, out_stats)
+}
+
+// ============================================================================
+// Stage 2B: Encoders, Scrollback, Search, Incremental Render, Hit-Test & Blocks
+// ============================================================================
+
+@export
+pub fn kova_pty_platform_backend_kind() -> u32 {
+    return unsafe { kova_pal_pty_backend_kind() }
+}
+
+@export
+pub fn kova_vt_session_encode_mouse_sgr(
+    session: usize,
+    button: u8,
+    action: u8,
+    col_zero_based: u32,
+    row_zero_based: u32,
+    modifiers: u8,
+    out_bytes: usize,
+    buf_cap: usize,
+) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if !s.mouse_sgr_1006 { return 0 }
+
+    let mut code: u64 = (button & 0x03) as u64
+    let mut final_ch: u8 = 77 // 'M'
+    if action == 1 { code = code + 32 }          // DRAG
+    else if action == 2 { final_ch = 109 }       // RELEASE ('m')
+    else if action == 3 { code = 64 }            // WHEEL_UP
+    else if action == 4 { code = 65 }            // WHEEL_DOWN
+
+    if (modifiers & 0x01) != 0 { code = code + 4 }
+    if (modifiers & 0x04) != 0 { code = code + 8 }
+    if (modifiers & 0x02) != 0 { code = code + 16 }
+
+    let mut seq = RawBuf.empty()
+    let _ = seq.append_lit("\x1b[<")
+    seq.append_u64_dec(code)
+    let _ = seq.push_u8(59)
+    seq.append_u64_dec((col_zero_based + 1) as u64)
+    let _ = seq.push_u8(59)
+    seq.append_u64_dec((row_zero_based + 1) as u64)
+    let _ = seq.push_u8(final_ch)
+
+    let n = seq.len
+    if out_bytes != 0 && buf_cap >= n {
+        unsafe { let _ = memcpy(out_bytes, seq.ptr, n) }
+    }
+    seq.destroy()
+    return n
+}
+
+@export
+pub fn kova_vt_session_encode_focus(session: usize, focused: bool, out_bytes: usize, buf_cap: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if !s.focus_reporting { return 0 }
+    if out_bytes != 0 && buf_cap >= 3 {
+        unsafe {
+            ptr_store[u8](out_bytes as i64, 0, 0x1b)
+            ptr_store[u8](out_bytes as i64, 1, 91)
+            ptr_store[u8](out_bytes as i64, 2, if focused { 73 } else { 79 })
+        }
+    }
+    return 3
+}
+
+@export
+pub fn kova_vt_session_encode_paste(
+    session: usize,
+    utf8_text: usize,
+    utf8_len: usize,
+    out_bytes: usize,
+    buf_cap: usize,
+) -> usize {
+    if session == 0 || (utf8_text == 0 && utf8_len > 0) { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let mut clean = RawBuf.empty()
+    let _ = clean.reserve(utf8_len + 16)
+    if s.bracketed_paste { let _ = clean.append_lit("\x1b[200~") }
+    let mut i: usize = 0
+    unsafe {
+        while i < utf8_len {
+            let b = ptr_load[u8](utf8_text as i64, i as i64)
+            if b != 0x00 && b != 0x1b {
+                let _ = clean.push_u8(b)
+            }
+            i = i + 1
+        }
+    }
+    if s.bracketed_paste { let _ = clean.append_lit("\x1b[201~") }
+    let n = clean.len
+    if out_bytes != 0 && buf_cap >= n && n > 0 {
+        unsafe { let _ = memcpy(out_bytes, clean.ptr, n) }
+    }
+    clean.destroy()
+    return n
+}
+
+@export
+pub fn kova_vt_session_drain_pty_reply(session: usize, out_bytes: usize, buf_cap: usize) -> usize {
+    if session == 0 { return 0 }
+    let mut s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let n = s.pty_reply_queue.len
+    if n == 0 { return 0 }
+    if out_bytes != 0 && buf_cap >= n {
+        unsafe {
+            let _ = memcpy(out_bytes, s.pty_reply_queue.ptr, n)
+            s.pty_reply_queue.len = 0
+            ptr_store[VtSessionObj](session as i64, 0, s)
+        }
+    }
+    return n
+}
+
+@export
+pub fn kova_vt_session_set_scrollback_budget(session: usize, max_lines: u32, max_bytes: u64) -> bool {
+    if session == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let mut sb = s.sb
+    sb.max_lines = max_lines
+    sb.max_bytes = max_bytes
+    sb.enforce_budget()
+    s.sb = sb
+    unsafe { ptr_store[VtSessionObj](session as i64, 0, s) }
+    return true
+}
+
+@export
+pub fn kova_vt_session_scrollback_stats(session: usize, out_stats: usize) -> bool {
+    if session == 0 || out_stats == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    unsafe {
+        ptr_store[ScrollbackStatsC](out_stats as i64, 0, ScrollbackStatsC {
+            active_lines: s.sb.lines_len as u32,
+            compressed_lines: s.sb.compressed_lines,
+            active_bytes: s.sb.active_bytes,
+            evicted_lines: s.sb.evicted_lines,
+            saved_compressed_bytes: s.sb.saved_compressed_bytes,
+        })
+    }
+    return true
+}
+
+@export
+pub fn kova_vt_session_idle_compress_scrollback(session: usize) -> u64 {
+    if session == 0 { return 0 }
+    let mut s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let mut sb = s.sb
+    let saved = sb.idle_compress_all()
+    s.sb = sb
+    unsafe { ptr_store[VtSessionObj](session as i64, 0, s) }
+    return saved
+}
+
+@export
+pub fn kova_vt_session_read_scrollback_row(
+    session: usize,
+    index_from_oldest: u32,
+    out_cells: usize,
+    max_cells: usize,
+) -> bool {
+    if session == 0 || out_cells == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return s.sb.materialize_row(index_from_oldest as usize, out_cells, max_cells) > 0
+}
+
+@export
+pub fn kova_vt_session_set_tracked_selection(
+    session: usize,
+    start_row: u32,
+    start_col: u32,
+    end_row: u32,
+    end_col: u32,
+) -> bool {
+    if session == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if start_row >= s.rows || end_row >= s.rows { return false }
+    s.has_tracked_selection = true
+    s.sel_start_anchor = compute_logical_anchor_for_primary(s, start_row, start_col)
+    s.sel_end_anchor = compute_logical_anchor_for_primary(s, end_row, end_col)
+    s.sel_view_start_row = start_row
+    s.sel_view_start_col = start_col
+    s.sel_view_end_row = end_row
+    s.sel_view_end_col = end_col
+    unsafe { ptr_store[VtSessionObj](session as i64, 0, s) }
+    return true
+}
+
+@export
+pub fn kova_vt_session_get_tracked_selection(
+    session: usize,
+    out_sr: usize,
+    out_sc: usize,
+    out_er: usize,
+    out_ec: usize,
+) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if !s.has_tracked_selection { return false }
+    unsafe {
+        if out_sr != 0 { ptr_store[u32](out_sr as i64, 0, s.sel_view_start_row) }
+        if out_sc != 0 { ptr_store[u32](out_sc as i64, 0, s.sel_view_start_col) }
+        if out_er != 0 { ptr_store[u32](out_er as i64, 0, s.sel_view_end_row) }
+        if out_ec != 0 { ptr_store[u32](out_ec as i64, 0, s.sel_view_end_col) }
+    }
+    return true
+}
+
+@export
+pub fn kova_vt_search_create(session: usize, utf8_needle: usize, needle_len: usize) -> usize {
+    if session == 0 || utf8_needle == 0 || needle_len == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    // Snapshot ScrollbackStore struct into dedicated heap block referenced by search object
+    let sb_box = unsafe { kova_pty_pal_calloc(1, sizeof[ScrollbackStore]() as usize) }
+    if sb_box == 0 { return 0 }
+    unsafe { ptr_store[ScrollbackStore](sb_box as i64, 0, s.sb) }
+    let q = search_create_from_store(sb_box, cells, s.cols, s.rows, utf8_needle, needle_len)
+    if q == 0 {
+        unsafe { kova_pty_pal_free(sb_box) }
+    }
+    return q
+}
+
+@export
+pub fn kova_vt_search_destroy(search: usize) -> void {
+    if search == 0 { return }
+    let obj = unsafe { ptr_load[VtSearchObj](search as i64, 0) }
+    if obj.session_sb_addr != 0 {
+        unsafe { kova_pty_pal_free(obj.session_sb_addr) }
+    }
+    search_destroy_obj(search)
+}
+
+@export
+pub fn kova_vt_search_tick(search: usize, max_rows_budget: u32) -> u32 {
+    return search_tick_obj(search, max_rows_budget)
+}
+
+@export
+pub fn kova_vt_search_cancel(search: usize) -> void {
+    if search == 0 { return }
+    let mut obj = unsafe { ptr_load[VtSearchObj](search as i64, 0) }
+    if obj.status == SEARCH_RUNNING {
+        obj.status = SEARCH_CANCELED
+        unsafe { ptr_store[VtSearchObj](search as i64, 0, obj) }
+    }
+}
+
+@export
+pub fn kova_vt_search_status(search: usize) -> u32 {
+    if search == 0 { return SEARCH_CANCELED }
+    let obj = unsafe { ptr_load[VtSearchObj](search as i64, 0) }
+    return obj.status
+}
+
+@export
+pub fn kova_vt_search_match_count(search: usize) -> usize {
+    if search == 0 { return 0 }
+    let obj = unsafe { ptr_load[VtSearchObj](search as i64, 0) }
+    return obj.matches_len
+}
+
+@export
+pub fn kova_vt_search_get_match(search: usize, index: usize, out_match: usize) -> bool {
+    if search == 0 || out_match == 0 { return false }
+    let obj = unsafe { ptr_load[VtSearchObj](search as i64, 0) }
+    if index >= obj.matches_len { return false }
+    let m = unsafe { ptr_load[VtSearchMatchC](obj.matches_ptr as i64, index as i64) }
+    unsafe { ptr_store[VtSearchMatchC](out_match as i64, 0, m) }
+    return true
+}
+
+@export
+pub fn kova_vt_session_set_osc_policy(session: usize, policy: usize) -> void {
+    if session == 0 || policy == 0 { return }
+    let mut s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    s.osc_policy = unsafe { ptr_load[OscSecurityPolicyC](policy as i64, 0) }
+    unsafe { ptr_store[VtSessionObj](session as i64, 0, s) }
+}
+
+@export
+pub fn kova_vt_session_last_authorized_clipboard(session: usize, out_buf: usize, buf_cap: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return copy_to_cbuf_ret_full(s.authorized_clipboard.ptr, s.authorized_clipboard.len, out_buf, buf_cap)
+}
+
+@export
+pub fn kova_vt_session_cell_hyperlink(session: usize, col: u32, row: u32, out_buf: usize, buf_cap: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if row >= s.rows || col >= s.cols { return 0 }
+    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let cell = unsafe { ptr_load[VtCellC](cells as i64, ((row * s.cols) + col) as i64) }
+    if cell.reserved == 0 || (cell.reserved as usize) > s.hyperlinks_len { return 0 }
+    let slot = unsafe { ptr_load[HyperlinkSlotRaw](s.hyperlinks_ptr as i64, (cell.reserved - 1) as i64) }
+    return copy_to_cbuf_ret_full(slot.buf.ptr, slot.buf.len, out_buf, buf_cap)
+}
+
+@export
+pub fn kova_vt_session_blocked_effects_count(session: usize) -> u32 {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return s.blocked_effects_count
+}
+
+@export
+pub fn kova_vt_session_row_generation(session: usize, row: u32) -> u64 {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if row >= s.rows || s.row_generations_ptr == 0 { return 0 }
+    return unsafe { ptr_load[u64](s.row_generations_ptr as i64, row as i64) }
+}
+
+@export
+pub fn kova_vt_session_set_clock_ms(session: usize, now_ms: u64) -> void {
+    if session == 0 { return }
+    let mut s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    s.clock_now_ms = now_ms
+    unsafe { ptr_store[VtSessionObj](session as i64, 0, s) }
+}
+
+@export
+pub fn kova_terminal_renderer_v2_create() -> usize {
+    return renderer_v2_create_obj()
+}
+
+@export
+pub fn kova_terminal_renderer_v2_destroy(renderer: usize) -> void {
+    renderer_v2_destroy_obj(renderer)
+}
+
+@export
+pub fn kova_terminal_renderer_v2_render_incremental(
+    renderer: usize,
+    dev: usize,
+    target_tex: GpuTextureHandleC,
+    shared_atlas: usize,
+    session: usize,
+    opts: usize,
+    now_ms: u64,
+    sync_timeout_ms: u64,
+    completed_gpu_fence: u64,
+    submit_gpu_fence: u64,
+    out_stats: usize,
+) -> bool {
+    return render_v2_incremental(
+        renderer, dev, target_tex, shared_atlas, session, opts,
+        now_ms, sync_timeout_ms, completed_gpu_fence, submit_gpu_fence, out_stats,
+    )
+}
+
+@export
+pub fn kova_terminal_hit_test_cell(
+    node_bounds: HostRectC,
+    ancestor_clip: HostRectC,
+    padding_px: f32,
+    cell_width_px: f32,
+    cell_height_px: f32,
+    cols: u32,
+    rows: u32,
+    world_x: f32,
+    world_y: f32,
+    out_col: usize,
+    out_row: usize,
+    out_right_half: usize,
+) -> bool {
+    if cols == 0 || rows == 0 { return false }
+    let in_clip = world_x >= ancestor_clip.x && world_x < (ancestor_clip.x + ancestor_clip.w) &&
+                  world_y >= ancestor_clip.y && world_y < (ancestor_clip.y + ancestor_clip.h)
+    let in_node = world_x >= node_bounds.x && world_x < (node_bounds.x + node_bounds.w) &&
+                  world_y >= node_bounds.y && world_y < (node_bounds.y + node_bounds.h)
+    if !in_clip || !in_node { return false }
+
+    let pad: f32 = if padding_px > 0.0 { padding_px } else { 0.0 }
+    let cw: f32 = if cell_width_px > 1.0 { cell_width_px } else { 8.0 }
+    let ch: f32 = if cell_height_px > 1.0 { cell_height_px } else { 17.0 }
+    let rx_raw = world_x - (node_bounds.x + pad)
+    let ry_raw = world_y - (node_bounds.y + pad)
+    let rx: f32 = if rx_raw > 0.0 { rx_raw } else { 0.0 }
+    let ry: f32 = if ry_raw > 0.0 { ry_raw } else { 0.0 }
+
+    let c_cand = (rx / cw) as u32
+    let r_cand = (ry / ch) as u32
+    let c = if c_cand < cols { c_cand } else { cols - 1 }
+    let r = if r_cand < rows { r_cand } else { rows - 1 }
+    let right_half = (rx - ((c as f32) * cw)) >= (cw * 0.5)
+    unsafe {
+        if out_col != 0 { ptr_store[u32](out_col as i64, 0, c) }
+        if out_row != 0 { ptr_store[u32](out_row as i64, 0, r) }
+        if out_right_half != 0 { ptr_store[bool](out_right_half as i64, 0, right_half) }
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_url_left_delim(b: u8) -> bool {
+    return b == 32 || b == 34 || b == 39 || b == 60 || b == 40
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_url_right_delim(b: u8) -> bool {
+    return b == 32 || b == 34 || b == 39 || b == 62 || b == 41
+}
+
+@export
+pub fn kova_terminal_detect_url_at(session: usize, col: u32, row: u32, out_buf: usize, buf_cap: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if row >= s.rows || col >= s.cols { return 0 }
+    let osc8_n = kova_vt_session_cell_hyperlink(session, col, row, out_buf, buf_cap)
+    if osc8_n > 0 { return osc8_n }
+
+    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let mut ascii_row = RawBuf.empty()
+    let _ = ascii_row.reserve((s.cols as usize) + 2)
+    let mut c: u32 = 0
+    unsafe {
+        while c < s.cols {
+            let cp = ptr_load[VtCellC](cells as i64, ((row * s.cols) + c) as i64).codepoint
+            let ch: u8 = if cp >= 33 && cp < 127 { cp as u8 } else { 32 }
+            let _ = ascii_row.push_u8(ch)
+            c = c + 1
+        }
+    }
+
+    let mut start: usize = col as usize
+    unsafe {
+        while start > 0 && !is_url_left_delim(ptr_load[u8](ascii_row.ptr as i64, (start - 1) as i64)) {
+            start = start - 1
+        }
+        let mut end: usize = col as usize
+        while end < ascii_row.len && !is_url_right_delim(ptr_load[u8](ascii_row.ptr as i64, end as i64)) {
+            end = end + 1
+        }
+        while end > start {
+            let tail = ptr_load[u8](ascii_row.ptr as i64, (end - 1) as i64)
+            if tail == 46 || tail == 44 || tail == 59 { end = end - 1 } else { break }
+        }
+        if end <= start {
+            ascii_row.destroy()
+            return 0
+        }
+        let cptr = ascii_row.ptr.wrapping_add(start)
+        let clen = end - start
+        if !bytes_starts_with_lit(cptr, clen, "https://") && !bytes_starts_with_lit(cptr, clen, "http://") {
+            ascii_row.destroy()
+            return 0
+        }
+        let res = copy_to_cbuf_ret_full(cptr, clen, out_buf, buf_cap)
+        ascii_row.destroy()
+        return res
+    }
+}
+
+@export
+pub fn kova_terminal_project_a11y_row(session: usize, row: u32, out_utf8: usize, buf_cap: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if row >= s.rows { return 0 }
+    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let row_base = (row * s.cols) as i64
+
+    let mut last_non_space: i32 = -1
+    let mut ci: i32 = (s.cols as i32) - 1
+    unsafe {
+        while ci >= 0 {
+            let cell = ptr_load[VtCellC](cells as i64, row_base + (ci as i64))
+            if (cell.attrs & ATTR_WIDE_CONT) == 0 && cell.codepoint > 32 {
+                last_non_space = ci
+                break
+            }
+            ci = ci - 1
+        }
+        let mut line = RawBuf.empty()
+        let mut c: i32 = 0
+        while c <= last_non_space {
+            let cell = ptr_load[VtCellC](cells as i64, row_base + (c as i64))
+            if (cell.attrs & ATTR_WIDE_CONT) == 0 {
+                let cp: u32 = if cell.codepoint >= 32 { cell.codepoint } else { 32 }
+                let _ = line.append_utf8_cp(cp)
+            }
+            c = c + 1
+        }
+        let res = copy_to_cbuf_ret_full(line.ptr, line.len, out_utf8, buf_cap)
+        line.destroy()
+        return res
+    }
+}
+
+@export
+pub fn kova_terminal_set_ime_preedit(session: usize, utf8_preedit: usize, len: usize) -> bool {
+    if session == 0 || (utf8_preedit == 0 && len > 0) { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let mut buf = s.ime_preedit
+    let _ = buf.set_bytes(utf8_preedit, len)
+    s.ime_preedit = buf
+    unsafe { ptr_store[VtSessionObj](session as i64, 0, s) }
+    return true
+}
+
+@export
+pub fn kova_terminal_get_ime_preedit(session: usize, out_utf8: usize, buf_cap: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return copy_to_cbuf_ret_full(s.ime_preedit.ptr, s.ime_preedit.len, out_utf8, buf_cap)
+}
+
+@export
+pub fn kova_terminal_ime_anchor_rect(
+    session: usize,
+    node_bounds: HostRectC,
+    padding_px: f32,
+    cell_width_px: f32,
+    cell_height_px: f32,
+    out_rect: usize,
+) -> bool {
+    if session == 0 || out_rect == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let ccol = if s.use_alternate { s.alternate.cursor_col } else { s.primary.cursor_col }
+    let crow = if s.use_alternate { s.alternate.cursor_row } else { s.primary.cursor_row }
+    let cw: f32 = if cell_width_px > 1.0 { cell_width_px } else { 8.0 }
+    let ch: f32 = if cell_height_px > 1.0 { cell_height_px } else { 17.0 }
+    unsafe {
+        ptr_store[HostRectC](out_rect as i64, 0, HostRectC {
+            x: node_bounds.x + padding_px + (ccol as f32) * cw,
+            y: node_bounds.y + padding_px + (crow as f32) * ch,
+            w: cw,
+            h: ch,
+        })
+    }
+    return true
+}
+
+@export
+pub fn kova_vt_session_set_shell_integration(session: usize, opt_in_enabled: bool) -> void {
+    if session == 0 { return }
+    let mut s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    s.shell_integration_opt_in = opt_in_enabled
+    if !opt_in_enabled { s.shell_phase = SHELL_PHASE_RAW_FALLBACK }
+    unsafe { ptr_store[VtSessionObj](session as i64, 0, s) }
+}
+
+@export
+pub fn kova_vt_session_shell_phase(session: usize) -> u32 {
+    if session == 0 { return SHELL_PHASE_RAW_FALLBACK }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if !s.shell_integration_opt_in || s.use_alternate { return SHELL_PHASE_RAW_FALLBACK }
+    return s.shell_phase
+}
+
+@export
+pub fn kova_vt_session_current_cwd(session: usize, out_buf: usize, buf_cap: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return copy_to_cbuf_ret_full(s.current_cwd.ptr, s.current_cwd.len, out_buf, buf_cap)
+}
+
+@export
+pub fn kova_vt_session_block_count(session: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return s.blocks_len
+}
+
+// Exact C11 layout of kova_command_block_c_t (440 bytes, 8-byte aligned)
+@export
+pub fn kova_vt_session_get_block(session: usize, index: usize, out_block: usize) -> bool {
+    if session == 0 || out_block == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if index >= s.blocks_len { return false }
+    let b = unsafe { ptr_load[CommandBlockRaw](s.blocks_ptr as i64, index as i64) }
+    unsafe {
+        let _ = memset(out_block, 0, 440)
+        ptr_store[u64](out_block as i64, 0, b.block_id)
+        ptr_store[u64]((out_block.wrapping_add(8)) as i64, 0, b.prompt_start_byte_seq)
+        ptr_store[u64]((out_block.wrapping_add(16)) as i64, 0, b.input_start_byte_seq)
+        ptr_store[u64]((out_block.wrapping_add(24)) as i64, 0, b.exec_start_byte_seq)
+        ptr_store[u64]((out_block.wrapping_add(32)) as i64, 0, b.finish_byte_seq)
+        ptr_store[i32]((out_block.wrapping_add(40)) as i64, 0, b.exit_code)
+        ptr_store[bool]((out_block.wrapping_add(44)) as i64, 0, b.finished)
+        ptr_store[bool]((out_block.wrapping_add(45)) as i64, 0, b.collapsed)
+        ptr_store[u64]((out_block.wrapping_add(48)) as i64, 0, b.duration_ms)
+        let _ = copy_to_cbuf_ret_full(b.cwd_buf.ptr, b.cwd_buf.len, out_block.wrapping_add(56), 128)
+        let _ = copy_to_cbuf_ret_full(b.cmd_buf.ptr, b.cmd_buf.len, out_block.wrapping_add(184), 256)
+    }
+    return true
+}
+
+@export
+pub fn kova_vt_session_set_block_collapsed(session: usize, block_id: u64, collapsed: bool) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < s.blocks_len {
+            let mut b = ptr_load[CommandBlockRaw](s.blocks_ptr as i64, i as i64)
+            if b.block_id == block_id {
+                b.collapsed = collapsed
+                ptr_store[CommandBlockRaw](s.blocks_ptr as i64, i as i64, b)
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_pty_actor_is_echo_enabled(actor: usize) -> bool {
+    if actor == 0 { return false }
+    let a = unsafe { ptr_load[PtyActorObj](actor as i64, 0) }
+    if a.pal_pty == 0 { return false }
+    return unsafe { kova_pal_pty_is_echo_enabled(a.pal_pty) }
+}
+
+@export
+pub fn kova_vt_session_can_use_native_editor(session: usize, pty_termios_echo_enabled: bool) -> bool {
+    if session == 0 || !pty_termios_echo_enabled { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if !s.shell_integration_opt_in || s.use_alternate { return false }
+    return s.shell_phase == SHELL_PHASE_COMMAND_IDLE
+}
+
+// ============================================================================
+// Stage 3: SSH Transport, Recorder, KVTS Snapshot, Kitty Graphics & 4-Pane WB
+// ============================================================================
+
+const TRANSPORT_REMOTE_BROKER: u32 = 3
+const TRANSPORT_STATE_DISCONNECTED: u32 = 0
+const TRANSPORT_STATE_CONNECTED: u32 = 1
+const TRANSPORT_STATE_BACKPRESSURED: u32 = 2
+const TRANSPORT_STATE_AUTH_FAILED: u32 = 3
+const TRANSPORT_STATE_HOST_KEY_FAILED: u32 = 4
+const TRANSPORT_STATE_EOF_DISCONNECTED: u32 = 5
+const TRANSPORT_STATE_CANCELED: u32 = 6
+
+@repr(c)
+struct PtyTransportObj {
+    kind: u32,
+    state: u32,
+    cols: u16,
+    rows: u16,
+    max_tx_pending: usize,
+    live_broker_token: u64,
+    tx_ring: RawRing,
+    rx_ring: RawRing,
+}
+
+@export
+pub fn kova_pty_transport_format_ssh_command(spec_ptr: usize, out_buf: usize, buf_cap: usize) -> usize {
+    if spec_ptr == 0 { return 0 }
+    let spec = unsafe { ptr_load[SshTransportSpecC](spec_ptr as i64, 0) }
+    let hlen = cstr_len(spec.host)
+    let ulen = cstr_len(spec.user)
+    if hlen == 0 || ulen == 0 { return 0 }
+
+    let port: u64 = if spec.port > 0 { spec.port as u64 } else { 22 }
+    let timeout: u64 = if spec.connect_timeout_sec > 0 { spec.connect_timeout_sec as u64 } else { 10 }
+    let mut cmd = RawBuf.empty()
+    let _ = cmd.append_lit("ssh -tt -o BatchMode=yes -o StrictHostKeyChecking=")
+    if spec.strict_host_key { let _ = cmd.append_lit("yes") } else { let _ = cmd.append_lit("accept-new") }
+    let _ = cmd.append_lit(" -o ConnectTimeout=")
+    cmd.append_u64_dec(timeout)
+    let _ = cmd.append_lit(" -p ")
+    cmd.append_u64_dec(port)
+    let _ = cmd.push_u8(32)
+    let _ = cmd.append_bytes(spec.user, ulen)
+    let _ = cmd.push_u8(64)
+    let _ = cmd.append_bytes(spec.host, hlen)
+
+    let res = copy_to_cbuf_ret_written(cmd.ptr, cmd.len, out_buf, buf_cap)
+    cmd.destroy()
+    return res
+}
+
+@export
+pub fn kova_pty_transport_classify_ssh_error(stderr_utf8: usize) -> u32 {
+    if stderr_utf8 == 0 { return TRANSPORT_STATE_DISCONNECTED }
+    let n = cstr_len(stderr_utf8)
+    if ascii_contains_ci(stderr_utf8, n, "host key verification failed") ||
+       ascii_contains_ci(stderr_utf8, n, "remote host identification has changed") {
+        return TRANSPORT_STATE_HOST_KEY_FAILED
+    }
+    if ascii_contains_ci(stderr_utf8, n, "permission denied") ||
+       ascii_contains_ci(stderr_utf8, n, "authentication failed") {
+        return TRANSPORT_STATE_AUTH_FAILED
+    }
+    return TRANSPORT_STATE_EOF_DISCONNECTED
+}
+
+@export
+pub fn kova_pty_transport_create(
+    transport_kind: u32,
+    cols: u16,
+    rows: u16,
+    max_tx_pending_bytes: usize,
+    broker_session_token: u64,
+) -> usize {
+    let ptr = unsafe { kova_pty_pal_calloc(1, sizeof[PtyTransportObj]() as usize) }
+    if ptr == 0 { return 0 }
+    let mut tp = unsafe { ptr_load[PtyTransportObj](ptr as i64, 0) }
+    tp.kind = transport_kind
+    tp.state = TRANSPORT_STATE_CONNECTED
+    tp.cols = if cols > 0 { cols } else { 80 }
+    tp.rows = if rows > 0 { rows } else { 24 }
+    tp.max_tx_pending = if max_tx_pending_bytes > 0 { max_tx_pending_bytes } else { 65536 }
+    tp.live_broker_token = if transport_kind == TRANSPORT_REMOTE_BROKER { broker_session_token } else { 0 }
+    let mut tx = RawRing {}
+    let _ = tx.init(tp.max_tx_pending + 16)
+    tp.tx_ring = tx
+    let mut rx = RawRing {}
+    let _ = rx.init(4096)
+    tp.rx_ring = rx
+    unsafe { ptr_store[PtyTransportObj](ptr as i64, 0, tp) }
+    return ptr
+}
+
+@export
+pub fn kova_pty_transport_destroy(tp_ptr: usize) -> void {
+    if tp_ptr == 0 { return }
+    let tp = unsafe { ptr_load[PtyTransportObj](tp_ptr as i64, 0) }
+    unsafe {
+        if tp.tx_ring.ptr != 0 { kova_pty_pal_free(tp.tx_ring.ptr) }
+        if tp.rx_ring.ptr != 0 { kova_pty_pal_free(tp.rx_ring.ptr) }
+        kova_pty_pal_free(tp_ptr)
+    }
+}
+
+@export
+pub fn kova_pty_transport_state(tp_ptr: usize) -> u32 {
+    if tp_ptr == 0 { return TRANSPORT_STATE_DISCONNECTED }
+    let tp = unsafe { ptr_load[PtyTransportObj](tp_ptr as i64, 0) }
+    return tp.state
+}
+
+@export
+pub fn kova_pty_transport_write(tp_ptr: usize, bytes: usize, len: usize) -> bool {
+    if tp_ptr == 0 || (bytes == 0 && len > 0) { return false }
+    let mut tp = unsafe { ptr_load[PtyTransportObj](tp_ptr as i64, 0) }
+    if tp.state != TRANSPORT_STATE_CONNECTED && tp.state != TRANSPORT_STATE_BACKPRESSURED { return false }
+    if (tp.tx_ring.len + len) > tp.max_tx_pending {
+        tp.state = TRANSPORT_STATE_BACKPRESSURED
+        unsafe { ptr_store[PtyTransportObj](tp_ptr as i64, 0, tp) }
+        return false
+    }
+    let mut tr = tp.tx_ring
+    let _ = tr.push_bytes(bytes, len)
+    tp.tx_ring = tr
+    if tp.tx_ring.len.wrapping_mul(4) >= tp.max_tx_pending.wrapping_mul(3) {
+        tp.state = TRANSPORT_STATE_BACKPRESSURED
+    }
+    unsafe { ptr_store[PtyTransportObj](tp_ptr as i64, 0, tp) }
+    return true
+}
+
+@export
+pub fn kova_pty_transport_drain_tx(tp_ptr: usize, out_bytes: usize, max_bytes: usize) -> usize {
+    if tp_ptr == 0 || out_bytes == 0 || max_bytes == 0 { return 0 }
+    let mut tp = unsafe { ptr_load[PtyTransportObj](tp_ptr as i64, 0) }
+    let mut tr = tp.tx_ring
+    let n = tr.drain(out_bytes, max_bytes)
+    tp.tx_ring = tr
+    if tp.state == TRANSPORT_STATE_BACKPRESSURED && tp.tx_ring.len.wrapping_mul(2) <= tp.max_tx_pending {
+        tp.state = TRANSPORT_STATE_CONNECTED
+    }
+    unsafe { ptr_store[PtyTransportObj](tp_ptr as i64, 0, tp) }
+    return n
+}
+
+@export
+pub fn kova_pty_transport_inject_rx(tp_ptr: usize, bytes: usize, len: usize) -> bool {
+    if tp_ptr == 0 || (bytes == 0 && len > 0) { return false }
+    let mut tp = unsafe { ptr_load[PtyTransportObj](tp_ptr as i64, 0) }
+    let mut rr = tp.rx_ring
+    if !rr.push_bytes(bytes, len) { return false }
+    tp.rx_ring = rr
+    unsafe { ptr_store[PtyTransportObj](tp_ptr as i64, 0, tp) }
+    return true
+}
+
+@export
+pub fn kova_pty_transport_pump_to_vt(tp_ptr: usize, vt: usize, max_bytes: usize) -> usize {
+    if tp_ptr == 0 || vt == 0 || max_bytes == 0 { return 0 }
+    let mut tp = unsafe { ptr_load[PtyTransportObj](tp_ptr as i64, 0) }
+    if tp.rx_ring.len == 0 { return 0 }
+    let take: usize = if max_bytes < tp.rx_ring.len { max_bytes } else { tp.rx_ring.len }
+    let tmp = unsafe { kova_pty_pal_calloc(1, take) }
+    if tmp == 0 { return 0 }
+    let mut rr = tp.rx_ring
+    let got = rr.drain(tmp, take)
+    tp.rx_ring = rr
+    unsafe { ptr_store[PtyTransportObj](tp_ptr as i64, 0, tp) }
+    let _ = vt_session_feed_fast(vt, tmp, got)
+    unsafe { kova_pty_pal_free(tmp) }
+    return got
+}
+
+@export
+pub fn kova_pty_transport_resize(tp_ptr: usize, vt: usize, new_cols: u16, new_rows: u16) -> bool {
+    if tp_ptr == 0 || new_cols == 0 || new_rows == 0 { return false }
+    let mut tp = unsafe { ptr_load[PtyTransportObj](tp_ptr as i64, 0) }
+    if tp.state != TRANSPORT_STATE_CONNECTED && tp.state != TRANSPORT_STATE_BACKPRESSURED { return false }
+    tp.cols = new_cols
+    tp.rows = new_rows
+    unsafe { ptr_store[PtyTransportObj](tp_ptr as i64, 0, tp) }
+    return if vt != 0 { vt_session_resize_obj(vt, new_cols as u32, new_rows as u32) } else { true }
+}
+
+@export
+pub fn kova_pty_transport_simulate_eof(tp_ptr: usize, broker_keeps_process_alive: bool) -> void {
+    if tp_ptr == 0 { return }
+    let mut tp = unsafe { ptr_load[PtyTransportObj](tp_ptr as i64, 0) }
+    tp.state = TRANSPORT_STATE_EOF_DISCONNECTED
+    if !broker_keeps_process_alive || tp.kind != TRANSPORT_REMOTE_BROKER {
+        tp.live_broker_token = 0
+    }
+    unsafe { ptr_store[PtyTransportObj](tp_ptr as i64, 0, tp) }
+}
+
+@export
+pub fn kova_pty_transport_cancel(tp_ptr: usize) -> void {
+    if tp_ptr == 0 { return }
+    let mut tp = unsafe { ptr_load[PtyTransportObj](tp_ptr as i64, 0) }
+    tp.state = TRANSPORT_STATE_CANCELED
+    tp.tx_ring.head = 0
+    tp.tx_ring.len = 0
+    unsafe { ptr_store[PtyTransportObj](tp_ptr as i64, 0, tp) }
+}
+
+@export
+pub fn kova_pty_transport_reconnect(tp_ptr: usize, requested_broker_token: u64, out_resumed: usize) -> bool {
+    if tp_ptr == 0 { return false }
+    let mut tp = unsafe { ptr_load[PtyTransportObj](tp_ptr as i64, 0) }
+    if requested_broker_token != 0 {
+        if tp.kind != TRANSPORT_REMOTE_BROKER || tp.live_broker_token == 0 || tp.live_broker_token != requested_broker_token {
+            if out_resumed != 0 { unsafe { ptr_store[bool](out_resumed as i64, 0, false) } }
+            return false
+        }
+        tp.state = TRANSPORT_STATE_CONNECTED
+        unsafe {
+            ptr_store[PtyTransportObj](tp_ptr as i64, 0, tp)
+            if out_resumed != 0 { ptr_store[bool](out_resumed as i64, 0, true) }
+        }
+        return true
+    }
+    tp.state = TRANSPORT_STATE_CONNECTED
+    tp.live_broker_token = 0
+    unsafe {
+        ptr_store[PtyTransportObj](tp_ptr as i64, 0, tp)
+        if out_resumed != 0 { ptr_store[bool](out_resumed as i64, 0, false) }
+    }
+    return true
+}
+
+// Opt-In Event Recorder (KOV-1016)
+@repr(c)
+struct RecordedEventRaw {
+    seq: u64,
+    timestamp_ms: u64,
+    kind: u32,
+    redacted: bool,
+    payload: RawBuf,
+}
+
+@repr(c)
+struct VtRecorderObj {
+    enabled: bool,
+    pty_echo_enabled: bool,
+    max_quota_bytes: usize,
+    used_bytes: usize,
+    next_seq: u64,
+    events_ptr: usize,
+    events_len: usize,
+    events_cap: usize,
+}
+
+@export
+pub fn kova_vt_recorder_create(max_quota_bytes: usize) -> usize {
+    let ptr = unsafe { kova_pty_pal_calloc(1, sizeof[VtRecorderObj]() as usize) }
+    if ptr == 0 { return 0 }
+    let mut rec = unsafe { ptr_load[VtRecorderObj](ptr as i64, 0) }
+    rec.enabled = false
+    rec.pty_echo_enabled = true
+    rec.max_quota_bytes = if max_quota_bytes > 0 { max_quota_bytes } else { 1048576 }
+    rec.next_seq = 1
+    unsafe { ptr_store[VtRecorderObj](ptr as i64, 0, rec) }
+    return ptr
+}
+
+@export
+pub fn kova_vt_recorder_destroy(rec_ptr: usize) -> void {
+    if rec_ptr == 0 { return }
+    kova_vt_recorder_purge(rec_ptr)
+    let rec = unsafe { ptr_load[VtRecorderObj](rec_ptr as i64, 0) }
+    unsafe {
+        if rec.events_ptr != 0 { kova_pty_pal_free(rec.events_ptr) }
+        kova_pty_pal_free(rec_ptr)
+    }
+}
+
+@export
+pub fn kova_vt_recorder_set_enabled(rec_ptr: usize, opt_in_enabled: bool) -> void {
+    if rec_ptr == 0 { return }
+    let mut rec = unsafe { ptr_load[VtRecorderObj](rec_ptr as i64, 0) }
+    rec.enabled = opt_in_enabled
+    unsafe { ptr_store[VtRecorderObj](rec_ptr as i64, 0, rec) }
+}
+
+@export
+pub fn kova_vt_recorder_is_enabled(rec_ptr: usize) -> bool {
+    if rec_ptr == 0 { return false }
+    let rec = unsafe { ptr_load[VtRecorderObj](rec_ptr as i64, 0) }
+    return rec.enabled
+}
+
+@export
+pub fn kova_vt_recorder_set_echo_enabled(rec_ptr: usize, pty_echo_enabled: bool) -> void {
+    if rec_ptr == 0 { return }
+    let mut rec = unsafe { ptr_load[VtRecorderObj](rec_ptr as i64, 0) }
+    rec.pty_echo_enabled = pty_echo_enabled
+    unsafe { ptr_store[VtRecorderObj](rec_ptr as i64, 0, rec) }
+}
+
+@export
+pub fn kova_vt_recorder_record(
+    rec_ptr: usize,
+    timestamp_ms: u64,
+    event_kind: u32,
+    payload: usize,
+    len: usize,
+) -> bool {
+    if rec_ptr == 0 || (payload == 0 && len > 0) { return false }
+    let mut rec = unsafe { ptr_load[VtRecorderObj](rec_ptr as i64, 0) }
+    if !rec.enabled { return false }
+    let must_redact = !rec.pty_echo_enabled || (event_kind == 3)
+    let stored_len: usize = if must_redact { 10 } else { len }
+    let entry_cost = stored_len + 24
+    if (rec.used_bytes + entry_cost) > rec.max_quota_bytes { return false }
+
+    if rec.events_len >= rec.events_cap {
+        let next: usize = if rec.events_cap == 0 { 16 } else { rec.events_cap.wrapping_mul(2) }
+        let elem = sizeof[RecordedEventRaw]() as usize
+        let np = unsafe { if rec.events_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(rec.events_ptr, next * elem) } }
+        if np == 0 { return false }
+        rec.events_ptr = np
+        rec.events_cap = next
+    }
+    let mut pbuf = RawBuf.empty()
+    if must_redact {
+        let _ = pbuf.set_lit("[REDACTED]")
+    } else {
+        let _ = pbuf.set_bytes(payload, len)
+    }
+    let ev = RecordedEventRaw {
+        seq: rec.next_seq,
+        timestamp_ms: timestamp_ms,
+        kind: event_kind,
+        redacted: must_redact,
+        payload: pbuf,
+    }
+    rec.next_seq = rec.next_seq + 1
+    rec.used_bytes = rec.used_bytes + entry_cost
+    unsafe {
+        ptr_store[RecordedEventRaw](rec.events_ptr as i64, rec.events_len as i64, ev)
+        rec.events_len = rec.events_len + 1
+        ptr_store[VtRecorderObj](rec_ptr as i64, 0, rec)
+    }
+    return true
+}
+
+@export
+pub fn kova_vt_recorder_event_count(rec_ptr: usize) -> usize {
+    if rec_ptr == 0 { return 0 }
+    let rec = unsafe { ptr_load[VtRecorderObj](rec_ptr as i64, 0) }
+    return rec.events_len
+}
+
+@export
+pub fn kova_vt_recorder_used_bytes(rec_ptr: usize) -> usize {
+    if rec_ptr == 0 { return 0 }
+    let rec = unsafe { ptr_load[VtRecorderObj](rec_ptr as i64, 0) }
+    return rec.used_bytes
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn hex_char_lower(nibble: u8) -> u8 {
+    return if nibble < 10 { 48 + nibble } else { 97 + (nibble - 10) }
+}
+
+@export
+pub fn kova_vt_recorder_export_jsonl(rec_ptr: usize, out_buf: usize, buf_cap: usize) -> usize {
+    if rec_ptr == 0 { return 0 }
+    let rec = unsafe { ptr_load[VtRecorderObj](rec_ptr as i64, 0) }
+    let mut out = RawBuf.empty()
+    let mut i: usize = 0
+    unsafe {
+        while i < rec.events_len {
+            let ev = ptr_load[RecordedEventRaw](rec.events_ptr as i64, i as i64)
+            let _ = out.append_lit("{\"seq\":")
+            out.append_u64_dec(ev.seq)
+            let _ = out.append_lit(",\"ts\":")
+            out.append_u64_dec(ev.timestamp_ms)
+            let _ = out.append_lit(",\"kind\":")
+            out.append_u64_dec(ev.kind as u64)
+            let _ = out.append_lit(",\"redacted\":")
+            if ev.redacted { let _ = out.append_lit("true") } else { let _ = out.append_lit("false") }
+            let _ = out.append_lit(",\"data\":\"")
+            let mut k: usize = 0
+            while k < ev.payload.len {
+                let c = ptr_load[u8](ev.payload.ptr as i64, k as i64)
+                if c == 34 || c == 92 {
+                    let _ = out.push_u8(92)
+                    let _ = out.push_u8(c)
+                } else if c >= 0x20 && c < 0x7f {
+                    let _ = out.push_u8(c)
+                } else {
+                    let _ = out.append_lit("\\u00")
+                    let _ = out.push_u8(hex_char_lower((c >> 4) & 0x0f))
+                    let _ = out.push_u8(hex_char_lower(c & 0x0f))
+                }
+                k = k + 1
+            }
+            let _ = out.append_lit("\"}\n")
+            i = i + 1
+        }
+    }
+    let res = copy_to_cbuf_ret_written(out.ptr, out.len, out_buf, buf_cap)
+    out.destroy()
+    return res
+}
+
+@export
+pub fn kova_vt_recorder_purge(rec_ptr: usize) -> void {
+    if rec_ptr == 0 { return }
+    let mut rec = unsafe { ptr_load[VtRecorderObj](rec_ptr as i64, 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < rec.events_len {
+            let ev = ptr_load[RecordedEventRaw](rec.events_ptr as i64, i as i64)
+            if ev.payload.ptr != 0 { kova_pty_pal_free(ev.payload.ptr) }
+            i = i + 1
+        }
+    }
+    rec.events_len = 0
+    rec.used_bytes = 0
+    unsafe { ptr_store[VtRecorderObj](rec_ptr as i64, 0, rec) }
+}
+
+@export
+pub fn kova_vt_snapshot_serialize(session: usize, owner_uid: u32, out_blob: usize, buf_cap: usize) -> usize {
+    return vt_snapshot_serialize_obj(session, owner_uid, out_blob, buf_cap)
+}
+
+@export
+pub fn kova_vt_snapshot_restore_active_first(
+    blob: usize,
+    blob_len: usize,
+    caller_uid: u32,
+    attach_live_broker_process: bool,
+    target_session: usize,
+    out_info: usize,
+) -> u32 {
+    return vt_snapshot_restore_active_obj(blob, blob_len, caller_uid, attach_live_broker_process, target_session, out_info)
+}
+
+@export
+pub fn kova_vt_snapshot_restore_history_chunk(
+    blob: usize,
+    blob_len: usize,
+    caller_uid: u32,
+    start_history_row: u32,
+    max_rows: u32,
+    target_session: usize,
+    out_rows_loaded: usize,
+) -> u32 {
+    return vt_snapshot_restore_history_obj(blob, blob_len, caller_uid, start_history_row, max_rows, target_session, out_rows_loaded)
+}
+
+// Kitty Graphics APIs (KOV-1013)
+@export
+pub fn kova_vt_session_set_kitty_budget(session: usize, budget_ptr: usize) -> void {
+    if session == 0 || budget_ptr == 0 { return }
+    let mut s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    s.kitty_budget = unsafe { ptr_load[KittyBudgetC](budget_ptr as i64, 0) }
+    unsafe { ptr_store[VtSessionObj](session as i64, 0, s) }
+}
+
+@export
+pub fn kova_vt_session_kitty_image_count(session: usize) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return s.kitty_images_len
+}
+
+@export
+pub fn kova_vt_session_kitty_resident_bytes(session: usize) -> u64 {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return s.kitty_resident_bytes
+}
+
+@export
+pub fn kova_vt_session_kitty_reclaimed_bytes(session: usize) -> u64 {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    return s.kitty_reclaimed_bytes
+}
+
+@export
+pub fn kova_vt_session_kitty_get_image(session: usize, image_id: u32, out_info: usize) -> bool {
+    if session == 0 || out_info == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < s.kitty_images_len {
+            let im = ptr_load[KittyImageRaw](s.kitty_images_ptr as i64, i as i64)
+            if im.image_id == image_id {
+                ptr_store[KittyImageInfoC](out_info as i64, 0, KittyImageInfoC {
+                    image_id: im.image_id,
+                    width_px: im.width_px,
+                    height_px: im.height_px,
+                    anchor_col: im.anchor_col,
+                    anchor_row: im.anchor_row,
+                    cols_span: im.cols_span,
+                    rows_span: im.rows_span,
+                    z_index: im.z_index,
+                    generation: im.generation,
+                })
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_vt_session_kitty_update_subrect(
+    session: usize,
+    image_id: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    rgba_patch: usize,
+    rgba_len: usize,
+) -> bool {
+    if session == 0 || rgba_patch == 0 || w == 0 || h == 0 { return false }
+    if rgba_len < ((w as usize) * (h as usize) * 4) { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < s.kitty_images_len {
+            let mut im = ptr_load[KittyImageRaw](s.kitty_images_ptr as i64, i as i64)
+            if im.image_id == image_id {
+                if (x + w) > im.width_px || (y + h) > im.height_px { return false }
+                let mut row: u32 = 0
+                while row < h {
+                    let dst_off = (((y + row) as usize) * (im.width_px as usize) + (x as usize)) * 4
+                    let src_off = (row as usize) * (w as usize) * 4
+                    let _ = memcpy(im.rgba_ptr.wrapping_add(dst_off), rgba_patch.wrapping_add(src_off), (w as usize) * 4)
+                    row = row + 1
+                }
+                im.generation = im.generation + 1
+                ptr_store[KittyImageRaw](s.kitty_images_ptr as i64, i as i64, im)
+                mark_all_dirty_raw(s)
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_terminal_render_v3_layers_to_texture(
+    dev: usize,
+    target_tex: GpuTextureHandleC,
+    shared_atlas: usize,
+    session: usize,
+    opts: usize,
+    opt_in_ligatures: bool,
+    out_stats: usize,
+) -> bool {
+    return render_v3_layers_to_texture(dev, target_tex, shared_atlas, session, opts, opt_in_ligatures, out_stats)
+}
+
+// Multi-Pane Shared Scheduler & Embed Profiles (KOV-1017)
+@export
+pub fn kova_terminal_query_embed_profile(target_kind: u32, out_profile: usize) -> bool {
+    if out_profile == 0 { return false }
+    let mut prof = TerminalEmbedProfileC {
+        target_kind: target_kind,
+        links_desktop_native_binary: false,
+        supports_local_os_pty: false,
+        supports_remote_broker: true,
+        supports_gpu_atlas: false,
+        supports_mobile_touch_ime: false,
+    }
+    if target_kind == 1 {
+        prof.links_desktop_native_binary = true
+        prof.supports_local_os_pty = true
+        prof.supports_gpu_atlas = true
+    } else if target_kind == 2 {
+        prof.supports_gpu_atlas = true
+    } else if target_kind == 3 {
+        prof.supports_gpu_atlas = false
+    } else if target_kind == 4 || target_kind == 5 {
+        prof.supports_gpu_atlas = true
+        prof.supports_mobile_touch_ime = true
+    } else {
+        return false
+    }
+    unsafe { ptr_store[TerminalEmbedProfileC](out_profile as i64, 0, prof) }
+    return true
+}
+
+@repr(c)
+struct MultiPaneEntryRaw {
+    pane_id: u32,
+    session: usize,
+    texture: GpuTextureHandleC,
+    visible: bool,
+    dirty_pending: bool,
+    frames_rendered: u64,
+}
+
+@repr(c)
+struct MultiPaneObj {
+    shared_dev: usize,
+    shared_atlas: usize,
+    panes_ptr: usize,
+    panes_len: usize,
+    panes_cap: usize,
+}
+
+@export
+pub fn kova_terminal_multipane_create(shared_dev: usize, shared_atlas: usize) -> usize {
+    if shared_dev == 0 || shared_atlas == 0 { return 0 }
+    let ptr = unsafe { kova_pty_pal_calloc(1, sizeof[MultiPaneObj]() as usize) }
+    if ptr == 0 { return 0 }
+    let mut mp = unsafe { ptr_load[MultiPaneObj](ptr as i64, 0) }
+    mp.shared_dev = shared_dev
+    mp.shared_atlas = shared_atlas
+    unsafe { ptr_store[MultiPaneObj](ptr as i64, 0, mp) }
+    return ptr
+}
+
+@export
+pub fn kova_terminal_multipane_destroy(mp_ptr: usize) -> void {
+    if mp_ptr == 0 { return }
+    let mp = unsafe { ptr_load[MultiPaneObj](mp_ptr as i64, 0) }
+    unsafe {
+        if mp.panes_ptr != 0 { kova_pty_pal_free(mp.panes_ptr) }
+        kova_pty_pal_free(mp_ptr)
+    }
+}
+
+@export
+pub fn kova_terminal_multipane_add_pane(
+    mp_ptr: usize,
+    pane_id: u32,
+    session: usize,
+    pane_tex: GpuTextureHandleC,
+    visible: bool,
+) -> bool {
+    if mp_ptr == 0 || session == 0 || pane_id == 0 { return false }
+    let mut mp = unsafe { ptr_load[MultiPaneObj](mp_ptr as i64, 0) }
+    if mp.panes_len >= mp.panes_cap {
+        let next: usize = if mp.panes_cap == 0 { 8 } else { mp.panes_cap.wrapping_mul(2) }
+        let elem = sizeof[MultiPaneEntryRaw]() as usize
+        let np = unsafe { if mp.panes_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(mp.panes_ptr, next * elem) } }
+        if np == 0 { return false }
+        mp.panes_ptr = np
+        mp.panes_cap = next
+    }
+    unsafe {
+        ptr_store[MultiPaneEntryRaw](mp.panes_ptr as i64, mp.panes_len as i64, MultiPaneEntryRaw {
+            pane_id: pane_id,
+            session: session,
+            texture: pane_tex,
+            visible: visible,
+            dirty_pending: true,
+            frames_rendered: 0,
+        })
+        mp.panes_len = mp.panes_len + 1
+        ptr_store[MultiPaneObj](mp_ptr as i64, 0, mp)
+    }
+    return true
+}
+
+@export
+pub fn kova_terminal_multipane_set_visible(mp_ptr: usize, pane_id: u32, visible: bool) -> bool {
+    if mp_ptr == 0 { return false }
+    let mp = unsafe { ptr_load[MultiPaneObj](mp_ptr as i64, 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < mp.panes_len {
+            let mut p = ptr_load[MultiPaneEntryRaw](mp.panes_ptr as i64, i as i64)
+            if p.pane_id == pane_id {
+                p.visible = visible
+                if visible {
+                    p.dirty_pending = true
+                    let s = ptr_load[VtSessionObj](p.session as i64, 0)
+                    mark_all_dirty_raw(s)
+                }
+                ptr_store[MultiPaneEntryRaw](mp.panes_ptr as i64, i as i64, p)
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_terminal_multipane_feed_pane(mp_ptr: usize, pane_id: u32, bytes: usize, len: usize) -> bool {
+    if mp_ptr == 0 || (bytes == 0 && len > 0) { return false }
+    let mp = unsafe { ptr_load[MultiPaneObj](mp_ptr as i64, 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < mp.panes_len {
+            let mut p = ptr_load[MultiPaneEntryRaw](mp.panes_ptr as i64, i as i64)
+            if p.pane_id == pane_id {
+                let ok = vt_session_feed_fast(p.session, bytes, len)
+                if ok && len > 0 {
+                    p.dirty_pending = true
+                    ptr_store[MultiPaneEntryRaw](mp.panes_ptr as i64, i as i64, p)
+                }
+                return ok
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_terminal_multipane_render_visible(mp_ptr: usize, opts: usize) -> u32 {
+    if mp_ptr == 0 { return 0 }
+    let mp = unsafe { ptr_load[MultiPaneObj](mp_ptr as i64, 0) }
+    let mut painted: u32 = 0
+    let mut i: usize = 0
+    unsafe {
+        while i < mp.panes_len {
+            let mut p = ptr_load[MultiPaneEntryRaw](mp.panes_ptr as i64, i as i64)
+            if p.visible && p.dirty_pending {
+                if render_v3_layers_to_texture(mp.shared_dev, p.texture, mp.shared_atlas, p.session, opts, false, 0) {
+                    p.dirty_pending = false
+                    p.frames_rendered = p.frames_rendered + 1
+                    ptr_store[MultiPaneEntryRaw](mp.panes_ptr as i64, i as i64, p)
+                    painted = painted + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    return painted
+}
+
+@export
+pub fn kova_terminal_multipane_pane_frames(mp_ptr: usize, pane_id: u32) -> u64 {
+    if mp_ptr == 0 { return 0 }
+    let mp = unsafe { ptr_load[MultiPaneObj](mp_ptr as i64, 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < mp.panes_len {
+            let p = ptr_load[MultiPaneEntryRaw](mp.panes_ptr as i64, i as i64)
+            if p.pane_id == pane_id { return p.frames_rendered }
+            i = i + 1
+        }
+    }
+    return 0
+}
+
+// 4-Pane Split Workbench & Remote Block Annotation/Export/Rerun (KOV-1014 & KOV-1018)
+@repr(c)
+struct WorkbenchPaneRaw {
+    pane_id: u32,
+    tab_id: u32,
+    session: usize,
+    mirror_of_pane_id: u32,
+}
+
+@repr(c)
+struct WorkbenchV3Obj {
+    active_tab_id: u32,
+    input_owner_pane_id: u32,
+    theme_name: RawBuf,
+    font_px: u32,
+    ligatures_opt_in: bool,
+    local_only: bool,
+    panes_ptr: usize,
+    panes_len: usize,
+    panes_cap: usize,
+}
+
+@export
+pub fn kova_terminal_workbench_v3_create() -> usize {
+    let ptr = unsafe { kova_pty_pal_calloc(1, sizeof[WorkbenchV3Obj]() as usize) }
+    if ptr == 0 { return 0 }
+    let mut wb = unsafe { ptr_load[WorkbenchV3Obj](ptr as i64, 0) }
+    wb.active_tab_id = 1
+    wb.input_owner_pane_id = 0
+    let mut tn = RawBuf.empty()
+    let _ = tn.set_lit("KovaDark")
+    wb.theme_name = tn
+    wb.font_px = 13
+    wb.ligatures_opt_in = false
+    wb.local_only = true
+    unsafe { ptr_store[WorkbenchV3Obj](ptr as i64, 0, wb) }
+    return ptr
+}
+
+@export
+pub fn kova_terminal_workbench_v3_destroy(wb_ptr: usize) -> void {
+    if wb_ptr == 0 { return }
+    let wb = unsafe { ptr_load[WorkbenchV3Obj](wb_ptr as i64, 0) }
+    unsafe {
+        if wb.theme_name.ptr != 0 { kova_pty_pal_free(wb.theme_name.ptr) }
+        if wb.panes_ptr != 0 { kova_pty_pal_free(wb.panes_ptr) }
+        kova_pty_pal_free(wb_ptr)
+    }
+}
+
+@export
+pub fn kova_terminal_workbench_v3_open_pane(
+    wb_ptr: usize,
+    pane_id: u32,
+    tab_id: u32,
+    session: usize,
+    mirror_of_pane_id: u32,
+) -> bool {
+    if wb_ptr == 0 || session == 0 || pane_id == 0 || tab_id == 0 { return false }
+    let mut wb = unsafe { ptr_load[WorkbenchV3Obj](wb_ptr as i64, 0) }
+    if wb.panes_len >= wb.panes_cap {
+        let next: usize = if wb.panes_cap == 0 { 8 } else { wb.panes_cap.wrapping_mul(2) }
+        let elem = sizeof[WorkbenchPaneRaw]() as usize
+        let np = unsafe { if wb.panes_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(wb.panes_ptr, next * elem) } }
+        if np == 0 { return false }
+        wb.panes_ptr = np
+        wb.panes_cap = next
+    }
+    unsafe {
+        ptr_store[WorkbenchPaneRaw](wb.panes_ptr as i64, wb.panes_len as i64, WorkbenchPaneRaw {
+            pane_id: pane_id,
+            tab_id: tab_id,
+            session: session,
+            mirror_of_pane_id: mirror_of_pane_id,
+        })
+    }
+    wb.panes_len = wb.panes_len + 1
+    if wb.input_owner_pane_id == 0 && tab_id == wb.active_tab_id {
+        wb.input_owner_pane_id = pane_id
+    }
+    unsafe { ptr_store[WorkbenchV3Obj](wb_ptr as i64, 0, wb) }
+    return true
+}
+
+@export
+pub fn kova_terminal_workbench_v3_focus_pane(wb_ptr: usize, pane_id: u32) -> bool {
+    if wb_ptr == 0 { return false }
+    let mut wb = unsafe { ptr_load[WorkbenchV3Obj](wb_ptr as i64, 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < wb.panes_len {
+            let p = ptr_load[WorkbenchPaneRaw](wb.panes_ptr as i64, i as i64)
+            if p.pane_id == pane_id {
+                wb.active_tab_id = p.tab_id
+                wb.input_owner_pane_id = pane_id
+                ptr_store[WorkbenchV3Obj](wb_ptr as i64, 0, wb)
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_terminal_workbench_v3_switch_tab(wb_ptr: usize, tab_id: u32) -> bool {
+    if wb_ptr == 0 { return false }
+    let mut wb = unsafe { ptr_load[WorkbenchV3Obj](wb_ptr as i64, 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < wb.panes_len {
+            let p = ptr_load[WorkbenchPaneRaw](wb.panes_ptr as i64, i as i64)
+            if p.tab_id == tab_id {
+                wb.active_tab_id = tab_id
+                wb.input_owner_pane_id = p.pane_id
+                ptr_store[WorkbenchV3Obj](wb_ptr as i64, 0, wb)
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_terminal_workbench_v3_input_owner_pane(wb_ptr: usize) -> u32 {
+    if wb_ptr == 0 { return 0 }
+    let wb = unsafe { ptr_load[WorkbenchV3Obj](wb_ptr as i64, 0) }
+    return wb.input_owner_pane_id
+}
+
+@export
+pub fn kova_terminal_workbench_v3_pane_count_in_tab(wb_ptr: usize, tab_id: u32) -> u32 {
+    if wb_ptr == 0 { return 0 }
+    let wb = unsafe { ptr_load[WorkbenchV3Obj](wb_ptr as i64, 0) }
+    let mut n: u32 = 0
+    let mut i: usize = 0
+    unsafe {
+        while i < wb.panes_len {
+            let p = ptr_load[WorkbenchPaneRaw](wb.panes_ptr as i64, i as i64)
+            if p.tab_id == tab_id { n = n + 1 }
+            i = i + 1
+        }
+    }
+    return n
+}
+
+@export
+pub fn kova_terminal_workbench_v3_send_input_to_owner(wb_ptr: usize, bytes: usize, len: usize) -> bool {
+    if wb_ptr == 0 || (bytes == 0 && len > 0) { return false }
+    let wb = unsafe { ptr_load[WorkbenchV3Obj](wb_ptr as i64, 0) }
+    if wb.input_owner_pane_id == 0 { return false }
+    let mut i: usize = 0
+    unsafe {
+        while i < wb.panes_len {
+            let p = ptr_load[WorkbenchPaneRaw](wb.panes_ptr as i64, i as i64)
+            if p.pane_id == wb.input_owner_pane_id {
+                return vt_session_feed_fast(p.session, bytes, len)
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_terminal_workbench_v3_save_settings(
+    wb_ptr: usize,
+    theme_name: usize,
+    font_px: u32,
+    ligatures_opt_in: bool,
+    out_buf: usize,
+    buf_cap: usize,
+) -> usize {
+    if wb_ptr == 0 { return 0 }
+    let wb = unsafe { ptr_load[WorkbenchV3Obj](wb_ptr as i64, 0) }
+    let tlen = cstr_len(theme_name)
+    let fpx: u64 = if font_px > 0 { font_px as u64 } else { wb.font_px as u64 }
+    let mut out = RawBuf.empty()
+    let _ = out.append_lit("theme=")
+    if tlen > 0 { let _ = out.append_bytes(theme_name, tlen) }
+    else { let _ = out.append_bytes(wb.theme_name.ptr, wb.theme_name.len) }
+    let _ = out.append_lit(";font_px=")
+    out.append_u64_dec(fpx)
+    let _ = out.append_lit(";ligatures=")
+    if ligatures_opt_in { let _ = out.push_u8(49) } else { let _ = out.push_u8(48) }
+    let _ = out.append_lit(";local_only=")
+    if wb.local_only { let _ = out.push_u8(49) } else { let _ = out.push_u8(48) }
+
+    let res = copy_to_cbuf_ret_written(out.ptr, out.len, out_buf, buf_cap)
+    out.destroy()
+    return res
+}
+
+@export
+pub fn kova_terminal_workbench_v3_load_settings(
+    wb_ptr: usize,
+    serialized: usize,
+    out_theme_buf: usize,
+    theme_cap: usize,
+    out_font_px: usize,
+    out_ligatures: usize,
+    out_local_only: usize,
+) -> bool {
+    if wb_ptr == 0 || serialized == 0 { return false }
+    let mut wb = unsafe { ptr_load[WorkbenchV3Obj](wb_ptr as i64, 0) }
+    let slen = cstr_len(serialized)
+    let mut pos: usize = 0
+    let mut saw_theme = false
+    while pos < slen {
+        let semi = find_byte_in_range(serialized, pos, slen, 59)
+        let kv_ptr = serialized.wrapping_add(pos)
+        let kv_len = semi - pos
+        let eq = find_byte_in_range(kv_ptr, 0, kv_len, 61)
+        if eq < kv_len {
+            let k_ptr = kv_ptr
+            let k_len = eq
+            let v_ptr = kv_ptr.wrapping_add(eq + 1)
+            let v_len = kv_len - (eq + 1)
+            if bytes_eq_lit(k_ptr, k_len, "theme") && v_len > 0 {
+                let mut tn = wb.theme_name
+                let _ = tn.set_bytes(v_ptr, v_len)
+                wb.theme_name = tn
+                saw_theme = true
+            } else if bytes_eq_lit(k_ptr, k_len, "font_px") {
+                let iv = parse_signed_i32_bytes(v_ptr, v_len, 13)
+                wb.font_px = if iv > 6 { iv as u32 } else { 6 }
+            } else if bytes_eq_lit(k_ptr, k_len, "ligatures") {
+                wb.ligatures_opt_in = bytes_eq_lit(v_ptr, v_len, "1") || bytes_eq_lit(v_ptr, v_len, "true")
+            } else if bytes_eq_lit(k_ptr, k_len, "local_only") {
+                wb.local_only = bytes_eq_lit(v_ptr, v_len, "1") || bytes_eq_lit(v_ptr, v_len, "true")
+            }
+        }
+        if semi >= slen { break }
+        pos = semi + 1
+    }
+    if !saw_theme { return false }
+    if out_theme_buf != 0 && theme_cap > 0 {
+        let _ = copy_to_cbuf_ret_written(wb.theme_name.ptr, wb.theme_name.len, out_theme_buf, theme_cap)
+    }
+    unsafe {
+        if out_font_px != 0 { ptr_store[u32](out_font_px as i64, 0, wb.font_px) }
+        if out_ligatures != 0 { ptr_store[bool](out_ligatures as i64, 0, wb.ligatures_opt_in) }
+        if out_local_only != 0 { ptr_store[bool](out_local_only as i64, 0, wb.local_only) }
+        ptr_store[WorkbenchV3Obj](wb_ptr as i64, 0, wb)
+    }
+    return true
+}
+
+@export
+pub fn kova_vt_session_annotate_block(session: usize, block_id: u64, utf8_note: usize) -> bool {
+    if session == 0 || utf8_note == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let nlen = cstr_len(utf8_note)
+    let mut i: usize = 0
+    unsafe {
+        while i < s.blocks_len {
+            let mut b = ptr_load[CommandBlockRaw](s.blocks_ptr as i64, i as i64)
+            if b.block_id == block_id {
+                let mut nb = b.note_buf
+                let _ = nb.set_bytes(utf8_note, nlen)
+                b.note_buf = nb
+                ptr_store[CommandBlockRaw](s.blocks_ptr as i64, i as i64, b)
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_vt_session_export_block_markdown(
+    session: usize,
+    block_id: u64,
+    host_label: usize,
+    out_buf: usize,
+    buf_cap: usize,
+) -> usize {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    let hlen = cstr_len(host_label)
+    let mut i: usize = 0
+    unsafe {
+        while i < s.blocks_len {
+            let b = ptr_load[CommandBlockRaw](s.blocks_ptr as i64, i as i64)
+            if b.block_id == block_id {
+                let mut md = RawBuf.empty()
+                let _ = md.append_lit("### Block #")
+                md.append_u64_dec(b.block_id)
+                let _ = md.append_lit(" · `")
+                if hlen > 0 { let _ = md.append_bytes(host_label, hlen) } else { let _ = md.append_lit("local") }
+                let _ = md.push_u8(58)
+                let _ = md.append_bytes(b.cwd_buf.ptr, b.cwd_buf.len)
+                let _ = md.append_lit("` (exit ")
+                md.append_i32_dec(b.exit_code)
+                let _ = md.append_lit(", ")
+                md.append_u64_dec(b.duration_ms)
+                let _ = md.append_lit("ms)\n")
+                if b.note_buf.len > 0 {
+                    let _ = md.append_lit("> Note: ")
+                    let _ = md.append_bytes(b.note_buf.ptr, b.note_buf.len)
+                    let _ = md.push_u8(10)
+                }
+                let _ = md.append_lit("```sh\n")
+                let _ = md.append_bytes(b.cmd_buf.ptr, b.cmd_buf.len)
+                let _ = md.append_lit("\n```\n")
+                let res = copy_to_cbuf_ret_written(md.ptr, md.len, out_buf, buf_cap)
+                md.destroy()
+                return res
+            }
+            i = i + 1
+        }
+    }
+    return 0
+}
+
+@export
+pub fn kova_vt_session_build_explicit_block_rerun(
+    session: usize,
+    block_id: u64,
+    user_explicitly_confirmed: bool,
+    pty_echo_enabled: bool,
+    out_buf: usize,
+    buf_cap: usize,
+) -> usize {
+    if session == 0 || !user_explicitly_confirmed || !pty_echo_enabled { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](session as i64, 0) }
+    if s.use_alternate { return 0 }
+    let mut i: usize = 0
+    unsafe {
+        while i < s.blocks_len {
+            let b = ptr_load[CommandBlockRaw](s.blocks_ptr as i64, i as i64)
+            if b.block_id == block_id && b.cmd_buf.len > 0 {
+                let mut cmd = RawBuf.empty()
+                let _ = cmd.append_bytes(b.cmd_buf.ptr, b.cmd_buf.len)
+                let _ = cmd.push_u8(10)
+                let res = copy_to_cbuf_ret_written(cmd.ptr, cmd.len, out_buf, buf_cap)
+                cmd.destroy()
+                return res
+            }
+            i = i + 1
+        }
+    }
+    return 0
+}
