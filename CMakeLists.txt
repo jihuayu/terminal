@@ -134,25 +134,32 @@ elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
     target_compile_options(kova_terminal PRIVATE /experimental:c11atomics)
 endif()
 
-# 3. Standalone Pure-Kova CLI binary (`cmd/kova_terminal/main.kova`).
-set(KOVA_TERMINAL_CLI_BIN "${CMAKE_CURRENT_BINARY_DIR}/kova-terminal${CMAKE_EXECUTABLE_SUFFIX}")
+# 3. Native Desktop Host & CLI binary (`cmd/kova_terminal/main.kova` + `desktop_host_pal.c`).
+set(KOVA_TERMINAL_APP_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_app${CMAKE_C_OUTPUT_EXTENSION}")
 add_custom_command(
-    OUTPUT "${KOVA_TERMINAL_CLI_BIN}"
+    OUTPUT "${KOVA_TERMINAL_APP_OBJ}"
     COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
         "${KOVA_TERMINAL_KOVA_BIN}" build
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
-        --system-libs
-        "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
-        --release
-        -o "${KOVA_TERMINAL_CLI_BIN}"
+        --emit-obj --export-only --release
+        -o "${KOVA_TERMINAL_APP_OBJ}"
     DEPENDS
-        kova_terminal_pal
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
         ${KOVA_TERMINAL_PURE_SOURCES}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     VERBATIM
 )
-add_custom_target(kova_terminal_cli ALL DEPENDS "${KOVA_TERMINAL_CLI_BIN}")
+set_source_files_properties("${KOVA_TERMINAL_APP_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+
+add_executable(kova_terminal_cli
+    cmd/kova_terminal/desktop_host_pal.c
+    "${KOVA_TERMINAL_APP_OBJ}"
+)
+set_target_properties(kova_terminal_cli PROPERTIES OUTPUT_NAME "kova-terminal")
+target_link_libraries(kova_terminal_cli PRIVATE kova_terminal)
+if(WIN32)
+    target_link_libraries(kova_terminal_cli PRIVATE user32 gdi32 dwmapi)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)
@@ -171,11 +178,16 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_stage3_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_stage3_tests COMMAND kova_terminal_stage3_tests)
 
+    add_executable(kova_terminal_a01_host_tests tests/test_terminal_a01_host.cpp)
+    target_include_directories(kova_terminal_a01_host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_a01_host_tests PRIVATE kova_terminal)
+    add_test(NAME kova_terminal_a01_host_tests COMMAND kova_terminal_a01_host_tests)
+
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
         # console child over ConPTY instead of `/bin/sh -c` scripts.
         add_executable(kova_terminal_pty_test_child tests/win/pty_test_child.cpp)
-        foreach(_pty_test kova_terminal_stage1_tests kova_terminal_stage2_tests)
+        foreach(_pty_test kova_terminal_stage1_tests kova_terminal_stage2_tests kova_terminal_a01_host_tests)
             add_dependencies(${_pty_test} kova_terminal_pty_test_child)
             target_compile_definitions(${_pty_test} PRIVATE
                 "KOVA_PTY_TEST_CHILD=\"$<TARGET_FILE:kova_terminal_pty_test_child>\"")
@@ -187,7 +199,8 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_warp_bench PRIVATE kova_terminal)
     add_test(NAME kova_terminal_warp_bench COMMAND kova_terminal_warp_bench)
 
-    add_test(NAME kova_terminal_cli_smoke COMMAND "${KOVA_TERMINAL_CLI_BIN}" --version)
+    add_test(NAME kova_terminal_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --version)
+    add_test(NAME kova_terminal_cli_headless_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --smoke)
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
     # The Python E2E suites exercise the POSIX pty/termios/fcntl modules directly.
