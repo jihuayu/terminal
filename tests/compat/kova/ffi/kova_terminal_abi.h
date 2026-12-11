@@ -1000,6 +1000,33 @@ size_t kova_terminal_quick_hints_last_matched(const kova_terminal_quick_hints_t*
 bool kova_terminal_renderer_v2_set_quick_hints(kova_terminal_renderer_v2_t* renderer,
                                                kova_terminal_quick_hints_t* hints);
 
+/* TERMINA-14: Shell integration sticky command header, prompt jump & block output copy */
+typedef struct {
+    bool visible;
+    uint64_t block_id;
+    int32_t prompt_row;
+    int32_t exit_code;
+    uint64_t duration_ms;
+    bool finished;
+    bool collapsed;
+} kova_terminal_sticky_header_c_t;
+
+bool kova_vt_session_sticky_header_state(const kova_vt_session_t* session,
+                                         kova_terminal_sticky_header_c_t* out_state,
+                                         char* out_cmd_buf,
+                                         size_t cmd_cap);
+uint64_t kova_vt_session_click_sticky_header(kova_vt_session_t* session);
+uint64_t kova_vt_session_jump_prompt(kova_vt_session_t* session, int32_t direction);
+size_t kova_vt_session_copy_block_output(kova_vt_session_t* session,
+                                         uint64_t block_id,
+                                         bool include_command,
+                                         char* out_buf,
+                                         size_t buf_cap);
+bool kova_vt_session_copy_block_to_clipboard(kova_vt_session_t* session,
+                                             uint64_t block_id,
+                                             bool include_command);
+bool kova_vt_session_toggle_block_collapsed(kova_vt_session_t* session, uint64_t block_id);
+
 #ifdef __cplusplus
 }
 #endif
