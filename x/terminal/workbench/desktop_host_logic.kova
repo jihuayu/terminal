@@ -1,0 +1,417 @@
+//! Pure-Kova Desktop Host Non-Syscall Logic (Thin-PAL Wave C).
+//!
+//! Migrates all portable / algorithmic desktop host helpers out of C11
+//! (`cmd/kova_terminal/desktop_host_pal.c`) into Pure Kova:
+//!   - C-string / argv / decimal u32 parsing & ASCII case-insensitive matching
+//!   - Shell argv planning (`cmd /C`, `pwsh -NoLogo -NoProfile -Command`, POSIX `-c`, shell integration)
+//!   - Shell-integration asset directory resolution & POSIX PATH splitting
+//!   - Win32 VK -> Kova keycode translation, UTF-16 surrogate pair decoding, AltGr filtering
+//!   - Sub-notch mouse wheel detent accumulation & RGBA8 -> BGRA8 pixel swizzle
+
+package x.terminal.workbench.desktop_host_logic
+
+import std.collections.{Vec}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
+import std.text.{byte_at, byte_len}
+
+// Unified desktop window event tags emitted by desktop_host_pal.c
+pub const HOST_EV_KEYDOWN: u32 = 1
+pub const HOST_EV_CHAR: u32 = 2
+pub const HOST_EV_WHEEL: u32 = 3
+pub const HOST_EV_LBUTTONDOWN: u32 = 4
+
+// Win32 virtual key constants (pure integer values, zero OS header coupling)
+pub const VK_BACK: u32 = 0x08
+pub const VK_TAB: u32 = 0x09
+pub const VK_RETURN: u32 = 0x0D
+pub const VK_ESCAPE: u32 = 0x1B
+pub const VK_PRIOR: u32 = 0x21
+pub const VK_NEXT: u32 = 0x22
+pub const VK_END: u32 = 0x23
+pub const VK_HOME: u32 = 0x24
+pub const VK_LEFT: u32 = 0x25
+pub const VK_UP: u32 = 0x26
+pub const VK_RIGHT: u32 = 0x27
+pub const VK_DOWN: u32 = 0x28
+
+@repr(c)
+pub struct HostWindowEventC {
+    pub kind: u32,
+    pub a: i32,
+    pub b: i32,
+    pub c: u32,
+}
+
+// =============================================================================
+// 1. C-String / Argv / Numeric Helpers (Zero C11 Boilerplate)
+// =============================================================================
+
+pub fn host_arg_cstr(argv: usize, index: i32) -> usize {
+    if argv == 0 || index < 0 {
+        return 0
+    }
+    return unsafe { ptr_load[usize](builtin.bitcast[i64](argv), index as i64) }
+}
+
+pub fn host_cstr_len(s: usize) -> usize {
+    if s == 0 {
+        return 0
+    }
+    let mut i: usize = 0
+    unsafe {
+        while ptr_load[u8](builtin.bitcast[i64](s), builtin.bitcast[i64](i)) != 0 {
+            i = i + 1
+        }
+    }
+    return i
+}
+
+pub fn host_cstr_eq(a: usize, b: usize) -> bool {
+    if a == 0 || b == 0 {
+        return false
+    }
+    let mut i: usize = 0
+    unsafe {
+        while true {
+            let ca = ptr_load[u8](builtin.bitcast[i64](a), builtin.bitcast[i64](i))
+            let cb = ptr_load[u8](builtin.bitcast[i64](b), builtin.bitcast[i64](i))
+            if ca != cb {
+                return false
+            }
+            if ca == 0 {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+pub fn host_cstr_eq_lit(cstr_ptr: usize, lit: String) -> bool {
+    if cstr_ptr == 0 {
+        return false
+    }
+    let n = byte_len(lit)
+    let mut i: i64 = 0
+    unsafe {
+        while i < n {
+            let b = ptr_load[u8](builtin.bitcast[i64](cstr_ptr), i)
+            if b != builtin.truncate[u8](byte_at(lit, i)) {
+                return false
+            }
+            i = i + 1
+        }
+        return ptr_load[u8](builtin.bitcast[i64](cstr_ptr), n) == 0
+    }
+}
+
+pub fn host_parse_u32_cstr(s: usize, fallback: u32) -> u32 {
+    if s == 0 {
+        return fallback
+    }
+    let first = unsafe { ptr_load[u8](builtin.bitcast[i64](s), 0) }
+    if first < 48 || first > 57 {
+        return fallback
+    }
+    let mut val: u64 = 0
+    let mut i: i64 = 0
+    unsafe {
+        while true {
+            let b = ptr_load[u8](builtin.bitcast[i64](s), i)
+            if b == 0 {
+                break
+            }
+            if b < 48 || b > 57 {
+                return fallback
+            }
+            val = val * 10 + ((b - 48) as u64)
+            if val > 0xffffffff {
+                return 0xffffffff
+            }
+            i = i + 1
+        }
+    }
+    return builtin.truncate[u32](val)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ascii_lower(b: i64) -> i64 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+pub fn str_contains_ci(haystack: String, needle: String) -> bool {
+    let hlen = byte_len(haystack)
+    let nlen = byte_len(needle)
+    if nlen == 0 || nlen > hlen {
+        return false
+    }
+    let mut pos: i64 = 0
+    let limit = hlen - nlen
+    while pos <= limit {
+        let mut j: i64 = 0
+        while j < nlen {
+            if ascii_lower(byte_at(haystack, pos + j)) != ascii_lower(byte_at(needle, j)) {
+                break
+            }
+            j = j + 1
+        }
+        if j == nlen {
+            return true
+        }
+        pos = pos + 1
+    }
+    return false
+}
+
+// =============================================================================
+// 2. Shell Argv Planning & Shell-Integration Path Candidates
+// =============================================================================
+
+pub struct ShellArgvPlan {
+    pub use_integration_args: bool,
+    pub arg1: String,
+    pub arg2: String,
+    pub arg3: String,
+    pub arg4: String,
+}
+
+pub fn plan_shell_argv(
+    shell: String,
+    has_cmd: bool,
+    cmd: String,
+    backend_kind: u32,
+    si_arg1: String,
+    si_arg2: String,
+    si_arg3: String,
+    si_arg4: String,
+) -> ShellArgvPlan {
+    if has_cmd && byte_len(cmd) > 0 {
+        if backend_kind == 3 {
+            if str_contains_ci(shell, "cmd") {
+                return ShellArgvPlan {
+                    use_integration_args: false,
+                    arg1: "/C",
+                    arg2: cmd,
+                    arg3: "",
+                    arg4: "",
+                }
+            }
+            return ShellArgvPlan {
+                use_integration_args: false,
+                arg1: "-NoLogo",
+                arg2: "-NoProfile",
+                arg3: "-Command",
+                arg4: cmd,
+            }
+        }
+        return ShellArgvPlan {
+            use_integration_args: false,
+            arg1: "-c",
+            arg2: cmd,
+            arg3: "",
+            arg4: "",
+        }
+    }
+
+    if byte_len(si_arg1) > 0 || byte_len(si_arg2) > 0 || byte_len(si_arg3) > 0 || byte_len(si_arg4) > 0 {
+        return ShellArgvPlan {
+            use_integration_args: true,
+            arg1: si_arg1,
+            arg2: si_arg2,
+            arg3: si_arg3,
+            arg4: si_arg4,
+        }
+    }
+
+    if backend_kind == 3 && (str_contains_ci(shell, "pwsh") || str_contains_ci(shell, "powershell")) {
+        return ShellArgvPlan {
+            use_integration_args: false,
+            arg1: "-NoLogo",
+            arg2: "",
+            arg3: "",
+            arg4: "",
+        }
+    }
+
+    return ShellArgvPlan {
+        use_integration_args: false,
+        arg1: "",
+        arg2: "",
+        arg3: "",
+        arg4: "",
+    }
+}
+
+pub fn build_shell_integration_candidates(env_dir: String, exe_dir: String) -> Vec[String] {
+    let mut out = Vec[String].new()
+    if byte_len(env_dir) > 0 {
+        out.push(env_dir)
+    }
+    if byte_len(exe_dir) > 0 {
+        out.push(exe_dir + "/assets/shell-integration")
+        out.push(exe_dir + "/../assets/shell-integration")
+        out.push(exe_dir + "/../../assets/shell-integration")
+    }
+    out.push("assets/shell-integration")
+    return out
+}
+
+pub fn split_posix_path_candidates(path_env: String, prog: String) -> Vec[String] {
+    let mut out = Vec[String].new()
+    if byte_len(prog) == 0 {
+        return out
+    }
+    let plen = byte_len(prog)
+    let mut has_slash = false
+    let mut pi: i64 = 0
+    while pi < plen {
+        if byte_at(prog, pi) == 47 {
+            has_slash = true
+            break
+        }
+        pi = pi + 1
+    }
+    if has_slash {
+        out.push(prog)
+        return out
+    }
+
+    let env_len = byte_len(path_env)
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= env_len {
+        let at_end = i == env_len
+        let is_colon = !at_end && byte_at(path_env, i) == 58
+        if at_end || is_colon {
+            if i > start {
+                let h = unsafe { keel_buf_new() }
+                let mut k = start
+                while k < i {
+                    unsafe { keel_buf_push_byte(h, byte_at(path_env, k)) }
+                    k = k + 1
+                }
+                let dir = unsafe { keel_buf_as_str(h) } + ""
+                unsafe { keel_buf_free(h) }
+                if byte_len(dir) > 0 {
+                    out.push(dir + "/" + prog)
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// =============================================================================
+// 3. Win32 Keycode Translation, UTF-16 Surrogate Decoder & Wheel Accumulator
+// =============================================================================
+
+pub struct TranslatedKey {
+    pub valid: bool = false,
+    pub key_code: u32 = 0,
+    pub modifiers: u8 = 0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn translate_win32_keydown(vk: u32, mods: u8) -> TranslatedKey {
+    if vk == VK_RETURN { return TranslatedKey { valid: true, key_code: 0x110000, modifiers: mods } }
+    if vk == VK_TAB { return TranslatedKey { valid: true, key_code: 0x110001, modifiers: mods } }
+    if vk == VK_ESCAPE { return TranslatedKey { valid: true, key_code: 0x110002, modifiers: mods } }
+    if vk == VK_BACK { return TranslatedKey { valid: true, key_code: 0x110003, modifiers: mods } }
+    if vk == VK_LEFT { return TranslatedKey { valid: true, key_code: 0x11000a, modifiers: mods } }
+    if vk == VK_RIGHT { return TranslatedKey { valid: true, key_code: 0x11000b, modifiers: mods } }
+    if vk == VK_UP { return TranslatedKey { valid: true, key_code: 0x11000c, modifiers: mods } }
+    if vk == VK_DOWN { return TranslatedKey { valid: true, key_code: 0x11000d, modifiers: mods } }
+    if vk == VK_PRIOR { return TranslatedKey { valid: true, key_code: 0x11000e, modifiers: mods } }
+    if vk == VK_NEXT { return TranslatedKey { valid: true, key_code: 0x11000f, modifiers: mods } }
+    if vk == VK_HOME { return TranslatedKey { valid: true, key_code: 0x110010, modifiers: mods } }
+    if vk == VK_END { return TranslatedKey { valid: true, key_code: 0x110011, modifiers: mods } }
+
+    let ctrl = (mods & 0x02) != 0
+    let alt = (mods & 0x04) != 0
+    if ctrl && !alt && vk >= 65 && vk <= 90 {
+        return TranslatedKey { valid: true, key_code: 97 + (vk - 65), modifiers: mods }
+    }
+    return TranslatedKey {}
+}
+
+pub struct Utf16SurrogateDecoder {
+    pub high_surrogate: u16 = 0,
+}
+
+impl Utf16SurrogateDecoder {
+    pub fn decode_char(mut self, unit: u16, raw_mods: u8) -> TranslatedKey {
+        if unit >= 0xD800 && unit <= 0xDBFF {
+            self.high_surrogate = unit
+            return TranslatedKey {}
+        }
+        let mut cp: u32 = unit as u32
+        if unit >= 0xDC00 && unit <= 0xDFFF && self.high_surrogate != 0 {
+            let hi = (self.high_surrogate - 0xD800) as u32
+            let lo = (unit - 0xDC00) as u32
+            cp = 0x10000 + (hi << 10) + lo
+            self.high_surrogate = 0
+        } else {
+            self.high_surrogate = 0
+        }
+        // Control chars (< 0x20) & DEL (0x7F) are handled via HOST_EV_KEYDOWN
+        if cp < 0x20 || cp == 0x7F {
+            return TranslatedKey {}
+        }
+        // Do not treat AltGr (Ctrl+Alt) as ESC-prefixed Alt
+        let char_mods: u8 = if (raw_mods & 0x04) != 0 && (raw_mods & 0x02) == 0 { 0x04 } else { 0 }
+        return TranslatedKey { valid: true, key_code: cp, modifiers: char_mods }
+    }
+}
+
+pub struct WheelDetentAccumulator {
+    pub accum: i32 = 0,
+}
+
+impl WheelDetentAccumulator {
+    /// 3 lines per standard 120-unit detent (40 units/line); preserves smooth sub-notch deltas.
+    pub fn push_delta(mut self, delta: i32) -> i32 {
+        self.accum = self.accum + delta
+        let mut lines: i32 = 0
+        while self.accum >= 40 {
+            lines = lines + 1
+            self.accum = self.accum - 40
+        }
+        while self.accum <= -40 {
+            lines = lines - 1
+            self.accum = self.accum + 40
+        }
+        return lines
+    }
+}
+
+// =============================================================================
+// 4. RGBA8 -> BGRA8 In-Place Swizzle (For Win32 BI_RGB DIB Blit)
+// =============================================================================
+
+pub fn swizzle_rgba_to_bgra_in_place(pixels: usize, width_px: u32, height_px: u32) -> void {
+    if pixels == 0 || width_px == 0 || height_px == 0 {
+        return
+    }
+    let total_bytes: usize = (width_px as usize) * (height_px as usize) * 4
+    let base = builtin.bitcast[i64](pixels)
+    let mut off: usize = 0
+    unsafe {
+        while off < total_bytes {
+            let idx = builtin.bitcast[i64](off)
+            let r = ptr_load[u8](base, idx)
+            let b = ptr_load[u8](base, idx + 2)
+            ptr_store[u8](base, idx, b)
+            ptr_store[u8](base, idx + 2, r)
+            off = off + 4
+        }
+    }
+}

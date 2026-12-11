@@ -9,6 +9,13 @@ import x.terminal.workbench.config.{
     TerminalConfig, config_active_palette, default_terminal_config, parse_terminal_config_toml,
     resolve_default_config_path,
 }
+import x.terminal.workbench.desktop_host_logic.{
+    HOST_EV_CHAR, HOST_EV_KEYDOWN, HOST_EV_LBUTTONDOWN, HOST_EV_WHEEL, HostWindowEventC,
+    Utf16SurrogateDecoder, WheelDetentAccumulator, build_shell_integration_candidates,
+    host_arg_cstr, host_cstr_eq, host_cstr_eq_lit, host_cstr_len, host_parse_u32_cstr,
+    plan_shell_argv, split_posix_path_candidates, swizzle_rgba_to_bgra_in_place,
+    translate_win32_keydown,
+}
 import std.fmt.{fmt_u64}
 import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
 import std.text.{byte_at, byte_len}
@@ -214,42 +221,23 @@ extern "c" fn kova_pal_mono_font_metrics(
     out_baseline: usize,
 ) -> void
 
-// Ultra-thin Desktop Host & Process PAL (cmd/kova_terminal/desktop_host_pal.c)
-extern "c" fn kova_term_host_arg_cstr(argv: usize, index: i32) -> usize
-extern "c" fn kova_term_host_cstr_len(s: usize) -> usize
-extern "c" fn kova_term_host_cstr_eq(a: usize, b: usize) -> bool
-extern "c" fn kova_term_host_parse_u32(s: usize, fallback: u32) -> u32
+// Reusable kova-ui sys_pal OS syscalls (linked via kova_ui)
+extern "c" fn kova_pal_free(ptr: usize) -> void
+extern "c" fn kova_pal_monotonic_ns() -> i64
+extern "c" fn kova_pal_sleep_ms(ms: u32) -> void
+extern "c" fn kova_pal_fs_exists(path_utf8: usize) -> i32
+extern "c" fn kova_pal_fs_read_file(path_utf8: usize, out_len: usize) -> usize
+extern "c" fn kova_pal_fs_write_file(path_utf8: usize, data: usize, len: usize, executable: bool) -> bool
+extern "c" fn kova_pal_file_mtime_ns(path_utf8: usize) -> i64
+
+// Ultra-thin Native Desktop Window & Env/Exec Syscall PAL (cmd/kova_terminal/desktop_host_pal.c)
 extern "c" fn kova_term_host_setenv(name: usize, value: usize) -> bool
 extern "c" fn kova_term_host_getenv_copy(name: usize, out_buf: usize, buf_cap: usize) -> usize
-extern "c" fn kova_term_host_program_exists(prog: usize) -> bool
-extern "c" fn kova_term_host_monotonic_ms() -> u64
-extern "c" fn kova_term_host_sleep_ms(ms: u32) -> void
-extern "c" fn kova_term_host_write_file(path: usize, data: usize, len: usize) -> bool
-extern "c" fn kova_term_host_file_mtime_ns(path: usize) -> u64
-extern "c" fn kova_term_host_read_file(path: usize, out_buf: usize, buf_cap: usize) -> usize
-extern "c" fn kova_term_host_build_shell_argv(
-    shell: usize,
-    cmd: usize,
-    backend_kind: u32,
-    out_argv: usize,
-    max_ptrs: usize,
-) -> bool
-extern "c" fn kova_term_host_locate_shell_integration_dir(out_buf: usize, buf_cap: usize) -> usize
-extern "c" fn kova_term_host_build_shell_argv_with_integration(
-    shell: usize,
-    cmd: usize,
-    backend_kind: u32,
-    arg1: usize,
-    arg2: usize,
-    arg3: usize,
-    arg4: usize,
-    out_argv: usize,
-    max_ptrs: usize,
-) -> bool
+extern "c" fn kova_term_host_path_exec(path: usize) -> bool
+extern "c" fn kova_term_host_exe_dir(out_buf: usize, buf_cap: usize) -> usize
 extern "c" fn kova_term_window_create(title_utf8: usize, width_px: u32, height_px: u32) -> usize
 extern "c" fn kova_term_window_destroy(win: usize) -> void
 extern "c" fn kova_term_window_set_title(win: usize, title_utf8: usize) -> void
-extern "c" fn kova_term_window_should_close(win: usize) -> bool
 extern "c" fn kova_term_window_wait_events(win: usize, timeout_ms: u32) -> bool
 extern "c" fn kova_term_window_poll_resize(
     win: usize,
@@ -257,16 +245,14 @@ extern "c" fn kova_term_window_poll_resize(
     out_h_px: usize,
     out_dpi_scale: usize,
 ) -> bool
-extern "c" fn kova_term_window_poll_key(win: usize, out_key_code: usize, out_modifiers: usize) -> bool
-extern "c" fn kova_term_window_poll_wheel(win: usize, out_delta_lines: usize, out_x: usize, out_y: usize) -> bool
-extern "c" fn kova_term_window_poll_click(win: usize, out_x: usize, out_y: usize) -> bool
-extern "c" fn kova_term_window_present_rgba(
+extern "c" fn kova_term_window_poll_event(win: usize, out_ev: usize) -> bool
+extern "c" fn kova_term_window_present_bgra(
     win: usize,
-    rgba_pixels: usize,
+    bgra_pixels: usize,
     width_px: u32,
     height_px: u32,
+    bg_rgb: u32,
 ) -> bool
-extern "c" fn kova_term_window_set_bg_rgb(win: usize, bg_rgb: u32) -> void
 extern "c" fn kova_term_window_set_ime_caret_rect(
     win: usize,
     x: f32,
@@ -274,17 +260,28 @@ extern "c" fn kova_term_window_set_ime_caret_rect(
     w: f32,
     h: f32,
 ) -> void
-extern "c" fn kova_term_window_poll_ime_preedit(
+extern "c" fn kova_term_window_poll_ime(
     win: usize,
+    is_commit: bool,
     out_utf8: usize,
     buf_cap: usize,
     out_len: usize,
 ) -> bool
-extern "c" fn kova_term_window_poll_ime_commit(
-    win: usize,
-    out_utf8: usize,
-    buf_cap: usize,
-) -> usize
+
+@io
+fn host_monotonic_ms() -> u64 {
+    let ns = unsafe { kova_pal_monotonic_ns() }
+    if ns <= 0 { return 0 }
+    return builtin.bitcast[u64](ns) / 1000000
+}
+
+@io
+fn host_file_mtime_u64(path_cstr: usize) -> u64 {
+    if path_cstr == 0 { return 0 }
+    let m = unsafe { kova_pal_file_mtime_ns(path_cstr) }
+    if m <= 0 { return 0 }
+    return builtin.bitcast[u64](m)
+}
 
 @io
 fn alloc_cstr(s: String) -> usize {
@@ -302,21 +299,70 @@ fn alloc_cstr(s: String) -> usize {
 
 @io
 fn arg_matches(arg_ptr: usize, lit: String) -> bool {
-    if arg_ptr == 0 { return false }
-    let lit_c = alloc_cstr(lit)
-    if lit_c == 0 { return false }
-    let eq = unsafe { kova_term_host_cstr_eq(arg_ptr, lit_c) }
-    unsafe { kova_pty_pal_free(lit_c) }
-    return eq
+    return host_cstr_eq_lit(arg_ptr, lit)
 }
 
 @io
-fn probe_program(name: String) -> bool {
-    let p = alloc_cstr(name)
-    if p == 0 { return false }
-    let ok = unsafe { kova_term_host_program_exists(p) }
-    unsafe { kova_pty_pal_free(p) }
-    return ok
+fn probe_program(name: String, backend_kind: u32) -> bool {
+    if backend_kind == PTY_BACKEND_WINDOWS_CONPTY {
+        let p = alloc_cstr(name)
+        if p == 0 { return false }
+        let ok = unsafe { kova_term_host_path_exec(p) }
+        unsafe { kova_pty_pal_free(p) }
+        return ok
+    }
+    let path_env = getenv_string("PATH")
+    let cands = split_posix_path_candidates(path_env, name)
+    let mut found = false
+    let mut i: i64 = 0
+    while i < cands.len() {
+        let cand = cands.get(i) ?? { break }
+        let cp = alloc_cstr(cand)
+        if cp != 0 {
+            let ok = unsafe { kova_term_host_path_exec(cp) }
+            unsafe { kova_pty_pal_free(cp) }
+            if ok {
+                found = true
+                break
+            }
+        }
+        i = i + 1
+    }
+    cands.destroy()
+    return found
+}
+
+@io
+fn locate_shell_integration_dir_kova() -> String {
+    let env_dir = getenv_string("KOVA_SHELL_INTEGRATION_DIR")
+    let exe_buf = unsafe { kova_pty_pal_calloc(512, 1) }
+    let mut exe_dir = ""
+    if exe_buf != 0 {
+        let elen = unsafe { kova_term_host_exe_dir(exe_buf, 512) }
+        if elen > 0 {
+            let capped = if elen < 511 { elen } else { 511 }
+            exe_dir = read_cbytes_as_string(exe_buf, capped)
+        }
+        unsafe { kova_pty_pal_free(exe_buf) }
+    }
+    let cands = build_shell_integration_candidates(env_dir, exe_dir)
+    let mut found = ""
+    let mut i: i64 = 0
+    while i < cands.len() {
+        let cand = cands.get(i) ?? { break }
+        let cp = alloc_cstr(cand)
+        if cp != 0 {
+            let kind = unsafe { kova_pal_fs_exists(cp) }
+            unsafe { kova_pty_pal_free(cp) }
+            if kind == 2 {
+                found = cand
+                break
+            }
+        }
+        i = i + 1
+    }
+    cands.destroy()
+    return found
 }
 
 @io
@@ -370,13 +416,15 @@ fn getenv_string(name: String) -> String {
 @io
 fn read_file_as_string(path_cstr: usize) -> String {
     if path_cstr == 0 { return "" }
-    let need = unsafe { kova_term_host_read_file(path_cstr, 0, 0) }
-    if need == 0 || need > 262144 { return "" }
-    let buf = unsafe { kova_pty_pal_calloc(need + 1, 1) }
-    if buf == 0 { return "" }
-    let got = unsafe { kova_term_host_read_file(path_cstr, buf, need) }
-    let s = read_cbytes_as_string(buf, got)
-    unsafe { kova_pty_pal_free(buf) }
+    let len_box = unsafe { kova_pty_pal_calloc(1, 8) }
+    if len_box == 0 { return "" }
+    let data = unsafe { kova_pal_fs_read_file(path_cstr, len_box) }
+    let got = unsafe { ptr_load[usize](builtin.bitcast[i64](len_box), 0) }
+    unsafe { kova_pty_pal_free(len_box) }
+    if data == 0 { return "" }
+    let capped = if got <= 262144 { got } else { 262144 }
+    let s = read_cbytes_as_string(data, capped)
+    unsafe { kova_pal_free(data) }
     return s
 }
 
@@ -423,7 +471,7 @@ fn save_screenshot_png(gpu_dev: usize, tex: GpuTextureHandleC, path_cstr: usize)
     let written = unsafe { kova_gpu_texture_encode_png(gpu_dev, tex, png_buf, need) }
     let mut ok = false
     if written > 0 && written <= need {
-        ok = unsafe { kova_term_host_write_file(path_cstr, png_buf, written) }
+        ok = unsafe { kova_pal_fs_write_file(path_cstr, png_buf, written, false) }
     }
     unsafe { kova_pty_pal_free(png_buf) }
     return ok
@@ -464,7 +512,7 @@ fn run_headless_smoke() -> i32 {
     let vt = unsafe { kova_vt_session_create(120, 40) }
     assert(vt != 0)
     let sample = alloc_cstr("\x1b[1;32mKova Pure-Kova Terminal Ready\x1b[0m\r\n")
-    let slen = unsafe { kova_term_host_cstr_len(sample) }
+    let slen = host_cstr_len(sample)
     assert(unsafe { kova_vt_session_feed(vt, sample, slen) })
 
     unsafe {
@@ -482,7 +530,7 @@ fn run_headless_smoke() -> i32 {
 @io
 fn send_input_line_to_workbench(wb: usize, text_cstr: usize) -> bool {
     if wb == 0 || text_cstr == 0 { return false }
-    let len = unsafe { kova_term_host_cstr_len(text_cstr) }
+    let len = host_cstr_len(text_cstr)
     let buf = unsafe { kova_pty_pal_calloc(len + 1, 1) }
     if buf == 0 { return false }
     let mut i: usize = 0
@@ -521,7 +569,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
 
     let mut argi: i32 = 1
     while argi < argc {
-        let a = unsafe { kova_term_host_arg_cstr(argv, argi) }
+        let a = host_arg_cstr(argv, argi)
         if arg_matches(a, "--version") {
             want_version = true
         } else if arg_matches(a, "--smoke") {
@@ -530,37 +578,37 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
             headless = true
         } else if arg_matches(a, "--shell") && (argi + 1) < argc {
             argi = argi + 1
-            shell_override_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+            shell_override_cstr = host_arg_cstr(argv, argi)
         } else if (arg_matches(a, "--cmd") || arg_matches(a, "-c")) && (argi + 1) < argc {
             argi = argi + 1
-            cmd_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+            cmd_cstr = host_arg_cstr(argv, argi)
         } else if arg_matches(a, "--title") && (argi + 1) < argc {
             argi = argi + 1
-            title_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+            title_cstr = host_arg_cstr(argv, argi)
         } else if arg_matches(a, "--send-input") && (argi + 1) < argc {
             argi = argi + 1
-            send_input_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+            send_input_cstr = host_arg_cstr(argv, argi)
         } else if arg_matches(a, "--screenshot") && (argi + 1) < argc {
             argi = argi + 1
-            screenshot_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+            screenshot_cstr = host_arg_cstr(argv, argi)
         } else if arg_matches(a, "--config") && (argi + 1) < argc {
             argi = argi + 1
-            config_override_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+            config_override_cstr = host_arg_cstr(argv, argi)
         } else if arg_matches(a, "--theme") && (argi + 1) < argc {
             argi = argi + 1
-            theme_override_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+            theme_override_cstr = host_arg_cstr(argv, argi)
         } else if arg_matches(a, "--width") && (argi + 1) < argc {
             argi = argi + 1
-            width_px = unsafe { kova_term_host_parse_u32(kova_term_host_arg_cstr(argv, argi), 1024) }
+            width_px = host_parse_u32_cstr(host_arg_cstr(argv, argi), 1024)
         } else if arg_matches(a, "--height") && (argi + 1) < argc {
             argi = argi + 1
-            height_px = unsafe { kova_term_host_parse_u32(kova_term_host_arg_cstr(argv, argi), 640) }
+            height_px = host_parse_u32_cstr(host_arg_cstr(argv, argi), 640)
         } else if arg_matches(a, "--font-size") && (argi + 1) < argc {
             argi = argi + 1
-            font_size_u32 = unsafe { kova_term_host_parse_u32(kova_term_host_arg_cstr(argv, argi), 15) }
+            font_size_u32 = host_parse_u32_cstr(host_arg_cstr(argv, argi), 15)
         } else if arg_matches(a, "--auto-exit-ms") && (argi + 1) < argc {
             argi = argi + 1
-            auto_exit_ms = unsafe { kova_term_host_parse_u32(kova_term_host_arg_cstr(argv, argi), 0) }
+            auto_exit_ms = host_parse_u32_cstr(host_arg_cstr(argv, argi), 0)
         } else if arg_matches(a, "--no-shell-integration") {
             disable_shell_integration = true
         }
@@ -596,7 +644,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     let owned_cfg_path_cstr = if config_override_cstr == 0 { alloc_cstr(default_cfg_path) } else { 0 }
     let cfg_path_cstr: usize = if config_override_cstr != 0 { config_override_cstr } else { owned_cfg_path_cstr }
     let mut active_cfg: TerminalConfig = default_terminal_config()
-    let mut cfg_last_mtime_ns: u64 = unsafe { kova_term_host_file_mtime_ns(cfg_path_cstr) }
+    let mut cfg_last_mtime_ns: u64 = host_file_mtime_u64(cfg_path_cstr)
     if cfg_last_mtime_ns != 0 {
         let initial_toml = read_file_as_string(cfg_path_cstr)
         if byte_len(initial_toml) > 0 {
@@ -609,7 +657,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
         }
     }
     if theme_override_cstr != 0 {
-        let tlen = unsafe { kova_term_host_cstr_len(theme_override_cstr) }
+        let tlen = host_cstr_len(theme_override_cstr)
         let tname = read_cbytes_as_string(theme_override_cstr, tlen)
         let matched = lookup_builtin_theme(tname)
         if matched != None {
@@ -657,15 +705,16 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     let mut owned_shell_cstr: usize = 0
     let mut shell_cstr: usize = shell_override_cstr
     if shell_cstr == 0 {
+        let env_shell_str = read_cbytes_as_string(env_shell_buf, if env_shell_len < 511 { env_shell_len } else { 511 })
         if backend_kind != PTY_BACKEND_WINDOWS_CONPTY && env_shell_len > 0 &&
-            unsafe { kova_term_host_program_exists(env_shell_buf) } {
+            probe_program(env_shell_str, backend_kind) {
             shell_cstr = env_shell_buf
         } else {
             let hints = ShellProbeHints {
-                has_pwsh: backend_kind == PTY_BACKEND_WINDOWS_CONPTY && probe_program("pwsh.exe"),
-                has_powershell: backend_kind == PTY_BACKEND_WINDOWS_CONPTY && probe_program("powershell.exe"),
-                has_zsh: backend_kind != PTY_BACKEND_WINDOWS_CONPTY && probe_program("/bin/zsh"),
-                has_bash: backend_kind != PTY_BACKEND_WINDOWS_CONPTY && probe_program("/bin/bash"),
+                has_pwsh: backend_kind == PTY_BACKEND_WINDOWS_CONPTY && probe_program("pwsh.exe", backend_kind),
+                has_powershell: backend_kind == PTY_BACKEND_WINDOWS_CONPTY && probe_program("powershell.exe", backend_kind),
+                has_zsh: backend_kind != PTY_BACKEND_WINDOWS_CONPTY && probe_program("/bin/zsh", backend_kind),
+                has_bash: backend_kind != PTY_BACKEND_WINDOWS_CONPTY && probe_program("/bin/bash", backend_kind),
             }
             let resolved_shell = resolve_default_shell(backend_kind, hints)
             owned_shell_cstr = alloc_cstr(resolved_shell)
@@ -763,9 +812,6 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
             )
         }
     }
-    if win != 0 {
-        unsafe { kova_term_window_set_bg_rgb(win, active_palette.bg_rgb) }
-    }
 
     let mut effective_font_px: f32 = base_font_px * dpi_scale
     let mut metrics = measure_mono_metrics_with_family(
@@ -795,19 +841,9 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
 
     // 4. Plan zero-config shell integration hook injection, spawn real shell over PTY/ConPTY, and bind WorkbenchV3.
     let shell_integration_enabled = active_cfg.shell_integration && !disable_shell_integration
-    let si_dir_buf = unsafe { kova_pty_pal_calloc(512, 1) }
-    let si_dir_len = if shell_integration_enabled && si_dir_buf != 0 {
-        unsafe { kova_term_host_locate_shell_integration_dir(si_dir_buf, 512) }
-    } else {
-        0
-    }
-    let si_dir_str = if si_dir_len > 0 {
-        let capped = if si_dir_len < 511 { si_dir_len } else { 511 }
-        read_cbytes_as_string(si_dir_buf, capped)
-    } else {
-        ""
-    }
-    let shell_str = read_cbytes_as_string(shell_cstr, unsafe { kova_term_host_cstr_len(shell_cstr) })
+    let si_dir_str = if shell_integration_enabled { locate_shell_integration_dir_kova() } else { "" }
+    let shell_str = read_cbytes_as_string(shell_cstr, host_cstr_len(shell_cstr))
+    let cmd_str = if cmd_cstr != 0 { read_cbytes_as_string(cmd_cstr, host_cstr_len(cmd_cstr)) } else { "" }
     let zdot_env = getenv_string("ZDOTDIR")
     let xdg_data_env = getenv_string("XDG_DATA_DIRS")
     let si_plan = plan_shell_integration_injection(
@@ -826,24 +862,35 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
             set_env_lit(si_plan.extra_env_name, si_plan.extra_env_value)
         }
     }
-    let si_arg1 = if si_plan.injected && si_plan.arg1 != "" { alloc_cstr(si_plan.arg1) } else { 0 }
-    let si_arg2 = if si_plan.injected && si_plan.arg2 != "" { alloc_cstr(si_plan.arg2) } else { 0 }
-    let si_arg3 = if si_plan.injected && si_plan.arg3 != "" { alloc_cstr(si_plan.arg3) } else { 0 }
-    let si_arg4 = if si_plan.injected && si_plan.arg4 != "" { alloc_cstr(si_plan.arg4) } else { 0 }
+    let argv_plan = plan_shell_argv(
+        shell_str,
+        cmd_cstr != 0,
+        cmd_str,
+        backend_kind,
+        if si_plan.injected { si_plan.arg1 } else { "" },
+        if si_plan.injected { si_plan.arg2 } else { "" },
+        if si_plan.injected { si_plan.arg3 } else { "" },
+        if si_plan.injected { si_plan.arg4 } else { "" },
+    )
+    let si_arg1 = if argv_plan.arg1 != "" { alloc_cstr(argv_plan.arg1) } else { 0 }
+    let si_arg2 = if argv_plan.arg2 != "" { alloc_cstr(argv_plan.arg2) } else { 0 }
+    let si_arg3 = if argv_plan.arg3 != "" { alloc_cstr(argv_plan.arg3) } else { 0 }
+    let si_arg4 = if argv_plan.arg4 != "" { alloc_cstr(argv_plan.arg4) } else { 0 }
 
     let argv_ptrs = unsafe { kova_pty_pal_calloc(8, builtin.bitcast[usize](sizeof[usize]())) }
-    let argv_ok = unsafe {
-        kova_term_host_build_shell_argv_with_integration(
-            shell_cstr,
-            cmd_cstr,
-            backend_kind,
-            si_arg1,
-            si_arg2,
-            si_arg3,
-            si_arg4,
-            argv_ptrs,
-            8,
-        )
+    let mut argv_ok = false
+    if shell_cstr != 0 && argv_ptrs != 0 {
+        let mut aidx: i64 = 0
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_ptrs), aidx, shell_cstr)
+            aidx = aidx + 1
+            if si_arg1 != 0 { ptr_store[usize](builtin.bitcast[i64](argv_ptrs), aidx, si_arg1); aidx = aidx + 1 }
+            if si_arg2 != 0 { ptr_store[usize](builtin.bitcast[i64](argv_ptrs), aidx, si_arg2); aidx = aidx + 1 }
+            if si_arg3 != 0 { ptr_store[usize](builtin.bitcast[i64](argv_ptrs), aidx, si_arg3); aidx = aidx + 1 }
+            if si_arg4 != 0 { ptr_store[usize](builtin.bitcast[i64](argv_ptrs), aidx, si_arg4); aidx = aidx + 1 }
+            ptr_store[usize](builtin.bitcast[i64](argv_ptrs), aidx, 0)
+        }
+        argv_ok = true
     }
     let init_cols = builtin.truncate[u16](sync_state.cols)
     let init_rows = builtin.truncate[u16](sync_state.rows)
@@ -876,7 +923,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     let opts_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
     let stats_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
     let key_out_buf = unsafe { kova_pty_pal_calloc(32, 1) }
-    let key_code_box = unsafe { kova_pty_pal_calloc(8, 1) }
+    let ev_box = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[HostWindowEventC]())) }
     let title_buf = unsafe { kova_pty_pal_calloc(256, 1) }
     let prev_title_buf = unsafe { kova_pty_pal_calloc(256, 1) }
     let exit_code_box = unsafe { kova_pty_pal_calloc(4, 1) }
@@ -886,13 +933,14 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     let mut last_cfg_poll_ms: u64 = 0
     let mut last_ime_col: u32 = 0xffffffff
     let mut last_ime_row: u32 = 0xffffffff
-    let wheel_box = unsafe { kova_pty_pal_calloc(12, 1) }
     let vt_state_box = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[VtStateSnapshotC]())) }
+    let mut surrogate_dec = Utf16SurrogateDecoder {}
+    let mut wheel_accum = WheelDetentAccumulator {}
 
     let mut rgba_cap: usize = (cur_w as usize) * (cur_h as usize) * 4
     let mut rgba_buf: usize = unsafe { kova_pty_pal_calloc(rgba_cap, 1) }
 
-    let start_ms = unsafe { kova_term_host_monotonic_ms() }
+    let start_ms = host_monotonic_ms()
     let mut fence: u64 = 1
     let mut sent_initial_input = (send_input_cstr == 0)
     let mut saved_screenshot = false
@@ -901,64 +949,124 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
 
     // 6. Frame-synced event loop: Input -> Coalesced Resize -> PTY Drain -> Render -> Idle Wait
     while running {
-        // 6a. Drain OS keyboard & IME input: Shift+PageUp/PageDown/Home/End scroll viewport; normal keys snap-to-bottom -> PTY
-        if win != 0 && key_code_box != 0 && key_out_buf != 0 {
-            while unsafe {
-                kova_term_window_poll_key(win, key_code_box, key_code_box.wrapping_add(4))
-            } {
-                let kc = unsafe { ptr_load[u32](builtin.bitcast[i64](key_code_box), 0) }
-                let mods = unsafe { ptr_load[u8](builtin.bitcast[i64](key_code_box), 4) }
-                let shift_only = (mods & 0x01) != 0 && (mods & 0x06) == 0
-                let ctrl_only = (mods & 0x02) != 0 && (mods & 0x05) == 0
-                if ctrl_only && kc == 0x11000c { // Ctrl+Up: jump to previous prompt
-                    let _ = unsafe { kova_vt_session_jump_prompt(vt, -1) }
-                    continue
-                }
-                if ctrl_only && kc == 0x11000d { // Ctrl+Down: jump to next prompt
-                    let _ = unsafe { kova_vt_session_jump_prompt(vt, 1) }
-                    continue
-                }
-                if shift_only && kc == 0x11000e { // Shift+PageUp
-                    let step = if sync_state.rows > 1 { builtin.bitcast[i32](sync_state.rows - 1) } else { 1 }
-                    let _ = unsafe { kova_vt_session_scroll_viewport(vt, step) }
-                    continue
-                }
-                if shift_only && kc == 0x11000f { // Shift+PageDown
-                    let step = if sync_state.rows > 1 { builtin.bitcast[i32](sync_state.rows - 1) } else { 1 }
-                    let _ = unsafe { kova_vt_session_scroll_viewport(vt, -step) }
-                    continue
-                }
-                if shift_only && kc == 0x110010 { // Shift+Home (scroll to oldest)
-                    let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 0x7fffffff) }
-                    continue
-                }
-                if shift_only && kc == 0x110011 { // Shift+End (snap to live bottom)
-                    let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
-                    continue
-                }
-                let enc_n = unsafe { kova_vt_session_encode_key(vt, kc, mods, key_out_buf, 32) }
-                if enc_n > 0 {
-                    let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
-                    let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, key_out_buf, enc_n) }
+        // 6a. Drain unified OS window events (decoded in Pure Kova) & IME input
+        if win != 0 && ev_box != 0 && key_out_buf != 0 {
+            while unsafe { kova_term_window_poll_event(win, ev_box) } {
+                let ev = unsafe { ptr_load[HostWindowEventC](builtin.bitcast[i64](ev_box), 0) }
+                if ev.kind == HOST_EV_KEYDOWN || ev.kind == HOST_EV_CHAR {
+                    let tkey = if ev.kind == HOST_EV_KEYDOWN {
+                        translate_win32_keydown(builtin.bitcast[u32](ev.a), builtin.truncate[u8](ev.c))
+                    } else {
+                        surrogate_dec.decode_char(builtin.truncate[u16](builtin.bitcast[u32](ev.a)), builtin.truncate[u8](ev.c))
+                    }
+                    if tkey.valid {
+                        let kc = tkey.key_code
+                        let mods = tkey.modifiers
+                        let shift_only = (mods & 0x01) != 0 && (mods & 0x06) == 0
+                        let ctrl_only = (mods & 0x02) != 0 && (mods & 0x05) == 0
+                        if ctrl_only && kc == 0x11000c {
+                            let _ = unsafe { kova_vt_session_jump_prompt(vt, -1) }
+                        } else if ctrl_only && kc == 0x11000d {
+                            let _ = unsafe { kova_vt_session_jump_prompt(vt, 1) }
+                        } else if shift_only && kc == 0x11000e {
+                            let step = if sync_state.rows > 1 { builtin.bitcast[i32](sync_state.rows - 1) } else { 1 }
+                            let _ = unsafe { kova_vt_session_scroll_viewport(vt, step) }
+                        } else if shift_only && kc == 0x11000f {
+                            let step = if sync_state.rows > 1 { builtin.bitcast[i32](sync_state.rows - 1) } else { 1 }
+                            let _ = unsafe { kova_vt_session_scroll_viewport(vt, -step) }
+                        } else if shift_only && kc == 0x110010 {
+                            let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 0x7fffffff) }
+                        } else if shift_only && kc == 0x110011 {
+                            let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
+                        } else {
+                            let enc_n = unsafe { kova_vt_session_encode_key(vt, kc, mods, key_out_buf, 32) }
+                            if enc_n > 0 {
+                                let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
+                                let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, key_out_buf, enc_n) }
+                            }
+                        }
+                    }
+                } else if ev.kind == HOST_EV_WHEEL && vt_state_box != 0 {
+                    let delta = wheel_accum.push_delta(ev.a)
+                    let wx = ev.b
+                    let wy = builtin.bitcast[i32](ev.c)
+                    if delta != 0 && unsafe { kova_vt_session_snapshot_state(vt, vt_state_box) } {
+                        let st = unsafe { ptr_load[VtStateSnapshotC](builtin.bitcast[i64](vt_state_box), 0) }
+                        if st.mouse_sgr_1006 {
+                            let cw: f32 = if metrics.cell_width_px > 1.0 { metrics.cell_width_px } else { 8.0 }
+                            let ch: f32 = if metrics.cell_height_px > 1.0 { metrics.cell_height_px } else { 17.0 }
+                            let rx: f32 = if (builtin.lossy_to[f32](wx)) > sync_state.padding_px {
+                                (builtin.lossy_to[f32](wx)) - sync_state.padding_px
+                            } else { 0.0 }
+                            let ry: f32 = if (builtin.lossy_to[f32](wy)) > sync_state.padding_px {
+                                (builtin.lossy_to[f32](wy)) - sync_state.padding_px
+                            } else { 0.0 }
+                            let mut col = builtin.lossy_to[u32](rx / cw)
+                            let mut row = builtin.lossy_to[u32](ry / ch)
+                            if col >= st.cols && st.cols > 0 { col = st.cols - 1 }
+                            if row >= st.rows && st.rows > 0 { row = st.rows - 1 }
+                            let act: u8 = if delta > 0 { 3 } else { 4 }
+                            let enc_n = unsafe { kova_vt_session_encode_mouse_sgr(vt, 0, act, col, row, 0, key_out_buf, 32) }
+                            if enc_n > 0 {
+                                let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, key_out_buf, enc_n) }
+                            }
+                        } else if st.alternate_screen {
+                            let arrow_kc: u32 = if delta > 0 { 0x11000c } else { 0x11000d }
+                            let steps: i32 = if delta > 0 { delta } else { -delta }
+                            let clamped_steps: i32 = if steps > 8 { 8 } else { steps }
+                            let mut si: i32 = 0
+                            while si < clamped_steps {
+                                let enc_n = unsafe { kova_vt_session_encode_key(vt, arrow_kc, 0, key_out_buf, 32) }
+                                if enc_n > 0 {
+                                    let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, key_out_buf, enc_n) }
+                                }
+                                si = si + 1
+                            }
+                        } else {
+                            let _ = unsafe { kova_vt_session_scroll_viewport(vt, delta) }
+                        }
+                    }
+                } else if ev.kind == HOST_EV_LBUTTONDOWN {
+                    let cx = ev.a
+                    let cy = ev.b
+                    let hdr_h_px = builtin.lossy_to[i32](sync_state.padding_px + metrics.cell_height_px)
+                    let mut handled_click = false
+                    if cy >= 0 && cy <= hdr_h_px {
+                        if unsafe { kova_vt_session_click_sticky_header(vt) } != 0 {
+                            handled_click = true
+                        }
+                    }
+                    if !handled_click {
+                        let cur_off = unsafe { kova_vt_session_scroll_offset(vt) }
+                        if cur_off > 0 && cur_w >= 24 && cur_h >= 48 {
+                            let hit_right_edge = cx >= builtin.bitcast[i32](cur_w - 18)
+                            let hit_bottom_zone = cy >= builtin.bitcast[i32](cur_h - 48)
+                            if hit_right_edge && hit_bottom_zone {
+                                let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
+                            }
+                        }
+                    }
                 }
             }
             if ime_buf != 0 && ime_len_box != 0 {
-                if unsafe { kova_term_window_poll_ime_preedit(win, ime_buf, 512, ime_len_box) } {
+                if unsafe { kova_term_window_poll_ime(win, false, ime_buf, 512, ime_len_box) } {
                     let plen = unsafe { ptr_load[usize](builtin.bitcast[i64](ime_len_box), 0) }
                     let _ = unsafe { kova_terminal_set_ime_preedit(vt, ime_buf, plen) }
                 }
-                let clen = unsafe { kova_term_window_poll_ime_commit(win, ime_buf, 512) }
-                if clen > 0 {
-                    let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, ime_buf, clen) }
+                if unsafe { kova_term_window_poll_ime(win, true, ime_buf, 512, ime_len_box) } {
+                    let clen = unsafe { ptr_load[usize](builtin.bitcast[i64](ime_len_box), 0) }
+                    if clen > 0 {
+                        let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, ime_buf, clen) }
+                    }
                 }
             }
         }
 
         // 6a2. Live config hot reload (< 100 ms): poll mtime every 25 ms without restarting shell
-        let now_cfg_ms = unsafe { kova_term_host_monotonic_ms() }
+        let now_cfg_ms = host_monotonic_ms()
         if cfg_path_cstr != 0 && now_cfg_ms >= last_cfg_poll_ms + 25 {
             last_cfg_poll_ms = now_cfg_ms
-            let cur_mtime = unsafe { kova_term_host_file_mtime_ns(cfg_path_cstr) }
+            let cur_mtime = host_file_mtime_u64(cfg_path_cstr)
             if cur_mtime != 0 && cur_mtime != cfg_last_mtime_ns {
                 cfg_last_mtime_ns = cur_mtime
                 let reloaded_toml = read_file_as_string(cfg_path_cstr)
@@ -991,90 +1099,14 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
                             active_cfg.ligatures,
                         )
                     }
-                    if win != 0 {
-                        unsafe { kova_term_window_set_bg_rgb(win, active_palette.bg_rgb) }
-                    }
                 } else {
                     println("kova-terminal config hot-reload error: " + parsed.error_message)
                 }
             }
         }
 
-        // 6a-2. Drain OS mouse wheel/trackpad scrolling & scrollbar Jump-to-Bottom clicks
-        if win != 0 && wheel_box != 0 && vt_state_box != 0 {
-            if unsafe {
-                kova_term_window_poll_wheel(
-                    win,
-                    wheel_box,
-                    wheel_box.wrapping_add(4),
-                    wheel_box.wrapping_add(8),
-                )
-            } {
-                let delta = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 0) }
-                let wx = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 1) }
-                let wy = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 2) }
-                if delta != 0 && unsafe { kova_vt_session_snapshot_state(vt, vt_state_box) } {
-                    let st = unsafe { ptr_load[VtStateSnapshotC](builtin.bitcast[i64](vt_state_box), 0) }
-                    if st.mouse_sgr_1006 && key_out_buf != 0 {
-                        let cw: f32 = if metrics.cell_width_px > 1.0 { metrics.cell_width_px } else { 8.0 }
-                        let ch: f32 = if metrics.cell_height_px > 1.0 { metrics.cell_height_px } else { 17.0 }
-                        let rx: f32 = if (builtin.lossy_to[f32](wx)) > sync_state.padding_px {
-                            (builtin.lossy_to[f32](wx)) - sync_state.padding_px
-                        } else { 0.0 }
-                        let ry: f32 = if (builtin.lossy_to[f32](wy)) > sync_state.padding_px {
-                            (builtin.lossy_to[f32](wy)) - sync_state.padding_px
-                        } else { 0.0 }
-                        let mut col = builtin.lossy_to[u32](rx / cw)
-                        let mut row = builtin.lossy_to[u32](ry / ch)
-                        if col >= st.cols && st.cols > 0 { col = st.cols - 1 }
-                        if row >= st.rows && st.rows > 0 { row = st.rows - 1 }
-                        let act: u8 = if delta > 0 { 3 } else { 4 }
-                        let enc_n = unsafe { kova_vt_session_encode_mouse_sgr(vt, 0, act, col, row, 0, key_out_buf, 32) }
-                        if enc_n > 0 {
-                            let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, key_out_buf, enc_n) }
-                        }
-                    } else if st.alternate_screen && key_out_buf != 0 {
-                        let arrow_kc: u32 = if delta > 0 { 0x11000c } else { 0x11000d }
-                        let steps: i32 = if delta > 0 { delta } else { -delta }
-                        let clamped_steps: i32 = if steps > 8 { 8 } else { steps }
-                        let mut si: i32 = 0
-                        while si < clamped_steps {
-                            let enc_n = unsafe { kova_vt_session_encode_key(vt, arrow_kc, 0, key_out_buf, 32) }
-                            if enc_n > 0 {
-                                let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, key_out_buf, enc_n) }
-                            }
-                            si = si + 1
-                        }
-                    } else {
-                        let _ = unsafe { kova_vt_session_scroll_viewport(vt, delta) }
-                    }
-                }
-            }
-            if unsafe { kova_term_window_poll_click(win, wheel_box, wheel_box.wrapping_add(4)) } {
-                let cx = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 0) }
-                let cy = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 1) }
-                let hdr_h_px = builtin.lossy_to[i32](sync_state.padding_px + metrics.cell_height_px)
-                let mut handled_click = false
-                if cy >= 0 && cy <= hdr_h_px {
-                    if unsafe { kova_vt_session_click_sticky_header(vt) } != 0 {
-                        handled_click = true
-                    }
-                }
-                if !handled_click {
-                    let cur_off = unsafe { kova_vt_session_scroll_offset(vt) }
-                    if cur_off > 0 && cur_w >= 24 && cur_h >= 48 {
-                        let hit_right_edge = cx >= builtin.bitcast[i32](cur_w - 18)
-                        let hit_bottom_zone = cy >= builtin.bitcast[i32](cur_h - 48)
-                        if hit_right_edge && hit_bottom_zone {
-                            let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
-                        }
-                    }
-                }
-            }
-        }
-
         // 6b. Optional automated input injection (--send-input) after shell prompt settles
-        let now_before = unsafe { kova_term_host_monotonic_ms() }
+        let now_before = host_monotonic_ms()
         if !sent_initial_input {
             let fed_so_far = unsafe { kova_pty_actor_total_bytes_fed(actor) }
             if (fed_so_far > 0 && now_before >= start_ms + 250) || now_before >= start_ms + 1200 {
@@ -1153,7 +1185,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
         // 6e. Sync OSC 0/2 window title to native desktop titlebar
         if win != 0 && title_buf != 0 && prev_title_buf != 0 {
             let tlen = unsafe { kova_vt_session_window_title(vt, title_buf, 256) }
-            if tlen > 0 && !unsafe { kova_term_host_cstr_eq(title_buf, prev_title_buf) } {
+            if tlen > 0 && !host_cstr_eq(title_buf, prev_title_buf) {
                 unsafe { kova_term_window_set_title(win, title_buf) }
                 let mut ti: usize = 0
                 let copy_n = if tlen < 255 { tlen } else { 255 }
@@ -1190,7 +1222,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
         }
 
         // 6f. Dirty-row incremental render with DEC 2026 synchronized output hold + timeout fallback
-        let now_ms = unsafe { kova_term_host_monotonic_ms() }
+        let now_ms = host_monotonic_ms()
         unsafe {
             ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_ptr), 0, TerminalRenderOptsC {
                 cell_width_px: metrics.cell_width_px,
@@ -1234,7 +1266,10 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
                 let need_rgba = (cur_w as usize) * (cur_h as usize) * 4
                 if win != 0 && rgba_buf != 0 && need_rgba <= rgba_cap {
                     if unsafe { kova_gpu_texture_readback_rgba(gpu_dev, tex, rgba_buf, need_rgba) } {
-                        let _ = unsafe { kova_term_window_present_rgba(win, rgba_buf, cur_w, cur_h) }
+                        swizzle_rgba_to_bgra_in_place(rgba_buf, cur_w, cur_h)
+                        let _ = unsafe {
+                            kova_term_window_present_bgra(win, rgba_buf, cur_w, cur_h, active_palette.bg_rgb)
+                        }
                     }
                 }
                 if screenshot_cstr != 0 && unsafe { kova_pty_actor_total_bytes_fed(actor) } > 0 {
@@ -1252,7 +1287,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
                 if extra == 0 { break }
                 drain_rounds = drain_rounds + 1
             }
-            let final_ms = unsafe { kova_term_host_monotonic_ms() }
+            let final_ms = host_monotonic_ms()
             let _ = unsafe {
                 kova_terminal_renderer_v2_render_incremental(
                     renderer,
@@ -1271,7 +1306,10 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
             let need_rgba = (cur_w as usize) * (cur_h as usize) * 4
             if win != 0 && rgba_buf != 0 && need_rgba <= rgba_cap {
                 if unsafe { kova_gpu_texture_readback_rgba(gpu_dev, tex, rgba_buf, need_rgba) } {
-                    let _ = unsafe { kova_term_window_present_rgba(win, rgba_buf, cur_w, cur_h) }
+                    swizzle_rgba_to_bgra_in_place(rgba_buf, cur_w, cur_h)
+                    let _ = unsafe {
+                        kova_term_window_present_bgra(win, rgba_buf, cur_w, cur_h, active_palette.bg_rgb)
+                    }
                 }
             }
             if screenshot_cstr != 0 {
@@ -1292,12 +1330,11 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
         // 6h. Zero-busy-wait event pump / VSync sleep
         let wait_ms = frame_sync_wait_timeout_ms(frame_fed > 0, held_sync, skipped_idle)
         if win != 0 {
-            if !unsafe { kova_term_window_wait_events(win, wait_ms) } ||
-                unsafe { kova_term_window_should_close(win) } {
+            if !unsafe { kova_term_window_wait_events(win, wait_ms) } {
                 running = false
             }
         } else {
-            unsafe { kova_term_host_sleep_ms(wait_ms) }
+            unsafe { kova_pal_sleep_ms(wait_ms) }
         }
     }
 
@@ -1316,11 +1353,10 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
         if ime_len_box != 0 { kova_pty_pal_free(ime_len_box) }
         if ime_buf != 0 { kova_pty_pal_free(ime_buf) }
         if vt_state_box != 0 { kova_pty_pal_free(vt_state_box) }
-        if wheel_box != 0 { kova_pty_pal_free(wheel_box) }
         if exit_code_box != 0 { kova_pty_pal_free(exit_code_box) }
         if prev_title_buf != 0 { kova_pty_pal_free(prev_title_buf) }
         if title_buf != 0 { kova_pty_pal_free(title_buf) }
-        if key_code_box != 0 { kova_pty_pal_free(key_code_box) }
+        if ev_box != 0 { kova_pty_pal_free(ev_box) }
         if key_out_buf != 0 { kova_pty_pal_free(key_out_buf) }
         if stats_ptr != 0 { kova_pty_pal_free(stats_ptr) }
         if opts_ptr != 0 { kova_pty_pal_free(opts_ptr) }
@@ -1329,7 +1365,6 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
         if si_arg3 != 0 { kova_pty_pal_free(si_arg3) }
         if si_arg2 != 0 { kova_pty_pal_free(si_arg2) }
         if si_arg1 != 0 { kova_pty_pal_free(si_arg1) }
-        if si_dir_buf != 0 { kova_pty_pal_free(si_dir_buf) }
         if tex_ptr != 0 { kova_pty_pal_free(tex_ptr) }
         if node_name_c != 0 { kova_pty_pal_free(node_name_c) }
         if desc_ptr != 0 { kova_pty_pal_free(desc_ptr) }
