@@ -82,6 +82,9 @@ uint32_t kova_pal_mux_current_uid(void) {
 uint32_t kova_pal_mux_current_pid(void) { return (uint32_t)GetCurrentProcessId(); }
 uint64_t kova_pal_mux_monotonic_ms(void) { return (uint64_t)GetTickCount64(); }
 void kova_pal_mux_sleep_ms(uint32_t ms) { Sleep(ms); }
+bool kova_pal_mux_setenv(const char* name, const char* value) {
+    return (name && name[0] && value) ? (SetEnvironmentVariableA(name, value) != 0) : false;
+}
 bool kova_pal_mux_random_bytes(uint8_t* out_buf, size_t len) {
     InitOnceExecuteOnce(&g_sec_once, load_sec_once, NULL, NULL);
     return out_buf && len && g_sec.rng && g_sec.rng(NULL, out_buf, (ULONG)len, 0x00000002UL) == 0;
@@ -240,6 +243,9 @@ uint32_t kova_pal_mux_current_uid(void) { return (uint32_t)geteuid(); }
 uint32_t kova_pal_mux_current_pid(void) { return (uint32_t)getpid(); }
 uint64_t kova_pal_mux_monotonic_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L); }
 void kova_pal_mux_sleep_ms(uint32_t ms) { struct timespec ts = {(time_t)(ms / 1000u), (long)((ms % 1000u) * 1000000u)}; nanosleep(&ts, NULL); }
+bool kova_pal_mux_setenv(const char* name, const char* value) {
+    return (name && name[0] && value) ? (setenv(name, value, 1) == 0) : false;
+}
 bool kova_pal_mux_random_bytes(uint8_t* out_buf, size_t len) {
     int fd = (out_buf && len) ? open("/dev/urandom", O_RDONLY) : -1; if (fd < 0) return false;
     size_t off = 0; while (off < len) { ssize_t r = read(fd, out_buf + off, len - off); if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; } off += (size_t)r; }

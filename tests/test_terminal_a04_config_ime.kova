@@ -1,0 +1,666 @@
+//! Pure-Kova Themes, Config Parser, Live Hot Reload & CJK IME Preedit Suite (migrated from test_terminal_a04_config_ime.cpp).
+//! Preserves 100% of assertions across all 5 TERMINA-4 tests:
+//!   1. 6 contrast-verified built-in themes (WCAG AA >= 4.50:1, 16 ANSI colors, alias lookup)
+//!   2. Cross-platform XDG / macOS / Windows default config path resolution
+//!   3. Local TOML config parser + exact line-number diagnostics + safe fallback preservation
+//!   4. Live file-save hot reload (< 100 ms) updating renderer palette without restarting VT session
+//!   5. CJK IME preedit double-width overlay geometry, rendering above cursor & zero ghosting on commit
+
+import std.fmt.{println}
+import std.text.{byte_at, byte_len}
+
+const KOVA_PTY_BACKEND_LINUX_OPENPTY: u32 = 1
+const KOVA_PTY_BACKEND_MACOS_OPENPTY: u32 = 2
+const KOVA_PTY_BACKEND_WINDOWS_CONPTY: u32 = 3
+
+@repr(c)
+struct VtCellC {
+    codepoint: u32,
+    fg_rgb: u32,
+    bg_rgb: u32,
+    width: u8,
+    attrs: u8,
+    reserved: u16,
+}
+
+@repr(c)
+struct GpuTextureHandleC {
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    width: u32,
+    height: u32,
+}
+
+@repr(c)
+struct TerminalRenderOptsC {
+    cell_width_px: f32,
+    cell_height_px: f32,
+    font_size_px: f32,
+    padding_px: f32,
+    sel_start_col: i32,
+    sel_start_row: i32,
+    sel_end_col: i32,
+    sel_end_row: i32,
+}
+
+@repr(c)
+struct TerminalRenderV2StatsC {
+    bg_span_draws: u32,
+    glyph_draws: u32,
+    dirty_rows_painted: u32,
+    staging_slot_used: u32,
+    skipped_idle: bool,
+    held_by_sync_2026: bool,
+}
+
+@repr(c)
+struct TerminalThemeInfoC {
+    theme_index: u32,
+    fg_rgb: u32,
+    bg_rgb: u32,
+    cursor_rgb: u32,
+    selection_rgb: u32,
+    fg_bg_contrast_x100: u32,
+    ansi0: u32,
+    ansi1: u32,
+    ansi2: u32,
+    ansi3: u32,
+    ansi4: u32,
+    ansi5: u32,
+    ansi6: u32,
+    ansi7: u32,
+    ansi8: u32,
+    ansi9: u32,
+    ansi10: u32,
+    ansi11: u32,
+    ansi12: u32,
+    ansi13: u32,
+    ansi14: u32,
+    ansi15: u32,
+}
+
+@repr(c)
+struct TerminalConfigSnapshotC {
+    theme_index: u32,
+    font_size: f32,
+    line_height: f32,
+    padding: f32,
+    cursor_style: u32,
+    scrollback_limit: u32,
+    shell_arg_count: u32,
+    keybinding_count: u32,
+    custom_glyphs: bool,
+    ligatures: bool,
+}
+
+@repr(c)
+struct UiRectC {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+@repr(c)
+struct TerminalImeOverlayGeomC {
+    caret_rect: UiRectC,
+    overlay_rect: UiRectC,
+    start_col: u32,
+    row: u32,
+    total_cells: u32,
+    glyph_count: u32,
+    active: bool,
+}
+
+extern "c" fn exit(code: i32) -> void
+extern "c" fn kova_pty_pal_calloc(n: usize, sz: usize) -> usize
+extern "c" fn kova_pty_pal_free(ptr: usize) -> void
+extern "c" fn kova_pal_mux_monotonic_ms() -> u64
+extern "c" fn kova_pal_mux_getenv(name: usize, out_buf: usize, buf_cap: usize) -> usize
+extern "c" fn kova_pal_mux_write_secret_file(path: usize, data: usize, len: usize) -> bool
+extern "c" fn kova_pal_mux_read_secret_file(path: usize, out_buf: usize, buf_cap: usize) -> i64
+extern "c" fn kova_pal_mux_unlink_file(path: usize) -> void
+
+extern "c" fn kova_terminal_theme_count() -> u32
+extern "c" fn kova_terminal_theme_info(idx: u32, out_info: usize, out_name: usize, name_cap: usize) -> bool
+extern "c" fn kova_terminal_theme_find_by_name(name: usize, out_idx: usize) -> bool
+extern "c" fn kova_terminal_wcag_contrast_x100(fg_rgb: u32, bg_rgb: u32) -> u32
+extern "c" fn kova_terminal_config_resolve_default_path(
+        backend: u32, home: usize, xdg: usize, appdata: usize, out_buf: usize, buf_cap: usize,
+    ) -> usize
+extern "c" fn kova_terminal_config_parse_toml(
+        toml_ptr: usize, toml_len: usize, out_cfg: usize,
+        out_fam: usize, fam_cap: usize, out_sh: usize, sh_cap: usize,
+        out_err_line: usize, out_err_msg: usize, err_cap: usize,
+    ) -> bool
+
+extern "c" fn kova_ui_host_create(w: f32, h: f32) -> usize
+extern "c" fn kova_ui_host_destroy(host: usize) -> void
+extern "c" fn kova_gpu_device_create_for_host(host: usize) -> usize
+extern "c" fn kova_gpu_device_destroy(dev: usize) -> void
+extern "c" fn kova_glyph_atlas_create(w: u32, h: u32) -> usize
+extern "c" fn kova_glyph_atlas_destroy(atlas: usize) -> void
+extern "c" fn kova_gpu_texture_create(dev: usize, w: u32, h: u32, out_tex: usize) -> bool
+extern "c" fn kova_gpu_texture_release(dev: usize, tex: GpuTextureHandleC) -> void
+extern "c" fn kova_gpu_texture_readback_rgba(dev: usize, tex: GpuTextureHandleC, out_rgba: usize, len: usize) -> bool
+
+extern "c" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
+extern "c" fn kova_vt_session_destroy(session: usize) -> void
+extern "c" fn kova_vt_session_feed(session: usize, bytes: usize, len: usize) -> bool
+extern "c" fn kova_vt_session_read_row(session: usize, row: u32, out_cells: usize, max_cells: usize) -> bool
+extern "c" fn kova_terminal_renderer_v2_create() -> usize
+extern "c" fn kova_terminal_renderer_v2_destroy(r2: usize) -> void
+extern "c" fn kova_terminal_renderer_v2_set_theme(
+        r2: usize, fg: u32, bg: u32, cursor: u32, sel: u32, cursor_style: u32,
+    ) -> bool
+extern "c" fn kova_terminal_renderer_v2_render_incremental(
+        r2: usize, dev: usize, tex: GpuTextureHandleC, atlas: usize, vt: usize, opts: usize,
+        now_ms: u64, sync_timeout_ms: u64, completed_fence: u64, submit_fence: u64, out_stats: usize,
+    ) -> bool
+extern "c" fn kova_terminal_set_ime_preedit(vt: usize, utf8: usize, len: usize) -> bool
+extern "c" fn kova_terminal_ime_overlay_geometry(
+        vt: usize, bounds: UiRectC, padding_px: f32, cell_w_px: f32, cell_h_px: f32, out_geom: usize,
+    ) -> bool
+
+@io
+fn check(cond: bool, msg: String) -> void {
+    if !cond {
+        println("FAIL [terminal_a04_config_ime]: " + msg)
+        unsafe { exit(1) }
+    }
+}
+
+fn abs_f32(v: f32) -> f32 {
+    return if v < 0.0 { 0.0 - v } else { v }
+}
+
+@io
+fn alloc_cstr(s: String) -> usize {
+    let n = builtin.bitcast[usize](byte_len(s))
+    let p = unsafe { kova_pty_pal_calloc(n + 1, 1) }
+    let mut i: usize = 0
+    while i < n {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](p), builtin.bitcast[i64](i), builtin.truncate[u8](byte_at(s, builtin.bitcast[i64](i)))) }
+        i = i + 1
+    }
+    return p
+}
+
+fn cstr_len(ptr: usize) -> usize {
+    if ptr == 0 { return 0 }
+    let mut n: usize = 0
+    while unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](n)) } != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+fn cstr_eq_lit(ptr: usize, lit: String) -> bool {
+    let len = cstr_len(ptr)
+    let n = builtin.bitcast[usize](byte_len(lit))
+    if len != n { return false }
+    let mut i: usize = 0
+    while i < n {
+        if unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i)) } != builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](i))) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn cstr_contains_lit(ptr: usize, lit: String) -> bool {
+    let hlen = cstr_len(ptr)
+    let nlen = builtin.bitcast[usize](byte_len(lit))
+    if nlen == 0 { return true }
+    if hlen < nlen { return false }
+    let limit = hlen - nlen
+    let mut i: usize = 0
+    while i <= limit {
+        let mut j: usize = 0
+        let mut ok = true
+        while j < nlen {
+            if unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i + j)) } != builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](j))) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    return false
+}
+
+@io
+fn find_theme_ok(name: String, expected: u32) -> bool {
+    let np = alloc_cstr(name)
+    let idx_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    unsafe { ptr_store[u32](builtin.bitcast[i64](idx_p), 0, 99) }
+    let ok = unsafe { kova_terminal_theme_find_by_name(np, idx_p) }
+    let got = unsafe { ptr_load[u32](builtin.bitcast[i64](idx_p), 0) }
+    unsafe { kova_pty_pal_free(idx_p); kova_pty_pal_free(np) }
+    return ok && got == expected
+}
+
+@io
+fn test_six_builtin_themes_and_contrast() -> void {
+    check(unsafe { kova_terminal_theme_count() } == 6, "6 built-in themes")
+
+    let info_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalThemeInfoC]())) }
+    let name_p = unsafe { kova_pty_pal_calloc(64, 1) }
+
+    let mut i: u32 = 0
+    while i < 6 {
+        check(unsafe { kova_terminal_theme_info(i, info_p, name_p, 64) }, "theme_info")
+        let expected = if i == 0 { "Kova Dark" }
+            else if i == 1 { "Catppuccin Mocha" }
+            else if i == 2 { "Catppuccin Latte" }
+            else if i == 3 { "Tokyo Night" }
+            else if i == 4 { "Gruvbox Dark" }
+            else { "GitHub Light" }
+        check(cstr_eq_lit(name_p, expected), "theme name matches expected")
+
+        let info = unsafe { ptr_load[TerminalThemeInfoC](builtin.bitcast[i64](info_p), 0) }
+        check(info.theme_index == i, "theme_index matches")
+        check(info.fg_rgb != info.bg_rgb, "fg != bg")
+        check(info.cursor_rgb != info.bg_rgb, "cursor != bg")
+
+        let direct_ratio = unsafe { kova_terminal_wcag_contrast_x100(info.fg_rgb, info.bg_rgb) }
+        check(direct_ratio == info.fg_bg_contrast_x100, "direct WCAG contrast matches")
+        check(info.fg_bg_contrast_x100 >= 450, "WCAG 2.1 AA >= 4.50:1")
+
+        let mut nz: u32 = 0
+        if info.ansi0 != 0 { nz = nz + 1 }
+        if info.ansi1 != 0 { nz = nz + 1 }
+        if info.ansi2 != 0 { nz = nz + 1 }
+        if info.ansi3 != 0 { nz = nz + 1 }
+        if info.ansi4 != 0 { nz = nz + 1 }
+        if info.ansi5 != 0 { nz = nz + 1 }
+        if info.ansi6 != 0 { nz = nz + 1 }
+        if info.ansi7 != 0 { nz = nz + 1 }
+        if info.ansi8 != 0 { nz = nz + 1 }
+        if info.ansi9 != 0 { nz = nz + 1 }
+        if info.ansi10 != 0 { nz = nz + 1 }
+        if info.ansi11 != 0 { nz = nz + 1 }
+        if info.ansi12 != 0 { nz = nz + 1 }
+        if info.ansi13 != 0 { nz = nz + 1 }
+        if info.ansi14 != 0 { nz = nz + 1 }
+        if info.ansi15 != 0 { nz = nz + 1 }
+        check(nz == 16, "all 16 ANSI colors populated")
+        i = i + 1
+    }
+
+    check(find_theme_ok("KovaDark", 0), "alias KovaDark")
+    check(find_theme_ok("catppuccin-mocha", 1), "alias catppuccin-mocha")
+    check(find_theme_ok("Catppuccin_Latte", 2), "alias Catppuccin_Latte")
+    check(find_theme_ok("TOKYO NIGHT", 3), "alias TOKYO NIGHT")
+    check(find_theme_ok("gruvbox-dark", 4), "alias gruvbox-dark")
+    check(find_theme_ok("github_light", 5), "alias github_light")
+    let bad_np = alloc_cstr("NonExistentTheme")
+    let idx_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    check(!unsafe { kova_terminal_theme_find_by_name(bad_np, idx_p) }, "reject NonExistentTheme")
+
+    unsafe {
+        kova_pty_pal_free(idx_p); kova_pty_pal_free(bad_np)
+        kova_pty_pal_free(name_p); kova_pty_pal_free(info_p)
+    }
+    println("[PASS] 6 contrast-verified built-in themes (all >= 4.50:1 WCAG AA)")
+}
+
+@io
+fn check_default_path(backend: u32, home: String, xdg: String, appdata: String, expected: String) -> void {
+    let hp = alloc_cstr(home)
+    let xp = alloc_cstr(xdg)
+    let ap = alloc_cstr(appdata)
+    let out = unsafe { kova_pty_pal_calloc(256, 1) }
+    let n = unsafe { kova_terminal_config_resolve_default_path(backend, hp, xp, ap, out, 256) }
+    check(n > 0 && cstr_eq_lit(out, expected), "default config path: " + expected)
+    unsafe { kova_pty_pal_free(out); kova_pty_pal_free(ap); kova_pty_pal_free(xp); kova_pty_pal_free(hp) }
+}
+
+@io
+fn test_platform_config_paths() -> void {
+    check_default_path(KOVA_PTY_BACKEND_LINUX_OPENPTY, "/home/alice", "", "", "/home/alice/.config/kova-terminal/config.toml")
+    check_default_path(KOVA_PTY_BACKEND_LINUX_OPENPTY, "/home/alice", "/xdg/cfg", "", "/xdg/cfg/kova-terminal/config.toml")
+    check_default_path(KOVA_PTY_BACKEND_MACOS_OPENPTY, "/Users/alice", "", "", "/Users/alice/Library/Application Support/kova-terminal/config.toml")
+    check_default_path(KOVA_PTY_BACKEND_WINDOWS_CONPTY, "C:\\Users\\alice", "", "C:\\Users\\alice\\AppData\\Roaming", "C:\\Users\\alice\\AppData\\Roaming\\kova-terminal\\config.toml")
+    println("[PASS] XDG / macOS / Windows default config path resolution")
+}
+
+@io
+fn test_config_parse_and_exact_line_errors() -> void {
+    let valid_toml = "# Kova Terminal user config\ntheme = \"Catppuccin Mocha\"\n[font]\nfamily = \"JetBrains Mono\"\nsize = 16.5\nline_height = 1.35\n[window]\npadding = 12.0\n[cursor]\nstyle = \"bar\"\n[scrollback]\nlimit = 25000\n[shell]\nprogram = \"pwsh.exe\"\nargs = [\"-NoLogo\", \"-NoProfile\"]\n[keybindings]\ncopy = \"ctrl+shift+c\"\npaste = \"ctrl+shift+v\"\n"
+
+    let cfg_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalConfigSnapshotC]())) }
+    let fam_p = unsafe { kova_pty_pal_calloc(64, 1) }
+    let sh_p = unsafe { kova_pty_pal_calloc(128, 1) }
+    let err_line_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    let err_msg_p = unsafe { kova_pty_pal_calloc(256, 1) }
+    unsafe { ptr_store[u32](builtin.bitcast[i64](err_line_p), 0, 999) }
+
+    let vp = alloc_cstr(valid_toml)
+    check(unsafe { kova_terminal_config_parse_toml(vp, builtin.bitcast[usize](byte_len(valid_toml)), cfg_p, fam_p, 64, sh_p, 128, err_line_p, err_msg_p, 256) },
+        "parse valid TOML")
+    unsafe { kova_pty_pal_free(vp) }
+
+    check(unsafe { ptr_load[u32](builtin.bitcast[i64](err_line_p), 0) } == 0, "err_line == 0")
+    let cfg = unsafe { ptr_load[TerminalConfigSnapshotC](builtin.bitcast[i64](cfg_p), 0) }
+    check(cfg.theme_index == 1, "theme_index == 1 (Catppuccin Mocha)")
+    check(abs_f32(cfg.font_size - 16.5) < 0.01, "font_size == 16.5")
+    check(abs_f32(cfg.line_height - 1.35) < 0.01, "line_height == 1.35")
+    check(abs_f32(cfg.padding - 12.0) < 0.01, "padding == 12.0")
+    check(cfg.cursor_style == 1, "cursor_style == bar")
+    check(cfg.scrollback_limit == 25000, "scrollback_limit == 25000")
+    check(cfg.shell_arg_count == 2, "shell_arg_count == 2")
+    check(cfg.keybinding_count == 2, "keybinding_count == 2")
+    check(cstr_eq_lit(fam_p, "JetBrains Mono"), "family == JetBrains Mono")
+    check(cstr_eq_lit(sh_p, "pwsh.exe"), "shell == pwsh.exe")
+
+    let bad1 = "# line 1\ntheme = \"Tokyo Night\"\nfont_family = \"Unterminated\n"
+    let b1p = alloc_cstr(bad1)
+    check(!unsafe { kova_terminal_config_parse_toml(b1p, builtin.bitcast[usize](byte_len(bad1)), cfg_p, fam_p, 64, sh_p, 128, err_line_p, err_msg_p, 256) },
+        "reject unterminated string on line 3")
+    unsafe { kova_pty_pal_free(b1p) }
+    check(unsafe { ptr_load[u32](builtin.bitcast[i64](err_line_p), 0) } == 3, "error reported at line 3")
+    check(cstr_contains_lit(err_msg_p, "line 3:"), "err_msg contains line 3:")
+    let cfg_after1 = unsafe { ptr_load[TerminalConfigSnapshotC](builtin.bitcast[i64](cfg_p), 0) }
+    check(cfg_after1.theme_index == 1 && abs_f32(cfg_after1.font_size - 16.5) < 0.01, "previous valid config preserved")
+
+    let bad2 = "padding = 10\nfont_size = 14\n\ntheme = \"Does Not Exist\"\n"
+    let b2p = alloc_cstr(bad2)
+    check(!unsafe { kova_terminal_config_parse_toml(b2p, builtin.bitcast[usize](byte_len(bad2)), cfg_p, fam_p, 64, sh_p, 128, err_line_p, err_msg_p, 256) },
+        "reject unknown theme on line 4")
+    unsafe { kova_pty_pal_free(b2p) }
+    check(unsafe { ptr_load[u32](builtin.bitcast[i64](err_line_p), 0) } == 4, "error reported at line 4")
+    check(cstr_contains_lit(err_msg_p, "line 4:"), "err_msg contains line 4:")
+    let cfg_after2 = unsafe { ptr_load[TerminalConfigSnapshotC](builtin.bitcast[i64](cfg_p), 0) }
+    check(cfg_after2.theme_index == 1, "previous valid config preserved after unknown theme")
+
+    unsafe {
+        kova_pty_pal_free(err_msg_p); kova_pty_pal_free(err_line_p)
+        kova_pty_pal_free(sh_p); kova_pty_pal_free(fam_p); kova_pty_pal_free(cfg_p)
+    }
+    println("[PASS] TOML config parser + exact line-number diagnostics & fallback preservation")
+}
+
+@io
+fn build_temp_toml_path() -> usize {
+    let dir = unsafe { kova_pty_pal_calloc(512, 1) }
+    let k1 = alloc_cstr("TEMP")
+    let mut n = unsafe { kova_pal_mux_getenv(k1, dir, 512) }
+    unsafe { kova_pty_pal_free(k1) }
+    if n == 0 {
+        let k2 = alloc_cstr("TMPDIR")
+        n = unsafe { kova_pal_mux_getenv(k2, dir, 512) }
+        unsafe { kova_pty_pal_free(k2) }
+    }
+    if n == 0 {
+        let fb = "/tmp"
+        let mut i: usize = 0
+        while i < 4 {
+            unsafe { ptr_store[u8](builtin.bitcast[i64](dir), builtin.bitcast[i64](i), builtin.truncate[u8](byte_at(fb, builtin.bitcast[i64](i)))) }
+            i = i + 1
+        }
+        n = 4
+    }
+    let sep: u8 = if unsafe { ptr_load[u8](builtin.bitcast[i64](dir), builtin.bitcast[i64](n - 1)) } == 47 ||
+                     unsafe { ptr_load[u8](builtin.bitcast[i64](dir), builtin.bitcast[i64](n - 1)) } == 92 { 0 } else { 47 }
+    let fname = "kova_terminal_a04_hot_reload.toml"
+    let flen = builtin.bitcast[usize](byte_len(fname))
+    let out = unsafe { kova_pty_pal_calloc(n + flen + 4, 1) }
+    let mut p: usize = 0
+    while p < n {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](dir), builtin.bitcast[i64](p)) }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out), builtin.bitcast[i64](p), b) }
+        p = p + 1
+    }
+    if sep != 0 {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out), builtin.bitcast[i64](p), sep) }
+        p = p + 1
+    }
+    let mut j: usize = 0
+    while j < flen {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out), builtin.bitcast[i64](p + j), builtin.truncate[u8](byte_at(fname, builtin.bitcast[i64](j)))) }
+        j = j + 1
+    }
+    unsafe { kova_pty_pal_free(dir) }
+    return out
+}
+
+@io
+fn test_live_hot_reload_under_100ms() -> void {
+    let tmp_path = build_temp_toml_path()
+
+    let host = unsafe { kova_ui_host_create(320.0, 160.0) }
+    check(host != 0, "create host")
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    check(dev != 0, "create dev")
+    let atlas = unsafe { kova_glyph_atlas_create(256, 256) }
+    check(atlas != 0, "create atlas")
+    let tex_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    check(unsafe { kova_gpu_texture_create(dev, 320, 160, tex_p) }, "create tex")
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_p), 0) }
+    let vt = unsafe { kova_vt_session_create(36, 8) }
+    check(vt != 0, "create vt")
+    let r2 = unsafe { kova_terminal_renderer_v2_create() }
+    check(r2 != 0, "create r2")
+
+    let greet = "Hot reload live session"
+    let gp = alloc_cstr(greet)
+    check(unsafe { kova_vt_session_feed(vt, gp, builtin.bitcast[usize](byte_len(greet))) }, "feed greeting")
+    unsafe { kova_pty_pal_free(gp) }
+
+    let cfg_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalConfigSnapshotC]())) }
+    let pal_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalThemeInfoC]())) }
+    let err_line_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    let err_msg_p = unsafe { kova_pty_pal_calloc(256, 1) }
+    let file_buf = unsafe { kova_pty_pal_calloc(1024, 1) }
+    let opts_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    let stats_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+    let rgba_sz: usize = 320 * 160 * 4
+    let rgba = unsafe { kova_pty_pal_calloc(rgba_sz, 1) }
+
+    // Initial save: Tokyo Night (#1A1B26)
+    let s1 = "theme = \"Tokyo Night\"\nfont_size = 14\n"
+    let s1p = alloc_cstr(s1)
+    check(unsafe { kova_pal_mux_write_secret_file(tmp_path, s1p, builtin.bitcast[usize](byte_len(s1))) }, "write toml 1")
+    unsafe { kova_pty_pal_free(s1p) }
+    let r1 = unsafe { kova_pal_mux_read_secret_file(tmp_path, file_buf, 1024) }
+    check(r1 > 0, "read toml 1")
+    check(unsafe { kova_terminal_config_parse_toml(file_buf, builtin.bitcast[usize](r1), cfg_p, 0, 0, 0, 0, err_line_p, err_msg_p, 256) },
+        "parse toml 1")
+    let cfg1 = unsafe { ptr_load[TerminalConfigSnapshotC](builtin.bitcast[i64](cfg_p), 0) }
+    check(cfg1.theme_index == 3, "Tokyo Night theme_index == 3")
+    check(unsafe { kova_terminal_theme_info(cfg1.theme_index, pal_p, 0, 0) }, "theme info 1")
+    let pal1 = unsafe { ptr_load[TerminalThemeInfoC](builtin.bitcast[i64](pal_p), 0) }
+    check(unsafe { kova_terminal_renderer_v2_set_theme(r2, pal1.fg_rgb, pal1.bg_rgb, pal1.cursor_rgb, pal1.selection_rgb, cfg1.cursor_style) },
+        "set Tokyo Night theme")
+
+    unsafe {
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_p), 0, TerminalRenderOptsC {
+            cell_width_px: 8.0, cell_height_px: 16.0, font_size_px: cfg1.font_size, padding_px: cfg1.padding,
+            sel_start_col: -1, sel_start_row: -1, sel_end_col: -1, sel_end_row: -1,
+        })
+    }
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_p, 100, 16, 1, 2, stats_p) }, "render 1")
+    check(!unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](stats_p), 0) }.skipped_idle, "render 1 not idle")
+    check(unsafe { kova_gpu_texture_readback_rgba(dev, tex, rgba, rgba_sz) }, "readback 1")
+    check(unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), 0) } == 0x1a &&
+          unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), 1) } == 0x1b &&
+          unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), 2) } == 0x26,
+        "corner pixel is Tokyo Night #1A1B26")
+
+    // Hot-reload save: GitHub Light (#FFFFFF) < 100 ms
+    let t0 = unsafe { kova_pal_mux_monotonic_ms() }
+    let s2 = "theme = \"GitHub Light\"\nfont_size = 16\n"
+    let s2p = alloc_cstr(s2)
+    check(unsafe { kova_pal_mux_write_secret_file(tmp_path, s2p, builtin.bitcast[usize](byte_len(s2))) }, "write toml 2")
+    unsafe { kova_pty_pal_free(s2p) }
+    let r2_len = unsafe { kova_pal_mux_read_secret_file(tmp_path, file_buf, 1024) }
+    check(r2_len > 0, "read toml 2")
+    check(unsafe { kova_terminal_config_parse_toml(file_buf, builtin.bitcast[usize](r2_len), cfg_p, 0, 0, 0, 0, err_line_p, err_msg_p, 256) },
+        "parse toml 2")
+    let cfg2 = unsafe { ptr_load[TerminalConfigSnapshotC](builtin.bitcast[i64](cfg_p), 0) }
+    check(cfg2.theme_index == 5, "GitHub Light theme_index == 5")
+    check(unsafe { kova_terminal_theme_info(cfg2.theme_index, pal_p, 0, 0) }, "theme info 2")
+    let pal2 = unsafe { ptr_load[TerminalThemeInfoC](builtin.bitcast[i64](pal_p), 0) }
+    check(unsafe { kova_terminal_renderer_v2_set_theme(r2, pal2.fg_rgb, pal2.bg_rgb, pal2.cursor_rgb, pal2.selection_rgb, cfg2.cursor_style) },
+        "set GitHub Light theme")
+    unsafe {
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_p), 0, TerminalRenderOptsC {
+            cell_width_px: 8.0, cell_height_px: 16.0, font_size_px: cfg2.font_size, padding_px: cfg2.padding,
+            sel_start_col: -1, sel_start_row: -1, sel_end_col: -1, sel_end_row: -1,
+        })
+    }
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_p, 120, 16, 2, 3, stats_p) }, "render 2")
+    let elapsed_ms = unsafe { kova_pal_mux_monotonic_ms() } - t0
+
+    check(!unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](stats_p), 0) }.skipped_idle, "render 2 not idle")
+    check(elapsed_ms < 100, "hot reload completed in < 100 ms")
+    check(unsafe { kova_gpu_texture_readback_rgba(dev, tex, rgba, rgba_sz) }, "readback 2")
+    check(unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), 0) } == 0xff &&
+          unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), 1) } == 0xff &&
+          unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), 2) } == 0xff,
+        "corner pixel is GitHub Light #FFFFFF")
+
+    let row0 = unsafe { kova_pty_pal_calloc(36, builtin.bitcast[usize](sizeof[VtCellC]())) }
+    check(unsafe { kova_vt_session_read_row(vt, 0, row0, 36) }, "read row 0 after hot reload")
+    check(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row0), 0) }.codepoint == 72 &&
+          unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row0), 1) }.codepoint == 111 &&
+          unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row0), 2) }.codepoint == 116,
+        "VT text survived hot reload untouched")
+
+    unsafe {
+        kova_pal_mux_unlink_file(tmp_path)
+        kova_pty_pal_free(row0); kova_pty_pal_free(rgba); kova_pty_pal_free(stats_p); kova_pty_pal_free(opts_p)
+        kova_pty_pal_free(file_buf); kova_pty_pal_free(err_msg_p); kova_pty_pal_free(err_line_p)
+        kova_pty_pal_free(pal_p); kova_pty_pal_free(cfg_p); kova_pty_pal_free(tex_p); kova_pty_pal_free(tmp_path)
+        kova_terminal_renderer_v2_destroy(r2)
+        kova_vt_session_destroy(vt)
+        kova_gpu_texture_release(dev, tex)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+    }
+    println("[PASS] Live config hot reload (< 100 ms) updated palette without restarting VT session")
+}
+
+fn sample_is_bg(buf: usize, x: u32, y: u32) -> bool {
+    let off: usize = ((y as usize) * 320 + (x as usize)) * 4
+    return unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](off)) } == 0x0d &&
+           unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](off + 1)) } == 0x11 &&
+           unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](off + 2)) } == 0x17
+}
+
+@io
+fn test_cjk_ime_preedit_overlay_and_zero_ghosting() -> void {
+    let host = unsafe { kova_ui_host_create(320.0, 160.0) }
+    check(host != 0, "create host")
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    check(dev != 0, "create dev")
+    let atlas = unsafe { kova_glyph_atlas_create(256, 256) }
+    check(atlas != 0, "create atlas")
+    let tex_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    check(unsafe { kova_gpu_texture_create(dev, 320, 160, tex_p) }, "create tex")
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_p), 0) }
+    let vt = unsafe { kova_vt_session_create(20, 6) }
+    check(vt != 0, "create vt")
+    let r2 = unsafe { kova_terminal_renderer_v2_create() }
+    check(r2 != 0, "create r2")
+
+    let mv = "\x1b[3;5H"
+    let mvp = alloc_cstr(mv)
+    check(unsafe { kova_vt_session_feed(vt, mvp, builtin.bitcast[usize](byte_len(mv))) }, "move cursor to 3;5")
+    unsafe { kova_pty_pal_free(mvp) }
+
+    // Mixed CJK + ASCII preedit: "中文a" (UTF-8: E4 B8 AD E6 96 87 61 -> 2 + 2 + 1 = 5 cells)
+    let cjk = "中文a"
+    let cjkp = alloc_cstr(cjk)
+    let cjk_len = builtin.bitcast[usize](byte_len(cjk))
+    check(unsafe { kova_terminal_set_ime_preedit(vt, cjkp, cjk_len) }, "set CJK IME preedit")
+
+    let bounds = UiRectC { x: 0.0, y: 0.0, w: 320.0, h: 160.0 }
+    let geom_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalImeOverlayGeomC]())) }
+    check(unsafe { kova_terminal_ime_overlay_geometry(vt, bounds, 8.0, 10.0, 20.0, geom_p) }, "ime geom 1")
+    let geom = unsafe { ptr_load[TerminalImeOverlayGeomC](builtin.bitcast[i64](geom_p), 0) }
+    check(geom.active, "ime active")
+    check(geom.row == 2, "ime row == 2")
+    check(geom.start_col == 4, "ime start_col == 4")
+    check(geom.total_cells == 5, "ime total_cells == 5")
+    check(geom.glyph_count == 3, "ime glyph_count == 3")
+    check(abs_f32(geom.caret_rect.x - 48.0) < 0.01, "caret x == 48")
+    check(abs_f32(geom.caret_rect.y - 48.0) < 0.01, "caret y == 48")
+    check(abs_f32(geom.overlay_rect.w - 50.0) < 0.01, "overlay w == 50")
+
+    let opts_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_p), 0, TerminalRenderOptsC {
+            cell_width_px: 10.0, cell_height_px: 20.0, font_size_px: 14.0, padding_px: 8.0,
+            sel_start_col: -1, sel_start_row: -1, sel_end_col: -1, sel_end_row: -1,
+        })
+    }
+    let stats_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_p, 200, 16, 1, 2, stats_p) }, "render with IME")
+    let st1 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](stats_p), 0) }
+    check(!st1.skipped_idle && st1.glyph_draws >= 3, "IME rendered >= 3 glyphs")
+
+    let rgba_sz: usize = 320 * 160 * 4
+    let rgba = unsafe { kova_pty_pal_calloc(rgba_sz, 1) }
+    check(unsafe { kova_gpu_texture_readback_rgba(dev, tex, rgba, rgba_sz) }, "readback with IME")
+    check(!sample_is_bg(rgba, 73, 58), "opaque IME overlay painted over col 6")
+
+    // Commit / clear IME preedit -> zero ghosting
+    let empty_p = alloc_cstr("")
+    check(unsafe { kova_terminal_set_ime_preedit(vt, empty_p, 0) }, "clear IME preedit")
+    unsafe { kova_pty_pal_free(empty_p) }
+    check(unsafe { kova_terminal_ime_overlay_geometry(vt, bounds, 8.0, 10.0, 20.0, geom_p) }, "ime geom cleared")
+    let g2 = unsafe { ptr_load[TerminalImeOverlayGeomC](builtin.bitcast[i64](geom_p), 0) }
+    check(!g2.active && g2.total_cells == 0, "IME inactive after commit")
+
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_p, 220, 16, 2, 3, stats_p) }, "render after commit")
+    let st2 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](stats_p), 0) }
+    check(!st2.skipped_idle && st2.dirty_rows_painted >= 1, "dirty row repainted on commit")
+    check(unsafe { kova_gpu_texture_readback_rgba(dev, tex, rgba, rgba_sz) }, "readback after commit")
+    check(sample_is_bg(rgba, 73, 58), "zero ghosting at col 6 after IME commit")
+
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_p, 240, 16, 3, 4, stats_p) }, "idle render after commit")
+    check(unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](stats_p), 0) }.skipped_idle, "idle frame skipped")
+
+    // Right-edge clamping: move cursor to col 18 (cols=20), 5-cell preedit shifts left to start_col=15
+    let nr = "\x1b[3;19H"
+    let nrp = alloc_cstr(nr)
+    check(unsafe { kova_vt_session_feed(vt, nrp, builtin.bitcast[usize](byte_len(nr))) }, "move near right edge")
+    unsafe { kova_pty_pal_free(nrp) }
+    check(unsafe { kova_terminal_set_ime_preedit(vt, cjkp, cjk_len) }, "set right-edge preedit")
+    check(unsafe { kova_terminal_ime_overlay_geometry(vt, bounds, 8.0, 10.0, 20.0, geom_p) }, "ime geom clamped")
+    let g3 = unsafe { ptr_load[TerminalImeOverlayGeomC](builtin.bitcast[i64](geom_p), 0) }
+    check(g3.active && g3.start_col == 15 && g3.total_cells == 5, "right-edge clamp start_col == 15")
+
+    unsafe {
+        kova_pty_pal_free(rgba); kova_pty_pal_free(stats_p); kova_pty_pal_free(opts_p)
+        kova_pty_pal_free(geom_p); kova_pty_pal_free(cjkp); kova_pty_pal_free(tex_p)
+        kova_terminal_renderer_v2_destroy(r2)
+        kova_vt_session_destroy(vt)
+        kova_gpu_texture_release(dev, tex)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+    }
+    println("[PASS] CJK IME double-width overlay geometry, rendering & zero ghosting on commit")
+}
+
+@export
+@io
+pub fn kova_test_main(argc: i32, argv: usize) -> i32 {
+    let _ = argc
+    let _ = argv
+    test_six_builtin_themes_and_contrast()
+    test_platform_config_paths()
+    test_config_parse_and_exact_line_errors()
+    test_live_hot_reload_under_100ms()
+    test_cjk_ime_preedit_overlay_and_zero_ghosting()
+    println("ALL TERMINA-4 CONFIG / THEMES / IME TESTS PASSED!")
+    return 0
+}

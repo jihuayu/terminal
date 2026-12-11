@@ -282,24 +282,23 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_stage3_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_stage3_tests COMMAND kova_terminal_stage3_tests)
 
-    add_executable(kova_terminal_a01_host_tests tests/test_terminal_a01_host.cpp)
-    target_include_directories(kova_terminal_a01_host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_a01_host_tests PRIVATE kova_terminal)
-    add_test(NAME kova_terminal_a01_host_tests COMMAND kova_terminal_a01_host_tests)
+    kova_add_pure_kova_test(kova_terminal_a01_host_tests tests/test_terminal_a01_host.kova)
+    if(WIN32)
+        add_test(NAME kova_terminal_a01_host_tests
+            COMMAND kova_terminal_a01_host_tests "--pty-child=$<TARGET_FILE:kova_terminal_pty_test_child>")
+    else()
+        add_test(NAME kova_terminal_a01_host_tests COMMAND kova_terminal_a01_host_tests)
+    endif()
 
     add_executable(kova_terminal_input_encoder_tests tests/input_encoder/test_input_encoder_cabi.cpp)
     target_include_directories(kova_terminal_input_encoder_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
     target_link_libraries(kova_terminal_input_encoder_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_input_encoder_tests COMMAND kova_terminal_input_encoder_tests)
 
-    add_executable(kova_terminal_a04_config_ime_tests tests/test_terminal_a04_config_ime.cpp)
-    target_include_directories(kova_terminal_a04_config_ime_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_a04_config_ime_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_a04_config_ime_tests tests/test_terminal_a04_config_ime.kova)
     add_test(NAME kova_terminal_a04_config_ime_tests COMMAND kova_terminal_a04_config_ime_tests)
 
-    add_executable(kova_terminal_a03_scrollback_tests tests/test_terminal_a03_scrollback.cpp)
-    target_include_directories(kova_terminal_a03_scrollback_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_a03_scrollback_tests PRIVATE kova_terminal)
+    kova_add_pure_kova_test(kova_terminal_a03_scrollback_tests tests/test_terminal_a03_scrollback.kova)
     add_test(NAME kova_terminal_a03_scrollback_tests COMMAND kova_terminal_a03_scrollback_tests)
 
     add_executable(kova_terminal_vt_editing_scroll_tests tests/vt_editing_scroll/test_vt_editing_scroll.cpp)
@@ -334,12 +333,9 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_vi_hints_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_vi_hints_tests COMMAND kova_terminal_vi_hints_tests)
 
-    add_executable(kova_terminal_shell_integration_tests tests/shell_integration/test_shell_integration.cpp)
-    target_include_directories(kova_terminal_shell_integration_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_compile_definitions(kova_terminal_shell_integration_tests PRIVATE
-        "KOVA_TERMINAL_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
-    target_link_libraries(kova_terminal_shell_integration_tests PRIVATE kova_terminal)
-    add_test(NAME kova_terminal_shell_integration_tests COMMAND kova_terminal_shell_integration_tests)
+    kova_add_pure_kova_test(kova_terminal_shell_integration_tests tests/shell_integration/test_shell_integration.kova)
+    add_test(NAME kova_terminal_shell_integration_tests
+        COMMAND kova_terminal_shell_integration_tests "--source-dir=${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_executable(kova_terminal_inspector_tests tests/inspector/test_terminal_inspector.cpp)
     target_include_directories(kova_terminal_inspector_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
@@ -376,10 +372,13 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_vt_colors_sgr_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_vt_colors_sgr_tests COMMAND kova_terminal_vt_colors_sgr_tests)
 
-    add_executable(kova_terminal_command_editor_tests tests/command_editor/test_command_editor.cpp)
-    target_include_directories(kova_terminal_command_editor_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_command_editor_tests PRIVATE kova_terminal)
-    add_test(NAME kova_terminal_command_editor_tests COMMAND kova_terminal_command_editor_tests)
+    kova_add_pure_kova_test(kova_terminal_command_editor_tests tests/command_editor/test_command_editor.kova)
+    if(WIN32)
+        add_test(NAME kova_terminal_command_editor_tests
+            COMMAND kova_terminal_command_editor_tests "--pty-child=$<TARGET_FILE:kova_terminal_pty_test_child>")
+    else()
+        add_test(NAME kova_terminal_command_editor_tests COMMAND kova_terminal_command_editor_tests)
+    endif()
 
     add_executable(kova_terminal_sdk_tests tests/sdk/test_terminal_sdk.cpp)
     target_include_directories(kova_terminal_sdk_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")

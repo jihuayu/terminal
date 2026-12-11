@@ -1,0 +1,564 @@
+//! Pure-Kova Desktop Host & Real PTY Integration Suite (migrated from test_terminal_a01_host.cpp).
+//! Preserves 100% of assertions:
+//!   1. WorkbenchV3 send_input_to_owner routes through bound PTY actor (not directly to VT)
+//!   2. DSR (\x1b[5n, \x1b[6n) & DA (\x1b[c) replies flush to PTY master & empty reply queue
+//!   3. Real OS shell spawn with TERM=xterm-256color, COLORTERM=truecolor, live resize & graceful exit
+//!   4. DEC 2026 synchronized output hold, timeout fallback, and idle zero-redraw skip
+
+import std.fmt.{println}
+import std.text.{byte_at, byte_len}
+
+const KOVA_PTY_BACKEND_WINDOWS_CONPTY: u32 = 3
+
+@repr(c)
+struct VtCellC {
+    codepoint: u32,
+    fg_rgb: u32,
+    bg_rgb: u32,
+    width: u8,
+    attrs: u8,
+    reserved: u16,
+}
+
+@repr(c)
+struct VtStateSnapshotC {
+    cols: u32,
+    rows: u32,
+    cursor_col: u32,
+    cursor_row: u32,
+    cursor_visible: bool,
+    alternate_screen: bool,
+    app_cursor_keys: bool,
+    bracketed_paste: bool,
+    focus_reporting: bool,
+    mouse_sgr_1006: bool,
+    sync_output_2026: bool,
+    frame_generation: u64,
+}
+
+@repr(c)
+struct GpuTextureHandleC {
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    width: u32,
+    height: u32,
+}
+
+@repr(c)
+struct TerminalRenderOptsC {
+    cell_width_px: f32,
+    cell_height_px: f32,
+    font_size_px: f32,
+    padding_px: f32,
+    sel_start_col: i32,
+    sel_start_row: i32,
+    sel_end_col: i32,
+    sel_end_row: i32,
+}
+
+@repr(c)
+struct TerminalRenderV2StatsC {
+    bg_span_draws: u32,
+    glyph_draws: u32,
+    dirty_rows_painted: u32,
+    staging_slot_used: u32,
+    skipped_idle: bool,
+    held_by_sync_2026: bool,
+}
+
+extern "c" fn exit(code: i32) -> void
+extern "c" fn kova_pty_pal_calloc(n: usize, sz: usize) -> usize
+extern "c" fn kova_pty_pal_free(ptr: usize) -> void
+extern "c" fn kova_pal_pty_backend_kind() -> u32
+extern "c" fn kova_pal_mux_monotonic_ms() -> u64
+extern "c" fn kova_pal_mux_sleep_ms(ms: u32) -> void
+extern "c" fn kova_pal_mux_setenv(name: usize, value: usize) -> bool
+
+extern "c" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
+extern "c" fn kova_vt_session_destroy(session: usize) -> void
+extern "c" fn kova_vt_session_feed(session: usize, bytes: usize, len: usize) -> bool
+extern "c" fn kova_vt_session_snapshot_state(session: usize, out_state: usize) -> bool
+extern "c" fn kova_vt_session_read_row(session: usize, row: u32, out_cells: usize, max_cells: usize) -> bool
+extern "c" fn kova_vt_session_drain_pty_reply(session: usize, out_bytes: usize, buf_cap: usize) -> usize
+extern "c" fn kova_vt_session_set_clock_ms(session: usize, now_ms: u64) -> void
+
+extern "c" fn kova_pty_actor_spawn(prog: usize, argv: usize, cols: u16, rows: u16, ring_cap: usize) -> usize
+extern "c" fn kova_pty_actor_destroy(actor: usize) -> void
+extern "c" fn kova_pty_actor_resize(actor: usize, cols: u16, rows: u16) -> bool
+extern "c" fn kova_pty_actor_pump(actor: usize, max_batch: usize) -> usize
+extern "c" fn kova_pty_actor_flush_vt_replies(actor: usize) -> usize
+extern "c" fn kova_pty_actor_vt_session(actor: usize) -> usize
+extern "c" fn kova_pty_actor_has_exited(actor: usize, out_exit_code: usize) -> bool
+
+extern "c" fn kova_terminal_workbench_v3_create() -> usize
+extern "c" fn kova_terminal_workbench_v3_destroy(wb: usize) -> void
+extern "c" fn kova_terminal_workbench_v3_open_pane(wb: usize, pane_id: u64, tab_id: u64, vt: usize, role: u32) -> bool
+extern "c" fn kova_terminal_workbench_v3_bind_pane_pty(wb: usize, pane_id: u64, actor: usize) -> bool
+extern "c" fn kova_terminal_workbench_v3_send_input_to_owner(wb: usize, bytes: usize, len: usize) -> bool
+
+extern "c" fn kova_ui_host_create(w: f32, h: f32) -> usize
+extern "c" fn kova_ui_host_destroy(host: usize) -> void
+extern "c" fn kova_gpu_device_create_for_host(host: usize) -> usize
+extern "c" fn kova_gpu_device_destroy(dev: usize) -> void
+extern "c" fn kova_glyph_atlas_create(w: u32, h: u32) -> usize
+extern "c" fn kova_glyph_atlas_destroy(atlas: usize) -> void
+extern "c" fn kova_gpu_texture_create(dev: usize, w: u32, h: u32, out_tex: usize) -> bool
+extern "c" fn kova_gpu_texture_release(dev: usize, tex: GpuTextureHandleC) -> void
+extern "c" fn kova_terminal_renderer_v2_create() -> usize
+extern "c" fn kova_terminal_renderer_v2_destroy(r2: usize) -> void
+extern "c" fn kova_terminal_renderer_v2_render_incremental(
+        r2: usize, dev: usize, tex: GpuTextureHandleC, atlas: usize, vt: usize, opts: usize,
+        now_ms: u64, sync_timeout_ms: u64, completed_fence: u64, submit_fence: u64, out_stats: usize,
+    ) -> bool
+
+@io
+fn check(cond: bool, msg: String) -> void {
+    if !cond {
+        println("FAIL [terminal_a01_host]: " + msg)
+        unsafe { exit(1) }
+    }
+}
+
+@io
+fn alloc_cstr(s: String) -> usize {
+    let n = builtin.bitcast[usize](byte_len(s))
+    let p = unsafe { kova_pty_pal_calloc(n + 1, 1) }
+    let mut i: usize = 0
+    while i < n {
+        let b = byte_at(s, builtin.bitcast[i64](i))
+        unsafe { ptr_store[u8](builtin.bitcast[i64](p), builtin.bitcast[i64](i), builtin.truncate[u8](b)) }
+        i = i + 1
+    }
+    return p
+}
+
+fn cstr_len(ptr: usize) -> usize {
+    if ptr == 0 { return 0 }
+    let mut n: usize = 0
+    while unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](n)) } != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+fn buf_starts_with(ptr: usize, len: usize, prefix: String) -> bool {
+    let plen = builtin.bitcast[usize](byte_len(prefix))
+    if len < plen { return false }
+    let mut i: usize = 0
+    while i < plen {
+        if unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i)) } != builtin.truncate[u8](byte_at(prefix, builtin.bitcast[i64](i))) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn buf_contains_lit(hay: usize, hlen: usize, needle: String) -> bool {
+    let nlen = builtin.bitcast[usize](byte_len(needle))
+    if nlen == 0 { return true }
+    if hlen < nlen { return false }
+    let limit = hlen - nlen
+    let first = builtin.truncate[u8](byte_at(needle, 0))
+    let mut i: usize = 0
+    while i <= limit {
+        if unsafe { ptr_load[u8](builtin.bitcast[i64](hay), builtin.bitcast[i64](i)) } == first {
+            let mut j: usize = 1
+            let mut ok = true
+            while j < nlen {
+                if unsafe { ptr_load[u8](builtin.bitcast[i64](hay), builtin.bitcast[i64](i + j)) } != builtin.truncate[u8](byte_at(needle, builtin.bitcast[i64](j))) {
+                    ok = false
+                    break
+                }
+                j = j + 1
+            }
+            if ok { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@io
+fn resolve_pty_child_path(argc: i32, argv: usize) -> usize {
+    let mut i: i32 = 1
+    while i < argc {
+        let arg = unsafe { ptr_load[usize](builtin.bitcast[i64](argv), i as i64) }
+        let alen = cstr_len(arg)
+        if buf_starts_with(arg, alen, "--pty-child=") {
+            let sub_len = alen - 12
+            let out = unsafe { kova_pty_pal_calloc(sub_len + 1, 1) }
+            let mut k: usize = 0
+            while k < sub_len {
+                let b = unsafe { ptr_load[u8](builtin.bitcast[i64](arg), builtin.bitcast[i64](12 + k)) }
+                unsafe { ptr_store[u8](builtin.bitcast[i64](out), builtin.bitcast[i64](k), b) }
+                k = k + 1
+            }
+            return out
+        }
+        i = i + 1
+    }
+    // Fallback: locate kova_terminal_pty_test_child.exe beside argv[0]
+    let exe = unsafe { ptr_load[usize](builtin.bitcast[i64](argv), 0) }
+    let elen = cstr_len(exe)
+    let mut slash: i64 = -1
+    let mut k: usize = 0
+    while k < elen {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](exe), builtin.bitcast[i64](k)) }
+        if b == 47 || b == 92 { slash = builtin.bitcast[i64](k) }
+        k = k + 1
+    }
+    let suffix = "kova_terminal_pty_test_child.exe"
+    let slen = builtin.bitcast[usize](byte_len(suffix))
+    let dir_len: usize = if slash >= 0 { builtin.bitcast[usize](slash + 1) } else { 0 }
+    let out = unsafe { kova_pty_pal_calloc(dir_len + slen + 1, 1) }
+    k = 0
+    while k < dir_len {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](exe), builtin.bitcast[i64](k)) }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out), builtin.bitcast[i64](k), b) }
+        k = k + 1
+    }
+    k = 0
+    while k < slen {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out), builtin.bitcast[i64](dir_len + k), builtin.truncate[u8](byte_at(suffix, builtin.bitcast[i64](k)))) }
+        k = k + 1
+    }
+    return out
+}
+
+@io
+fn screen_contains(vt: usize, needle: String) -> bool {
+    let st_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[VtStateSnapshotC]())) }
+    if !unsafe { kova_vt_session_snapshot_state(vt, st_ptr) } {
+        unsafe { kova_pty_pal_free(st_ptr) }
+        return false
+    }
+    let st = unsafe { ptr_load[VtStateSnapshotC](builtin.bitcast[i64](st_ptr), 0) }
+    unsafe { kova_pty_pal_free(st_ptr) }
+
+    let row_buf = unsafe { kova_pty_pal_calloc(st.cols as usize, builtin.bitcast[usize](sizeof[VtCellC]())) }
+    let cap = ((st.cols as usize) + 1) * (st.rows as usize) + 1
+    let text = unsafe { kova_pty_pal_calloc(cap, 1) }
+    let mut pos: usize = 0
+    let mut r: u32 = 0
+    while r < st.rows {
+        if unsafe { kova_vt_session_read_row(vt, r, row_buf, st.cols as usize) } {
+            let mut c: u32 = 0
+            while c < st.cols {
+                let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row_buf), c as i64) }
+                if cell.codepoint >= 32 && cell.codepoint < 127 {
+                    unsafe { ptr_store[u8](builtin.bitcast[i64](text), builtin.bitcast[i64](pos), builtin.truncate[u8](cell.codepoint)) }
+                    pos = pos + 1
+                } else if cell.codepoint == 0 {
+                    unsafe { ptr_store[u8](builtin.bitcast[i64](text), builtin.bitcast[i64](pos), 32) }
+                    pos = pos + 1
+                }
+                c = c + 1
+            }
+            unsafe { ptr_store[u8](builtin.bitcast[i64](text), builtin.bitcast[i64](pos), 10) }
+            pos = pos + 1
+        }
+        r = r + 1
+    }
+    let found = buf_contains_lit(text, pos, needle)
+    unsafe {
+        kova_pty_pal_free(row_buf)
+        kova_pty_pal_free(text)
+    }
+    return found
+}
+
+@io
+fn wait_for_screen_substring(actor: usize, needle: String, timeout_ms: u64) -> bool {
+    let vt = unsafe { kova_pty_actor_vt_session(actor) }
+    let deadline = unsafe { kova_pal_mux_monotonic_ms() } + timeout_ms
+    while unsafe { kova_pal_mux_monotonic_ms() } < deadline {
+        let _ = unsafe { kova_pty_actor_pump(actor, 65536) }
+        if screen_contains(vt, needle) { return true }
+        unsafe { kova_pal_mux_sleep_ms(10) }
+    }
+    return screen_contains(vt, needle)
+}
+
+@io
+fn wait_for_exit_and_drain(actor: usize, out_code_ptr: usize, timeout_ms: u64) -> bool {
+    let deadline = unsafe { kova_pal_mux_monotonic_ms() } + timeout_ms
+    while unsafe { kova_pal_mux_monotonic_ms() } < deadline {
+        let _ = unsafe { kova_pty_actor_pump(actor, 65536) }
+        if unsafe { kova_pty_actor_has_exited(actor, out_code_ptr) } {
+            let mut i: u32 = 0
+            while i < 32 {
+                if unsafe { kova_pty_actor_pump(actor, 65536) } == 0 { break }
+                i = i + 1
+            }
+            return true
+        }
+        unsafe { kova_pal_mux_sleep_ms(10) }
+    }
+    return unsafe { kova_pty_actor_has_exited(actor, out_code_ptr) }
+}
+
+@io
+fn spawn_hello_child(win_child: usize) -> usize {
+    let is_win = unsafe { kova_pal_pty_backend_kind() } == KOVA_PTY_BACKEND_WINDOWS_CONPTY
+    if is_win {
+        let a1 = alloc_cstr("hello")
+        let argv = unsafe { kova_pty_pal_calloc(3, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv), 0, win_child)
+            ptr_store[usize](builtin.bitcast[i64](argv), 1, a1)
+            ptr_store[usize](builtin.bitcast[i64](argv), 2, 0)
+        }
+        let actor = unsafe { kova_pty_actor_spawn(win_child, argv, 80, 24, 65536) }
+        unsafe { kova_pty_pal_free(argv); kova_pty_pal_free(a1) }
+        return actor
+    } else {
+        let sh = alloc_cstr("/bin/sh")
+        let a1 = alloc_cstr("-c")
+        let a2 = alloc_cstr("printf 'PTY_HELLO\\n'; read line; printf 'GOT:%s\\n' \"$line\"")
+        let argv = unsafe { kova_pty_pal_calloc(4, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv), 0, sh)
+            ptr_store[usize](builtin.bitcast[i64](argv), 1, a1)
+            ptr_store[usize](builtin.bitcast[i64](argv), 2, a2)
+            ptr_store[usize](builtin.bitcast[i64](argv), 3, 0)
+        }
+        let actor = unsafe { kova_pty_actor_spawn(sh, argv, 80, 24, 65536) }
+        unsafe { kova_pty_pal_free(argv); kova_pty_pal_free(a2); kova_pty_pal_free(a1); kova_pty_pal_free(sh) }
+        return actor
+    }
+}
+
+@io
+fn feed_lit(vt: usize, s: String) -> bool {
+    let n = builtin.bitcast[usize](byte_len(s))
+    let p = alloc_cstr(s)
+    let ok = unsafe { kova_vt_session_feed(vt, p, n) }
+    unsafe { kova_pty_pal_free(p) }
+    return ok
+}
+
+// 1. WorkbenchV3 send_input_to_owner writes to bound PTY actor (not directly into VT screen!)
+@io
+fn test_workbench_v3_routes_input_to_bound_pty(win_child: usize) -> void {
+    let is_win = unsafe { kova_pal_pty_backend_kind() } == KOVA_PTY_BACKEND_WINDOWS_CONPTY
+    let actor = spawn_hello_child(win_child)
+    check(actor != 0, "spawn PTY child for workbench routing test")
+    check(wait_for_screen_substring(actor, "PTY_HELLO", 8000), "initial child prompt visible")
+
+    let vt = unsafe { kova_pty_actor_vt_session(actor) }
+    let wb = unsafe { kova_terminal_workbench_v3_create() }
+    check(wb != 0, "create workbench v3")
+    check(unsafe { kova_terminal_workbench_v3_open_pane(wb, 1, 1, vt, 0) }, "open pane 1")
+    check(unsafe { kova_terminal_workbench_v3_bind_pane_pty(wb, 1, actor) }, "bind pane 1 to real PTY actor")
+
+    let inp = if is_win { "workbench_pty_ok\r" } else { "workbench_pty_ok\n" }
+    let inp_p = alloc_cstr(inp)
+    check(unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, inp_p, builtin.bitcast[usize](byte_len(inp))) },
+        "send_input_to_owner writes to bound PTY actor")
+    unsafe { kova_pty_pal_free(inp_p) }
+
+    check(wait_for_screen_substring(actor, "GOT:workbench_pty_ok", 8000),
+        "child received workbench input over PTY and echoed GOT:workbench_pty_ok")
+
+    let ec_ptr = unsafe { kova_pty_pal_calloc(1, 4) }
+    unsafe { ptr_store[i32](builtin.bitcast[i64](ec_ptr), 0, -1) }
+    check(wait_for_exit_and_drain(actor, ec_ptr, 8000), "child exited cleanly")
+    let exit_code = unsafe { ptr_load[i32](builtin.bitcast[i64](ec_ptr), 0) }
+    check(exit_code == 0, "child exit code 0")
+
+    unsafe {
+        kova_pty_pal_free(ec_ptr)
+        kova_terminal_workbench_v3_destroy(wb)
+        kova_pty_actor_destroy(actor)
+    }
+}
+
+// 2. DSR (\x1b[5n, \x1b[6n) and DA (\x1b[c) replies flush back into PTY master
+@io
+fn test_dsr_and_da_replies_flush_to_pty_master(win_child: usize) -> void {
+    let actor = spawn_hello_child(win_child)
+    check(actor != 0, "spawn PTY child for DSR/DA reply flush test")
+    check(wait_for_screen_substring(actor, "PTY_HELLO", 8000), "child started")
+
+    let vt = unsafe { kova_pty_actor_vt_session(actor) }
+    check(feed_lit(vt, "\x1b[5n\x1b[6n\x1b[c"), "feed DSR/CPR/DA queries")
+
+    let flushed = unsafe { kova_pty_actor_flush_vt_replies(actor) }
+    check(flushed >= 10, "DSR + CPR + DA reply bytes flushed to PTY master")
+
+    let leftover = unsafe { kova_pty_pal_calloc(64, 1) }
+    check(unsafe { kova_vt_session_drain_pty_reply(vt, leftover, 64) } == 0,
+        "reply queue emptied after flush_vt_replies")
+
+    check(feed_lit(vt, "\x1b[c"), "feed DA query")
+    let _ = unsafe { kova_pty_actor_pump(actor, 4096) }
+    check(unsafe { kova_vt_session_drain_pty_reply(vt, leftover, 64) } == 0,
+        "kova_pty_actor_pump flushed pending DA reply even with 0 rx bytes")
+
+    unsafe {
+        kova_pty_pal_free(leftover)
+        kova_pty_actor_destroy(actor)
+    }
+}
+
+@io
+fn spawn_shell_cmd(prog: String, a1: String, a2: String, a3: String, a4: String, has_a3: bool) -> usize {
+    let p0 = alloc_cstr(prog)
+    let p1 = alloc_cstr(a1)
+    let p2 = alloc_cstr(a2)
+    let p3 = if has_a3 { alloc_cstr(a3) } else { 0 }
+    let p4 = if has_a3 { alloc_cstr(a4) } else { 0 }
+    let argv = unsafe { kova_pty_pal_calloc(6, 8) }
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](argv), 0, p0)
+        ptr_store[usize](builtin.bitcast[i64](argv), 1, p1)
+        ptr_store[usize](builtin.bitcast[i64](argv), 2, p2)
+        ptr_store[usize](builtin.bitcast[i64](argv), 3, p3)
+        ptr_store[usize](builtin.bitcast[i64](argv), 4, p4)
+        ptr_store[usize](builtin.bitcast[i64](argv), 5, 0)
+    }
+    let actor = unsafe { kova_pty_actor_spawn(p0, argv, 90, 28, 262144) }
+    unsafe {
+        kova_pty_pal_free(argv)
+        if p4 != 0 { kova_pty_pal_free(p4) }
+        if p3 != 0 { kova_pty_pal_free(p3) }
+        kova_pty_pal_free(p2)
+        kova_pty_pal_free(p1)
+        kova_pty_pal_free(p0)
+    }
+    return actor
+}
+
+// 3. Real OS Shell spawn with TERM=xterm-256color, COLORTERM=truecolor, resize & graceful exit
+@io
+fn test_real_shell_env_resize_and_graceful_exit() -> void {
+    let k_term = alloc_cstr("TERM")
+    let v_term = alloc_cstr("xterm-256color")
+    let k_ct = alloc_cstr("COLORTERM")
+    let v_ct = alloc_cstr("truecolor")
+    let _ = unsafe { kova_pal_mux_setenv(k_term, v_term) }
+    let _ = unsafe { kova_pal_mux_setenv(k_ct, v_ct) }
+    unsafe {
+        kova_pty_pal_free(k_term); kova_pty_pal_free(v_term)
+        kova_pty_pal_free(k_ct); kova_pty_pal_free(v_ct)
+    }
+
+    let is_win = unsafe { kova_pal_pty_backend_kind() } == KOVA_PTY_BACKEND_WINDOWS_CONPTY
+    let mut actor: usize = 0
+    if is_win {
+        let ps_cmd = "Write-Output \"SHELL_ENV:$($env:TERM)|$($env:COLORTERM)\"; exit 0"
+        actor = spawn_shell_cmd("pwsh.exe", "-NoLogo", "-NoProfile", "-Command", ps_cmd, true)
+        if actor == 0 {
+            actor = spawn_shell_cmd("powershell.exe", "-NoLogo", "-NoProfile", "-Command", ps_cmd, true)
+        }
+        if actor == 0 {
+            actor = spawn_shell_cmd("cmd.exe", "/C", "echo SHELL_ENV:%TERM%|%COLORTERM%", "", "", false)
+        }
+    } else {
+        actor = spawn_shell_cmd("/bin/sh", "-c", "printf 'SHELL_ENV:%s|%s\\n' \"$TERM\" \"$COLORTERM\"", "", "", false)
+    }
+    check(actor != 0, "spawn real OS shell")
+
+    check(unsafe { kova_pty_actor_resize(actor, 110, 34) }, "resize PTY + VT session to 110x34")
+    let vt = unsafe { kova_pty_actor_vt_session(actor) }
+    let st_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[VtStateSnapshotC]())) }
+    check(unsafe { kova_vt_session_snapshot_state(vt, st_ptr) }, "snapshot VT state")
+    let st = unsafe { ptr_load[VtStateSnapshotC](builtin.bitcast[i64](st_ptr), 0) }
+    check(st.cols == 110 && st.rows == 34, "VT grid resized cleanly to 110x34")
+
+    let ec_ptr = unsafe { kova_pty_pal_calloc(1, 4) }
+    unsafe { ptr_store[i32](builtin.bitcast[i64](ec_ptr), 0, -1) }
+    check(wait_for_exit_and_drain(actor, ec_ptr, 12000), "real shell exited gracefully")
+    let exit_code = unsafe { ptr_load[i32](builtin.bitcast[i64](ec_ptr), 0) }
+    check(exit_code == 0, "real shell exit code 0")
+
+    check(screen_contains(vt, "SHELL_ENV:xterm-256color|truecolor"),
+        "real shell inherited TERM=xterm-256color and COLORTERM=truecolor")
+
+    unsafe {
+        kova_pty_pal_free(ec_ptr)
+        kova_pty_pal_free(st_ptr)
+        kova_pty_actor_destroy(actor)
+    }
+}
+
+// 4. DEC 2026 synchronized output hold + timeout fallback + zero redraw when idle
+@io
+fn test_dec_2026_sync_hold_and_idle_skip() -> void {
+    let host = unsafe { kova_ui_host_create(640.0, 360.0) }
+    check(host != 0, "create ui host")
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    check(dev != 0, "create gpu device")
+    let atlas = unsafe { kova_glyph_atlas_create(512, 512) }
+    check(atlas != 0, "create glyph atlas")
+    let tex_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    check(unsafe { kova_gpu_texture_create(dev, 640, 360, tex_ptr) }, "create gpu texture")
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_ptr), 0) }
+    let r2 = unsafe { kova_terminal_renderer_v2_create() }
+    check(r2 != 0, "create renderer v2")
+    let vt = unsafe { kova_vt_session_create(60, 16) }
+    check(vt != 0, "create vt session")
+
+    let opts_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_ptr), 0, TerminalRenderOptsC {
+            cell_width_px: 9.0,
+            cell_height_px: 18.0,
+            font_size_px: 14.0,
+            padding_px: 8.0,
+            sel_start_col: -1,
+            sel_start_row: -1,
+            sel_end_col: -1,
+            sel_end_row: -1,
+        })
+    }
+    let st_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+
+    unsafe { kova_vt_session_set_clock_ms(vt, 100) }
+    check(feed_lit(vt, "\x1b[?2026hSynchronized Frame"), "feed DEC 2026 start")
+
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_ptr, 120, 50, 1, 2, st_ptr) },
+        "render during DEC 2026 hold")
+    let st1 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_ptr), 0) }
+    check(st1.held_by_sync_2026 && st1.dirty_rows_painted == 0,
+        "DEC 2026 holds presentation before timeout")
+
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_ptr, 175, 50, 1, 2, st_ptr) },
+        "render after DEC 2026 timeout")
+    let st2 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_ptr), 0) }
+    check(!st2.held_by_sync_2026 && !st2.skipped_idle && st2.dirty_rows_painted > 0,
+        "DEC 2026 timeout fallback paints frame")
+
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_ptr, 190, 50, 2, 3, st_ptr) },
+        "render idle frame")
+    let st3 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_ptr), 0) }
+    check(st3.skipped_idle && st3.dirty_rows_painted == 0,
+        "idle frame skipped with zero dirty rows painted")
+
+    unsafe {
+        kova_pty_pal_free(st_ptr)
+        kova_pty_pal_free(opts_ptr)
+        kova_pty_pal_free(tex_ptr)
+        kova_vt_session_destroy(vt)
+        kova_terminal_renderer_v2_destroy(r2)
+        kova_gpu_texture_release(dev, tex)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+    }
+}
+
+@export
+@io
+pub fn kova_test_main(argc: i32, argv: usize) -> i32 {
+    let win_child = resolve_pty_child_path(argc, argv)
+    test_workbench_v3_routes_input_to_bound_pty(win_child)
+    test_dsr_and_da_replies_flush_to_pty_master(win_child)
+    test_real_shell_env_resize_and_graceful_exit()
+    test_dec_2026_sync_hold_and_idle_skip()
+    unsafe { kova_pty_pal_free(win_child) }
+    println("[PASS] kova_terminal_a01_host_tests: 4/4 passed")
+    return 0
+}
