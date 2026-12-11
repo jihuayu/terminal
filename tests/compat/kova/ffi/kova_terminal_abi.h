@@ -905,6 +905,101 @@ bool kova_vt_session_set_cell_pixel_size(kova_vt_session_t* session,
                                          uint32_t cell_w_px,
                                          uint32_t cell_h_px);
 
+/* TERMINA-17: Keyboard-Only Vi Copy Mode & Full-Screen Quick Hints ABI */
+typedef struct kova_terminal_vi_copy kova_terminal_vi_copy_t;
+typedef struct kova_terminal_quick_hints kova_terminal_quick_hints_t;
+
+typedef enum {
+    KOVA_VI_SEL_NONE = 0,
+    KOVA_VI_SEL_CHAR = 1,
+    KOVA_VI_SEL_LINE = 2,
+    KOVA_VI_SEL_BLOCK = 3,
+} kova_vi_select_mode_c_t;
+
+typedef enum {
+    KOVA_VI_ACT_NONE = 0,
+    KOVA_VI_ACT_MOVED = 1,
+    KOVA_VI_ACT_YANKED = 2,
+    KOVA_VI_ACT_EXITED = 3,
+    KOVA_VI_ACT_SEARCH_UPDATED = 4,
+    KOVA_VI_ACT_SEARCH_FOUND = 5,
+    KOVA_VI_ACT_SEARCH_NOT_FOUND = 6,
+} kova_vi_action_c_t;
+
+typedef enum {
+    KOVA_HINT_KIND_URL = 1,
+    KOVA_HINT_KIND_PATH = 2,
+    KOVA_HINT_KIND_GIT_SHA = 3,
+    KOVA_HINT_KIND_IP = 4,
+    KOVA_HINT_KIND_TOKEN = 5,
+} kova_hint_kind_c_t;
+
+typedef enum {
+    KOVA_HINT_ACT_NONE = 0,
+    KOVA_HINT_ACT_PREFIX = 1,
+    KOVA_HINT_ACT_COPIED = 2,
+    KOVA_HINT_ACT_OPEN_OR_PASTE = 3,
+    KOVA_HINT_ACT_CANCELED = 4,
+} kova_hint_action_c_t;
+
+typedef struct {
+    bool active;
+    int64_t cursor_row;
+    uint32_t cursor_col;
+    uint32_t select_mode;
+    int64_t anchor_row;
+    uint32_t anchor_col;
+    bool search_input_active;
+} kova_vi_copy_snapshot_c_t;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t viewport_row;
+    uint32_t start_col;
+    uint32_t end_col;
+    uint8_t label0;
+    uint8_t label1;
+    uint8_t label_len;
+    uint8_t reserved;
+    uint32_t text_off;
+    uint32_t text_len;
+} kova_quick_hint_entry_c_t;
+
+kova_terminal_vi_copy_t* kova_terminal_vi_copy_create(void);
+void kova_terminal_vi_copy_destroy(kova_terminal_vi_copy_t* vi);
+bool kova_terminal_vi_copy_enter(kova_terminal_vi_copy_t* vi, kova_vt_session_t* session);
+void kova_terminal_vi_copy_exit(kova_terminal_vi_copy_t* vi, kova_vt_session_t* session);
+uint32_t kova_terminal_vi_copy_handle_key(kova_terminal_vi_copy_t* vi,
+                                          kova_vt_session_t* session,
+                                          uint32_t key_code,
+                                          uint8_t modifiers);
+bool kova_terminal_vi_copy_snapshot(const kova_terminal_vi_copy_t* vi,
+                                    kova_vi_copy_snapshot_c_t* out_snap);
+size_t kova_terminal_vi_copy_last_yanked(const kova_terminal_vi_copy_t* vi,
+                                         char* out_buf,
+                                         size_t buf_cap);
+
+kova_terminal_quick_hints_t* kova_terminal_quick_hints_create(void);
+void kova_terminal_quick_hints_destroy(kova_terminal_quick_hints_t* hints);
+uint32_t kova_terminal_quick_hints_scan(kova_terminal_quick_hints_t* hints,
+                                        const kova_vt_session_t* session);
+void kova_terminal_quick_hints_exit(kova_terminal_quick_hints_t* hints);
+uint32_t kova_terminal_quick_hints_handle_key(kova_terminal_quick_hints_t* hints,
+                                              uint32_t key_code,
+                                              uint8_t modifiers);
+bool kova_terminal_quick_hints_is_active(const kova_terminal_quick_hints_t* hints);
+uint32_t kova_terminal_quick_hints_count(const kova_terminal_quick_hints_t* hints);
+bool kova_terminal_quick_hints_get_entry(const kova_terminal_quick_hints_t* hints,
+                                         uint32_t index,
+                                         kova_quick_hint_entry_c_t* out_entry,
+                                         char* out_text_buf,
+                                         size_t text_cap);
+size_t kova_terminal_quick_hints_last_matched(const kova_terminal_quick_hints_t* hints,
+                                              char* out_buf,
+                                              size_t buf_cap);
+bool kova_terminal_renderer_v2_set_quick_hints(kova_terminal_renderer_v2_t* renderer,
+                                               kova_terminal_quick_hints_t* hints);
+
 #ifdef __cplusplus
 }
 #endif
