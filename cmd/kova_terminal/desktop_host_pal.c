@@ -18,6 +18,7 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <dwmapi.h>
+#include <imm.h>
 #include <windows.h>
 #else
 #include <sys/stat.h>
@@ -50,6 +51,16 @@ typedef struct kova_term_window {
     kova_term_key_event_t keys[256];
     uint32_t key_head;
     uint32_t key_tail;
+    uint32_t bg_rgb;
+    float ime_caret_x;
+    float ime_caret_y;
+    float ime_caret_w;
+    float ime_caret_h;
+    char ime_preedit[512];
+    size_t ime_preedit_len;
+    bool ime_preedit_dirty;
+    char ime_commit[1024];
+    size_t ime_commit_len;
 } kova_term_window_t;
 
 static bool str_contains_ci(const char* haystack, const char* needle) {
@@ -200,6 +211,64 @@ bool kova_term_host_write_file(const char* path, const uint8_t* data, size_t len
     return ok;
 }
 
+uint64_t kova_term_host_file_mtime_ns(const char* path) {
+    if (!path || !path[0]) return 0;
+#if defined(_WIN32)
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen <= 0) return 0;
+    wchar_t* wpath = (wchar_t*)calloc((size_t)wlen, sizeof(wchar_t));
+    if (!wpath) return 0;
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    BOOL ok = GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad);
+    free(wpath);
+    if (!ok || (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return 0;
+    uint64_t ticks = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) |
+                     (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+    uint64_t fsize = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+    /* Combine 100ns timestamp with low size bits so same-tick overwrites still trigger hot reload */
+    return (ticks * 100ull) ^ (fsize << 1);
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    uint64_t sec = (uint64_t)st.st_mtime;
+#if defined(__APPLE__)
+    uint64_t nsec = (uint64_t)st.st_mtimespec.tv_nsec;
+#else
+    uint64_t nsec = (uint64_t)st.st_mtim.tv_nsec;
+#endif
+    uint64_t fsize = (uint64_t)st.st_size;
+    return (sec * 1000000000ull + nsec) ^ (fsize << 1);
+#endif
+}
+
+size_t kova_term_host_read_file(const char* path, uint8_t* out_buf, size_t buf_cap) {
+    if (!path || !path[0]) return 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    long fsz = ftell(f);
+    if (fsz <= 0) {
+        fclose(f);
+        return 0;
+    }
+    size_t total = (size_t)fsz;
+    if (out_buf && buf_cap > 0) {
+        if (fseek(f, 0, SEEK_SET) == 0) {
+            size_t to_read = total < buf_cap ? total : buf_cap;
+            size_t got = fread(out_buf, 1, to_read, f);
+            total = got;
+        } else {
+            total = 0;
+        }
+    }
+    fclose(f);
+    return total;
+}
+
 bool kova_term_host_build_shell_argv(const char* shell,
                                      const char* cmd,
                                      uint32_t backend_kind,
@@ -284,10 +353,12 @@ static float query_hwnd_dpi_scale(HWND hwnd) {
 
 static void blit_window_frame(kova_term_window_t* win, HDC hdc) {
     if (!win || !hdc) return;
+    uint32_t bg = win->bg_rgb;
+    COLORREF bg_cr = RGB((bg >> 16) & 0xffu, (bg >> 8) & 0xffu, bg & 0xffu);
     if (!win->bgra_pixels || win->frame_w == 0 || win->frame_h == 0) {
         RECT rc;
         GetClientRect(win->hwnd, &rc);
-        HBRUSH br = CreateSolidBrush(RGB(13, 17, 23));
+        HBRUSH br = CreateSolidBrush(bg_cr);
         FillRect(hdc, &rc, br);
         DeleteObject(br);
         return;
@@ -316,7 +387,7 @@ static void blit_window_frame(kova_term_window_t* win, HDC hdc) {
                       DIB_RGB_COLORS);
 
     if (win->client_w > win->frame_w || win->client_h > win->frame_h) {
-        HBRUSH br = CreateSolidBrush(RGB(13, 17, 23));
+        HBRUSH br = CreateSolidBrush(bg_cr);
         if (win->client_w > win->frame_w) {
             RECT right_gap = {(LONG)win->frame_w, 0, (LONG)win->client_w, (LONG)win->client_h};
             FillRect(hdc, &right_gap, br);
@@ -327,6 +398,55 @@ static void blit_window_frame(kova_term_window_t* win, HDC hdc) {
         }
         DeleteObject(br);
     }
+}
+
+static void apply_win32_ime_caret_rect(kova_term_window_t* win) {
+    if (!win || !win->hwnd) return;
+    HIMC himc = ImmGetContext(win->hwnd);
+    if (!himc) return;
+    LONG cx = (LONG)(win->ime_caret_x + 0.5f);
+    LONG cy = (LONG)(win->ime_caret_y + 0.5f);
+    LONG cw = (LONG)(win->ime_caret_w > 1.0f ? win->ime_caret_w : 8.0f);
+    LONG ch = (LONG)(win->ime_caret_h > 1.0f ? win->ime_caret_h : 17.0f);
+
+    COMPOSITIONFORM cf;
+    memset(&cf, 0, sizeof(cf));
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos.x = cx;
+    cf.ptCurrentPos.y = cy;
+    ImmSetCompositionWindow(himc, &cf);
+
+    CANDIDATEFORM cand;
+    memset(&cand, 0, sizeof(cand));
+    cand.dwIndex = 0;
+    cand.dwStyle = CFS_EXCLUDE;
+    cand.ptCurrentPos.x = cx;
+    cand.ptCurrentPos.y = cy + ch;
+    cand.rcArea.left = cx;
+    cand.rcArea.top = cy;
+    cand.rcArea.right = cx + cw;
+    cand.rcArea.bottom = cy + ch;
+    ImmSetCandidateWindow(himc, &cand);
+
+    ImmReleaseContext(win->hwnd, himc);
+}
+
+static size_t query_win32_ime_utf8(HIMC himc, DWORD index, char* out_utf8, size_t cap) {
+    if (!himc || !out_utf8 || cap == 0) return 0;
+    LONG bytes = ImmGetCompositionStringW(himc, index, NULL, 0);
+    if (bytes <= 0) {
+        out_utf8[0] = '\0';
+        return 0;
+    }
+    size_t wchars = (size_t)bytes / sizeof(wchar_t);
+    wchar_t* wbuf = (wchar_t*)calloc(wchars + 1u, sizeof(wchar_t));
+    if (!wbuf) return 0;
+    ImmGetCompositionStringW(himc, index, wbuf, (DWORD)bytes);
+    int need = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wchars, out_utf8, (int)(cap - 1u), NULL, NULL);
+    free(wbuf);
+    if (need < 0) need = 0;
+    out_utf8[need] = '\0';
+    return (size_t)need;
 }
 
 static LRESULT CALLBACK kova_term_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -453,6 +573,39 @@ static LRESULT CALLBACK kova_term_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
         }
+        case WM_IME_STARTCOMPOSITION:
+            apply_win32_ime_caret_rect(win);
+            return 0;
+        case WM_IME_COMPOSITION: {
+            HIMC himc = ImmGetContext(hwnd);
+            if (himc) {
+                if ((lp & GCS_COMPSTR) != 0) {
+                    win->ime_preedit_len =
+                        query_win32_ime_utf8(himc, GCS_COMPSTR, win->ime_preedit, sizeof(win->ime_preedit));
+                    win->ime_preedit_dirty = true;
+                }
+                if ((lp & GCS_RESULTSTR) != 0) {
+                    char tmp[512];
+                    size_t rlen = query_win32_ime_utf8(himc, GCS_RESULTSTR, tmp, sizeof(tmp));
+                    if (rlen > 0 && win->ime_commit_len + rlen < sizeof(win->ime_commit)) {
+                        memcpy(win->ime_commit + win->ime_commit_len, tmp, rlen);
+                        win->ime_commit_len += rlen;
+                        win->ime_commit[win->ime_commit_len] = '\0';
+                    }
+                    win->ime_preedit[0] = '\0';
+                    win->ime_preedit_len = 0;
+                    win->ime_preedit_dirty = true;
+                }
+                ImmReleaseContext(hwnd, himc);
+            }
+            apply_win32_ime_caret_rect(win);
+            return 0;
+        }
+        case WM_IME_ENDCOMPOSITION:
+            win->ime_preedit[0] = '\0';
+            win->ime_preedit_len = 0;
+            win->ime_preedit_dirty = true;
+            return 0;
         default:
             break;
     }
@@ -476,6 +629,7 @@ kova_term_window_t* kova_term_window_create(const char* title_utf8, uint32_t wid
     win->client_w = width_px > 64u ? width_px : 1024u;
     win->client_h = height_px > 64u ? height_px : 640u;
     win->dpi_scale = 1.0f;
+    win->bg_rgb = 0x0d1117u;
 
 #if defined(_WIN32)
     enable_per_monitor_dpi_once();
@@ -663,6 +817,58 @@ bool kova_term_window_present_rgba(kova_term_window_t* win,
     }
 #endif
     return true;
+}
+
+void kova_term_window_set_bg_rgb(kova_term_window_t* win, uint32_t bg_rgb) {
+    if (!win) return;
+    win->bg_rgb = bg_rgb & 0x00ffffffu;
+}
+
+void kova_term_window_set_ime_caret_rect(kova_term_window_t* win,
+                                         float x,
+                                         float y,
+                                         float w,
+                                         float h) {
+    if (!win) return;
+    win->ime_caret_x = x;
+    win->ime_caret_y = y;
+    win->ime_caret_w = w;
+    win->ime_caret_h = h;
+#if defined(_WIN32)
+    apply_win32_ime_caret_rect(win);
+#endif
+}
+
+bool kova_term_window_poll_ime_preedit(kova_term_window_t* win,
+                                       char* out_utf8,
+                                       size_t buf_cap,
+                                       size_t* out_len) {
+    if (!win || !win->ime_preedit_dirty) return false;
+    win->ime_preedit_dirty = false;
+    size_t len = win->ime_preedit_len;
+    if (out_utf8 && buf_cap > 0) {
+        size_t copy = len < (buf_cap - 1u) ? len : (buf_cap - 1u);
+        if (copy > 0) memcpy(out_utf8, win->ime_preedit, copy);
+        out_utf8[copy] = '\0';
+    }
+    if (out_len) *out_len = len;
+    return true;
+}
+
+size_t kova_term_window_poll_ime_commit(kova_term_window_t* win,
+                                        char* out_utf8,
+                                        size_t buf_cap) {
+    if (!win || win->ime_commit_len == 0) return 0;
+    size_t len = win->ime_commit_len;
+    if (out_utf8 && buf_cap > 0) {
+        size_t copy = len < buf_cap ? len : buf_cap;
+        memcpy(out_utf8, win->ime_commit, copy);
+        if (copy < buf_cap) out_utf8[copy] = '\0';
+        win->ime_commit_len = 0;
+        win->ime_commit[0] = '\0';
+        return copy;
+    }
+    return len;
 }
 
 int main(int argc, char** argv) {

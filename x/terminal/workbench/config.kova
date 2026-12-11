@@ -1,0 +1,546 @@
+//! Local TOML Config Parser, Cross-Platform Config Path Resolver & Hot Reload State (TERMINA-4).
+//! Supports XDG (~/.config/kova-terminal/config.toml), macOS (~/Library/Application Support/kova-terminal/config.toml),
+//! and Windows (%APPDATA%\kova-terminal\config.toml), 6 contrast-verified built-in themes,
+//! exact line-number diagnostics, and safe fallback preserving the previous valid config.
+
+package x.terminal.workbench.config
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.internal.rt.{byte_slice_raw}
+import std.text.{byte_at, byte_len}
+import x.terminal.core.pty_actor.{
+    PTY_BACKEND_MACOS_OPENPTY, PTY_BACKEND_WINDOWS_CONPTY,
+}
+import x.terminal.workbench.split_tabs_workbench.{
+    BUILTIN_THEME_COUNT, TerminalThemePalette, builtin_theme_by_index, lookup_builtin_theme,
+}
+
+pub const CURSOR_STYLE_BLOCK: u32 = 0
+pub const CURSOR_STYLE_BAR: u32 = 1
+pub const CURSOR_STYLE_UNDERLINE: u32 = 2
+
+pub struct KeybindingOverride {
+    pub action: String,
+    pub chord: String,
+}
+
+pub struct TerminalConfig {
+    pub theme: String,
+    pub theme_index: u32,
+    pub font_family: String,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub padding: f32,
+    pub cursor_style: u32,
+    pub scrollback_limit: u32,
+    pub shell: String,
+    pub shell_args: Vec[String],
+    pub keybindings: Vec[KeybindingOverride],
+}
+
+pub fn default_terminal_config() -> TerminalConfig {
+    return TerminalConfig {
+        theme: "Kova Dark",
+        theme_index: 0,
+        font_family: "",
+        font_size: 15.0,
+        line_height: 1.2,
+        padding: 8.0,
+        cursor_style: CURSOR_STYLE_BLOCK,
+        scrollback_limit: 10000,
+        shell: "",
+        shell_args: Vec[String].new(),
+        keybindings: Vec[KeybindingOverride].new(),
+    }
+}
+
+pub fn clone_terminal_config(src: TerminalConfig) -> TerminalConfig {
+    let mut args = Vec[String].new()
+    let mut i: i64 = 0
+    while i < src.shell_args.len() {
+        let a = src.shell_args.get(i) ?? { break }
+        args.push(a)
+        i = i + 1
+    }
+    let mut kbs = Vec[KeybindingOverride].new()
+    i = 0
+    while i < src.keybindings.len() {
+        let kb = src.keybindings.get(i) ?? { break }
+        kbs.push(KeybindingOverride { action: kb.action, chord: kb.chord })
+        i = i + 1
+    }
+    return TerminalConfig {
+        theme: src.theme,
+        theme_index: src.theme_index,
+        font_family: src.font_family,
+        font_size: src.font_size,
+        line_height: src.line_height,
+        padding: src.padding,
+        cursor_style: src.cursor_style,
+        scrollback_limit: src.scrollback_limit,
+        shell: src.shell,
+        shell_args: args,
+        keybindings: kbs,
+    }
+}
+
+pub fn resolve_default_config_path(
+    backend_kind: u32,
+    home_dir: String,
+    xdg_config_home: String,
+    appdata_dir: String,
+) -> String {
+    if backend_kind == PTY_BACKEND_WINDOWS_CONPTY {
+        if byte_len(appdata_dir) > 0 {
+            return appdata_dir + "\\kova-terminal\\config.toml"
+        }
+        if byte_len(home_dir) > 0 {
+            return home_dir + "\\AppData\\Roaming\\kova-terminal\\config.toml"
+        }
+        return "kova-terminal\\config.toml"
+    }
+    if backend_kind == PTY_BACKEND_MACOS_OPENPTY {
+        if byte_len(home_dir) > 0 {
+            return home_dir + "/Library/Application Support/kova-terminal/config.toml"
+        }
+        return "kova-terminal/config.toml"
+    }
+    if byte_len(xdg_config_home) > 0 {
+        return xdg_config_home + "/kova-terminal/config.toml"
+    }
+    if byte_len(home_dir) > 0 {
+        return home_dir + "/.config/kova-terminal/config.toml"
+    }
+    return ".config/kova-terminal/config.toml"
+}
+
+pub struct ConfigParseResult {
+    pub ok: bool,
+    pub config: TerminalConfig,
+    pub error_line: u32,
+    pub error_message: String,
+}
+
+fn slice_bytes(s: String, start: i64, end: i64) -> String {
+    if end <= start { return "" }
+    return byte_slice_raw(s, start, end)
+}
+
+fn is_ws_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 13
+}
+
+fn cfg_trim_ascii(s: String) -> String {
+    let n = byte_len(s)
+    let mut start: i64 = 0
+    while start < n && is_ws_byte(byte_at(s, start)) {
+        start = start + 1
+    }
+    let mut end: i64 = n
+    while end > start && is_ws_byte(byte_at(s, end - 1)) {
+        end = end - 1
+    }
+    return slice_bytes(s, start, end)
+}
+
+fn strip_inline_comment(line: String) -> String {
+    let n = byte_len(line)
+    let mut in_double = false
+    let mut in_single = false
+    let mut escaped = false
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(line, i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92 { // '\'
+                escaped = true
+            } else if b == 34 { // '"'
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39 { // '\''
+                in_single = false
+            }
+        } else {
+            if b == 34 {
+                in_double = true
+            } else if b == 39 {
+                in_single = true
+            } else if b == 35 { // '#'
+                return slice_bytes(line, 0, i)
+            }
+        }
+        i = i + 1
+    }
+    return line
+}
+
+fn find_char_outside_quotes(s: String, target: i64) -> i64 {
+    let n = byte_len(s)
+    let mut in_double = false
+    let mut in_single = false
+    let mut escaped = false
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39 {
+                in_single = false
+            }
+        } else {
+            if b == 34 {
+                in_double = true
+            } else if b == 39 {
+                in_single = true
+            } else if b == target {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+struct StrParseRes {
+    ok: bool,
+    val: String,
+    err: String,
+}
+
+fn parse_toml_string(raw: String) -> StrParseRes {
+    let s = cfg_trim_ascii(raw)
+    let n = byte_len(s)
+    if n < 2 {
+        return StrParseRes { ok: false, val: "", err: "expected quoted string" }
+    }
+    let q = byte_at(s, 0)
+    if q == 39 { // single-quoted literal string
+        if byte_at(s, n - 1) != 39 {
+            return StrParseRes { ok: false, val: "", err: "unterminated single-quoted string" }
+        }
+        return StrParseRes { ok: true, val: slice_bytes(s, 1, n - 1), err: "" }
+    }
+    if q != 34 {
+        return StrParseRes { ok: false, val: "", err: "expected quoted string" }
+    }
+    if byte_at(s, n - 1) != 34 {
+        return StrParseRes { ok: false, val: "", err: "unterminated string literal" }
+    }
+    // Check if there is an unescaped closing quote before the end or trailing escape
+    let mut out = ""
+    let mut i: i64 = 1
+    let last = n - 1
+    let mut seg_start: i64 = 1
+    while i < last {
+        let b = byte_at(s, i)
+        if b == 92 { // '\'
+            if i + 1 >= last {
+                return StrParseRes { ok: false, val: "", err: "unterminated string escape" }
+            }
+            if i > seg_start {
+                out = out + slice_bytes(s, seg_start, i)
+            }
+            let nxt = byte_at(s, i + 1)
+            if nxt == 34 { out = out + "\"" }
+            else if nxt == 92 { out = out + "\\" }
+            else if nxt == 110 { out = out + "\n" }
+            else if nxt == 116 { out = out + "\t" }
+            else if nxt == 114 { out = out + "\r" }
+            else {
+                return StrParseRes { ok: false, val: "", err: "unsupported string escape sequence" }
+            }
+            i = i + 2
+            seg_start = i
+        } else if b == 34 {
+            return StrParseRes { ok: false, val: "", err: "unexpected characters after closing quote" }
+        } else {
+            i = i + 1
+        }
+    }
+    if last > seg_start {
+        out = out + slice_bytes(s, seg_start, last)
+    }
+    return StrParseRes { ok: true, val: out, err: "" }
+}
+
+struct FloatParseRes {
+    ok: bool,
+    val: f32,
+}
+
+fn parse_toml_f32(raw: String) -> FloatParseRes {
+    let s = cfg_trim_ascii(raw)
+    let n = byte_len(s)
+    if n == 0 { return FloatParseRes { ok: false, val: 0.0 } }
+    let mut i: i64 = 0
+    let mut neg = false
+    if byte_at(s, 0) == 45 { // '-'
+        neg = true
+        i = 1
+    } else if byte_at(s, 0) == 43 { // '+'
+        i = 1
+    }
+    if i >= n { return FloatParseRes { ok: false, val: 0.0 } }
+    let mut int_part: f64 = 0.0
+    let mut frac_part: f64 = 0.0
+    let mut frac_div: f64 = 1.0
+    let mut saw_dot = false
+    let mut saw_digit = false
+    while i < n {
+        let b = byte_at(s, i)
+        if b == 95 { // '_' separator
+            i = i + 1
+            continue
+        }
+        if b == 46 { // '.'
+            if saw_dot { return FloatParseRes { ok: false, val: 0.0 } }
+            saw_dot = true
+            i = i + 1
+            continue
+        }
+        if b < 48 || b > 57 {
+            return FloatParseRes { ok: false, val: 0.0 }
+        }
+        saw_digit = true
+        let d: f64 = builtin.lossy_to[f64](b - 48)
+        if !saw_dot {
+            int_part = (int_part * 10.0) + d
+        } else {
+            frac_div = frac_div * 10.0
+            frac_part = frac_part + (d / frac_div)
+        }
+        i = i + 1
+    }
+    if !saw_digit { return FloatParseRes { ok: false, val: 0.0 } }
+    let v = int_part + frac_part
+    let signed_v = if neg { -v } else { v }
+    return FloatParseRes { ok: true, val: builtin.lossy_to[f32](signed_v) }
+}
+
+struct U32ParseRes {
+    ok: bool,
+    val: u32,
+}
+
+fn parse_toml_u32(raw: String) -> U32ParseRes {
+    let s = cfg_trim_ascii(raw)
+    let n = byte_len(s)
+    if n == 0 { return U32ParseRes { ok: false, val: 0 } }
+    let mut acc: u64 = 0
+    let mut saw_digit = false
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b == 95 {
+            i = i + 1
+            continue
+        }
+        if b < 48 || b > 57 {
+            return U32ParseRes { ok: false, val: 0 }
+        }
+        saw_digit = true
+        acc = (acc * 10) + builtin.bitcast[u64](b - 48)
+        if acc > 4294967295 {
+            return U32ParseRes { ok: false, val: 0 }
+        }
+        i = i + 1
+    }
+    if !saw_digit { return U32ParseRes { ok: false, val: 0 } }
+    return U32ParseRes { ok: true, val: builtin.truncate[u32](acc) }
+}
+
+struct StrArrayParseRes {
+    ok: bool,
+    items: Vec[String],
+    err: String,
+}
+
+fn parse_toml_string_array(raw: String) -> StrArrayParseRes {
+    let s = cfg_trim_ascii(raw)
+    let n = byte_len(s)
+    let mut out = Vec[String].new()
+    if n < 2 || byte_at(s, 0) != 91 || byte_at(s, n - 1) != 93 {
+        return StrArrayParseRes { ok: false, items: out, err: "expected string array [...]" }
+    }
+    let inner = cfg_trim_ascii(slice_bytes(s, 1, n - 1))
+    let in_len = byte_len(inner)
+    if in_len == 0 {
+        return StrArrayParseRes { ok: true, items: out, err: "" }
+    }
+    let mut pos: i64 = 0
+    while pos < in_len {
+        let rest = slice_bytes(inner, pos, in_len)
+        let comma = find_char_outside_quotes(rest, 44)
+        let elem = if comma < 0 {
+            cfg_trim_ascii(rest)
+        } else {
+            cfg_trim_ascii(slice_bytes(rest, 0, comma))
+        }
+        if byte_len(elem) == 0 {
+            if comma < 0 { break }
+            return StrArrayParseRes { ok: false, items: out, err: "empty element in string array" }
+        }
+        let sp = parse_toml_string(elem)
+        if !sp.ok {
+            return StrArrayParseRes { ok: false, items: out, err: sp.err }
+        }
+        out.push(sp.val)
+        if comma < 0 { break }
+        pos = pos + comma + 1
+    }
+    return StrArrayParseRes { ok: true, items: out, err: "" }
+}
+
+fn find_theme_index(name: String) -> i32 {
+    let mut i: u32 = 0
+    while i < BUILTIN_THEME_COUNT {
+        let t = builtin_theme_by_index(i)
+        if lookup_builtin_theme(name) != None {
+            let matched = lookup_builtin_theme(name) ?? { return -1 }
+            if matched.theme_name == t.theme_name {
+                return builtin.bitcast[i32](i)
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn fail_at(fallback: TerminalConfig, line_no: u32, msg: String) -> ConfigParseResult {
+    return ConfigParseResult {
+        ok: false,
+        config: clone_terminal_config(fallback),
+        error_line: line_no,
+        error_message: "line " + fmt_u64(line_no as u64) + ": " + msg,
+    }
+}
+
+pub fn parse_terminal_config_toml(toml_text: String, fallback: TerminalConfig) -> ConfigParseResult {
+    let mut cfg = default_terminal_config()
+    let total = byte_len(toml_text)
+    let mut pos: i64 = 0
+    let mut line_no: u32 = 0
+    let mut section = ""
+
+    while pos <= total {
+        line_no = line_no + 1
+        let mut nl = pos
+        while nl < total && byte_at(toml_text, nl) != 10 {
+            nl = nl + 1
+        }
+        let raw_line = slice_bytes(toml_text, pos, nl)
+        let stripped = cfg_trim_ascii(strip_inline_comment(raw_line))
+        let slen = byte_len(stripped)
+
+        if slen > 0 {
+            if byte_at(stripped, 0) == 91 { // '[' section header
+                if byte_at(stripped, slen - 1) != 93 {
+                    return fail_at(fallback, line_no, "unterminated section header")
+                }
+                section = cfg_trim_ascii(slice_bytes(stripped, 1, slen - 1))
+                if byte_len(section) == 0 {
+                    return fail_at(fallback, line_no, "empty section name")
+                }
+            } else {
+                let eq = find_char_outside_quotes(stripped, 61)
+                if eq <= 0 {
+                    return fail_at(fallback, line_no, "expected 'key = value' assignment")
+                }
+                let raw_key = cfg_trim_ascii(slice_bytes(stripped, 0, eq))
+                let raw_val = cfg_trim_ascii(slice_bytes(stripped, eq + 1, slen))
+                if byte_len(raw_key) == 0 || byte_len(raw_val) == 0 {
+                    return fail_at(fallback, line_no, "empty key or value")
+                }
+                let full_key = if byte_len(section) > 0 { section + "." + raw_key } else { raw_key }
+
+                if section == "keybindings" {
+                    let sp = parse_toml_string(raw_val)
+                    if !sp.ok { return fail_at(fallback, line_no, sp.err) }
+                    cfg.keybindings.push(KeybindingOverride { action: raw_key, chord: sp.val })
+                } else if full_key == "theme" || full_key == "appearance.theme" || full_key == "theme.name" {
+                    let sp = parse_toml_string(raw_val)
+                    if !sp.ok { return fail_at(fallback, line_no, sp.err) }
+                    let tidx = find_theme_index(sp.val)
+                    if tidx < 0 {
+                        return fail_at(fallback, line_no, "unknown theme '" + sp.val + "'")
+                    }
+                    let pal = builtin_theme_by_index(builtin.bitcast[u32](tidx))
+                    cfg.theme = pal.theme_name
+                    cfg.theme_index = builtin.bitcast[u32](tidx)
+                } else if full_key == "font_family" || full_key == "font.family" {
+                    let sp = parse_toml_string(raw_val)
+                    if !sp.ok { return fail_at(fallback, line_no, sp.err) }
+                    cfg.font_family = sp.val
+                } else if full_key == "font_size" || full_key == "font.size" {
+                    let fp = parse_toml_f32(raw_val)
+                    if !fp.ok || fp.val < 6.0 || fp.val > 72.0 {
+                        return fail_at(fallback, line_no, "font_size must be a number in [6.0, 72.0]")
+                    }
+                    cfg.font_size = fp.val
+                } else if full_key == "line_height" || full_key == "font.line_height" {
+                    let fp = parse_toml_f32(raw_val)
+                    if !fp.ok || fp.val < 0.8 || fp.val > 3.0 {
+                        return fail_at(fallback, line_no, "line_height must be a number in [0.8, 3.0]")
+                    }
+                    cfg.line_height = fp.val
+                } else if full_key == "padding" || full_key == "window.padding" {
+                    let fp = parse_toml_f32(raw_val)
+                    if !fp.ok || fp.val < 0.0 || fp.val > 64.0 {
+                        return fail_at(fallback, line_no, "padding must be a number in [0.0, 64.0]")
+                    }
+                    cfg.padding = fp.val
+                } else if full_key == "cursor_style" || full_key == "cursor.style" {
+                    let sp = parse_toml_string(raw_val)
+                    if !sp.ok { return fail_at(fallback, line_no, sp.err) }
+                    if sp.val == "block" { cfg.cursor_style = CURSOR_STYLE_BLOCK }
+                    else if sp.val == "bar" || sp.val == "beam" { cfg.cursor_style = CURSOR_STYLE_BAR }
+                    else if sp.val == "underline" { cfg.cursor_style = CURSOR_STYLE_UNDERLINE }
+                    else {
+                        return fail_at(fallback, line_no, "cursor_style must be 'block', 'bar', or 'underline'")
+                    }
+                } else if full_key == "scrollback_limit" || full_key == "scrollback.limit" {
+                    let up = parse_toml_u32(raw_val)
+                    if !up.ok || up.val < 100 || up.val > 1000000 {
+                        return fail_at(fallback, line_no, "scrollback_limit must be an integer in [100, 1000000]")
+                    }
+                    cfg.scrollback_limit = up.val
+                } else if full_key == "shell" || full_key == "shell.program" {
+                    let sp = parse_toml_string(raw_val)
+                    if !sp.ok { return fail_at(fallback, line_no, sp.err) }
+                    cfg.shell = sp.val
+                } else if full_key == "shell_args" || full_key == "shell.args" {
+                    let ap = parse_toml_string_array(raw_val)
+                    if !ap.ok { return fail_at(fallback, line_no, ap.err) }
+                    cfg.shell_args = ap.items
+                } else {
+                    return fail_at(fallback, line_no, "unknown config key '" + full_key + "'")
+                }
+            }
+        }
+
+        if nl >= total { break }
+        pos = nl + 1
+    }
+
+    return ConfigParseResult {
+        ok: true,
+        config: cfg,
+        error_line: 0,
+        error_message: "",
+    }
+}
+
+pub fn config_active_palette(cfg: TerminalConfig) -> TerminalThemePalette {
+    return builtin_theme_by_index(cfg.theme_index)
+}

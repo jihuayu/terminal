@@ -632,6 +632,78 @@ size_t kova_vt_session_paste_clipboard_encoded(const kova_vt_session_t* session,
                                                size_t buf_cap);
 bool kova_vt_session_sync_osc52_to_clipboard(const kova_vt_session_t* session);
 
+/* TERMINA-4: 6 Built-in Themes, Local TOML Config Parser & CJK IME Overlay ABI */
+typedef struct {
+    uint32_t theme_index;
+    uint32_t fg_rgb;
+    uint32_t bg_rgb;
+    uint32_t cursor_rgb;
+    uint32_t selection_rgb;
+    uint32_t fg_bg_contrast_x100;
+    uint32_t ansi[16];
+} kova_terminal_theme_info_c_t;
+
+typedef struct {
+    uint32_t theme_index;
+    float font_size;
+    float line_height;
+    float padding;
+    uint32_t cursor_style;
+    uint32_t scrollback_limit;
+    uint32_t shell_arg_count;
+    uint32_t keybinding_count;
+} kova_terminal_config_snapshot_c_t;
+
+typedef struct {
+    kova_ui_rect_c_t caret_rect;
+    kova_ui_rect_c_t overlay_rect;
+    uint32_t start_col;
+    uint32_t row;
+    uint32_t total_cells;
+    uint32_t glyph_count;
+    bool active;
+} kova_terminal_ime_overlay_geom_c_t;
+
+uint32_t kova_terminal_theme_count(void);
+uint32_t kova_terminal_wcag_contrast_x100(uint32_t rgb_a, uint32_t rgb_b);
+bool kova_terminal_theme_info(uint32_t index,
+                              kova_terminal_theme_info_c_t* out_info,
+                              char* out_name_buf,
+                              size_t name_cap);
+bool kova_terminal_theme_find_by_name(const char* name_cstr, uint32_t* out_index);
+
+bool kova_terminal_renderer_v2_set_theme(kova_terminal_renderer_v2_t* renderer,
+                                         uint32_t fg_rgb,
+                                         uint32_t bg_rgb,
+                                         uint32_t cursor_rgb,
+                                         uint32_t sel_rgb,
+                                         uint32_t cursor_style);
+
+bool kova_terminal_ime_overlay_geometry(const kova_vt_session_t* session,
+                                        kova_ui_rect_c_t node_bounds,
+                                        float padding_px,
+                                        float cell_w_px,
+                                        float cell_h_px,
+                                        kova_terminal_ime_overlay_geom_c_t* out_geom);
+
+size_t kova_terminal_config_resolve_default_path(uint32_t backend_kind,
+                                                 const char* home_dir,
+                                                 const char* xdg_config_home,
+                                                 const char* appdata_dir,
+                                                 char* out_buf,
+                                                 size_t buf_cap);
+
+bool kova_terminal_config_parse_toml(const char* toml_utf8,
+                                     size_t toml_len,
+                                     kova_terminal_config_snapshot_c_t* inout_cfg,
+                                     char* out_font_family_buf,
+                                     size_t font_family_cap,
+                                     char* out_shell_buf,
+                                     size_t shell_cap,
+                                     uint32_t* out_err_line,
+                                     char* out_err_buf,
+                                     size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

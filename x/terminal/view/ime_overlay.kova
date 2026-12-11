@@ -1,0 +1,314 @@
+//! Modular CJK IME Preedit Overlay & Candidate Positioning Geometry (TERMINA-4).
+//! Renders active `ime_preedit` above the cursor layer (layer >= 3) with CJK double-width
+//! cell sizing, opaque background mask, inverted/accent focus segment, and underline styling,
+//! with zero ghosting on commit or cancel.
+
+package x.terminal.view.ime_overlay
+
+import x.infra.render.{RectF}
+import x.terminal.core.raw_mem.{
+    HostRectC, MonoBgSpanC, MonoGlyphInstC,
+    kova_pty_pal_calloc, realloc, unicode_cell_width,
+}
+import x.terminal.core.vt_engine.{VtSessionObj}
+import x.terminal.view.interaction_a11y.{compute_terminal_ime_caret_rect}
+import x.terminal.view.terminal_view.{MonospaceCellMetrics}
+
+@repr(c)
+pub struct ImeOverlayGeometryC {
+    pub caret_rect: HostRectC,
+    pub overlay_rect: HostRectC,
+    pub start_col: u32,
+    pub row: u32,
+    pub total_cells: u32,
+    pub glyph_count: u32,
+    pub active: bool,
+}
+
+/// FNV-1a 64-bit hash of active IME preedit UTF-8 bytes (0 when empty).
+@no_alloc
+@no_suspend
+pub fn hash_ime_preedit_bytes(ptr: usize, len: usize) -> u64 {
+    if ptr == 0 || len == 0 {
+        return 0
+    }
+    let mut h: u64 = 0xcbf29ce484222325
+    let mut i: usize = 0
+    unsafe {
+        while i < len {
+            let b = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i)) as u64
+            h = (h ^ b).wrapping_mul(0x100000001b3)
+            i = i + 1
+        }
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+/// Decodes one UTF-8 scalar from `[ptr + pos, ptr + len)` and returns `(codepoint, next_pos)`.
+@no_alloc
+@no_suspend
+fn decode_utf8_at(ptr: usize, len: usize, pos: usize) -> (u32, usize) {
+    if ptr == 0 || pos >= len {
+        return (0, len)
+    }
+    let b0: u32 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos)) } as u32
+    if b0 < 0x80 {
+        return (b0, pos + 1)
+    }
+    if (b0 & 0xe0) == 0xc0 && (pos + 1) < len {
+        let b1: u32 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 1)) } as u32
+        if (b1 & 0xc0) == 0x80 {
+            let cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+            return (cp, pos + 2)
+        }
+    }
+    if (b0 & 0xf0) == 0xe0 && (pos + 2) < len {
+        let b1: u32 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 1)) } as u32
+        let b2: u32 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 2)) } as u32
+        if (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 {
+            let cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+            return (cp, pos + 3)
+        }
+    }
+    if (b0 & 0xf8) == 0xf0 && (pos + 3) < len {
+        let b1: u32 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 1)) } as u32
+        let b2: u32 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 2)) } as u32
+        let b3: u32 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](pos + 3)) } as u32
+        if (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 {
+            let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
+            return (cp, pos + 4)
+        }
+    }
+    return (0xfffd, pos + 1)
+}
+
+@no_alloc
+@no_suspend
+fn measure_preedit_cells(ptr: usize, len: usize) -> (u32, u32) {
+    let mut cells: u32 = 0
+    let mut glyphs: u32 = 0
+    let mut pos: usize = 0
+    while pos < len {
+        let (cp, nxt) = decode_utf8_at(ptr, len, pos)
+        pos = nxt
+        if cp == 0 { continue }
+        let w = unicode_cell_width(cp)
+        let cw: u32 = if w == 2 { 2 } else { 1 }
+        cells = cells + cw
+        glyphs = glyphs + 1
+    }
+    return (cells, glyphs)
+}
+
+@no_alloc
+@no_suspend
+pub fn compute_ime_overlay_geometry(
+    node_bounds: RectF,
+    padding_px: f32,
+    metrics: MonospaceCellMetrics,
+    cols: u32,
+    rows: u32,
+    cursor_col: u32,
+    cursor_row: u32,
+    preedit_ptr: usize,
+    preedit_len: usize,
+) -> ImeOverlayGeometryC {
+    let clamped_col = if cols > 0 && cursor_col >= cols { cols - 1 } else { cursor_col }
+    let clamped_row = if rows > 0 && cursor_row >= rows { rows - 1 } else { cursor_row }
+    let caret = compute_terminal_ime_caret_rect(
+        node_bounds,
+        padding_px,
+        metrics,
+        clamped_col,
+        clamped_row,
+    )
+    let caret_c = HostRectC { x: caret.x, y: caret.y, w: caret.w, h: caret.h }
+    if preedit_ptr == 0 || preedit_len == 0 || cols == 0 || rows == 0 {
+        return ImeOverlayGeometryC {
+            caret_rect: caret_c,
+            overlay_rect: HostRectC { x: caret.x, y: caret.y, w: 0.0, h: caret.h },
+            start_col: clamped_col,
+            row: clamped_row,
+            total_cells: 0,
+            glyph_count: 0,
+            active: false,
+        }
+    }
+    let (raw_cells, raw_glyphs) = measure_preedit_cells(preedit_ptr, preedit_len)
+    let vis_cells = if raw_cells > cols { cols } else { raw_cells }
+    let start_col = if (clamped_col + vis_cells) <= cols {
+        clamped_col
+    } else if cols >= vis_cells {
+        cols - vis_cells
+    } else {
+        0
+    }
+    let cw: f32 = if metrics.cell_width_px > 1.0 { metrics.cell_width_px } else { 8.0 }
+    let overlay_x = node_bounds.x + padding_px + ((builtin.lossy_to[f32](start_col)) * cw)
+    let overlay_w = (builtin.lossy_to[f32](vis_cells)) * cw
+    return ImeOverlayGeometryC {
+        caret_rect: caret_c,
+        overlay_rect: HostRectC { x: overlay_x, y: caret.y, w: overlay_w, h: caret.h },
+        start_col: start_col,
+        row: clamped_row,
+        total_cells: vis_cells,
+        glyph_count: raw_glyphs,
+        active: vis_cells > 0,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_light_rgb(rgb: u32) -> bool {
+    let r = (rgb >> 16) & 0xff
+    let g = (rgb >> 8) & 0xff
+    let b = rgb & 0xff
+    let luma = (r * 299) + (g * 587) + (b * 114)
+    return luma >= 128000
+}
+
+/// Emits the CJK IME preedit overlay above the cursor layer (layer 3 opaque background mask,
+/// layer 4 focus-segment highlight, and underlined wide/narrow preedit glyphs).
+@io
+pub fn emit_ime_preedit_overlay(
+    mut s: VtSessionObj,
+    cursor_col: u32,
+    cursor_row: u32,
+    mut bg_total: u32,
+    mut glyph_count: u32,
+    theme_fg_rgb: u32,
+    theme_bg_rgb: u32,
+    theme_cursor_rgb: u32,
+) -> (VtSessionObj, u32, u32) {
+    if s.ime_preedit.ptr == 0 || s.ime_preedit.len == 0 || s.cols == 0 || s.rows == 0 {
+        return (s, bg_total, glyph_count)
+    }
+    let (raw_cells, raw_glyphs) = measure_preedit_cells(s.ime_preedit.ptr, s.ime_preedit.len)
+    if raw_cells == 0 {
+        return (s, bg_total, glyph_count)
+    }
+    let vis_cells = if raw_cells > s.cols { s.cols } else { raw_cells }
+    let clamped_col = if cursor_col >= s.cols { s.cols - 1 } else { cursor_col }
+    let clamped_row = if cursor_row >= s.rows { s.rows - 1 } else { cursor_row }
+    let start_col = if (clamped_col + vis_cells) <= s.cols {
+        clamped_col
+    } else if s.cols >= vis_cells {
+        s.cols - vis_cells
+    } else {
+        0
+    }
+
+    // Ensure scratch buffers have headroom for overlay spans + glyphs
+    let need_bg = (bg_total as usize) + 4
+    if s.render_bg_cap < need_bg {
+        let elem = builtin.bitcast[usize](sizeof[MonoBgSpanC]())
+        let np = unsafe {
+            if s.render_bg_ptr == 0 { kova_pty_pal_calloc(need_bg, elem) }
+            else { realloc(s.render_bg_ptr, need_bg * elem) }
+        }
+        if np != 0 { s.render_bg_ptr = np; s.render_bg_cap = need_bg }
+    }
+    let need_gl = (glyph_count as usize) + (raw_glyphs as usize) + 2
+    if s.render_gl_cap < need_gl {
+        let elem = builtin.bitcast[usize](sizeof[MonoGlyphInstC]())
+        let np = unsafe {
+            if s.render_gl_ptr == 0 { kova_pty_pal_calloc(need_gl, elem) }
+            else { realloc(s.render_gl_ptr, need_gl * elem) }
+        }
+        if np != 0 { s.render_gl_ptr = np; s.render_gl_cap = need_gl }
+    }
+    if s.render_bg_ptr == 0 || s.render_gl_ptr == 0 {
+        return (s, bg_total, glyph_count)
+    }
+
+    let light_bg = is_light_rgb(theme_bg_rgb)
+    // Opaque mask surface (layer 0 after cell bg spans) + in-place removal of covered underlying glyphs
+    // guarantees zero bleed-through while keeping IME preedit glyphs crisp on top.
+    let mask_bg_rgb: u32 = if light_bg { 0xdde5f0 } else { 0x1f2937 }
+    let focus_bg_rgb: u32 = theme_cursor_rgb
+    let focus_fg_rgb: u32 = if is_light_rgb(focus_bg_rgb) { 0x0d1117 } else { 0xffffff }
+    let normal_fg_rgb: u32 = theme_fg_rgb
+
+    // Mask out any underlying terminal glyphs covered by [start_col, start_col + vis_cells) on clamped_row
+    let end_col = start_col + vis_cells
+    let mut write_g: u32 = 0
+    let mut read_g: u32 = 0
+    unsafe {
+        while read_g < glyph_count {
+            let gl = ptr_load[MonoGlyphInstC](builtin.bitcast[i64](s.render_gl_ptr), read_g as i64)
+            let gl_col = gl.col as u32
+            let gl_end = gl_col + (if gl.cell_span == 2 { 2 } else { 1 })
+            let covered = ((gl.row as u32) == clamped_row) && (gl_col < end_col) && (gl_end > start_col)
+            if !covered {
+                if write_g != read_g {
+                    ptr_store[MonoGlyphInstC](builtin.bitcast[i64](s.render_gl_ptr), write_g as i64, gl)
+                }
+                write_g = write_g + 1
+            }
+            read_g = read_g + 1
+        }
+    }
+    glyph_count = write_g
+
+    // Layer 0 (after cell bg spans, before glyphs): Full opaque background mask across all preedit cells
+    unsafe {
+        ptr_store[MonoBgSpanC](builtin.bitcast[i64](s.render_bg_ptr), bg_total as i64, MonoBgSpanC {
+            row: builtin.truncate[u16](clamped_row),
+            start_col: builtin.truncate[u16](start_col),
+            span_cols: builtin.truncate[u16](vis_cells),
+            layer: 0,
+            rgba8: (mask_bg_rgb << 8) | 0xff,
+            radius_px: 2.0,
+        })
+    }
+    bg_total = bg_total + 1
+
+    // Layer 0: Inverted/accent focus segment on the leading active clause (up to 4 cells or full width)
+    let focus_cells: u32 = if vis_cells <= 4 { vis_cells } else { 4 }
+    unsafe {
+        ptr_store[MonoBgSpanC](builtin.bitcast[i64](s.render_bg_ptr), bg_total as i64, MonoBgSpanC {
+            row: builtin.truncate[u16](clamped_row),
+            start_col: builtin.truncate[u16](start_col),
+            span_cols: builtin.truncate[u16](focus_cells),
+            layer: 0,
+            rgba8: (focus_bg_rgb << 8) | 0xff,
+            radius_px: 2.0,
+        })
+    }
+    bg_total = bg_total + 1
+
+    // Emit preedit glyphs with exact CJK double-width cell_span and underline style (bit 2 = 4)
+    let mut cur_col = start_col
+    let mut pos: usize = 0
+    while pos < s.ime_preedit.len && cur_col < (start_col + vis_cells) {
+        let (cp, nxt) = decode_utf8_at(s.ime_preedit.ptr, s.ime_preedit.len, pos)
+        pos = nxt
+        if cp == 0 { continue }
+        let w = unicode_cell_width(cp)
+        let span_u32: u32 = if w == 2 { 2 } else { 1 }
+        if (cur_col + span_u32) > s.cols {
+            break
+        }
+        let in_focus = (cur_col - start_col) < focus_cells
+        let fg_rgb = if in_focus { focus_fg_rgb } else { normal_fg_rgb }
+        if cp > 32 {
+            unsafe {
+                ptr_store[MonoGlyphInstC](builtin.bitcast[i64](s.render_gl_ptr), glyph_count as i64, MonoGlyphInstC {
+                    codepoint: cp,
+                    col: builtin.truncate[u16](cur_col),
+                    row: builtin.truncate[u16](clamped_row),
+                    fg_rgba8: (fg_rgb << 8) | 0xff,
+                    cell_span: builtin.truncate[u8](span_u32),
+                    style_flags: 4, // underline
+                    ext_cluster_id: 0,
+                })
+            }
+            glyph_count = glyph_count + 1
+        }
+        cur_col = cur_col + span_u32
+    }
+
+    return (s, bg_total, glyph_count)
+}
