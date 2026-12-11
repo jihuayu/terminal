@@ -9,15 +9,16 @@ import x.terminal.core.raw_mem.{
     GpuTextureHandleC, HostRectC, HostRgbaC, MonoBgSpanC, MonoGlyphInstC, MonoGridBatchC, MonoImageQuadC,
     TerminalRenderOptsC, TerminalRenderStatsC, TerminalRenderV2StatsC, TerminalV3LayerStatsC, VtCellC,
     VtSearchMatchC,
-    kova_pty_pal_calloc, kova_pal_draw_mono_grid_to_texture, kova_pty_pal_free,
+    kova_pty_pal_calloc, kova_pal_draw_mono_grid_to_texture, kova_pal_scroll_blit_mono_grid_to_texture, kova_pty_pal_free,
     kova_pal_mono_font_create, kova_pal_mono_font_destroy, make_blank_cell, memset, realloc,
 }
-import x.terminal.core.vt_engine.{KittyImageRaw, ScreenPlaneRaw, VtSessionObj, plane_phys_row}
+import x.terminal.core.vt_engine.{KittyImageRaw, ScreenPlaneRaw, VtSessionObj, plane_phys_row, total_scrollback_pushed_abs}
 import x.terminal.view.custom_glyphs.{match_ligature_run_cells}
 import x.terminal.view.ime_overlay.{emit_ime_preedit_overlay, hash_ime_preedit_bytes}
 import x.terminal.view.vi_hints_overlay.{emit_quick_hints_overlay, quick_hints_overlay_gen}
 import x.terminal.view.sticky_header.{compute_sticky_header_hash, emit_sticky_header_overlay}
 import x.terminal.view.rich_sgr_decorations.{blend_dim_rgb, draw_row_rich_sgr_decorations}
+import x.terminal.view.kitty_graphics_layer.{UNICODE_IMAGE_PLACEHOLDER_CP, resolve_anchored_viewport_row}
 
 extern "c" fn kova_render_2d_fill_rounded_rect(
     dev: usize,
@@ -68,6 +69,19 @@ pub struct RendererV2Obj {
     pub prev_hints_gen: u64,
     pub prev_sticky_hash: u64,
     pub prev_dyn_color_gen: u64,
+    pub prev_scroll_seq: i64,
+    pub batch_mem_ptr: usize,
+    pub aux_px_ptr: usize,
+    pub sb_strip_h: u32,
+    pub sb_strip_thumb_y: i32,
+    pub sb_strip_thumb_h: i32,
+    pub sb_strip_bg_rgb: u32,
+    pub sb_strip_scrolled: bool,
+    pub sb_strip_visible: bool,
+    pub sb_strip_gen: u64,
+    pub prev_kitty_hash: u64,
+    pub prev_had_images: bool,
+    pub prev_bell_q8: u32,
 }
 
 @io
@@ -86,6 +100,8 @@ pub fn renderer_v2_create_obj() -> usize {
     r.cursor_style = 0
     r.custom_glyphs_enabled = true
     r.ligatures_enabled = false
+    r.sb_strip_thumb_y = -1
+    r.sb_strip_thumb_h = -1
     unsafe { ptr_store[RendererV2Obj](builtin.bitcast[i64](p), 0, r) }
     return p
 }
@@ -135,6 +151,8 @@ pub fn renderer_v2_destroy_obj(p: usize) -> void {
     let r = unsafe { ptr_load[RendererV2Obj](builtin.bitcast[i64](p), 0) }
     unsafe {
         if r.presented_row_gens_ptr != 0 { kova_pty_pal_free(r.presented_row_gens_ptr) }
+        if r.batch_mem_ptr != 0 { kova_pty_pal_free(r.batch_mem_ptr) }
+        if r.aux_px_ptr != 0 { kova_pty_pal_free(r.aux_px_ptr) }
         kova_pty_pal_free(p)
     }
 }
@@ -169,8 +187,9 @@ fn ensure_mono_font_and_scratch(mut s: VtSessionObj, font_px: f32, include_image
         let np = unsafe { if s.render_bitset_ptr == 0 { kova_pty_pal_calloc(cap, 8) } else { realloc(s.render_bitset_ptr, cap * 8) } }
         if np != 0 { s.render_bitset_ptr = np; s.render_bitset_cap = cap }
     }
-    if include_images && s.kitty_images_len > 0 && s.render_im_cap < s.kitty_images_len {
-        let cap = s.kitty_images_len + 4
+    let min_im = s.kitty_images_len + 32
+    if include_images && s.render_im_cap < min_im {
+        let cap = min_im + 8
         let elem = builtin.bitcast[usize](sizeof[MonoImageQuadC]())
         let np = unsafe { if s.render_im_ptr == 0 { kova_pty_pal_calloc(cap, elem) } else { realloc(s.render_im_ptr, cap * elem) } }
         if np != 0 { s.render_im_ptr = np; s.render_im_cap = cap }
@@ -279,46 +298,36 @@ fn materialize_viewport_row_ptr(
     return (s, s.sb_row_scratch_ptr, h)
 }
 
-@io
-fn draw_scrollbar_overlay(
-    dev: usize,
-    target_tex: GpuTextureHandleC,
-    s: VtSessionObj,
+@pure
+@no_alloc
+@no_suspend
+fn blend_over_u8(dst: u8, src: u8, alpha: u8) -> u8 {
+    let a = alpha as u32
+    let inv = 255 - a
+    return builtin.truncate[u8](((src as u32) * a + (dst as u32) * inv + 127) / 255)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn compute_scrollbar_geom(
+    tex_w: u32,
+    tex_h: u32,
+    sb_lines: usize,
+    rows: u32,
     eff_offset: u32,
-    bg_rgb: u32,
-    clear_only: bool,
-) -> void {
-    if dev == 0 || target_tex.width < 16 || target_tex.height < 24 { return }
-    let tex_w = builtin.lossy_to[f32](target_tex.width)
-    let tex_h = builtin.lossy_to[f32](target_tex.height)
-
-    // Clear narrow right gutter first so incremental updates never leave ghost scrollbar pixels
-    let gutter = HostRectC {
-        x: tex_w - 10.0,
-        y: 0.0,
-        w: 10.0,
-        h: tex_h,
+    use_alternate: bool,
+) -> (bool, i32, i32) {
+    if tex_w < 16 || tex_h < 24 || use_alternate || sb_lines == 0 || rows == 0 {
+        return (false, 0, 0)
     }
-    let bg_rgba = HostRgbaC {
-        r: builtin.truncate[u8]((bg_rgb >> 16) & 0xff),
-        g: builtin.truncate[u8]((bg_rgb >> 8) & 0xff),
-        b: builtin.truncate[u8](bg_rgb & 0xff),
-        a: 255,
-    }
-    let _ = unsafe { kova_render_2d_fill_rounded_rect(dev, target_tex, gutter, 0.0, bg_rgba) }
-
-    if clear_only || s.use_alternate || s.sb.lines_len == 0 || s.rows == 0 {
-        return
-    }
-
-    let bar_w: f32 = 6.0
-    let track_x: f32 = tex_w - 8.0
+    let tex_hf = builtin.lossy_to[f32](tex_h)
     let track_y: f32 = 4.0
-    let track_h: f32 = tex_h - 8.0
-    if track_h < 8.0 { return }
+    let track_h: f32 = tex_hf - 8.0
+    if track_h < 8.0 { return (false, 0, 0) }
 
-    let total_rows = s.sb.lines_len + (s.rows as usize)
-    let vis_frac = (builtin.lossy_to[f32](s.rows)) / (builtin.lossy_to[f32](total_rows))
+    let total_rows = sb_lines + (rows as usize)
+    let vis_frac = (builtin.lossy_to[f32](rows)) / (builtin.lossy_to[f32](total_rows))
     let min_thumb: f32 = if track_h < 20.0 { track_h } else { 20.0 }
     let raw_thumb_h = track_h * vis_frac
     let thumb_h: f32 = if raw_thumb_h < min_thumb {
@@ -328,20 +337,235 @@ fn draw_scrollbar_overlay(
     } else {
         raw_thumb_h
     }
-    let ratio: f32 = 1.0 - ((builtin.lossy_to[f32](eff_offset)) / (builtin.lossy_to[f32](s.sb.lines_len)))
+    let ratio: f32 = 1.0 - ((builtin.lossy_to[f32](eff_offset)) / (builtin.lossy_to[f32](sb_lines)))
     let travel: f32 = if track_h > thumb_h { track_h - thumb_h } else { 0.0 }
     let thumb_y: f32 = track_y + (travel * ratio)
+    return (true, builtin.lossy_to[i32](thumb_y + 0.5), builtin.lossy_to[i32](thumb_h + 0.5))
+}
 
-    let track_rect = HostRectC { x: track_x, y: track_y, w: bar_w, h: track_h }
-    let thumb_rect = HostRectC { x: track_x, y: thumb_y, w: bar_w, h: thumb_h }
-    let track_color = HostRgbaC { r: 255, g: 255, b: 255, a: 22 }
-    let thumb_color = if eff_offset > 0 {
-        HostRgbaC { r: 88, g: 166, b: 255, a: 195 }
-    } else {
-        HostRgbaC { r: 139, g: 148, b: 158, a: 145 }
+fn store_rgba_px(dst: usize, r: u8, g: u8, b: u8, a: u8) -> void {
+    unsafe {
+        ptr_store[u8](builtin.bitcast[i64](dst), 0, r)
+        ptr_store[u8](builtin.bitcast[i64](dst), 1, g)
+        ptr_store[u8](builtin.bitcast[i64](dst), 2, b)
+        ptr_store[u8](builtin.bitcast[i64](dst), 3, a)
     }
-    let _ = unsafe { kova_render_2d_fill_rounded_rect(dev, target_tex, track_rect, 3.0, track_color) }
-    let _ = unsafe { kova_render_2d_fill_rounded_rect(dev, target_tex, thumb_rect, 3.0, thumb_color) }
+}
+
+fn fill_sb_palette_px(aux_px_ptr: usize, bg_rgb: u32, scrolled: bool) -> void {
+    if aux_px_ptr == 0 { return }
+    let bg_r = builtin.truncate[u8]((bg_rgb >> 16) & 0xff)
+    let bg_g = builtin.truncate[u8]((bg_rgb >> 8) & 0xff)
+    let bg_b = builtin.truncate[u8](bg_rgb & 0xff)
+    let tr_r = blend_over_u8(bg_r, 255, 22)
+    let tr_g = blend_over_u8(bg_g, 255, 22)
+    let tr_b = blend_over_u8(bg_b, 255, 22)
+    let th_sr: u8 = if scrolled { 88 } else { 139 }
+    let th_sg: u8 = if scrolled { 166 } else { 148 }
+    let th_sb: u8 = if scrolled { 255 } else { 158 }
+    let th_sa: u8 = if scrolled { 195 } else { 145 }
+    let th_r = blend_over_u8(tr_r, th_sr, th_sa)
+    let th_g = blend_over_u8(tr_g, th_sg, th_sa)
+    let th_b = blend_over_u8(tr_b, th_sb, th_sa)
+    store_rgba_px(aux_px_ptr, bg_r, bg_g, bg_b, 255)
+    store_rgba_px(aux_px_ptr.wrapping_add(4), tr_r, tr_g, tr_b, 255)
+    store_rgba_px(aux_px_ptr.wrapping_add(8), th_r, th_g, th_b, 255)
+}
+
+fn emit_solid_quad(
+    s: VtSessionObj,
+    mut img_quads: u32,
+    id: u32,
+    z_index: i32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    px_ptr: usize,
+    quad_gen: u64,
+) -> u32 {
+    if s.render_im_ptr == 0 || px_ptr == 0 || w <= 0.0 || h <= 0.0 || ((img_quads as usize) >= s.render_im_cap) {
+        return img_quads
+    }
+    unsafe {
+        ptr_store[MonoImageQuadC](builtin.bitcast[i64](s.render_im_ptr), img_quads as i64, MonoImageQuadC {
+            image_id: id,
+            z_index: z_index,
+            dst_px: HostRectC { x: x, y: y, w: w, h: h },
+            rgba_ptr: px_ptr,
+            width_px: 1,
+            height_px: 1,
+            generation: quad_gen,
+        })
+    }
+    return img_quads + 1
+}
+
+fn emit_sb_bar_range(
+    s: VtSessionObj,
+    mut img_quads: u32,
+    bar_x: f32,
+    mut y0: i32,
+    mut y1: i32,
+    track_y0: i32,
+    track_y1: i32,
+    thumb_y0: i32,
+    thumb_y1: i32,
+    track_px: usize,
+    thumb_px: usize,
+    quad_gen: u64,
+) -> u32 {
+    if y0 < track_y0 { y0 = track_y0 }
+    if y1 > track_y1 { y1 = track_y1 }
+    if y1 <= y0 { return img_quads }
+    let t0 = if thumb_y0 > y0 { if thumb_y0 < y1 { thumb_y0 } else { y1 } } else { y0 }
+    let t1 = if thumb_y1 > t0 { if thumb_y1 < y1 { thumb_y1 } else { y1 } } else { t0 }
+    if t0 > y0 {
+        img_quads = emit_solid_quad(s, img_quads, 0xfffffff0, 100, bar_x, builtin.lossy_to[f32](y0), 6.0, builtin.lossy_to[f32](t0 - y0), track_px, quad_gen)
+    }
+    if t1 > t0 {
+        img_quads = emit_solid_quad(s, img_quads, 0xfffffff0, 100, bar_x, builtin.lossy_to[f32](t0), 6.0, builtin.lossy_to[f32](t1 - t0), thumb_px, quad_gen)
+    }
+    if y1 > t1 {
+        img_quads = emit_solid_quad(s, img_quads, 0xfffffff0, 100, bar_x, builtin.lossy_to[f32](t1), 6.0, builtin.lossy_to[f32](y1 - t1), track_px, quad_gen)
+    }
+    return img_quads
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_visual_bell_intensity_q8(s: VtSessionObj, now_ms: u64) -> u32 {
+    if !s.visual_bell_active || s.visual_bell_duration_ms == 0 { return 0 }
+    let elapsed: u64 = if now_ms >= s.visual_bell_started_ms { now_ms - s.visual_bell_started_ms } else { 0 }
+    if elapsed >= s.visual_bell_duration_ms { return 0 }
+    let rem = s.visual_bell_duration_ms - elapsed
+    return builtin.truncate[u32]((rem.wrapping_mul(255)) / s.visual_bell_duration_ms)
+}
+
+fn compute_kitty_state_hash(s: VtSessionObj, eff_offset: u32) -> u64 {
+    if s.kitty_images_len == 0 || s.kitty_images_ptr == 0 { return 0 }
+    let total_sb = total_scrollback_pushed_abs(s)
+    let mut h: u64 = (s.kitty_images_len as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (eff_offset as u64)
+    let mut ki: usize = 0
+    unsafe {
+        while ki < s.kitty_images_len {
+            let im = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](ki))
+            let vp_row: i64 = if im.is_alternate { im.anchor_row as i64 } else { resolve_anchored_viewport_row(im.anchor_abs_row, total_sb, eff_offset) }
+            h = h ^ ((im.image_id as u64).wrapping_mul(0xbf58476d1ce4e5b9))
+            h = h ^ (im.generation.wrapping_mul(0x94d049bb133111eb))
+            h = h ^ ((builtin.bitcast[u64](vp_row)).wrapping_mul(0x517cc1b727220a95))
+            h = h ^ ((im.anchor_col as u64) << 16) ^ ((im.cols_span as u64) << 32) ^ ((im.rows_span as u64) << 48)
+            if im.placed { h = h ^ 0x11 }
+            if im.is_placeholder { h = h ^ 0x22 }
+            ki = ki + 1
+        }
+    }
+    return if h == 0 { 1 } else { h }
+}
+
+@io
+fn collect_visible_image_quads(
+    mut s: VtSessionObj,
+    active_plane: ScreenPlaneRaw,
+    eff_offset: u32,
+    cw: f32,
+    ch: f32,
+    pad: f32,
+) -> (VtSessionObj, u32, u32, u32) {
+    if s.kitty_images_len == 0 || s.kitty_images_ptr == 0 || s.render_im_ptr == 0 {
+        return (s, 0, 0, 0)
+    }
+    let total_sb = total_scrollback_pushed_abs(s)
+    let mut img_quads: u32 = 0
+    let mut under_imgs: u32 = 0
+    let mut above_imgs: u32 = 0
+    let mut ki: usize = 0
+    unsafe {
+        while ki < s.kitty_images_len {
+            if (img_quads as usize) + 2 >= s.render_im_cap { break }
+            let im = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](ki))
+            if im.rgba_ptr != 0 && im.width_px > 0 && im.height_px > 0 {
+                if im.placed && !im.is_placeholder && im.is_alternate == s.use_alternate {
+                    let vp_row: i64 = if s.use_alternate {
+                        im.anchor_row as i64
+                    } else {
+                        resolve_anchored_viewport_row(im.anchor_abs_row, total_sb, eff_offset)
+                    }
+                    if (vp_row + (im.rows_span as i64)) > 0 && vp_row < (s.rows as i64) {
+                        ptr_store[MonoImageQuadC](builtin.bitcast[i64](s.render_im_ptr), img_quads as i64, MonoImageQuadC {
+                            image_id: im.image_id,
+                            z_index: im.z_index,
+                            dst_px: HostRectC {
+                                x: pad + (builtin.lossy_to[f32](im.anchor_col)) * cw,
+                                y: pad + (builtin.lossy_to[f32](vp_row)) * ch,
+                                w: (builtin.lossy_to[f32](im.cols_span)) * cw,
+                                h: (builtin.lossy_to[f32](im.rows_span)) * ch,
+                            },
+                            rgba_ptr: im.rgba_ptr,
+                            width_px: im.width_px,
+                            height_px: im.height_px,
+                            generation: im.generation,
+                        })
+                        img_quads = img_quads + 1
+                        if im.z_index < 0 { under_imgs = under_imgs + 1 } else { above_imgs = above_imgs + 1 }
+                    }
+                } else if im.is_placeholder || !im.placed {
+                    // Resolve Kitty Unicode placeholder cells (U+10EEEE with fg_rgb == image_id)
+                    let mut found_ph = false
+                    let mut min_c: u32 = s.cols
+                    let mut min_r: u32 = s.rows
+                    let mut max_c: u32 = 0
+                    let mut max_r: u32 = 0
+                    let mut pr: u32 = 0
+                    while pr < s.rows {
+                        let (s0, row_ptr, _hr) = materialize_viewport_row_ptr(s, active_plane, pr, eff_offset)
+                        s = s0
+                        let mut pc: u32 = 0
+                        while pc < s.cols {
+                            let cell = ptr_load[VtCellC](builtin.bitcast[i64](row_ptr), pc as i64)
+                            if cell.codepoint == UNICODE_IMAGE_PLACEHOLDER_CP && (cell.fg_rgb & 0x00ffffff) == im.image_id {
+                                if !found_ph {
+                                    found_ph = true
+                                    min_c = pc; max_c = pc
+                                    min_r = pr; max_r = pr
+                                } else {
+                                    if pc < min_c { min_c = pc }
+                                    if pc > max_c { max_c = pc }
+                                    if pr < min_r { min_r = pr }
+                                    if pr > max_r { max_r = pr }
+                                }
+                            }
+                            pc = pc + 1
+                        }
+                        pr = pr + 1
+                    }
+                    if found_ph {
+                        let span_c = (max_c - min_c) + 1
+                        let span_r = (max_r - min_r) + 1
+                        ptr_store[MonoImageQuadC](builtin.bitcast[i64](s.render_im_ptr), img_quads as i64, MonoImageQuadC {
+                            image_id: im.image_id,
+                            z_index: im.z_index,
+                            dst_px: HostRectC {
+                                x: pad + (builtin.lossy_to[f32](min_c)) * cw,
+                                y: pad + (builtin.lossy_to[f32](min_r)) * ch,
+                                w: (builtin.lossy_to[f32](span_c)) * cw,
+                                h: (builtin.lossy_to[f32](span_r)) * ch,
+                            },
+                            rgba_ptr: im.rgba_ptr,
+                            width_px: im.width_px,
+                            height_px: im.height_px,
+                            generation: im.generation,
+                        })
+                        img_quads = img_quads + 1
+                        if im.z_index < 0 { under_imgs = under_imgs + 1 } else { above_imgs = above_imgs + 1 }
+                    }
+                }
+            }
+            ki = ki + 1
+        }
+    }
+    return (s, img_quads, under_imgs, above_imgs)
 }
 
 @pure
@@ -569,11 +793,11 @@ fn emit_row_spans_and_glyphs(
             }
         }
 
-        // Non-whitespace glyphs (Layer 3)
+        // Non-whitespace glyphs (Layer 3) — suppress U+10EEEE Unicode image placeholder tofu!
         c = 0
         while c < s.cols {
             let cell = ptr_load[VtCellC](builtin.bitcast[i64](row_ptr), c as i64)
-            if (cell.attrs & ATTR_WIDE_CONT) != 0 || (cell.attrs & ATTR_HIDDEN) != 0 || cell.codepoint <= 32 {
+            if (cell.attrs & ATTR_WIDE_CONT) != 0 || (cell.attrs & ATTR_HIDDEN) != 0 || cell.codepoint <= 32 || cell.codepoint == UNICODE_IMAGE_PLACEHOLDER_CP {
                 c = c + 1
                 continue
             }
@@ -665,7 +889,7 @@ pub fn render_full_to_texture(
         sel_ec = o.sel_end_col
     }
 
-    s = ensure_mono_font_and_scratch(s, font_px, false)
+    s = ensure_mono_font_and_scratch(s, font_px, true)
     if s.mono_font_ptr == 0 {
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
@@ -707,6 +931,24 @@ pub fn render_full_to_texture(
         r = r + 1
     }
 
+    let (s_img, mut img_quads, _u_img, _a_img) = collect_visible_image_quads(s, active_plane, eff_offset, cw, ch, pad)
+    s = s_img
+
+    let mut sb_px_tmp: usize = 0
+    let (sb_vis, sb_ty, sb_th) = compute_scrollbar_geom(target_tex.width, target_tex.height, s.sb.lines_len, s.rows, eff_offset, s.use_alternate)
+    if sb_vis && s.render_im_ptr != 0 {
+        sb_px_tmp = unsafe { kova_pty_pal_calloc(3, 4) }
+        if sb_px_tmp != 0 {
+            fill_sb_palette_px(sb_px_tmp, eff_bg_rgb, eff_offset > 0)
+            let bar_x = builtin.lossy_to[f32](target_tex.width) - 8.0
+            let track_y1: i32 = builtin.bitcast[i32](target_tex.height) - 4
+            img_quads = emit_sb_bar_range(
+                s, img_quads, bar_x, 4, track_y1, 4, track_y1, sb_ty, sb_ty + sb_th,
+                sb_px_tmp.wrapping_add(4), sb_px_tmp.wrapping_add(8), 1,
+            )
+        }
+    }
+
     let cursor_vrow_i64 = (crow as i64) + (eff_offset as i64)
     let cursor_visible_in_view = s.cursor_visible && cursor_vrow_i64 >= 0 && cursor_vrow_i64 < (s.rows as i64)
     if cursor_visible_in_view && cur_shape == 0 {
@@ -736,21 +978,24 @@ pub fn render_full_to_texture(
         bg_span_count: bg_total,
         glyphs: s.render_gl_ptr,
         glyph_count: glyph_draws,
-        images: 0,
-        image_count: 0,
+        images: if img_quads > 0 { s.render_im_ptr } else { 0 },
+        image_count: img_quads,
         ext_utf8_pool: 0,
         ext_utf8_pool_len: 0,
     }
 
-    // Store batch in temporary 1-slot stack/heap or pass via scratch
     let batch_mem = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[MonoGridBatchC]())) }
     if batch_mem == 0 {
+        if sb_px_tmp != 0 { unsafe { kova_pty_pal_free(sb_px_tmp) } }
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
     }
     unsafe { ptr_store[MonoGridBatchC](builtin.bitcast[i64](batch_mem), 0, batch) }
     let ok = unsafe { kova_pal_draw_mono_grid_to_texture(dev, target_tex, s.mono_font_ptr, batch_mem) }
-    unsafe { kova_pty_pal_free(batch_mem) }
+    unsafe {
+        kova_pty_pal_free(batch_mem)
+        if sb_px_tmp != 0 { kova_pty_pal_free(sb_px_tmp) }
+    }
     if !ok {
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
@@ -766,9 +1011,6 @@ pub fn render_full_to_texture(
     }
     if cursor_visible_in_view && cur_shape != 0 {
         draw_cursor_bar_overlay(dev, target_tex, cur_shape, builtin.truncate[u32](cursor_vrow_i64), ccol, pad, cw, ch, eff_cursor_rgb)
-    }
-    if !s.use_alternate && s.sb.lines_len > 0 {
-        draw_scrollbar_overlay(dev, target_tex, s, eff_offset, eff_bg_rgb, false)
     }
 
     unsafe {
@@ -889,14 +1131,25 @@ pub fn render_v2_incremental(
             (eff_offset > 0 && cur_top_line_id != r2.prev_pinned_top_line_id)
     }
 
+    let active_plane = if s.use_alternate { s.alternate } else { s.primary }
     let cur_ime_hash = hash_ime_preedit_bytes(s.ime_preedit.ptr, s.ime_preedit.len)
     let cur_hints_gen = quick_hints_overlay_gen(r2.quick_hints_ptr)
-    let ime_changed = (cur_ime_hash != r2.prev_ime_hash) ||
+    let ime_changed_base = (cur_ime_hash != r2.prev_ime_hash) ||
         (cur_ime_hash != 0 && crow != r2.prev_ime_row)
     let cur_sticky_hash = compute_sticky_header_hash(s, eff_offset)
     let sticky_changed = cur_sticky_hash != r2.prev_sticky_hash
 
-    let full_invalidate = !r2.initialized ||
+    let bell_q8 = compute_visual_bell_intensity_q8(s, now_ms)
+    if s.visual_bell_active && bell_q8 == 0 {
+        s.visual_bell_active = false
+    }
+    let bell_changed = bell_q8 != r2.prev_bell_q8
+
+    let has_images = s.kitty_images_len > 0
+    let cur_kitty_hash = compute_kitty_state_hash(s, eff_offset)
+    let kitty_changed = (cur_kitty_hash != r2.prev_kitty_hash) || (has_images != r2.prev_had_images)
+
+    let mut full_invalidate = !r2.initialized ||
         r2.cached_cols != s.cols ||
         r2.cached_rows != s.rows ||
         r2.cached_tex_w != target_tex.width ||
@@ -907,9 +1160,56 @@ pub fn render_v2_incremental(
         r2.prev_use_alternate != s.use_alternate ||
         scroll_view_changed ||
         r2.prev_hist_sel_hash != hist_sel_hash ||
-        r2.prev_search_hl_hash != search_hl_hash
+        r2.prev_search_hl_hash != search_hl_hash ||
+        kitty_changed ||
+        bell_changed
+
+    // O(1) Virtual Ring-Row Scroll-Blit Detection (KOV-1470 / TERMINA-13)
+    let mut scroll_delta: i32 = 0
+    if !full_invalidate && eff_offset == 0 && !has_images && !r2.prev_had_images && bell_q8 == 0 && r2.prev_bell_q8 == 0 &&
+       cur_sticky_hash == 0 && r2.prev_sticky_hash == 0 && cur_hints_gen == 0 {
+        let raw_delta = active_plane.scroll_seq - r2.prev_scroll_seq
+        if raw_delta != 0 {
+            let rows_i64 = s.rows as i64
+            if raw_delta > -rows_i64 && raw_delta < rows_i64 {
+                scroll_delta = builtin.truncate[i32](raw_delta)
+                unsafe {
+                    if scroll_delta > 0 {
+                        let d = builtin.bitcast[u32](scroll_delta)
+                        let mut sr: u32 = 0
+                        while (sr + d) < s.rows {
+                            let v = ptr_load[u64](builtin.bitcast[i64](r2.presented_row_gens_ptr), (sr + d) as i64)
+                            ptr_store[u64](builtin.bitcast[i64](r2.presented_row_gens_ptr), sr as i64, v)
+                            sr = sr + 1
+                        }
+                        while sr < s.rows {
+                            ptr_store[u64](builtin.bitcast[i64](r2.presented_row_gens_ptr), sr as i64, 0)
+                            sr = sr + 1
+                        }
+                    } else {
+                        let d = builtin.bitcast[u32](-scroll_delta)
+                        let mut sr: i64 = (s.rows as i64) - 1
+                        let d_i64 = d as i64
+                        while sr >= d_i64 {
+                            let v = ptr_load[u64](builtin.bitcast[i64](r2.presented_row_gens_ptr), sr - d_i64)
+                            ptr_store[u64](builtin.bitcast[i64](r2.presented_row_gens_ptr), sr, v)
+                            sr = sr - 1
+                        }
+                        let mut zr: u32 = 0
+                        while zr < d {
+                            ptr_store[u64](builtin.bitcast[i64](r2.presented_row_gens_ptr), zr as i64, 0)
+                            zr = zr + 1
+                        }
+                    }
+                }
+            } else {
+                full_invalidate = true
+            }
+        }
+    }
 
     if full_invalidate {
+        scroll_delta = 0
         unsafe {
             if r2.presented_row_gens_ptr != 0 { kova_pty_pal_free(r2.presented_row_gens_ptr) }
             r2.presented_row_gens_ptr = kova_pty_pal_calloc(s.rows as usize, 8)
@@ -928,18 +1228,27 @@ pub fn render_v2_incremental(
     s.cell_px_w = builtin.lossy_to[u32](cw + 0.5)
     s.cell_px_h = builtin.lossy_to[u32](ch + 0.5)
 
+    let prev_cursor_shifted_i64: i64 = (r2.prev_cursor_row as i64) - (scroll_delta as i64)
+    let prev_ime_shifted_i64: i64 = (r2.prev_ime_row as i64) - (scroll_delta as i64)
+    let prev_sel_sr_shifted: i32 = if r2.prev_sel_sr >= 0 { r2.prev_sel_sr - scroll_delta } else { -1 }
+    let prev_sel_er_shifted: i32 = if r2.prev_sel_er >= 0 { r2.prev_sel_er - scroll_delta } else { -1 }
+
     let cursor_changed = full_invalidate ||
+        (scroll_delta != 0 && (r2.prev_cursor_visible || cursor_in_view)) ||
         ccol != r2.prev_cursor_col ||
         cursor_vrow != r2.prev_cursor_row ||
         cursor_in_view != r2.prev_cursor_visible ||
         cur_shape != r2.prev_cursor_shape
+    let ime_changed = ime_changed_base ||
+        (scroll_delta != 0 && (r2.prev_ime_hash != 0 || cur_ime_hash != 0))
     let sel_changed = full_invalidate ||
+        (scroll_delta != 0 && (r2.prev_sel_sr >= 0 || sel_sr >= 0)) ||
         sel_sr != r2.prev_sel_sr ||
         sel_sc != r2.prev_sel_sc ||
         sel_er != r2.prev_sel_er ||
         sel_ec != r2.prev_sel_ec
 
-    s = ensure_mono_font_and_scratch(s, font_px, false)
+    s = ensure_mono_font_and_scratch(s, font_px, true)
     if s.mono_font_ptr == 0 {
         unsafe {
             ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
@@ -952,21 +1261,28 @@ pub fn render_v2_incremental(
     unsafe { let _ = memset(s.render_bitset_ptr, 0, (words as usize) * 8) }
 
     let mut dirty_count: u32 = 0
+    let mut patch_old_cursor_only = false
+    let mut patch_old_cursor_row: u32 = 0
     let mut r: u32 = 0
     unsafe {
         while r < s.rows {
             let h_row: i64 = (r as i64) - (eff_offset as i64)
             let mut need = full_invalidate
             if !need && h_row >= 0 && h_row < (s.rows as i64) {
-                let pr = builtin.truncate[u32](h_row)
-                let cur_gen = ptr_load[u64](builtin.bitcast[i64](s.row_generations_ptr), pr as i64)
+                let lr = builtin.truncate[u32](h_row)
+                let cur_gen = if active_plane.phys_row_gens_ptr != 0 {
+                    let pr = plane_phys_row(active_plane, lr)
+                    ptr_load[u64](builtin.bitcast[i64](active_plane.phys_row_gens_ptr), pr as i64)
+                } else {
+                    ptr_load[u64](builtin.bitcast[i64](s.row_generations_ptr), lr as i64)
+                }
                 let pres_gen = ptr_load[u64](builtin.bitcast[i64](r2.presented_row_gens_ptr), r as i64)
                 if cur_gen != pres_gen { need = true }
             }
-            if cursor_changed && ((r2.prev_cursor_visible && r == r2.prev_cursor_row) || (cursor_in_view && r == cursor_vrow)) {
+            if cursor_changed && (cursor_in_view && r == cursor_vrow) {
                 need = true
             }
-            if ime_changed && ((r2.prev_ime_hash != 0 && r == r2.prev_ime_row) || (cur_ime_hash != 0 && r == crow)) {
+            if ime_changed && ((r2.prev_ime_hash != 0 && (r as i64) == prev_ime_shifted_i64) || (cur_ime_hash != 0 && r == crow)) {
                 need = true
             }
             if sticky_changed && r == 0 {
@@ -974,9 +1290,27 @@ pub fn render_v2_incremental(
             }
             if sel_changed {
                 let ir = builtin.bitcast[i32](r)
-                let in_old = r2.prev_sel_sr >= 0 && ir >= r2.prev_sel_sr && ir <= r2.prev_sel_er
+                let in_old = r2.prev_sel_sr >= 0 && ir >= prev_sel_sr_shifted && ir <= prev_sel_er_shifted
                 let in_new = sel_sr >= 0 && ir >= sel_sr && ir <= sel_er
                 if in_old || in_new { need = true }
+            }
+            if !need && cursor_changed && r2.prev_cursor_visible && (r as i64) == prev_cursor_shifted_i64 {
+                // Fast-path 1-cell cursor erase when only the old cursor highlight shifted onto an unmodified row!
+                if scroll_delta != 0 && eff_offset == 0 && !r2.ligatures_enabled && r2.prev_cursor_col < s.cols {
+                    let pr_old = plane_phys_row(active_plane, r)
+                    let cell_old = ptr_load[VtCellC](
+                        builtin.bitcast[i64](active_plane.cells_ptr),
+                        ((pr_old * s.cols) + r2.prev_cursor_col) as i64,
+                    )
+                    if cell_old.width != 2 && (cell_old.attrs & ATTR_WIDE_CONT) == 0 && cell_old.codepoint <= 32 {
+                        patch_old_cursor_only = true
+                        patch_old_cursor_row = r
+                    } else {
+                        need = true
+                    }
+                } else {
+                    need = true
+                }
             }
             if need {
                 let w_idx = (r >> 6) as i64
@@ -989,17 +1323,16 @@ pub fn render_v2_incremental(
         }
     }
 
-    let scrollbar_changed = !s.use_alternate &&
-        ((s.sb.lines_len != r2.prev_scrollback_len) || (eff_offset != r2.prev_scroll_offset)) &&
-        (s.sb.lines_len > 0 || r2.prev_scrollback_len > 0)
+    let (sb_vis, sb_ty, sb_th) = compute_scrollbar_geom(target_tex.width, target_tex.height, s.sb.lines_len, s.rows, eff_offset, s.use_alternate)
+    let sb_scrolled = eff_offset > 0
+    let scrollbar_changed = (sb_vis != r2.sb_strip_visible) ||
+        (sb_vis && (r2.sb_strip_h != target_tex.height ||
+                    r2.sb_strip_thumb_y != sb_ty ||
+                    r2.sb_strip_thumb_h != sb_th ||
+                    r2.sb_strip_bg_rgb != r2.theme_bg_rgb ||
+                    r2.sb_strip_scrolled != sb_scrolled))
 
-    if dirty_count == 0 {
-        if scrollbar_changed {
-            draw_scrollbar_overlay(dev, target_tex, s, eff_offset, r2.theme_bg_rgb, s.sb.lines_len == 0)
-            r2.prev_scroll_offset = eff_offset
-            r2.prev_scrollback_len = s.sb.lines_len
-            r2.prev_pinned_top_line_id = cur_top_line_id
-        }
+    if dirty_count == 0 && scroll_delta == 0 && !scrollbar_changed {
         unsafe {
             ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
             ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
@@ -1009,7 +1342,7 @@ pub fn render_v2_incremental(
                     glyph_draws: 0,
                     dirty_rows_painted: 0,
                     staging_slot_used: chosen_slot,
-                    skipped_idle: !scrollbar_changed,
+                    skipped_idle: true,
                     held_by_sync_2026: false,
                 })
             }
@@ -1017,7 +1350,6 @@ pub fn render_v2_incremental(
         return true
     }
 
-    let active_plane = if s.use_alternate { s.alternate } else { s.primary }
     let eff_bg_rgb = if s.dyn_bg_overridden { s.dyn_bg_rgb } else { r2.theme_bg_rgb }
     let eff_fg_rgb = if s.dyn_fg_overridden { s.dyn_fg_rgb } else { r2.theme_fg_rgb }
     let eff_cursor_rgb = if s.dyn_cursor_overridden { s.dyn_cursor_rgb } else { r2.theme_cursor_rgb }
@@ -1079,6 +1411,170 @@ pub fn render_v2_incremental(
         glyph_draws = gd_qh
     }
 
+    if r2.aux_px_ptr == 0 {
+        r2.aux_px_ptr = unsafe { kova_pty_pal_calloc(5, 4) }
+    }
+
+    let mut img_quads: u32 = 0
+    if has_images {
+        let (s_img, iq, _ui, _ai) = collect_visible_image_quads(s, active_plane, eff_offset, cw, ch, pad)
+        s = s_img
+        img_quads = iq
+    }
+
+    // 1-cell shifted cursor erase via 1x1 solid MonoImageQuadC (bypasses row_is_dirty filter without repainting whole row!)
+    if patch_old_cursor_only && r2.aux_px_ptr != 0 {
+        let pr_old = plane_phys_row(active_plane, patch_old_cursor_row)
+        let cell_old = unsafe {
+            ptr_load[VtCellC](
+                builtin.bitcast[i64](active_plane.cells_ptr),
+                ((pr_old * s.cols) + r2.prev_cursor_col) as i64,
+            )
+        }
+        let rev_old = (cell_old.attrs & ATTR_REVERSE) != 0
+        let bg_old = if rev_old {
+            cell_old.fg_rgb
+        } else if cell_old.bg_rgb == DEFAULT_BG_RGB {
+            r2.theme_bg_rgb
+        } else {
+            cell_old.bg_rgb
+        }
+        let erase_ptr = r2.aux_px_ptr.wrapping_add(12)
+        store_rgba_px(
+            erase_ptr,
+            builtin.truncate[u8]((bg_old >> 16) & 0xff),
+            builtin.truncate[u8]((bg_old >> 8) & 0xff),
+            builtin.truncate[u8](bg_old & 0xff),
+            255,
+        )
+        img_quads = emit_solid_quad(
+            s, img_quads, 0xfffffff2, 99,
+            pad + (builtin.lossy_to[f32](r2.prev_cursor_col)) * cw,
+            pad + (builtin.lossy_to[f32](patch_old_cursor_row)) * ch,
+            cw, ch, erase_ptr, r2.sb_strip_gen + 1,
+        )
+    }
+
+    // Zero-ring-materialization 1x1 solid-quad scrollbar with O(1) delta edge repair!
+    let tex_hi: i32 = builtin.bitcast[i32](target_tex.height)
+    let track_y0: i32 = 4
+    let track_y1: i32 = tex_hi - 4
+    let band_y0: i32 = builtin.lossy_to[i32](pad)
+    let raw_y1: i32 = builtin.lossy_to[i32](pad + (builtin.lossy_to[f32](s.rows)) * ch + 0.5)
+    let band_y1: i32 = if raw_y1 < tex_hi { raw_y1 } else { tex_hi }
+    let grid_right_px = pad + (builtin.lossy_to[f32](s.cols)) * cw
+    let gutter_left_px = builtin.lossy_to[f32](target_tex.width) - 10.0
+    let bar_x = builtin.lossy_to[f32](target_tex.width) - 8.0
+    let cells_overlap_gutter = grid_right_px > gutter_left_px
+
+    if target_tex.width >= 16 && target_tex.height >= 24 && r2.aux_px_ptr != 0 && (sb_vis || r2.sb_strip_visible) {
+        fill_sb_palette_px(r2.aux_px_ptr, eff_bg_rgb, sb_scrolled)
+        let bg_px = r2.aux_px_ptr
+        let track_px = r2.aux_px_ptr.wrapping_add(4)
+        let thumb_px = r2.aux_px_ptr.wrapping_add(8)
+        let need_full_sb = full_invalidate ||
+            !sb_vis ||
+            !r2.sb_strip_visible ||
+            r2.sb_strip_thumb_y < 0 ||
+            r2.sb_strip_h != target_tex.height ||
+            r2.sb_strip_bg_rgb != r2.theme_bg_rgb ||
+            r2.sb_strip_scrolled != sb_scrolled ||
+            cells_overlap_gutter ||
+            band_y0 < track_y0 ||
+            band_y1 > track_y1
+
+        if need_full_sb {
+            r2.sb_strip_gen = r2.sb_strip_gen + 1
+            if !sb_vis {
+                img_quads = emit_solid_quad(s, img_quads, 0xfffffff0, 100, gutter_left_px, 0.0, 10.0, builtin.lossy_to[f32](target_tex.height), bg_px, r2.sb_strip_gen)
+            } else {
+                if !full_invalidate {
+                    img_quads = emit_solid_quad(s, img_quads, 0xfffffff0, 100, gutter_left_px, 0.0, 10.0, builtin.lossy_to[f32](target_tex.height), bg_px, r2.sb_strip_gen)
+                }
+                img_quads = emit_sb_bar_range(s, img_quads, bar_x, track_y0, track_y1, track_y0, track_y1, sb_ty, sb_ty + sb_th, track_px, thumb_px, r2.sb_strip_gen)
+            }
+        } else {
+            // O(1) delta scrollbar repair: ONLY repaint changed thumb edges, ring seam, and dirty row slices!
+            let old_ty = r2.sb_strip_thumb_y
+            let old_bot = old_ty + r2.sb_strip_thumb_h
+            let new_bot = sb_ty + sb_th
+            let ch_i: i32 = builtin.lossy_to[i32](ch + 0.5)
+            let d_signed: i32 = scroll_delta * ch_i
+            if scroll_delta != 0 {
+                r2.sb_strip_gen = r2.sb_strip_gen + 1
+                // Margins outside ring band (e.g. 8px top & 8px bottom)
+                if band_y0 > track_y0 {
+                    img_quads = emit_sb_bar_range(s, img_quads, bar_x, track_y0, band_y0, track_y0, track_y1, sb_ty, new_bot, track_px, thumb_px, r2.sb_strip_gen)
+                }
+                if track_y1 > band_y1 {
+                    img_quads = emit_sb_bar_range(s, img_quads, bar_x, band_y1, track_y1, track_y0, track_y1, sb_ty, new_bot, track_px, thumb_px, r2.sb_strip_gen)
+                }
+                // Ring wrap seam
+                if d_signed > 0 {
+                    img_quads = emit_sb_bar_range(s, img_quads, bar_x, band_y1 - d_signed, band_y1, track_y0, track_y1, sb_ty, new_bot, track_px, thumb_px, r2.sb_strip_gen)
+                } else {
+                    img_quads = emit_sb_bar_range(s, img_quads, bar_x, band_y0, band_y0 - d_signed, track_y0, track_y1, sb_ty, new_bot, track_px, thumb_px, r2.sb_strip_gen)
+                }
+                // Shifted thumb top edge diff
+                let sh_ty = old_ty - d_signed
+                let t_lo = if sh_ty < sb_ty { sh_ty } else { sb_ty }
+                let t_hi = if sh_ty > sb_ty { sh_ty } else { sb_ty }
+                if t_hi > t_lo {
+                    img_quads = emit_sb_bar_range(s, img_quads, bar_x, t_lo, t_hi, track_y0, track_y1, sb_ty, new_bot, track_px, thumb_px, r2.sb_strip_gen)
+                }
+                // Shifted thumb bottom edge diff
+                let sh_bot = old_bot - d_signed
+                let b_lo = if sh_bot < new_bot { sh_bot } else { new_bot }
+                let b_hi = if sh_bot > new_bot { sh_bot } else { new_bot }
+                if b_hi > b_lo {
+                    img_quads = emit_sb_bar_range(s, img_quads, bar_x, b_lo, b_hi, track_y0, track_y1, sb_ty, new_bot, track_px, thumb_px, r2.sb_strip_gen)
+                }
+            } else if scrollbar_changed {
+                r2.sb_strip_gen = r2.sb_strip_gen + 1
+                let t_lo = if old_ty < sb_ty { old_ty } else { sb_ty }
+                let t_hi = if old_ty > sb_ty { old_ty } else { sb_ty }
+                if t_hi > t_lo {
+                    img_quads = emit_sb_bar_range(s, img_quads, bar_x, t_lo, t_hi, track_y0, track_y1, sb_ty, new_bot, track_px, thumb_px, r2.sb_strip_gen)
+                }
+                let b_lo = if old_bot < new_bot { old_bot } else { new_bot }
+                let b_hi = if old_bot > new_bot { old_bot } else { new_bot }
+                if b_hi > b_lo {
+                    img_quads = emit_sb_bar_range(s, img_quads, bar_x, b_lo, b_hi, track_y0, track_y1, sb_ty, new_bot, track_px, thumb_px, r2.sb_strip_gen)
+                }
+            }
+            // Repair scrollbar on any dirty row cleared across 0..width_px by draw_mono_grid_impl!
+            if dirty_count > 0 && dirty_count <= 4 {
+                let mut dr: u32 = 0
+                while dr < s.rows {
+                    let w_idx = (dr >> 6) as i64
+                    let bit = (builtin.bitcast[u64](1)) << ((dr & 63) as u64)
+                    if (unsafe { ptr_load[u64](builtin.bitcast[i64](s.render_bitset_ptr), w_idx) } & bit) != 0 {
+                        let ry0 = band_y0 + builtin.bitcast[i32](dr) * ch_i
+                        let ry1 = ry0 + ch_i
+                        img_quads = emit_sb_bar_range(s, img_quads, bar_x, ry0, ry1, track_y0, track_y1, sb_ty, new_bot, track_px, thumb_px, r2.sb_strip_gen)
+                    }
+                    dr = dr + 1
+                }
+            } else if dirty_count > 4 {
+                img_quads = emit_sb_bar_range(s, img_quads, bar_x, track_y0, track_y1, track_y0, track_y1, sb_ty, new_bot, track_px, thumb_px, r2.sb_strip_gen)
+            }
+        }
+        r2.sb_strip_h = target_tex.height
+        r2.sb_strip_thumb_y = sb_ty
+        r2.sb_strip_thumb_h = sb_th
+        r2.sb_strip_bg_rgb = r2.theme_bg_rgb
+        r2.sb_strip_scrolled = sb_scrolled
+        r2.sb_strip_visible = sb_vis
+    }
+
+    // Subtle non-flashing visual bell top accent bar (max 33% opacity, smooth 180ms decay)
+    if bell_q8 > 0 && r2.aux_px_ptr != 0 {
+        let bell_ptr = r2.aux_px_ptr.wrapping_add(16)
+        let alpha_u8 = builtin.truncate[u8](bell_q8 / 3)
+        store_rgba_px(bell_ptr, 88, 166, 255, alpha_u8)
+        img_quads = emit_solid_quad(s, img_quads, 0xfffffff1, 101, 0.0, 0.0, builtin.lossy_to[f32](target_tex.width), 3.0, bell_ptr, now_ms)
+    }
+
     let batch = MonoGridBatchC {
         cols: s.cols,
         rows: s.rows,
@@ -1094,23 +1590,24 @@ pub fn render_v2_incremental(
         bg_span_count: bg_total,
         glyphs: s.render_gl_ptr,
         glyph_count: glyph_draws,
-        images: 0,
-        image_count: 0,
+        images: if img_quads > 0 { s.render_im_ptr } else { 0 },
+        image_count: img_quads,
         ext_utf8_pool: 0,
         ext_utf8_pool_len: 0,
     }
 
-    let batch_mem = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[MonoGridBatchC]())) }
-    if batch_mem == 0 {
+    if r2.batch_mem_ptr == 0 {
+        r2.batch_mem_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[MonoGridBatchC]())) }
+    }
+    if r2.batch_mem_ptr == 0 {
         unsafe {
             ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
             ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
         }
         return false
     }
-    unsafe { ptr_store[MonoGridBatchC](builtin.bitcast[i64](batch_mem), 0, batch) }
-    let ok = unsafe { kova_pal_draw_mono_grid_to_texture(dev, target_tex, s.mono_font_ptr, batch_mem) }
-    unsafe { kova_pty_pal_free(batch_mem) }
+    unsafe { ptr_store[MonoGridBatchC](builtin.bitcast[i64](r2.batch_mem_ptr), 0, batch) }
+    let ok = unsafe { kova_pal_scroll_blit_mono_grid_to_texture(dev, target_tex, s.mono_font_ptr, r2.batch_mem_ptr, scroll_delta) }
     if !ok {
         unsafe {
             ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
@@ -1140,12 +1637,6 @@ pub fn render_v2_incremental(
             draw_cursor_bar_overlay(dev, target_tex, cur_shape, cursor_vrow, ccol, pad, cw, ch, eff_cursor_rgb)
         }
     }
-    let tex_w_f = builtin.lossy_to[f32](target_tex.width)
-    let text_overlaps_gutter = (pad + (builtin.lossy_to[f32](s.cols)) * cw) > (tex_w_f - 10.0)
-    if !s.use_alternate && (s.sb.lines_len > 0 || r2.prev_scrollback_len > 0) &&
-       (full_invalidate || scrollbar_changed || text_overlaps_gutter) {
-        draw_scrollbar_overlay(dev, target_tex, s, eff_offset, eff_bg_rgb, s.sb.lines_len == 0)
-    }
 
     if chosen_slot == 0 { r2.fence0 = submit_gpu_fence }
     else if chosen_slot == 1 { r2.fence1 = submit_gpu_fence }
@@ -1160,7 +1651,13 @@ pub fn render_v2_incremental(
             if (ptr_load[u64](builtin.bitcast[i64](s.render_bitset_ptr), w_idx) & bit) != 0 {
                 let h_row: i64 = (r as i64) - (eff_offset as i64)
                 let g: u64 = if h_row >= 0 && h_row < (s.rows as i64) {
-                    ptr_load[u64](builtin.bitcast[i64](s.row_generations_ptr), h_row)
+                    let lr = builtin.truncate[u32](h_row)
+                    if active_plane.phys_row_gens_ptr != 0 {
+                        let pr = plane_phys_row(active_plane, lr)
+                        ptr_load[u64](builtin.bitcast[i64](active_plane.phys_row_gens_ptr), pr as i64)
+                    } else {
+                        ptr_load[u64](builtin.bitcast[i64](s.row_generations_ptr), lr as i64)
+                    }
                 } else {
                     s.frame_generation
                 }
@@ -1192,6 +1689,10 @@ pub fn render_v2_incremental(
     r2.prev_hist_sel_hash = hist_sel_hash
     r2.prev_search_hl_hash = search_hl_hash
     r2.prev_pinned_top_line_id = cur_top_line_id
+    r2.prev_scroll_seq = active_plane.scroll_seq
+    r2.prev_kitty_hash = cur_kitty_hash
+    r2.prev_had_images = has_images
+    r2.prev_bell_q8 = bell_q8
 
     unsafe {
         ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
@@ -1285,30 +1786,23 @@ pub fn render_v3_layers_to_texture(
         r = r + 1
     }
 
-    let mut img_quads: u32 = 0
-    let mut ki: usize = 0
-    unsafe {
-        while ki < s.kitty_images_len {
-            let im = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](ki))
-            if im.placed && im.rgba_ptr != 0 && im.width_px > 0 && im.height_px > 0 {
-                ptr_store[MonoImageQuadC](builtin.bitcast[i64](s.render_im_ptr), img_quads as i64, MonoImageQuadC {
-                    image_id: im.image_id,
-                    z_index: im.z_index,
-                    dst_px: HostRectC {
-                        x: pad + (builtin.lossy_to[f32](im.anchor_col)) * cw,
-                        y: pad + (builtin.lossy_to[f32](im.anchor_row)) * ch,
-                        w: (builtin.lossy_to[f32](im.cols_span)) * cw,
-                        h: (builtin.lossy_to[f32](im.rows_span)) * ch,
-                    },
-                    rgba_ptr: im.rgba_ptr,
-                    width_px: im.width_px,
-                    height_px: im.height_px,
-                    generation: im.generation,
-                })
-                img_quads = img_quads + 1
-                if im.z_index < 0 { under_imgs = under_imgs + 1 } else { above_imgs = above_imgs + 1 }
-            }
-            ki = ki + 1
+    let (s_img3, mut img_quads, ui3, ai3) = collect_visible_image_quads(s, active_plane, eff_offset, cw, ch, pad)
+    s = s_img3
+    under_imgs = ui3
+    above_imgs = ai3
+
+    let mut sb_px_tmp3: usize = 0
+    let (sb_vis3, sb_ty3, sb_th3) = compute_scrollbar_geom(target_tex.width, target_tex.height, s.sb.lines_len, s.rows, eff_offset, s.use_alternate)
+    if sb_vis3 && s.render_im_ptr != 0 {
+        sb_px_tmp3 = unsafe { kova_pty_pal_calloc(3, 4) }
+        if sb_px_tmp3 != 0 {
+            fill_sb_palette_px(sb_px_tmp3, eff_bg3, eff_offset > 0)
+            let bar_x = builtin.lossy_to[f32](target_tex.width) - 8.0
+            let track_y1: i32 = builtin.bitcast[i32](target_tex.height) - 4
+            img_quads = emit_sb_bar_range(
+                s, img_quads, bar_x, 4, track_y1, 4, track_y1, sb_ty3, sb_ty3 + sb_th3,
+                sb_px_tmp3.wrapping_add(4), sb_px_tmp3.wrapping_add(8), 1,
+            )
         }
     }
 
@@ -1353,12 +1847,16 @@ pub fn render_v3_layers_to_texture(
 
     let batch_mem = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[MonoGridBatchC]())) }
     if batch_mem == 0 {
+        if sb_px_tmp3 != 0 { unsafe { kova_pty_pal_free(sb_px_tmp3) } }
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
     }
     unsafe { ptr_store[MonoGridBatchC](builtin.bitcast[i64](batch_mem), 0, batch) }
     let ok = unsafe { kova_pal_draw_mono_grid_to_texture(dev, target_tex, s.mono_font_ptr, batch_mem) }
-    unsafe { kova_pty_pal_free(batch_mem) }
+    unsafe {
+        kova_pty_pal_free(batch_mem)
+        if sb_px_tmp3 != 0 { kova_pty_pal_free(sb_px_tmp3) }
+    }
     if !ok {
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
@@ -1374,9 +1872,6 @@ pub fn render_v3_layers_to_texture(
     }
     if cursor_visible3 && cur_shape3 != 0 {
         draw_cursor_bar_overlay(dev, target_tex, cur_shape3, builtin.truncate[u32](cursor_vrow_i64), ccol, pad, cw, ch, eff_cursor3)
-    }
-    if !s.use_alternate && s.sb.lines_len > 0 {
-        draw_scrollbar_overlay(dev, target_tex, s, eff_offset, eff_bg3, false)
     }
 
     unsafe {

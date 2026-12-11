@@ -20,6 +20,7 @@ import x.terminal.core.raw_mem.{
     crc32_bytes_raw, cstr_len, encode_utf8_to_ptr, ext_decor_has_ul_color, ext_decor_overline,
     ext_decor_ul_rgb, ext_decor_ul_style, find_byte_in_range, is_default_blank,
     kova_pty_pal_calloc, kova_pty_pal_free, kova_pal_mono_font_destroy,
+    kova_pal_zlib_inflate, kova_pal_decode_png_rgba, kova_pal_read_sandboxed_transfer, kova_pal_graphics_free,
     make_blank_cell, memcpy, memset, pack_ext_decor, parse_signed_i32_bytes,
     read_u32_le_ptr, realloc, unicode_cell_width, write_u32_le_ptr,
 }
@@ -44,12 +45,14 @@ pub struct ScreenPlaneRaw {
     pub scroll_top: u32 = 0,
     pub scroll_bottom: u32 = 23,
     pub ring_top: u32 = 0,
+    pub scroll_seq: i64 = 0,
     pub pending_wrap: bool = false,
     pub cells_ptr: usize = 0,
     pub row_line_ids_ptr: usize = 0,
     pub row_wrapped_prev_ptr: usize = 0,
     pub row_used_cols_ptr: usize = 0,
     pub ext_decor_ptr: usize = 0,
+    pub phys_row_gens_ptr: usize = 0,
 }
 
 @pure
@@ -95,11 +98,15 @@ pub struct KittyImageRaw {
     pub height_px: u32,
     pub anchor_col: u32,
     pub anchor_row: u32,
+    pub anchor_abs_row: i64,
     pub cols_span: u32,
     pub rows_span: u32,
     pub z_index: i32,
     pub generation: u64,
+    pub last_used_seq: u64,
     pub placed: bool,
+    pub is_alternate: bool,
+    pub is_placeholder: bool,
     pub rgba_ptr: usize,
     pub rgba_len: usize,
 }
@@ -115,7 +122,22 @@ pub struct KittyChunkRaw {
     pub rows_span: u32 = 0,
     pub z_index: i32 = 0,
     pub action: u8 = 84, // 'T'
+    pub compression: u8 = 0,
+    pub medium: u8 = 100, // 'd'
+    pub quiet: u8 = 0,
+    pub is_placeholder: bool = false,
     pub b64_buf: RawBuf = RawBuf {},
+}
+
+@repr(c)
+pub struct TerminalNotificationRaw {
+    pub seq: u64,
+    pub protocol: u32,
+    pub urgency: u32,
+    pub timestamp_ms: u64,
+    pub id_buf: RawBuf,
+    pub title_buf: RawBuf,
+    pub body_buf: RawBuf,
 }
 
 @repr(c)
@@ -246,11 +268,26 @@ pub struct VtSessionObj {
     pub kitty_resident_bytes: u64,
     pub kitty_reclaimed_bytes: u64,
     pub next_kitty_auto_id: u32,
+    pub kitty_lru_clock: u64,
     pub kitty_chunk: KittyChunkRaw,
     pub kitty_images_ptr: usize,
     pub kitty_images_len: usize,
     pub kitty_images_cap: usize,
     pub kitty_decode_scratch: RawBuf,
+
+    // Desktop notifications (OSC 9 / 99 / 777) & Non-Flashing Visual Bell (TERMINA-13)
+    pub notif_ring_ptr: usize,
+    pub notif_head: usize,
+    pub notif_len: usize,
+    pub next_notif_seq: u64,
+    pub osc99_active: bool,
+    pub osc99_urgency: u32,
+    pub osc99_id: RawBuf,
+    pub osc99_title: RawBuf,
+    pub osc99_body: RawBuf,
+    pub visual_bell_active: bool,
+    pub visual_bell_started_ms: u64,
+    pub visual_bell_duration_ms: u64,
 
     // Cached monospace PAL font & zero-alloc frame batch buffers
     pub mono_font_ptr: usize,
@@ -295,6 +332,7 @@ pub fn plane_free(mut p: ScreenPlaneRaw) -> ScreenPlaneRaw {
         if p.row_wrapped_prev_ptr != 0 { kova_pty_pal_free(p.row_wrapped_prev_ptr); p.row_wrapped_prev_ptr = 0 }
         if p.row_used_cols_ptr != 0 { kova_pty_pal_free(p.row_used_cols_ptr); p.row_used_cols_ptr = 0 }
         if p.ext_decor_ptr != 0 { kova_pty_pal_free(p.ext_decor_ptr); p.ext_decor_ptr = 0 }
+        if p.phys_row_gens_ptr != 0 { kova_pty_pal_free(p.phys_row_gens_ptr); p.phys_row_gens_ptr = 0 }
     }
     return p
 }
@@ -343,6 +381,16 @@ fn update_dyn_colors_dirty(mut s: VtSessionObj) -> VtSessionObj {
     return s
 }
 
+@inline
+fn bump_phys_row_gen(p: ScreenPlaneRaw, phys_r: u32) -> void {
+    if p.phys_row_gens_ptr != 0 && phys_r < p.rows {
+        unsafe {
+            let g = ptr_load[u64](builtin.bitcast[i64](p.phys_row_gens_ptr), phys_r as i64)
+            ptr_store[u64](builtin.bitcast[i64](p.phys_row_gens_ptr), phys_r as i64, g.wrapping_add(1))
+        }
+    }
+}
+
 fn mark_plane_all_rows_full_used(p: ScreenPlaneRaw) -> void {
     if p.row_used_cols_ptr == 0 { return }
     let mut r: u32 = 0
@@ -366,6 +414,7 @@ pub fn plane_init(mut p: ScreenPlaneRaw, cols: u32, rows: u32, mut next_id: u64)
     p.scroll_top = 0
     p.scroll_bottom = if rows > 0 { rows - 1 } else { 0 }
     p.ring_top = 0
+    p.scroll_seq = 0
     p.pending_wrap = false
 
     let total_cells = (cols as usize) * (rows as usize)
@@ -373,10 +422,12 @@ pub fn plane_init(mut p: ScreenPlaneRaw, cols: u32, rows: u32, mut next_id: u64)
     let lids = unsafe { kova_pty_pal_calloc(rows as usize, 8) }
     let wraps = unsafe { kova_pty_pal_calloc(rows as usize, 1) }
     let used_cols = unsafe { kova_pty_pal_calloc(rows as usize, 4) }
+    let phys_gens = unsafe { kova_pty_pal_calloc(rows as usize, 8) }
     p.cells_ptr = cells
     p.row_line_ids_ptr = lids
     p.row_wrapped_prev_ptr = wraps
     p.row_used_cols_ptr = used_cols
+    p.phys_row_gens_ptr = phys_gens
 
     let blank = make_blank_cell(DEFAULT_FG_RGB, DEFAULT_BG_RGB)
     let mut i: usize = 0
@@ -388,6 +439,7 @@ pub fn plane_init(mut p: ScreenPlaneRaw, cols: u32, rows: u32, mut next_id: u64)
         let mut r: u32 = 0
         while r < rows {
             ptr_store[u64](builtin.bitcast[i64](lids), r as i64, next_id)
+            ptr_store[u64](builtin.bitcast[i64](phys_gens), r as i64, 1)
             next_id = next_id + 1
             r = r + 1
         }
@@ -402,11 +454,13 @@ pub fn mark_row_dirty_raw(s: VtSessionObj, r: u32) -> void {
             let g = ptr_load[u64](builtin.bitcast[i64](s.row_generations_ptr), r as i64)
             ptr_store[u64](builtin.bitcast[i64](s.row_generations_ptr), r as i64, g + 1)
         }
+        let p = if s.use_alternate { s.alternate } else { s.primary }
+        bump_phys_row_gen(p, plane_phys_row(p, r))
     }
 }
 
 @io
-pub fn mark_all_dirty_raw(s: VtSessionObj) -> void {
+pub fn mark_all_dirty_logical_only(s: VtSessionObj) -> void {
     unsafe {
         if s.dirty_rows_ptr != 0 && s.rows > 0 {
             let _ = memset(s.dirty_rows_ptr, 1, s.rows as usize)
@@ -416,6 +470,22 @@ pub fn mark_all_dirty_raw(s: VtSessionObj) -> void {
             let g = ptr_load[u64](builtin.bitcast[i64](s.row_generations_ptr), r as i64)
             ptr_store[u64](builtin.bitcast[i64](s.row_generations_ptr), r as i64, g + 1)
             r = r + 1
+        }
+    }
+}
+
+@io
+pub fn mark_all_dirty_raw(s: VtSessionObj) -> void {
+    mark_all_dirty_logical_only(s)
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    if p.phys_row_gens_ptr != 0 {
+        unsafe {
+            let mut r: u32 = 0
+            while r < p.rows {
+                let g = ptr_load[u64](builtin.bitcast[i64](p.phys_row_gens_ptr), r as i64)
+                ptr_store[u64](builtin.bitcast[i64](p.phys_row_gens_ptr), r as i64, g.wrapping_add(1))
+                r = r + 1
+            }
         }
     }
 }
@@ -502,12 +572,16 @@ pub fn vt_session_create_obj(cols: u32, rows: u32) -> usize {
     s.current_cwd = cwd
     s.next_block_id = 1
     s.kitty_budget = KittyBudgetC {
-        max_dim_px: 2048,
-        max_single_image_bytes: 8388608,
-        max_total_cache_bytes: 33554432,
+        max_dim_px: 4096,
+        max_single_image_bytes: 16777216,
+        max_total_cache_bytes: 67108864,
     }
     s.next_kitty_auto_id = 1
+    s.kitty_lru_clock = 0
     s.kitty_chunk = KittyChunkRaw {}
+    s.next_notif_seq = 1
+    s.osc99_urgency = 1
+    s.visual_bell_duration_ms = 180
 
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](ptr), 0, s) }
     return ptr
@@ -539,6 +613,9 @@ pub fn vt_session_destroy_obj(ptr: usize) -> void {
     s.current_cwd = free_rawbuf_ptr(s.current_cwd)
     s.kitty_chunk.b64_buf = free_rawbuf_ptr(s.kitty_chunk.b64_buf)
     s.kitty_decode_scratch = free_rawbuf_ptr(s.kitty_decode_scratch)
+    s.osc99_id = free_rawbuf_ptr(s.osc99_id)
+    s.osc99_title = free_rawbuf_ptr(s.osc99_title)
+    s.osc99_body = free_rawbuf_ptr(s.osc99_body)
     s.render_ext_pool = free_rawbuf_ptr(s.render_ext_pool)
 
     unsafe {
@@ -567,6 +644,18 @@ pub fn vt_session_destroy_obj(ptr: usize) -> void {
             ki = ki + 1
         }
         if s.kitty_images_ptr != 0 { kova_pty_pal_free(s.kitty_images_ptr) }
+
+        if s.notif_ring_ptr != 0 {
+            let mut ni: usize = 0
+            while ni < 16 {
+                let n = ptr_load[TerminalNotificationRaw](builtin.bitcast[i64](s.notif_ring_ptr), builtin.bitcast[i64](ni))
+                let _ = free_rawbuf_ptr(n.id_buf)
+                let _ = free_rawbuf_ptr(n.title_buf)
+                let _ = free_rawbuf_ptr(n.body_buf)
+                ni = ni + 1
+            }
+            kova_pty_pal_free(s.notif_ring_ptr)
+        }
 
         if s.mono_font_ptr != 0 { kova_pal_mono_font_destroy(s.mono_font_ptr) }
         if s.render_bg_ptr != 0 { kova_pty_pal_free(s.render_bg_ptr) }
@@ -701,6 +790,7 @@ fn scroll_region_up_impl(
         // O(1) physical ring advance: zero full-screen memcpy!
         let next_top = p.ring_top + n
         p.ring_top = if next_top >= p.rows { next_top % p.rows } else { next_top }
+        p.scroll_seq = p.scroll_seq + (n as i64)
     } else {
         let mut y = top
         unsafe {
@@ -726,6 +816,7 @@ fn scroll_region_up_impl(
                     let ru = ptr_load[u32](builtin.bitcast[i64](p.row_used_cols_ptr), src_py as i64)
                     ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), dst_py as i64, ru)
                 }
+                bump_phys_row_gen(p, dst_py)
                 y = y + 1
             }
         }
@@ -760,6 +851,7 @@ fn scroll_region_up_impl(
                 s.next_logical_line_id = s.next_logical_line_id + 1
                 ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), pcy as i64, 0)
             }
+            bump_phys_row_gen(p, pcy)
             cy = cy + 1
         }
     }
@@ -787,6 +879,7 @@ fn scroll_region_down_impl(
         // O(1) physical reverse ring rotation: zero full-screen memcpy!
         let shift = n % p.rows
         p.ring_top = if p.ring_top >= shift { p.ring_top - shift } else { (p.ring_top + p.rows) - shift }
+        p.scroll_seq = p.scroll_seq - (n as i64)
     } else if n < span {
         let mut y = bot
         unsafe {
@@ -812,6 +905,7 @@ fn scroll_region_down_impl(
                     let ru = ptr_load[u32](builtin.bitcast[i64](p.row_used_cols_ptr), src_py as i64)
                     ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), dst_py as i64, ru)
                 }
+                bump_phys_row_gen(p, dst_py)
                 if y == (top + n) { break }
                 y = y - 1
             }
@@ -839,6 +933,7 @@ fn scroll_region_down_impl(
             ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), pcy as i64, s.next_logical_line_id)
             s.next_logical_line_id = s.next_logical_line_id + 1
             ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), pcy as i64, 0)
+            bump_phys_row_gen(p, pcy)
             cy = cy + 1
         }
     }
@@ -968,7 +1063,7 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
                 let (s1, p1) = scroll_plane_up_impl(s, p, 1, s.cur_bg, is_primary, true)
                 s = s1
                 p = p1
-                mark_all_dirty_raw(s)
+                mark_all_dirty_logical_only(s)
             } else if (p.cursor_row + 1) < s.rows {
                 unsafe {
                     let prev_py = plane_phys_row(p, p.cursor_row)
@@ -1064,7 +1159,14 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
         }
     }
     s.last_printed_cp = cp
-    mark_row_dirty_raw(s, p.cursor_row)
+    if p.cursor_row < s.rows {
+        unsafe {
+            ptr_store[u8](builtin.bitcast[i64](s.dirty_rows_ptr), p.cursor_row as i64, 1)
+            let g = ptr_load[u64](builtin.bitcast[i64](s.row_generations_ptr), p.cursor_row as i64)
+            ptr_store[u64](builtin.bitcast[i64](s.row_generations_ptr), p.cursor_row as i64, g + 1)
+        }
+        bump_phys_row_gen(p, phys_r)
+    }
     if (p.cursor_col + w32) >= s.cols {
         p.cursor_col = s.cols - 1
         p.pending_wrap = s.decawm
@@ -1748,7 +1850,7 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
             let (s1, p1) = scroll_region_down_impl(s, p, p.cursor_row, p.scroll_bottom, lines, s.cur_bg)
             s = s1
             p = p1
-            mark_all_dirty_raw(s)
+            mark_all_dirty_logical_only(s)
         }
     } else if final_b == 77 { // 'M' DL (Delete Lines within scroll region, never pushes scrollback)
         if p.cursor_row >= p.scroll_top && p.cursor_row <= p.scroll_bottom {
@@ -1758,7 +1860,7 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
             let (s1, p1) = scroll_region_up_impl(s, p, p.cursor_row, p.scroll_bottom, lines, s.cur_bg, false, false)
             s = s1
             p = p1
-            mark_all_dirty_raw(s)
+            mark_all_dirty_logical_only(s)
         }
     } else if final_b == 80 { // 'P' DCH (Delete Characters shifting left with CJK boundary cleanup)
         p.pending_wrap = false
@@ -1801,7 +1903,7 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
         let (s1, p1) = scroll_plane_up_impl(s, p, lines, s.cur_bg, !s.use_alternate, false)
         s = s1
         p = p1
-        mark_all_dirty_raw(s)
+        mark_all_dirty_logical_only(s)
     } else if final_b == 84 { // 'T' SD (Scroll Down within scroll region; ignore 5-param mouse highlight tracking)
         if s.csi_count <= 1 {
             p.pending_wrap = false
@@ -1809,7 +1911,7 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
             let (s1, p1) = scroll_region_down_impl(s, p, p.scroll_top, p.scroll_bottom, lines, s.cur_bg)
             s = s1
             p = p1
-            mark_all_dirty_raw(s)
+            mark_all_dirty_logical_only(s)
         }
     } else if final_b == 88 { // 'X' ECH (Erase Characters with current bg, no cursor move, CJK boundary cleanup)
         p.pending_wrap = false
@@ -2536,10 +2638,471 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
                     }
                 }
             }
+        } else if bytes_eq_lit(code_ptr, code_len, "1337") {
+            // iTerm2 Inline Images: OSC 1337 ; File=[args]:<base64> ST
+            if bytes_starts_with_lit(pay_ptr, pay_len, "File=") {
+                let args_start: usize = 5
+                let colon = find_byte_in_range(pay_ptr, args_start, pay_len, 58) // ':'
+                if colon < pay_len {
+                    let mut inline_flag = false
+                    let mut req_cols: u32 = 0
+                    let mut req_rows: u32 = 0
+                    let mut pos = args_start
+                    unsafe {
+                        while pos < colon {
+                            let semi = find_byte_in_range(pay_ptr, pos, colon, 59) // ';'
+                            let tok_ptr = pay_ptr.wrapping_add(pos)
+                            let tok_len = semi - pos
+                            if bytes_eq_lit(tok_ptr, tok_len, "inline=1") {
+                                inline_flag = true
+                            } else if bytes_starts_with_lit(tok_ptr, tok_len, "width=") && tok_len > 6 {
+                                let v_ptr = tok_ptr.wrapping_add(6)
+                                let v_len = tok_len - 6
+                                let is_px = v_len >= 2 &&
+                                    ptr_load[u8](builtin.bitcast[i64](v_ptr), builtin.bitcast[i64](v_len - 2)) == 112 &&
+                                    ptr_load[u8](builtin.bitcast[i64](v_ptr), builtin.bitcast[i64](v_len - 1)) == 120
+                                let num_len = if is_px { v_len - 2 } else { v_len }
+                                let iv = parse_signed_i32_bytes(v_ptr, num_len, 0)
+                                if iv > 0 {
+                                    let uv = builtin.bitcast[u32](iv)
+                                    req_cols = if is_px { if ((uv + 7) / 8) > 1 { (uv + 7) / 8 } else { 1 } } else { uv }
+                                }
+                            } else if bytes_starts_with_lit(tok_ptr, tok_len, "height=") && tok_len > 7 {
+                                let v_ptr = tok_ptr.wrapping_add(7)
+                                let v_len = tok_len - 7
+                                let is_px = v_len >= 2 &&
+                                    ptr_load[u8](builtin.bitcast[i64](v_ptr), builtin.bitcast[i64](v_len - 2)) == 112 &&
+                                    ptr_load[u8](builtin.bitcast[i64](v_ptr), builtin.bitcast[i64](v_len - 1)) == 120
+                                let num_len = if is_px { v_len - 2 } else { v_len }
+                                let iv = parse_signed_i32_bytes(v_ptr, num_len, 0)
+                                if iv > 0 {
+                                    let uv = builtin.bitcast[u32](iv)
+                                    req_rows = if is_px { if ((uv + 15) / 16) > 1 { (uv + 15) / 16 } else { 1 } } else { uv }
+                                }
+                            }
+                            if semi >= colon { break }
+                            pos = semi + 1
+                        }
+                    }
+                    if inline_flag {
+                        let b64_ptr = pay_ptr.wrapping_add(colon + 1)
+                        let b64_len = pay_len - (colon + 1)
+                        let (dec_buf, dec_ok) = base64_decode_strict_raw(b64_ptr, b64_len, s.kitty_decode_scratch)
+                        s.kitty_decode_scratch = dec_buf
+                        if !dec_ok || s.kitty_decode_scratch.len == 0 {
+                            s.blocked_effects_count = s.blocked_effects_count + 1
+                        } else {
+                            let scratch_out = unsafe { kova_pty_pal_calloc(4, 8) }
+                            if scratch_out != 0 {
+                                let ok_png = unsafe {
+                                    kova_pal_decode_png_rgba(
+                                        s.kitty_decode_scratch.ptr,
+                                        s.kitty_decode_scratch.len,
+                                        s.kitty_budget.max_dim_px,
+                                        builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
+                                        scratch_out,
+                                        scratch_out.wrapping_add(8),
+                                        scratch_out.wrapping_add(16),
+                                        scratch_out.wrapping_add(24),
+                                    )
+                                }
+                                let dec_w = unsafe { ptr_load[u32](builtin.bitcast[i64](scratch_out), 0) }
+                                let dec_h = unsafe { ptr_load[u32](builtin.bitcast[i64](scratch_out.wrapping_add(8)), 0) }
+                                let dec_rgba = unsafe { ptr_load[usize](builtin.bitcast[i64](scratch_out.wrapping_add(16)), 0) }
+                                let dec_rgba_len = unsafe { ptr_load[usize](builtin.bitcast[i64](scratch_out.wrapping_add(24)), 0) }
+                                unsafe { kova_pty_pal_free(scratch_out) }
+                                if ok_png && dec_rgba != 0 && dec_w > 0 && dec_h > 0 {
+                                    let auto_id = s.next_kitty_auto_id
+                                    s.next_kitty_auto_id = s.next_kitty_auto_id + 1
+                                    let (s_com, ok_com) = commit_decoded_image_rgba(
+                                        s, auto_id, dec_w, dec_h, dec_rgba, dec_rgba_len,
+                                        req_cols, req_rows, 0, true, false,
+                                    )
+                                    s = s_com
+                                    if !ok_com {
+                                        s.blocked_effects_count = s.blocked_effects_count + 1
+                                    }
+                                    unsafe { kova_pal_graphics_free(dec_rgba) }
+                                } else {
+                                    if dec_rgba != 0 { unsafe { kova_pal_graphics_free(dec_rgba) } }
+                                    s.blocked_effects_count = s.blocked_effects_count + 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if bytes_eq_lit(code_ptr, code_len, "9") {
+            // iTerm2 / ConEmu notification: OSC 9 ; <message> (ignore 9;4;... progress bars)
+            let is_progress = pay_len >= 2 &&
+                unsafe { ptr_load[u8](builtin.bitcast[i64](pay_ptr), 0) == 52 && ptr_load[u8](builtin.bitcast[i64](pay_ptr), 1) == 59 }
+            if !is_progress && pay_len > 0 {
+                s = push_notification(s, 9, 1, 0, 0, 0, 0, pay_ptr, pay_len)
+            }
+        } else if bytes_eq_lit(code_ptr, code_len, "99") {
+            // Kitty Desktop Notifications: OSC 99 ; <k=v:...> ; <payload>
+            let sep2 = find_byte_in_range(pay_ptr, 0, pay_len, 59)
+            if sep2 < pay_len {
+                let meta_ptr = pay_ptr
+                let meta_len = sep2
+                let body_ptr = pay_ptr.wrapping_add(sep2 + 1)
+                let body_len = pay_len - (sep2 + 1)
+
+                let mut done_flag: i32 = 1
+                let mut part_kind: u8 = 0 // 0=title, 1=body, 2=other
+                let mut enc_b64 = false
+                let mut urg: u32 = if s.osc99_active { s.osc99_urgency } else { 1 }
+                let mut id_p: usize = 0
+                let mut id_l: usize = 0
+
+                let mut pos: usize = 0
+                unsafe {
+                    while pos < meta_len {
+                        let col = find_byte_in_range(meta_ptr, pos, meta_len, 58) // ':'
+                        let tlen = col - pos
+                        let tp = meta_ptr.wrapping_add(pos)
+                        if tlen >= 3 && ptr_load[u8](builtin.bitcast[i64](tp), 1) == 61 {
+                            let k = ptr_load[u8](builtin.bitcast[i64](tp), 0)
+                            let vp = tp.wrapping_add(2)
+                            let vl = tlen - 2
+                            if k == 100 { // 'd'
+                                done_flag = parse_signed_i32_bytes(vp, vl, 1)
+                            } else if k == 101 { // 'e'
+                                enc_b64 = parse_signed_i32_bytes(vp, vl, 0) != 0
+                            } else if k == 117 { // 'u'
+                                let uv = parse_signed_i32_bytes(vp, vl, 1)
+                                urg = if uv <= 0 { 0 } else if uv >= 2 { 2 } else { 1 }
+                            } else if k == 105 { // 'i'
+                                id_p = vp
+                                id_l = vl
+                            } else if k == 112 { // 'p'
+                                if bytes_eq_lit(vp, vl, "title") { part_kind = 0 }
+                                else if bytes_eq_lit(vp, vl, "body") { part_kind = 1 }
+                                else { part_kind = 2 }
+                            }
+                        }
+                        if col >= meta_len { break }
+                        pos = col + 1
+                    }
+                }
+
+                if !s.osc99_active {
+                    s.osc99_active = true
+                    s.osc99_id.len = 0
+                    s.osc99_title.len = 0
+                    s.osc99_body.len = 0
+                }
+                s.osc99_urgency = urg
+                if id_l > 0 {
+                    let take_id: usize = if id_l < 128 { id_l } else { 128 }
+                    let mut ob_id = s.osc99_id
+                    let _ = ob_id.set_bytes(id_p, take_id)
+                    s.osc99_id = ob_id
+                }
+
+                let mut pay_actual_ptr = body_ptr
+                let mut pay_actual_len = body_len
+                let mut pay_valid = true
+                if enc_b64 && body_len > 0 {
+                    let (db, dok) = base64_decode_strict_raw(body_ptr, body_len, s.kitty_decode_scratch)
+                    s.kitty_decode_scratch = db
+                    if dok {
+                        pay_actual_ptr = s.kitty_decode_scratch.ptr
+                        pay_actual_len = s.kitty_decode_scratch.len
+                    } else {
+                        pay_valid = false
+                        s.blocked_effects_count = s.blocked_effects_count + 1
+                    }
+                }
+                if pay_valid && pay_actual_len > 0 {
+                    if part_kind == 0 {
+                        let rem: usize = if s.osc99_title.len < 512 { 512 - s.osc99_title.len } else { 0 }
+                        let take = if pay_actual_len < rem { pay_actual_len } else { rem }
+                        if take > 0 {
+                            let mut ot = s.osc99_title
+                            let _ = ot.append_bytes(pay_actual_ptr, take)
+                            s.osc99_title = ot
+                        }
+                    } else if part_kind == 1 {
+                        let rem: usize = if s.osc99_body.len < 512 { 512 - s.osc99_body.len } else { 0 }
+                        let take = if pay_actual_len < rem { pay_actual_len } else { rem }
+                        if take > 0 {
+                            let mut ob = s.osc99_body
+                            let _ = ob.append_bytes(pay_actual_ptr, take)
+                            s.osc99_body = ob
+                        }
+                    }
+                }
+                if done_flag != 0 {
+                    if s.osc99_title.len > 0 || s.osc99_body.len > 0 {
+                        s = push_notification(
+                            s, 99, s.osc99_urgency,
+                            s.osc99_id.ptr, s.osc99_id.len,
+                            s.osc99_title.ptr, s.osc99_title.len,
+                            s.osc99_body.ptr, s.osc99_body.len,
+                        )
+                    }
+                    s.osc99_active = false
+                    s.osc99_urgency = 1
+                    s.osc99_id.len = 0
+                    s.osc99_title.len = 0
+                    s.osc99_body.len = 0
+                }
+            }
+        } else if bytes_eq_lit(code_ptr, code_len, "777") {
+            // rxvt / VTE / Ghostty notification: OSC 777 ; notify ; <title> ; <body>
+            if bytes_starts_with_lit(pay_ptr, pay_len, "notify;") {
+                let rest_ptr = pay_ptr.wrapping_add(7)
+                let rest_len = pay_len - 7
+                let sep2 = find_byte_in_range(rest_ptr, 0, rest_len, 59)
+                let t_ptr = rest_ptr
+                let t_len = if sep2 < rest_len { sep2 } else { rest_len }
+                let b_ptr = if sep2 < rest_len { rest_ptr.wrapping_add(sep2 + 1) } else { 0 }
+                let b_len = if sep2 < rest_len { rest_len - (sep2 + 1) } else { 0 }
+                if t_len > 0 || b_len > 0 {
+                    s = push_notification(s, 777, 1, 0, 0, t_ptr, t_len, b_ptr, b_len)
+                }
+            }
         }
     }
     s.osc_buf.len = 0
     return s
+}
+
+@io
+fn push_notification(
+    mut s: VtSessionObj,
+    protocol: u32,
+    urgency: u32,
+    id_ptr: usize,
+    id_len: usize,
+    title_ptr: usize,
+    title_len: usize,
+    body_ptr: usize,
+    body_len: usize,
+) -> VtSessionObj {
+    if s.notif_ring_ptr == 0 {
+        s.notif_ring_ptr = unsafe { kova_pty_pal_calloc(16, builtin.bitcast[usize](sizeof[TerminalNotificationRaw]())) }
+        if s.notif_ring_ptr == 0 { return s }
+    }
+    let slot_idx: usize = if s.notif_len < 16 {
+        let idx = (s.notif_head + s.notif_len) % 16
+        s.notif_len = s.notif_len + 1
+        idx
+    } else {
+        let idx = s.notif_head
+        s.notif_head = (s.notif_head + 1) % 16
+        idx
+    }
+    unsafe {
+        let old = ptr_load[TerminalNotificationRaw](builtin.bitcast[i64](s.notif_ring_ptr), builtin.bitcast[i64](slot_idx))
+        let _ = free_rawbuf_ptr(old.id_buf)
+        let _ = free_rawbuf_ptr(old.title_buf)
+        let _ = free_rawbuf_ptr(old.body_buf)
+    }
+    let mut ib = RawBuf.empty()
+    let mut tb = RawBuf.empty()
+    let mut bb = RawBuf.empty()
+    if id_ptr != 0 && id_len > 0 {
+        let take: usize = if id_len < 128 { id_len } else { 128 }
+        let _ = ib.set_bytes(id_ptr, take)
+    }
+    if title_ptr != 0 && title_len > 0 {
+        let take: usize = if title_len < 512 { title_len } else { 512 }
+        let _ = tb.set_bytes(title_ptr, take)
+    }
+    if body_ptr != 0 && body_len > 0 {
+        let take: usize = if body_len < 512 { body_len } else { 512 }
+        let _ = bb.set_bytes(body_ptr, take)
+    }
+    let rec = TerminalNotificationRaw {
+        seq: s.next_notif_seq,
+        protocol: protocol,
+        urgency: urgency,
+        timestamp_ms: s.clock_now_ms,
+        id_buf: ib,
+        title_buf: tb,
+        body_buf: bb,
+    }
+    s.next_notif_seq = s.next_notif_seq + 1
+    unsafe {
+        ptr_store[TerminalNotificationRaw](builtin.bitcast[i64](s.notif_ring_ptr), builtin.bitcast[i64](slot_idx), rec)
+    }
+    return s
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn total_scrollback_pushed_abs(s: VtSessionObj) -> i64 {
+    return builtin.bitcast[i64](s.sb.evicted_lines.wrapping_add(s.sb.lines_len as u64))
+}
+
+fn append_kitty_reply(mut s: VtSessionObj, img_id: u32, quiet: u8, ok: bool, err_lit: str) -> VtSessionObj {
+    if ok && quiet >= 1 { return s }
+    if !ok && quiet >= 2 { return s }
+    let mut q = s.pty_reply_queue
+    let _ = q.append_lit("\x1b_G")
+    if img_id != 0 {
+        let _ = q.append_lit("i=")
+        q.append_u64_dec(img_id as u64)
+    }
+    let _ = q.push_u8(59) // ';'
+    if ok {
+        let _ = q.append_lit("OK")
+    } else {
+        let _ = q.append_lit(err_lit)
+    }
+    let _ = q.append_lit("\x1b\\")
+    s.pty_reply_queue = q
+    return s
+}
+
+@io
+fn commit_decoded_image_rgba(
+    mut s: VtSessionObj,
+    done_id: u32,
+    done_w: u32,
+    done_h: u32,
+    rgba_src: usize,
+    rgba_bytes: usize,
+    done_cs: u32,
+    done_rs: u32,
+    done_z: i32,
+    placed: bool,
+    is_placeholder: bool,
+) -> (VtSessionObj, bool) {
+    if done_w == 0 || done_h == 0 ||
+        done_w > s.kitty_budget.max_dim_px ||
+        done_h > s.kitty_budget.max_dim_px ||
+        rgba_src == 0 {
+        return (s, false)
+    }
+    let expected = (done_w as u64) * (done_h as u64) * 4
+    if (rgba_bytes as u64) != expected ||
+        expected > s.kitty_budget.max_single_image_bytes ||
+        expected > s.kitty_budget.max_total_cache_bytes {
+        return (s, false)
+    }
+
+    let mut existing_idx: usize = s.kitty_images_len
+    let mut existing_bytes: u64 = 0
+    let mut prev_gen: u64 = 0
+    let mut ki: usize = 0
+    unsafe {
+        while ki < s.kitty_images_len {
+            let im = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](ki))
+            if im.image_id == done_id {
+                existing_idx = ki
+                existing_bytes = im.rgba_len as u64
+                prev_gen = im.generation
+                break
+            }
+            ki = ki + 1
+        }
+    }
+
+    // Bounded LRU eviction to keep resident_bytes strictly <= max_total_cache_bytes (64 MiB default)
+    while ((s.kitty_resident_bytes - existing_bytes) + expected) > s.kitty_budget.max_total_cache_bytes {
+        let mut victim_idx: usize = s.kitty_images_len
+        let mut victim_seq: u64 = 0xffffffffffffffff
+        let mut vi: usize = 0
+        unsafe {
+            while vi < s.kitty_images_len {
+                if vi != existing_idx {
+                    let im = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](vi))
+                    if im.last_used_seq < victim_seq {
+                        victim_seq = im.last_used_seq
+                        victim_idx = vi
+                    }
+                }
+                vi = vi + 1
+            }
+        }
+        if victim_idx >= s.kitty_images_len {
+            return (s, false)
+        }
+        unsafe {
+            let vim = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](victim_idx))
+            let vbytes = vim.rgba_len as u64
+            if vim.rgba_ptr != 0 { kova_pty_pal_free(vim.rgba_ptr) }
+            s.kitty_resident_bytes = if s.kitty_resident_bytes >= vbytes { s.kitty_resident_bytes - vbytes } else { 0 }
+            s.kitty_reclaimed_bytes = s.kitty_reclaimed_bytes + vbytes
+            let mut j = victim_idx + 1
+            while j < s.kitty_images_len {
+                let nxt = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](j))
+                ptr_store[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](j - 1), nxt)
+                j = j + 1
+            }
+            s.kitty_images_len = s.kitty_images_len - 1
+            if existing_idx < s.kitty_images_len + 1 {
+                if victim_idx < existing_idx {
+                    existing_idx = existing_idx - 1
+                }
+            } else {
+                existing_idx = s.kitty_images_len
+            }
+        }
+    }
+
+    let rgba_mem = unsafe { kova_pty_pal_calloc(1, rgba_bytes) }
+    if rgba_mem == 0 { return (s, false) }
+    unsafe { let _ = memcpy(rgba_mem, rgba_src, rgba_bytes) }
+
+    let ccol = if s.use_alternate { s.alternate.cursor_col } else { s.primary.cursor_col }
+    let crow = if s.use_alternate { s.alternate.cursor_row } else { s.primary.cursor_row }
+    let abs_row: i64 = if s.use_alternate { crow as i64 } else { total_scrollback_pushed_abs(s) + (crow as i64) }
+    s.kitty_lru_clock = s.kitty_lru_clock.wrapping_add(1)
+
+    let eff_cs: u32 = if done_cs > 0 { done_cs } else { if ((done_w + 7) / 8) > 1 { (done_w + 7) / 8 } else { 1 } }
+    let eff_rs: u32 = if done_rs > 0 { done_rs } else { if ((done_h + 15) / 16) > 1 { (done_h + 15) / 16 } else { 1 } }
+    let entry = KittyImageRaw {
+        image_id: done_id,
+        width_px: done_w,
+        height_px: done_h,
+        anchor_col: ccol,
+        anchor_row: crow,
+        anchor_abs_row: abs_row,
+        cols_span: eff_cs,
+        rows_span: eff_rs,
+        z_index: done_z,
+        generation: prev_gen + 1,
+        last_used_seq: s.kitty_lru_clock,
+        placed: placed,
+        is_alternate: s.use_alternate,
+        is_placeholder: is_placeholder,
+        rgba_ptr: rgba_mem,
+        rgba_len: rgba_bytes,
+    }
+
+    if existing_idx < s.kitty_images_len {
+        unsafe {
+            let old = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](existing_idx))
+            if old.rgba_ptr != 0 { kova_pty_pal_free(old.rgba_ptr) }
+            ptr_store[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](existing_idx), entry)
+        }
+        s.kitty_resident_bytes = (s.kitty_resident_bytes - existing_bytes) + expected
+        s.kitty_reclaimed_bytes = s.kitty_reclaimed_bytes + existing_bytes
+    } else {
+        if s.kitty_images_len >= s.kitty_images_cap {
+            let next: usize = if s.kitty_images_cap == 0 { 8 } else { s.kitty_images_cap.wrapping_mul(2) }
+            let elem = builtin.bitcast[usize](sizeof[KittyImageRaw]())
+            let np = unsafe {
+                if s.kitty_images_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(s.kitty_images_ptr, next * elem) }
+            }
+            if np == 0 {
+                unsafe { kova_pty_pal_free(rgba_mem) }
+                return (s, false)
+            }
+            s.kitty_images_ptr = np
+            s.kitty_images_cap = next
+        }
+        unsafe { ptr_store[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](s.kitty_images_len), entry) }
+        s.kitty_images_len = s.kitty_images_len + 1
+        s.kitty_resident_bytes = s.kitty_resident_bytes + expected
+    }
+    mark_all_dirty_raw(s)
+    return (s, true)
 }
 
 fn reset_kitty_chunk(mut c: KittyChunkRaw) -> KittyChunkRaw {
@@ -2552,6 +3115,10 @@ fn reset_kitty_chunk(mut c: KittyChunkRaw) -> KittyChunkRaw {
     c.rows_span = 0
     c.z_index = 0
     c.action = 84
+    c.compression = 0
+    c.medium = 100
+    c.quiet = 0
+    c.is_placeholder = false
     c.b64_buf.len = 0
     return c
 }
@@ -2585,6 +3152,10 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
     let mut cols_span: u32 = if s.kitty_chunk.active { s.kitty_chunk.cols_span } else { 0 }
     let mut rows_span: u32 = if s.kitty_chunk.active { s.kitty_chunk.rows_span } else { 0 }
     let mut z_index: i32 = if s.kitty_chunk.active { s.kitty_chunk.z_index } else { 0 }
+    let mut compression: u8 = if s.kitty_chunk.active { s.kitty_chunk.compression } else { 0 }
+    let mut medium: u8 = if s.kitty_chunk.active { s.kitty_chunk.medium } else { 100 }
+    let mut quiet: u8 = if s.kitty_chunk.active { s.kitty_chunk.quiet } else { 0 }
+    let mut is_placeholder: bool = if s.kitty_chunk.active { s.kitty_chunk.is_placeholder } else { false }
     let mut more_chunks: i32 = 0
 
     let mut pos: usize = 0
@@ -2600,7 +3171,14 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
                 let v0 = ptr_load[u8](builtin.bitcast[i64](v_ptr), 0)
                 if k == 97 { action = v0 }
                 else if k == 100 { delete_mode = v0 }
-                else if k == 102 {
+                else if k == 111 { compression = v0 }
+                else if k == 116 { medium = v0 }
+                else if k == 113 {
+                    let qv = parse_signed_i32_bytes(v_ptr, v_len, 0)
+                    quiet = if qv <= 0 { 0 } else if qv >= 2 { 2 } else { 1 }
+                } else if k == 85 { // 'U' Unicode placeholder
+                    is_placeholder = parse_signed_i32_bytes(v_ptr, v_len, 0) != 0
+                } else if k == 102 {
                     let iv = parse_signed_i32_bytes(v_ptr, v_len, 32)
                     format = if iv > 0 { builtin.bitcast[u32](iv) } else { 0 }
                 } else if k == 105 {
@@ -2629,6 +3207,19 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
         }
     }
     s.apc_buf.len = 0
+
+    // Query support ('q' = 113)
+    if action == 113 {
+        let fmt_ok = format == 24 || format == 32 || format == 100
+        let comp_ok = compression == 0 || compression == 122
+        let med_ok = medium == 100 || medium == 102 || medium == 116 || medium == 115
+        if fmt_ok && comp_ok && med_ok {
+            s = append_kitty_reply(s, img_id, quiet, true, "")
+        } else {
+            s = append_kitty_reply(s, img_id, quiet, false, "EINVAL")
+        }
+        return s
+    }
 
     // Delete command ('d' = 100)
     if action == 100 {
@@ -2685,11 +3276,16 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
                 if im.image_id == img_id {
                     im.anchor_col = ccol
                     im.anchor_row = crow
+                    im.anchor_abs_row = if s.use_alternate { crow as i64 } else { total_scrollback_pushed_abs(s) + (crow as i64) }
+                    im.is_alternate = s.use_alternate
+                    im.is_placeholder = is_placeholder
                     if cols_span > 0 { im.cols_span = cols_span }
                     if rows_span > 0 { im.rows_span = rows_span }
                     im.z_index = z_index
-                    im.placed = true
+                    im.placed = !is_placeholder
                     im.generation = im.generation + 1
+                    s.kitty_lru_clock = s.kitty_lru_clock.wrapping_add(1)
+                    im.last_used_seq = s.kitty_lru_clock
                     ptr_store[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](i), im)
                     mark_all_dirty_raw(s)
                     return s
@@ -2702,15 +3298,21 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
     }
 
     // Transmit ('t' = 116) or Transmit+Display ('T' = 84)
-    if width_px == 0 || height_px == 0 ||
-        width_px > s.kitty_budget.max_dim_px ||
-        height_px > s.kitty_budget.max_dim_px {
-        s.kitty_chunk = reset_kitty_chunk(s.kitty_chunk)
-        s.blocked_effects_count = s.blocked_effects_count + 1
-        return s
-    }
-    let expected_rgba = (width_px as u64) * (height_px as u64) * 4
-    if expected_rgba > s.kitty_budget.max_single_image_bytes {
+    if format != 100 {
+        if width_px == 0 || height_px == 0 ||
+            width_px > s.kitty_budget.max_dim_px ||
+            height_px > s.kitty_budget.max_dim_px {
+            s.kitty_chunk = reset_kitty_chunk(s.kitty_chunk)
+            s.blocked_effects_count = s.blocked_effects_count + 1
+            return s
+        }
+        let expected_rgba = (width_px as u64) * (height_px as u64) * 4
+        if expected_rgba > s.kitty_budget.max_single_image_bytes {
+            s.kitty_chunk = reset_kitty_chunk(s.kitty_chunk)
+            s.blocked_effects_count = s.blocked_effects_count + 1
+            return s
+        }
+    } else if width_px > s.kitty_budget.max_dim_px || height_px > s.kitty_budget.max_dim_px {
         s.kitty_chunk = reset_kitty_chunk(s.kitty_chunk)
         s.blocked_effects_count = s.blocked_effects_count + 1
         return s
@@ -2731,10 +3333,14 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
         s.kitty_chunk.rows_span = rows_span
         s.kitty_chunk.z_index = z_index
         s.kitty_chunk.action = action
+        s.kitty_chunk.compression = compression
+        s.kitty_chunk.medium = medium
+        s.kitty_chunk.quiet = quiet
+        s.kitty_chunk.is_placeholder = is_placeholder
         s.kitty_chunk.b64_buf.len = 0
     }
 
-    let max_b64 = ((s.kitty_budget.max_single_image_bytes * 4) / 3) + 64
+    let max_b64 = ((s.kitty_budget.max_single_image_bytes * 4) / 3) + 4096
     if ((s.kitty_chunk.b64_buf.len + b64_len) as u64) > max_b64 {
         s.kitty_chunk = reset_kitty_chunk(s.kitty_chunk)
         s.blocked_effects_count = s.blocked_effects_count + 1
@@ -2757,6 +3363,10 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
     let done_rs = s.kitty_chunk.rows_span
     let done_z = s.kitty_chunk.z_index
     let done_act = s.kitty_chunk.action
+    let done_comp = s.kitty_chunk.compression
+    let done_med = s.kitty_chunk.medium
+    let done_quiet = s.kitty_chunk.quiet
+    let done_ph = s.kitty_chunk.is_placeholder
     let (dec_buf, dec_ok) = base64_decode_strict_raw(s.kitty_chunk.b64_buf.ptr, s.kitty_chunk.b64_buf.len, s.kitty_decode_scratch)
     s.kitty_decode_scratch = dec_buf
     s.kitty_chunk = reset_kitty_chunk(s.kitty_chunk)
@@ -2765,108 +3375,181 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
         return s
     }
 
+    // Step 1: Resolve transfer medium (d=direct, f=file, t=temp file, s=shm)
+    let mut payload_ptr = s.kitty_decode_scratch.ptr
+    let mut payload_len = s.kitty_decode_scratch.len
+    let mut owned_pal_buf: usize = 0
+    if done_med != 100 { // not 'd'
+        if done_med != 102 && done_med != 116 && done_med != 115 {
+            s.blocked_effects_count = s.blocked_effects_count + 1
+            return s
+        }
+        let slots = unsafe { kova_pty_pal_calloc(2, 8) }
+        if slots == 0 { return s }
+        let ok_tr = unsafe {
+            kova_pal_read_sandboxed_transfer(
+                done_med,
+                payload_ptr,
+                payload_len,
+                builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
+                slots,
+                slots.wrapping_add(8),
+            )
+        }
+        let tr_buf = unsafe { ptr_load[usize](builtin.bitcast[i64](slots), 0) }
+        let tr_len = unsafe { ptr_load[usize](builtin.bitcast[i64](slots.wrapping_add(8)), 0) }
+        unsafe { kova_pty_pal_free(slots) }
+        if !ok_tr || tr_buf == 0 {
+            if tr_buf != 0 { unsafe { kova_pal_graphics_free(tr_buf) } }
+            s.blocked_effects_count = s.blocked_effects_count + 1
+            s = append_kitty_reply(s, done_id, done_quiet, false, "EACCES")
+            return s
+        }
+        payload_ptr = tr_buf
+        payload_len = tr_len
+        owned_pal_buf = tr_buf
+    }
+
+    // Step 2: Optional zlib decompression (o=z)
+    if done_comp != 0 {
+        if done_comp != 122 {
+            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            s.blocked_effects_count = s.blocked_effects_count + 1
+            return s
+        }
+        let slots = unsafe { kova_pty_pal_calloc(2, 8) }
+        if slots == 0 {
+            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            return s
+        }
+        let ok_inf = unsafe {
+            kova_pal_zlib_inflate(
+                payload_ptr,
+                payload_len,
+                builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
+                slots,
+                slots.wrapping_add(8),
+            )
+        }
+        let inf_buf = unsafe { ptr_load[usize](builtin.bitcast[i64](slots), 0) }
+        let inf_len = unsafe { ptr_load[usize](builtin.bitcast[i64](slots.wrapping_add(8)), 0) }
+        unsafe { kova_pty_pal_free(slots) }
+        if owned_pal_buf != 0 {
+            unsafe { kova_pal_graphics_free(owned_pal_buf) }
+            owned_pal_buf = 0
+        }
+        if !ok_inf || inf_buf == 0 {
+            if inf_buf != 0 { unsafe { kova_pal_graphics_free(inf_buf) } }
+            s.blocked_effects_count = s.blocked_effects_count + 1
+            return s
+        }
+        payload_ptr = inf_buf
+        payload_len = inf_len
+        owned_pal_buf = inf_buf
+    }
+
+    // Step 3: Decode format (f=100 PNG, f=32 RGBA, f=24 RGB) & commit with LRU eviction
+    let should_place = (done_act == 84) && !done_ph
+    if done_fmt == 100 {
+        let slots = unsafe { kova_pty_pal_calloc(4, 8) }
+        if slots == 0 {
+            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            return s
+        }
+        let ok_png = unsafe {
+            kova_pal_decode_png_rgba(
+                payload_ptr,
+                payload_len,
+                s.kitty_budget.max_dim_px,
+                builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
+                slots,
+                slots.wrapping_add(8),
+                slots.wrapping_add(16),
+                slots.wrapping_add(24),
+            )
+        }
+        let png_w = unsafe { ptr_load[u32](builtin.bitcast[i64](slots), 0) }
+        let png_h = unsafe { ptr_load[u32](builtin.bitcast[i64](slots.wrapping_add(8)), 0) }
+        let png_rgba = unsafe { ptr_load[usize](builtin.bitcast[i64](slots.wrapping_add(16)), 0) }
+        let png_rgba_len = unsafe { ptr_load[usize](builtin.bitcast[i64](slots.wrapping_add(24)), 0) }
+        unsafe { kova_pty_pal_free(slots) }
+        if owned_pal_buf != 0 {
+            unsafe { kova_pal_graphics_free(owned_pal_buf) }
+            owned_pal_buf = 0
+        }
+        if !ok_png || png_rgba == 0 {
+            if png_rgba != 0 { unsafe { kova_pal_graphics_free(png_rgba) } }
+            s.blocked_effects_count = s.blocked_effects_count + 1
+            return s
+        }
+        let (s_com, ok_com) = commit_decoded_image_rgba(
+            s, done_id, png_w, png_h, png_rgba, png_rgba_len,
+            done_cs, done_rs, done_z, should_place, done_ph,
+        )
+        s = s_com
+        unsafe { kova_pal_graphics_free(png_rgba) }
+        if !ok_com {
+            s.blocked_effects_count = s.blocked_effects_count + 1
+        }
+        return s
+    }
+
     let px_count = (done_w as usize) * (done_h as usize)
     let rgba_bytes = px_count * 4
     if done_fmt == 32 {
-        if s.kitty_decode_scratch.len != rgba_bytes {
+        if payload_len != rgba_bytes {
+            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
+        let (s_com, ok_com) = commit_decoded_image_rgba(
+            s, done_id, done_w, done_h, payload_ptr, rgba_bytes,
+            done_cs, done_rs, done_z, should_place, done_ph,
+        )
+        s = s_com
+        if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+        if !ok_com {
+            s.blocked_effects_count = s.blocked_effects_count + 1
+        }
+        return s
     } else if done_fmt == 24 {
-        if s.kitty_decode_scratch.len != px_count * 3 {
+        if payload_len != px_count * 3 {
+            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
-    } else {
-        s.blocked_effects_count = s.blocked_effects_count + 1
-        return s
-    }
-
-    let mut existing_idx: usize = s.kitty_images_len
-    let mut existing_bytes: u64 = 0
-    let mut prev_gen: u64 = 0
-    let mut ki: usize = 0
-    unsafe {
-        while ki < s.kitty_images_len {
-            let im = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](ki))
-            if im.image_id == done_id {
-                existing_idx = ki
-                existing_bytes = im.rgba_len as u64
-                prev_gen = im.generation
-                break
-            }
-            ki = ki + 1
+        let tmp_rgba = unsafe { kova_pty_pal_calloc(1, rgba_bytes) }
+        if tmp_rgba == 0 {
+            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            return s
         }
-    }
-    if ((s.kitty_resident_bytes - existing_bytes) + (rgba_bytes as u64)) > s.kitty_budget.max_total_cache_bytes {
-        s.blocked_effects_count = s.blocked_effects_count + 1
-        return s
-    }
-
-    let rgba_mem = unsafe { kova_pty_pal_calloc(1, rgba_bytes) }
-    if rgba_mem == 0 { return s }
-    unsafe {
-        if done_fmt == 32 {
-            let _ = memcpy(rgba_mem, s.kitty_decode_scratch.ptr, rgba_bytes)
-        } else {
+        unsafe {
             let mut p: usize = 0
             while p < px_count {
-                let r = ptr_load[u8](builtin.bitcast[i64](s.kitty_decode_scratch.ptr), builtin.bitcast[i64](p * 3))
-                let g = ptr_load[u8](builtin.bitcast[i64](s.kitty_decode_scratch.ptr), builtin.bitcast[i64](p * 3 + 1))
-                let b = ptr_load[u8](builtin.bitcast[i64](s.kitty_decode_scratch.ptr), builtin.bitcast[i64](p * 3 + 2))
-                ptr_store[u8](builtin.bitcast[i64](rgba_mem), builtin.bitcast[i64](p * 4), r)
-                ptr_store[u8](builtin.bitcast[i64](rgba_mem), builtin.bitcast[i64](p * 4 + 1), g)
-                ptr_store[u8](builtin.bitcast[i64](rgba_mem), builtin.bitcast[i64](p * 4 + 2), b)
-                ptr_store[u8](builtin.bitcast[i64](rgba_mem), builtin.bitcast[i64](p * 4 + 3), 255)
+                let r = ptr_load[u8](builtin.bitcast[i64](payload_ptr), builtin.bitcast[i64](p * 3))
+                let g = ptr_load[u8](builtin.bitcast[i64](payload_ptr), builtin.bitcast[i64](p * 3 + 1))
+                let b = ptr_load[u8](builtin.bitcast[i64](payload_ptr), builtin.bitcast[i64](p * 3 + 2))
+                ptr_store[u8](builtin.bitcast[i64](tmp_rgba), builtin.bitcast[i64](p * 4), r)
+                ptr_store[u8](builtin.bitcast[i64](tmp_rgba), builtin.bitcast[i64](p * 4 + 1), g)
+                ptr_store[u8](builtin.bitcast[i64](tmp_rgba), builtin.bitcast[i64](p * 4 + 2), b)
+                ptr_store[u8](builtin.bitcast[i64](tmp_rgba), builtin.bitcast[i64](p * 4 + 3), 255)
                 p = p + 1
             }
         }
-    }
-
-    let eff_cs: u32 = if done_cs > 0 { done_cs } else { if ((done_w + 7) / 8) > 1 { (done_w + 7) / 8 } else { 1 } }
-    let eff_rs: u32 = if done_rs > 0 { done_rs } else { if ((done_h + 15) / 16) > 1 { (done_h + 15) / 16 } else { 1 } }
-    let entry = KittyImageRaw {
-        image_id: done_id,
-        width_px: done_w,
-        height_px: done_h,
-        anchor_col: ccol,
-        anchor_row: crow,
-        cols_span: eff_cs,
-        rows_span: eff_rs,
-        z_index: done_z,
-        generation: prev_gen + 1,
-        placed: done_act == 84,
-        rgba_ptr: rgba_mem,
-        rgba_len: rgba_bytes,
-    }
-
-    if existing_idx < s.kitty_images_len {
-        unsafe {
-            let old = ptr_load[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](existing_idx))
-            if old.rgba_ptr != 0 { kova_pty_pal_free(old.rgba_ptr) }
-            ptr_store[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](existing_idx), entry)
+        if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+        let (s_com, ok_com) = commit_decoded_image_rgba(
+            s, done_id, done_w, done_h, tmp_rgba, rgba_bytes,
+            done_cs, done_rs, done_z, should_place, done_ph,
+        )
+        s = s_com
+        unsafe { kova_pty_pal_free(tmp_rgba) }
+        if !ok_com {
+            s.blocked_effects_count = s.blocked_effects_count + 1
         }
-        s.kitty_resident_bytes = (s.kitty_resident_bytes - existing_bytes) + (rgba_bytes as u64)
-        s.kitty_reclaimed_bytes = s.kitty_reclaimed_bytes + existing_bytes
-    } else {
-        if s.kitty_images_len >= s.kitty_images_cap {
-            let next: usize = if s.kitty_images_cap == 0 { 8 } else { s.kitty_images_cap.wrapping_mul(2) }
-            let elem = builtin.bitcast[usize](sizeof[KittyImageRaw]())
-            let np = unsafe {
-                if s.kitty_images_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(s.kitty_images_ptr, next * elem) }
-            }
-            if np == 0 {
-                unsafe { kova_pty_pal_free(rgba_mem) }
-                return s
-            }
-            s.kitty_images_ptr = np
-            s.kitty_images_cap = next
-        }
-        unsafe { ptr_store[KittyImageRaw](builtin.bitcast[i64](s.kitty_images_ptr), builtin.bitcast[i64](s.kitty_images_len), entry) }
-        s.kitty_images_len = s.kitty_images_len + 1
-        s.kitty_resident_bytes = s.kitty_resident_bytes + (rgba_bytes as u64)
+        return s
     }
-    mark_all_dirty_raw(s)
+    if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+    s.blocked_effects_count = s.blocked_effects_count + 1
     return s
 }
 
@@ -2879,7 +3562,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
         } else if b == 0x1b {
             s.parse_state = PARSE_APC_ESC
         } else if !s.apc_overflowed {
-            if s.apc_buf.len < 262144 {
+            if s.apc_buf.len < 524288 {
                 let mut ab = s.apc_buf
                 let _ = ab.push_u8(b)
                 s.apc_buf = ab
@@ -2911,7 +3594,12 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
         } else if b == 0x1b {
             s.parse_state = PARSE_OSC_ESC
         } else if !s.osc_overflowed {
-            if s.osc_buf.len < 8192 {
+            let osc_cap: usize = if s.osc_buf.len >= 5 && bytes_starts_with_lit(s.osc_buf.ptr, s.osc_buf.len, "1337;") {
+                524288
+            } else {
+                8192
+            }
+            if s.osc_buf.len < osc_cap {
                 let mut ob = s.osc_buf
                 let _ = ob.push_u8(b)
                 s.osc_buf = ob
@@ -3002,7 +3690,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
                 let (s1, p1) = scroll_plane_up_impl(s, p, 1, s.cur_bg, !s.use_alternate, false)
                 s = s1
                 p = p1
-                mark_all_dirty_raw(s)
+                mark_all_dirty_logical_only(s)
             } else if (p.cursor_row + 1) < s.rows {
                 p.cursor_row = p.cursor_row + 1
                 let pr = plane_phys_row(p, p.cursor_row)
@@ -3018,7 +3706,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
                 let (s1, p1) = scroll_plane_up_impl(s, p, 1, s.cur_bg, !s.use_alternate, false)
                 s = s1
                 p = p1
-                mark_all_dirty_raw(s)
+                mark_all_dirty_logical_only(s)
             } else if (p.cursor_row + 1) < s.rows {
                 p.cursor_row = p.cursor_row + 1
                 let pr = plane_phys_row(p, p.cursor_row)
@@ -3033,7 +3721,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
                 let (s1, p1) = scroll_region_down_impl(s, p, p.scroll_top, p.scroll_bottom, 1, s.cur_bg)
                 s = s1
                 p = p1
-                mark_all_dirty_raw(s)
+                mark_all_dirty_logical_only(s)
             } else if p.cursor_row > 0 {
                 p.cursor_row = p.cursor_row - 1
             }
@@ -3131,7 +3819,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             let (s1, p1) = scroll_plane_up_impl(s, p, 1, s.cur_bg, !s.use_alternate, false)
             s = s1
             p = p1
-            mark_all_dirty_raw(s)
+            mark_all_dirty_logical_only(s)
         } else if (p.cursor_row + 1) < s.rows {
             p.cursor_row = p.cursor_row + 1
             let pr = plane_phys_row(p, p.cursor_row)
@@ -3176,6 +3864,9 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
     }
     if b == 0x07 {
         s.bell_count = s.bell_count + 1
+        s.visual_bell_active = true
+        s.visual_bell_started_ms = s.clock_now_ms
+        if s.visual_bell_duration_ms == 0 { s.visual_bell_duration_ms = 180 }
         return s
     }
     if b < 0x20 { return s }
@@ -3274,9 +3965,11 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     let mut lids_ptr = if use_alt { s.alternate.row_line_ids_ptr } else { s.primary.row_line_ids_ptr }
     let mut wraps_ptr = if use_alt { s.alternate.row_wrapped_prev_ptr } else { s.primary.row_wrapped_prev_ptr }
     let mut used_ptr = if use_alt { s.alternate.row_used_cols_ptr } else { s.primary.row_used_cols_ptr }
+    let mut phys_gens_ptr = if use_alt { s.alternate.phys_row_gens_ptr } else { s.primary.phys_row_gens_ptr }
     let mut scroll_top = if use_alt { s.alternate.scroll_top } else { s.primary.scroll_top }
     let mut scroll_bot = if use_alt { s.alternate.scroll_bottom } else { s.primary.scroll_bottom }
     let mut ring_top = if use_alt { s.alternate.ring_top } else { s.primary.ring_top }
+    let mut scroll_seq = if use_alt { s.alternate.scroll_seq } else { s.primary.scroll_seq }
     let mut cur_col = if use_alt { s.alternate.cursor_col } else { s.primary.cursor_col }
     let mut cur_row = if use_alt { s.alternate.cursor_row } else { s.primary.cursor_row }
     let mut pwrap = if use_alt { s.alternate.pending_wrap } else { s.primary.pending_wrap }
@@ -3449,8 +4142,17 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                         ptr_store[u64](builtin.bitcast[i64](lids_ptr), (rows - 1) as i64, next_lid)
                         s.next_logical_line_id = next_lid.wrapping_add(1)
                         ptr_store[u8](builtin.bitcast[i64](wraps_ptr), (rows - 1) as i64, 0)
+                        if phys_gens_ptr != 0 {
+                            let mut pgr: u32 = 0
+                            while pgr < rows {
+                                let pg = ptr_load[u64](builtin.bitcast[i64](phys_gens_ptr), pgr as i64)
+                                ptr_store[u64](builtin.bitcast[i64](phys_gens_ptr), pgr as i64, pg.wrapping_add(1))
+                                pgr = pgr + 1
+                            }
+                        }
 
                         ring_top = 0
+                        scroll_seq = scroll_seq + builtin.bitcast[i64](num_lines)
                         cur_row = rows - 1
                         cur_col = 0
                         pwrap = false
@@ -3590,10 +4292,15 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                             ptr_store[u64](builtin.bitcast[i64](lids_ptr), cr as i64, cur_lid)
                             cur_lid = cur_lid.wrapping_add(1)
                             ptr_store[u8](builtin.bitcast[i64](wraps_ptr), cr as i64, 0)
+                            if phys_gens_ptr != 0 {
+                                let pg = ptr_load[u64](builtin.bitcast[i64](phys_gens_ptr), cr as i64)
+                                ptr_store[u64](builtin.bitcast[i64](phys_gens_ptr), cr as i64, pg.wrapping_add(1))
+                            }
                             cr = cr + 1
                         }
                         s.next_logical_line_id = cur_lid
                         ring_top = 0
+                        scroll_seq = scroll_seq + builtin.bitcast[i64](num_lines)
                         cur_row = 0
                         cur_col = 0
                         pwrap = false
@@ -3682,6 +4389,10 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                         ptr_store[u32](builtin.bitcast[i64](used_ptr), phys_row as i64, end_col)
                     }
 
+                    if phys_gens_ptr != 0 {
+                        let pg = ptr_load[u64](builtin.bitcast[i64](phys_gens_ptr), phys_row as i64)
+                        ptr_store[u64](builtin.bitcast[i64](phys_gens_ptr), phys_row as i64, pg.wrapping_add(1))
+                    }
                     if !scrolled_all_dirty && cur_row < rows {
                         ptr_store[u8](builtin.bitcast[i64](dirty_ptr), cur_row as i64, 1)
                         let g = ptr_load[u64](builtin.bitcast[i64](gens_ptr), cur_row as i64)
@@ -3739,6 +4450,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                             fast_sb_pushed = fast_sb_pushed.wrapping_add(1)
                         }
                         ring_top = if (old_top + 1) >= rows { 0 } else { old_top + 1 }
+                        scroll_seq = scroll_seq + 1
                         // Clear only the written prefix when bg is default (or full row for BCE non-default bg)
                         let blank_lo = (builtin.bitcast[u64](32)) | ((DEFAULT_FG_RGB as u64) << 32)
                         let blank_hi = pack_cell_hi64(bg, 0, 0)
@@ -3758,6 +4470,10 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                         ptr_store[u64](builtin.bitcast[i64](lids_ptr), old_top as i64, s.next_logical_line_id)
                         s.next_logical_line_id = s.next_logical_line_id.wrapping_add(1)
                         ptr_store[u8](builtin.bitcast[i64](wraps_ptr), old_top as i64, 0)
+                        if phys_gens_ptr != 0 {
+                            let pg = ptr_load[u64](builtin.bitcast[i64](phys_gens_ptr), old_top as i64)
+                            ptr_store[u64](builtin.bitcast[i64](phys_gens_ptr), old_top as i64, pg.wrapping_add(1))
+                        }
                         scrolled_all_dirty = true
                         total_rx = total_rx.wrapping_add(1)
                         i = i.wrapping_add(1)
@@ -3849,6 +4565,10 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                     }
                     if wrote_any {
                         ptr_store[u32](builtin.bitcast[i64](used_ptr), phys_row as i64, row_used)
+                        if phys_gens_ptr != 0 {
+                            let pg = ptr_load[u64](builtin.bitcast[i64](phys_gens_ptr), phys_row as i64)
+                            ptr_store[u64](builtin.bitcast[i64](phys_gens_ptr), phys_row as i64, pg.wrapping_add(1))
+                        }
                         if !scrolled_all_dirty && cur_row < rows {
                             ptr_store[u8](builtin.bitcast[i64](dirty_ptr), cur_row as i64, 1)
                             let g = ptr_load[u64](builtin.bitcast[i64](gens_ptr), cur_row as i64)
@@ -3982,11 +4702,13 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                 s.alternate.cursor_col = cur_col
                 s.alternate.cursor_row = cur_row
                 s.alternate.ring_top = ring_top
+                s.alternate.scroll_seq = scroll_seq
                 s.alternate.pending_wrap = pwrap
             } else {
                 s.primary.cursor_col = cur_col
                 s.primary.cursor_row = cur_row
                 s.primary.ring_top = ring_top
+                s.primary.scroll_seq = scroll_seq
                 s.primary.pending_wrap = pwrap
             }
             s.cur_fg = fg
@@ -4008,7 +4730,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                 fast_sb_pushed = 0
             }
             if scrolled_all_dirty {
-                mark_all_dirty_raw(s)
+                mark_all_dirty_logical_only(s)
                 scrolled_all_dirty = false
             }
             ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
@@ -4026,9 +4748,11 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
             lids_ptr = if use_alt { s.alternate.row_line_ids_ptr } else { s.primary.row_line_ids_ptr }
             wraps_ptr = if use_alt { s.alternate.row_wrapped_prev_ptr } else { s.primary.row_wrapped_prev_ptr }
             used_ptr = if use_alt { s.alternate.row_used_cols_ptr } else { s.primary.row_used_cols_ptr }
+            phys_gens_ptr = if use_alt { s.alternate.phys_row_gens_ptr } else { s.primary.phys_row_gens_ptr }
             scroll_top = if use_alt { s.alternate.scroll_top } else { s.primary.scroll_top }
             scroll_bot = if use_alt { s.alternate.scroll_bottom } else { s.primary.scroll_bottom }
             ring_top = if use_alt { s.alternate.ring_top } else { s.primary.ring_top }
+            scroll_seq = if use_alt { s.alternate.scroll_seq } else { s.primary.scroll_seq }
             cur_col = if use_alt { s.alternate.cursor_col } else { s.primary.cursor_col }
             cur_row = if use_alt { s.alternate.cursor_row } else { s.primary.cursor_row }
             pwrap = if use_alt { s.alternate.pending_wrap } else { s.primary.pending_wrap }
@@ -4053,11 +4777,13 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
         s.alternate.cursor_col = cur_col
         s.alternate.cursor_row = cur_row
         s.alternate.ring_top = ring_top
+        s.alternate.scroll_seq = scroll_seq
         s.alternate.pending_wrap = pwrap
     } else {
         s.primary.cursor_col = cur_col
         s.primary.cursor_row = cur_row
         s.primary.ring_top = ring_top
+        s.primary.scroll_seq = scroll_seq
         s.primary.pending_wrap = pwrap
     }
     s.cur_fg = fg
@@ -4071,7 +4797,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
         s = pin_viewport_after_scroll_push(s, fast_sb_pushed)
     }
     if scrolled_all_dirty {
-        mark_all_dirty_raw(s)
+        mark_all_dirty_logical_only(s)
     }
     s.frame_generation = s.frame_generation.wrapping_add(1)
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }

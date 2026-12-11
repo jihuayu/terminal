@@ -1526,6 +1526,38 @@ uint32_t kova_terminal_cmd_editor_handle_key(kova_terminal_cmd_editor_t* ed,
                                              size_t payload_cap,
                                              size_t* out_payload_len);
 
+/* TERMINA-13: Desktop Notifications (OSC 9 / 99 / 777), Non-Flashing Visual Bell & Scroll-Anchored Images */
+typedef struct {
+    uint64_t seq;
+    uint32_t protocol; /* 9, 99, 777 */
+    uint32_t urgency;  /* 0=low, 1=normal, 2=critical */
+    uint64_t timestamp_ms;
+    uint32_t id_len;
+    uint32_t title_len;
+    uint32_t body_len;
+} kova_terminal_notification_meta_c_t;
+
+size_t kova_vt_session_notification_count(const kova_vt_session_t* session);
+bool kova_vt_session_pop_notification(kova_vt_session_t* session,
+                                      kova_terminal_notification_meta_c_t* out_meta,
+                                      char* out_id,
+                                      size_t id_cap,
+                                      char* out_title,
+                                      size_t title_cap,
+                                      char* out_body,
+                                      size_t body_cap);
+bool kova_vt_session_visual_bell_state(const kova_vt_session_t* session,
+                                       uint64_t now_ms,
+                                       bool* out_active,
+                                       float* out_intensity);
+bool kova_vt_session_image_viewport_rect(const kova_vt_session_t* session,
+                                         uint32_t image_id,
+                                         int32_t* out_vp_row,
+                                         uint32_t* out_col,
+                                         uint32_t* out_cols_span,
+                                         uint32_t* out_rows_span,
+                                         bool* out_visible);
+
 #ifdef __cplusplus
 }
 #endif
