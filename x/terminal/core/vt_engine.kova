@@ -19,7 +19,7 @@ import x.terminal.core.raw_mem.{
     make_blank_cell, memcpy, memset, parse_signed_i32_bytes,
     read_u32_le_ptr, realloc, unicode_cell_width, write_u32_le_ptr,
 }
-import x.terminal.core.scrollback_arena.{ScrollbackStore}
+import x.terminal.core.scrollback_arena.{ScrollbackStore, SparseStyleSpan}
 
 pub const PARSE_GROUND: u8 = 0
 pub const PARSE_ESCAPE: u8 = 1
@@ -39,10 +39,20 @@ pub struct ScreenPlaneRaw {
     pub saved_row: u32 = 0,
     pub scroll_top: u32 = 0,
     pub scroll_bottom: u32 = 23,
+    pub ring_top: u32 = 0,
     pub pending_wrap: bool = false,
     pub cells_ptr: usize = 0,
     pub row_line_ids_ptr: usize = 0,
     pub row_wrapped_prev_ptr: usize = 0,
+    pub row_used_cols_ptr: usize = 0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn plane_phys_row(p: ScreenPlaneRaw, logical_row: u32) -> u32 {
+    let sum = p.ring_top + logical_row
+    return if sum >= p.rows { sum - p.rows } else { sum }
 }
 
 @repr(c)
@@ -216,8 +226,20 @@ pub fn plane_free(mut p: ScreenPlaneRaw) -> ScreenPlaneRaw {
         if p.cells_ptr != 0 { kova_pty_pal_free(p.cells_ptr); p.cells_ptr = 0 }
         if p.row_line_ids_ptr != 0 { kova_pty_pal_free(p.row_line_ids_ptr); p.row_line_ids_ptr = 0 }
         if p.row_wrapped_prev_ptr != 0 { kova_pty_pal_free(p.row_wrapped_prev_ptr); p.row_wrapped_prev_ptr = 0 }
+        if p.row_used_cols_ptr != 0 { kova_pty_pal_free(p.row_used_cols_ptr); p.row_used_cols_ptr = 0 }
     }
     return p
+}
+
+fn mark_plane_all_rows_full_used(p: ScreenPlaneRaw) -> void {
+    if p.row_used_cols_ptr == 0 { return }
+    let mut r: u32 = 0
+    unsafe {
+        while r < p.rows {
+            ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), r as i64, p.cols)
+            r = r + 1
+        }
+    }
 }
 
 @io
@@ -231,15 +253,18 @@ pub fn plane_init(mut p: ScreenPlaneRaw, cols: u32, rows: u32, mut next_id: u64)
     p.saved_row = 0
     p.scroll_top = 0
     p.scroll_bottom = if rows > 0 { rows - 1 } else { 0 }
+    p.ring_top = 0
     p.pending_wrap = false
 
     let total_cells = (cols as usize) * (rows as usize)
     let cells = unsafe { kova_pty_pal_calloc(total_cells, builtin.bitcast[usize](sizeof[VtCellC]())) }
     let lids = unsafe { kova_pty_pal_calloc(rows as usize, 8) }
     let wraps = unsafe { kova_pty_pal_calloc(rows as usize, 1) }
+    let used_cols = unsafe { kova_pty_pal_calloc(rows as usize, 4) }
     p.cells_ptr = cells
     p.row_line_ids_ptr = lids
     p.row_wrapped_prev_ptr = wraps
+    p.row_used_cols_ptr = used_cols
 
     let blank = make_blank_cell(DEFAULT_FG_RGB, DEFAULT_BG_RGB)
     let mut i: usize = 0
@@ -415,50 +440,65 @@ fn scroll_plane_up_impl(
     let n: u32 = if lines < span { lines } else { span }
     let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
     let row_bytes = (p.cols as usize) * cell_sz
+    let full_screen = p.scroll_top == 0 && p.scroll_bottom == (p.rows - 1)
 
-    if is_primary && p.scroll_top == 0 && p.scroll_bottom == (p.rows - 1) {
+    if is_primary && full_screen {
         let mut sb = s.sb
         let mut y: u32 = 0
         while y < n {
-            let lid = unsafe { ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), y as i64) }
-            let wp = unsafe { ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), y as i64) != 0 }
-            let rptr = p.cells_ptr.wrapping_add((y as usize) * row_bytes)
+            let py = plane_phys_row(p, y)
+            let lid = unsafe { ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), py as i64) }
+            let wp = unsafe { ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), py as i64) != 0 }
+            let rptr = p.cells_ptr.wrapping_add((py as usize) * row_bytes)
             sb.push_row(lid, p.cols, wp, rptr)
             y = y + 1
         }
         s.sb = sb
     }
 
-    let mut y = p.scroll_top
-    unsafe {
-        while (y + n) <= p.scroll_bottom {
-            let dst = p.cells_ptr.wrapping_add((y as usize) * row_bytes)
-            let src = p.cells_ptr.wrapping_add(((y + n) as usize) * row_bytes)
-            let _ = memcpy(dst, src, row_bytes)
-            let lid = ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), (y + n) as i64)
-            let wp = ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), (y + n) as i64)
-            ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), y as i64, lid)
-            ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), y as i64, wp)
-            y = y + 1
+    if full_screen {
+        // O(1) physical ring advance: zero full-screen memcpy!
+        let next_top = p.ring_top + n
+        p.ring_top = if next_top >= p.rows { next_top % p.rows } else { next_top }
+    } else {
+        let mut y = p.scroll_top
+        unsafe {
+            while (y + n) <= p.scroll_bottom {
+                let dst_py = plane_phys_row(p, y)
+                let src_py = plane_phys_row(p, y + n)
+                let dst = p.cells_ptr.wrapping_add((dst_py as usize) * row_bytes)
+                let src = p.cells_ptr.wrapping_add((src_py as usize) * row_bytes)
+                let _ = memcpy(dst, src, row_bytes)
+                let lid = ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), src_py as i64)
+                let wp = ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), src_py as i64)
+                ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), dst_py as i64, lid)
+                ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), dst_py as i64, wp)
+                y = y + 1
+            }
         }
+    }
+
+    unsafe {
         let blank = make_blank_cell(DEFAULT_FG_RGB, bg_rgb)
         let first_clear = (p.scroll_bottom + 1) - n
         let mut cy = first_clear
         while cy <= p.scroll_bottom {
-            let base_idx = (cy * p.cols) as usize
+            let pcy = plane_phys_row(p, cy)
+            let base_idx = (pcy * p.cols) as usize
             let mut x: usize = 0
             while x < (p.cols as usize) {
                 ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](base_idx + x), blank)
                 x = x + 1
             }
             if bottom_is_wrapped_cont && cy > 0 && cy == first_clear {
-                let prev_id = ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), (cy - 1) as i64)
-                ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), cy as i64, prev_id)
-                ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), cy as i64, 1)
+                let prev_py = plane_phys_row(p, cy - 1)
+                let prev_id = ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), prev_py as i64)
+                ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), pcy as i64, prev_id)
+                ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), pcy as i64, 1)
             } else {
-                ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), cy as i64, s.next_logical_line_id)
+                ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), pcy as i64, s.next_logical_line_id)
                 s.next_logical_line_id = s.next_logical_line_id + 1
-                ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), cy as i64, 0)
+                ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), pcy as i64, 0)
             }
             cy = cy + 1
         }
@@ -479,14 +519,17 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
             mark_all_dirty_raw(s)
         } else if (p.cursor_row + 1) < s.rows {
             unsafe {
-                let prev_id = ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), p.cursor_row as i64)
+                let prev_py = plane_phys_row(p, p.cursor_row)
+                let prev_id = ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), prev_py as i64)
                 p.cursor_row = p.cursor_row + 1
-                ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), p.cursor_row as i64, prev_id)
-                ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), p.cursor_row as i64, 1)
+                let cur_py = plane_phys_row(p, p.cursor_row)
+                ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), cur_py as i64, prev_id)
+                ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), cur_py as i64, 1)
             }
         }
     }
-    let idx = ((p.cursor_row * s.cols) + p.cursor_col) as i64
+    let phys_r = plane_phys_row(p, p.cursor_row)
+    let idx = ((phys_r * s.cols) + p.cursor_col) as i64
     unsafe {
         let old = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx)
         if (old.attrs & ATTR_WIDE_CONT) != 0 && p.cursor_col > 0 {
@@ -702,18 +745,39 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
     } else if final_b == 74 { // 'J'
         let mode: u32 = if s.csi_count == 0 { 0 } else { unsafe { ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), 0) } }
         let total = (s.cols * s.rows) as usize
-        let cur = ((p.cursor_row * s.cols) + p.cursor_col) as usize
         let blank = make_blank_cell(s.cur_fg, s.cur_bg)
         unsafe {
             if mode == 0 {
-                let mut i = cur
-                while i < total { ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](i), blank); i = i + 1 }
+                let mut r = p.cursor_row
+                while r < s.rows {
+                    let pr = plane_phys_row(p, r)
+                    let base = (pr * s.cols) as usize
+                    let mut x: u32 = if r == p.cursor_row { p.cursor_col } else { 0 }
+                    while x < s.cols {
+                        ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](base + (x as usize)), blank)
+                        x = x + 1
+                    }
+                    r = r + 1
+                }
             } else if mode == 1 {
-                let mut i: usize = 0
-                while i <= cur && i < total { ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](i), blank); i = i + 1 }
+                let mut r: u32 = 0
+                while r <= p.cursor_row && r < s.rows {
+                    let pr = plane_phys_row(p, r)
+                    let base = (pr * s.cols) as usize
+                    let end_x: u32 = if r == p.cursor_row {
+                        if (p.cursor_col + 1) < s.cols { p.cursor_col + 1 } else { s.cols }
+                    } else { s.cols }
+                    let mut x: u32 = 0
+                    while x < end_x {
+                        ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](base + (x as usize)), blank)
+                        x = x + 1
+                    }
+                    r = r + 1
+                }
             } else if mode == 2 || mode == 3 {
                 let mut i: usize = 0
                 while i < total { ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](i), blank); i = i + 1 }
+                p.ring_top = 0
                 if mode == 3 && !s.use_alternate {
                     let mut sb = s.sb
                     sb.clear()
@@ -724,7 +788,8 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
         mark_all_dirty_raw(s)
     } else if final_b == 75 { // 'K'
         let mode: u32 = if s.csi_count == 0 { 0 } else { unsafe { ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), 0) } }
-        let row_base = (p.cursor_row * s.cols) as usize
+        let pr = plane_phys_row(p, p.cursor_row)
+        let row_base = (pr * s.cols) as usize
         let start: u32 = if mode == 0 { p.cursor_col } else { 0 }
         let end: u32 = if mode == 1 {
             if (p.cursor_col + 1) < s.cols { p.cursor_col + 1 } else { s.cols }
@@ -1530,7 +1595,8 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             mark_all_dirty_raw(s)
         } else if (p.cursor_row + 1) < s.rows {
             p.cursor_row = p.cursor_row + 1
-            unsafe { ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), p.cursor_row as i64, 0) }
+            let pr = plane_phys_row(p, p.cursor_row)
+            unsafe { ptr_store[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), pr as i64, 0) }
         }
         if s.use_alternate { s.alternate = p } else { s.primary = p }
         return s
@@ -1628,6 +1694,17 @@ fn apply_sgr_single_code(code: u32, fg: u32, bg: u32, attrs: u8) -> (bool, u32, 
     return (false, fg, bg, attrs)
 }
 
+// In-place slow-path wrapper: operates through session_ptr so register fast-path callers
+// avoid passing/returning the ~600B VtSessionObj on every rare control/OSC/APC byte.
+@io
+fn feed_single_byte_at(session_ptr: usize, b: u8) -> void {
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    let s2 = feed_single_byte(s, b)
+    mark_plane_all_rows_full_used(s2.primary)
+    mark_plane_all_rows_full_used(s2.alternate)
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s2) }
+}
+
 @io
 pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> bool {
     if session_ptr == 0 || (bytes == 0 && len > 0) { return false }
@@ -1638,8 +1715,12 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     let mut rows = s.rows
     let mut use_alt = s.use_alternate
     let mut cells_ptr = if use_alt { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let mut lids_ptr = if use_alt { s.alternate.row_line_ids_ptr } else { s.primary.row_line_ids_ptr }
     let mut wraps_ptr = if use_alt { s.alternate.row_wrapped_prev_ptr } else { s.primary.row_wrapped_prev_ptr }
+    let mut used_ptr = if use_alt { s.alternate.row_used_cols_ptr } else { s.primary.row_used_cols_ptr }
+    let mut scroll_top = if use_alt { s.alternate.scroll_top } else { s.primary.scroll_top }
     let mut scroll_bot = if use_alt { s.alternate.scroll_bottom } else { s.primary.scroll_bottom }
+    let mut ring_top = if use_alt { s.alternate.ring_top } else { s.primary.ring_top }
     let mut cur_col = if use_alt { s.alternate.cursor_col } else { s.primary.cursor_col }
     let mut cur_row = if use_alt { s.alternate.cursor_row } else { s.primary.cursor_row }
     let mut pwrap = if use_alt { s.alternate.pending_wrap } else { s.primary.pending_wrap }
@@ -1653,7 +1734,10 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
 
     let dirty_ptr = s.dirty_rows_ptr
     let gens_ptr = s.row_generations_ptr
+    let csi_params = s.csi_params_ptr
     let mut total_rx = s.total_rx_bytes
+    let mut scrolled_all_dirty = false
+    let mut sb = s.sb
 
     let mut i: usize = 0
     unsafe {
@@ -1661,24 +1745,325 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
             if s.parse_state == PARSE_GROUND && s.utf8_expected == 0 {
                 let b0 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i))
 
+                // 0. Bulk Plain-ASCII Multi-Line Scroll Fast Path (Zero VtCellC roundtrip for lines guaranteed to scroll off!)
+                if !use_alt && scroll_top == 0 && scroll_bot == (rows - 1) && rows > 1 &&
+                   !s.shell_integration_opt_in && !s.sync_output_2026 &&
+                   cur_row == scroll_bot && cur_col == 0 && !pwrap &&
+                   fg == DEFAULT_FG_RGB && bg == DEFAULT_BG_RGB && attrs == 0 && hlink == 0 &&
+                   len.wrapping_sub(i) >= 1024 && b0 >= 0x20 && b0 <= 0x7e {
+                    let mut scan = i
+                    let mut num_lines: usize = 0
+                    let mut run_end = i
+                    let cols_u = cols as usize
+                    while scan < len {
+                        let line_start = scan
+                        let max_scan = if line_start.wrapping_add(cols_u) < len { line_start.wrapping_add(cols_u) } else { len }
+                        while scan.wrapping_add(8) <= max_scan {
+                            let w = ptr_load[u64](builtin.bitcast[i64](bytes.wrapping_add(scan)), 0)
+                            let mask = (w | w.wrapping_add(0x0101010101010101) | w.wrapping_sub(0x2020202020202020)) & 0x8080808080808080
+                            if mask != 0 { break }
+                            scan = scan.wrapping_add(8)
+                        }
+                        while scan < max_scan {
+                            let ch = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](scan))
+                            if ch < 0x20 || ch > 0x7e { break }
+                            scan = scan.wrapping_add(1)
+                        }
+                        if scan.wrapping_add(1) < len &&
+                           ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](scan)) == 13 &&
+                           ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](scan.wrapping_add(1))) == 10 {
+                            scan = scan.wrapping_add(2)
+                            num_lines = num_lines.wrapping_add(1)
+                            run_end = scan
+                        } else {
+                            break
+                        }
+                    }
+
+                    if num_lines >= (rows as usize) {
+                        let keep_screen = (rows - 1) as usize
+                        let bypass_n = num_lines.wrapping_sub(keep_screen)
+                        if sb.hot_uncompressed_count > 0 {
+                            let _ = sb.idle_compress_all()
+                        }
+                        let row_bytes = cols_u.wrapping_mul(16)
+                        // Push existing visible primary rows 0 .. rows-2 to scrollback in logical order
+                        let mut er: u32 = 0
+                        while (er as usize) < keep_screen {
+                            let psum = ring_top + er
+                            let pr = if psum >= rows { psum - rows } else { psum }
+                            let rptr = cells_ptr.wrapping_add((pr as usize).wrapping_mul(row_bytes))
+                            let rused = ptr_load[u32](builtin.bitcast[i64](used_ptr), pr as i64)
+                            let lid = ptr_load[u64](builtin.bitcast[i64](lids_ptr), pr as i64)
+                            let wp = ptr_load[u8](builtin.bitcast[i64](wraps_ptr), pr as i64) != 0
+                            sb.push_row_direct_compact(lid, cols, wp, rptr, rused)
+                            er = er + 1
+                        }
+                        // Push bypassed lines directly from input bytes into Arena slabs (0 VtCellC writes/reads!)
+                        let mut pos = i
+                        let mut li: usize = 0
+                        let mut next_lid = s.next_logical_line_id
+                        while li < bypass_n {
+                            let lstart = pos
+                            while ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](pos)) != 13 {
+                                pos = pos.wrapping_add(1)
+                            }
+                            let llen = pos.wrapping_sub(lstart)
+                            sb.push_plain_ascii_line(next_lid, cols, false, bytes.wrapping_add(lstart), llen)
+                            next_lid = next_lid.wrapping_add(1)
+                            pos = pos.wrapping_add(2)
+                            li = li.wrapping_add(1)
+                        }
+                        // Materialize the final (rows - 1) lines directly into primary physical rows 0 .. rows-2
+                        let blank_lo = (builtin.bitcast[u64](32)) | fg_hi
+                        let blank_hi = hi64
+                        let mut vr: u32 = 0
+                        while (vr as usize) < keep_screen {
+                            let lstart = pos
+                            while ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](pos)) != 13 {
+                                pos = pos.wrapping_add(1)
+                            }
+                            let llen = pos.wrapping_sub(lstart)
+                            let dst_row_base = cells_ptr.wrapping_add((vr as usize).wrapping_mul(row_bytes))
+                            let mut dst_a = dst_row_base
+                            let src_a = bytes.wrapping_add(lstart)
+                            let mut c: usize = 0
+                            while c.wrapping_add(8) <= llen {
+                                let w = ptr_load[u64](builtin.bitcast[i64](src_a.wrapping_add(c)), 0)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a), 0, (w & 0xff) | fg_hi)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(8)), 0, hi64)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(16)), 0, ((w >> 8) & 0xff) | fg_hi)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(24)), 0, hi64)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(32)), 0, ((w >> 16) & 0xff) | fg_hi)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(40)), 0, hi64)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(48)), 0, ((w >> 24) & 0xff) | fg_hi)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(56)), 0, hi64)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(64)), 0, ((w >> 32) & 0xff) | fg_hi)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(72)), 0, hi64)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(80)), 0, ((w >> 40) & 0xff) | fg_hi)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(88)), 0, hi64)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(96)), 0, ((w >> 48) & 0xff) | fg_hi)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(104)), 0, hi64)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(112)), 0, ((w >> 56) & 0xff) | fg_hi)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(120)), 0, hi64)
+                                dst_a = dst_a.wrapping_add(128)
+                                c = c.wrapping_add(8)
+                            }
+                            while c < llen {
+                                let ch = ptr_load[u8](builtin.bitcast[i64](src_a.wrapping_add(c)), 0)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a), 0, (ch as u64) | fg_hi)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(8)), 0, hi64)
+                                dst_a = dst_a.wrapping_add(16)
+                                c = c.wrapping_add(1)
+                            }
+                            let dst_row_end = dst_row_base.wrapping_add(row_bytes)
+                            while dst_a < dst_row_end {
+                                ptr_store[u64](builtin.bitcast[i64](dst_a), 0, blank_lo)
+                                ptr_store[u64](builtin.bitcast[i64](dst_a.wrapping_add(8)), 0, blank_hi)
+                                dst_a = dst_a.wrapping_add(16)
+                            }
+                            ptr_store[u32](builtin.bitcast[i64](used_ptr), vr as i64, builtin.truncate[u32](llen))
+                            ptr_store[u64](builtin.bitcast[i64](lids_ptr), vr as i64, next_lid)
+                            next_lid = next_lid.wrapping_add(1)
+                            ptr_store[u8](builtin.bitcast[i64](wraps_ptr), vr as i64, 0)
+                            pos = pos.wrapping_add(2)
+                            vr = vr + 1
+                        }
+                        // Blank bottom cursor row (rows - 1)
+                        let bot_base = cells_ptr.wrapping_add(((rows - 1) as usize).wrapping_mul(row_bytes))
+                        let mut ba = bot_base
+                        let bend = bot_base.wrapping_add(row_bytes)
+                        while ba < bend {
+                            ptr_store[u64](builtin.bitcast[i64](ba), 0, blank_lo)
+                            ptr_store[u64](builtin.bitcast[i64](ba.wrapping_add(8)), 0, blank_hi)
+                            ba = ba.wrapping_add(16)
+                        }
+                        ptr_store[u32](builtin.bitcast[i64](used_ptr), (rows - 1) as i64, 0)
+                        ptr_store[u64](builtin.bitcast[i64](lids_ptr), (rows - 1) as i64, next_lid)
+                        s.next_logical_line_id = next_lid.wrapping_add(1)
+                        ptr_store[u8](builtin.bitcast[i64](wraps_ptr), (rows - 1) as i64, 0)
+
+                        ring_top = 0
+                        cur_row = rows - 1
+                        cur_col = 0
+                        pwrap = false
+                        scrolled_all_dirty = true
+                        total_rx = total_rx.wrapping_add((run_end.wrapping_sub(i)) as u64)
+                        i = run_end
+                        continue
+                    }
+                }
+
+                // 0b. Bulk Styled SGR + UTF-8/CJK Multi-Line Scroll Fast Path (Direct-to-Arena bypass for lines guaranteed to scroll off!)
+                if !use_alt && scroll_top == 0 && scroll_bot == (rows - 1) && rows > 1 &&
+                   !s.shell_integration_opt_in && !s.sync_output_2026 &&
+                   cur_row == scroll_bot && cur_col == 0 && !pwrap && hlink == 0 &&
+                   len.wrapping_sub(i) >= 2048 && (b0 == 0x1b || b0 >= 0x20) {
+                    let mut scan = i
+                    let mut num_lines: usize = 0
+                    let mut lcol: u32 = 0
+                    while scan < len {
+                        let cb = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](scan))
+                        if cb >= 0x20 && cb <= 0x7e {
+                            let rem_c = (cols - lcol) as usize
+                            let rem_b = len.wrapping_sub(scan)
+                            let mrun = if rem_c < rem_b { rem_c } else { rem_b }
+                            let mut r_off: usize = 0
+                            while r_off.wrapping_add(8) <= mrun {
+                                let w = ptr_load[u64](builtin.bitcast[i64](bytes.wrapping_add(scan.wrapping_add(r_off))), 0)
+                                let mask = (w | w.wrapping_add(0x0101010101010101) | w.wrapping_sub(0x2020202020202020)) & 0x8080808080808080
+                                if mask != 0 { break }
+                                r_off = r_off.wrapping_add(8)
+                            }
+                            while r_off < mrun {
+                                let ch = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](scan.wrapping_add(r_off)))
+                                if ch < 0x20 || ch > 0x7e { break }
+                                r_off = r_off.wrapping_add(1)
+                            }
+                            if r_off == 0 { break }
+                            scan = scan.wrapping_add(r_off)
+                            lcol = lcol.wrapping_add(builtin.truncate[u32](r_off))
+                            continue
+                        }
+                        if cb == 13 && scan.wrapping_add(1) < len &&
+                           ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](scan.wrapping_add(1))) == 10 {
+                            scan = scan.wrapping_add(2)
+                            num_lines = num_lines.wrapping_add(1)
+                            lcol = 0
+                            continue
+                        }
+                        if cb == 0x1b && scan.wrapping_add(2) < len &&
+                           ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](scan.wrapping_add(1))) == 91 {
+                            let mut sj = scan.wrapping_add(2)
+                            let mut semis: u32 = 0
+                            let sj_lim = if scan.wrapping_add(36) < len { scan.wrapping_add(36) } else { len }
+                            let mut sgr_ok = false
+                            while sj < sj_lim {
+                                let sb_ch = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](sj))
+                                if sb_ch >= 48 && sb_ch <= 57 {
+                                    sj = sj.wrapping_add(1)
+                                } else if sb_ch == 59 {
+                                    semis = semis + 1
+                                    if semis > 4 { break }
+                                    sj = sj.wrapping_add(1)
+                                } else if sb_ch == 109 {
+                                    sgr_ok = true
+                                    sj = sj.wrapping_add(1)
+                                    break
+                                } else {
+                                    break
+                                }
+                            }
+                            if sgr_ok {
+                                scan = sj
+                                continue
+                            }
+                            break
+                        }
+                        if cb >= 0xe0 && cb <= 0xef && scan.wrapping_add(2) < len {
+                            let ub1 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](scan.wrapping_add(1)))
+                            let ub2 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](scan.wrapping_add(2)))
+                            if (ub1 & 0xc0) != 0x80 || (ub2 & 0xc0) != 0x80 { break }
+                            let cp = (((cb & 0x0f) as u32) << 12) | (((ub1 & 0x3f) as u32) << 6) | ((ub2 & 0x3f) as u32)
+                            let w: u32 = if cp >= 0x4e00 && cp <= 0x9fff { 2 } else { unicode_cell_width(cp) as u32 }
+                            if w == 0 || lcol.wrapping_add(w) > cols { break }
+                            lcol = lcol.wrapping_add(w)
+                            scan = scan.wrapping_add(3)
+                            continue
+                        }
+                        if cb >= 0xc2 && cb <= 0xdf && scan.wrapping_add(1) < len {
+                            let ub1 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](scan.wrapping_add(1)))
+                            if (ub1 & 0xc0) != 0x80 { break }
+                            let cp = (((cb & 0x1f) as u32) << 6) | ((ub1 & 0x3f) as u32)
+                            if cp >= 0x0300 && cp <= 0x036f { break }
+                            if lcol.wrapping_add(1) > cols { break }
+                            lcol = lcol.wrapping_add(1)
+                            scan = scan.wrapping_add(2)
+                            continue
+                        }
+                        break
+                    }
+
+                    if num_lines >= (rows as usize) {
+                        let keep_screen = (rows - 1) as usize
+                        let bypass_n = num_lines.wrapping_sub(keep_screen)
+                        if sb.hot_uncompressed_count > 0 {
+                            let _ = sb.idle_compress_all()
+                        }
+                        let row_bytes = (cols as usize).wrapping_mul(16)
+                        let mut er: u32 = 0
+                        while (er as usize) < keep_screen {
+                            let psum = ring_top + er
+                            let pr = if psum >= rows { psum - rows } else { psum }
+                            let rptr = cells_ptr.wrapping_add((pr as usize).wrapping_mul(row_bytes))
+                            let rused = ptr_load[u32](builtin.bitcast[i64](used_ptr), pr as i64)
+                            let lid = ptr_load[u64](builtin.bitcast[i64](lids_ptr), pr as i64)
+                            let wp = ptr_load[u8](builtin.bitcast[i64](wraps_ptr), pr as i64) != 0
+                            sb.push_row_direct_compact(lid, cols, wp, rptr, rused)
+                            er = er + 1
+                        }
+                        let (tail_pos, lid2, nfg, nbg, nattrs) = sb.push_styled_bypass_batch(
+                            bytes, i, bypass_n, cols, s.next_logical_line_id, fg, bg, attrs,
+                        )
+                        // Clear primary plane once so the final (rows - 1) lines render cleanly via normal fast path
+                        let def_blank_lo = (builtin.bitcast[u64](32)) | ((DEFAULT_FG_RGB as u64) << 32)
+                        let def_blank_hi = pack_cell_hi64(DEFAULT_BG_RGB, 0, 0)
+                        let mut ca = cells_ptr
+                        let cend = cells_ptr.wrapping_add((rows as usize).wrapping_mul(row_bytes))
+                        while ca < cend {
+                            ptr_store[u64](builtin.bitcast[i64](ca), 0, def_blank_lo)
+                            ptr_store[u64](builtin.bitcast[i64](ca.wrapping_add(8)), 0, def_blank_hi)
+                            ca = ca.wrapping_add(16)
+                        }
+                        let mut cr: u32 = 0
+                        let mut cur_lid = lid2
+                        while cr < rows {
+                            ptr_store[u32](builtin.bitcast[i64](used_ptr), cr as i64, 0)
+                            ptr_store[u64](builtin.bitcast[i64](lids_ptr), cr as i64, cur_lid)
+                            cur_lid = cur_lid.wrapping_add(1)
+                            ptr_store[u8](builtin.bitcast[i64](wraps_ptr), cr as i64, 0)
+                            cr = cr + 1
+                        }
+                        s.next_logical_line_id = cur_lid
+                        ring_top = 0
+                        cur_row = 0
+                        cur_col = 0
+                        pwrap = false
+                        fg = nfg
+                        bg = nbg
+                        attrs = nattrs
+                        fg_hi = (fg as u64) << 32
+                        hi64 = pack_cell_hi64(bg, attrs, hlink)
+                        scrolled_all_dirty = true
+                        total_rx = total_rx.wrapping_add((tail_pos.wrapping_sub(i)) as u64)
+                        i = tail_pos
+                        continue
+                    }
+                }
+
                 // 1. SWAR 8-byte + tail Printable ASCII Span Fast Path [0x20..0x7E]
                 if b0 >= 0x20 && b0 <= 0x7e && !pwrap && cur_col < cols {
                     let rem_cols = (cols - cur_col) as usize
                     let rem_in = len.wrapping_sub(i)
                     let max_run = if rem_cols < rem_in { rem_cols } else { rem_in }
 
-                    let cell_idx0 = ((cur_row.wrapping_mul(cols)).wrapping_add(cur_col)) as usize
+                    let psum = ring_top + cur_row
+                    let phys_row = if psum >= rows { psum - rows } else { psum }
+                    let row_used = ptr_load[u32](builtin.bitcast[i64](used_ptr), phys_row as i64)
+                    let cell_idx0 = ((phys_row.wrapping_mul(cols)).wrapping_add(cur_col)) as usize
                     let mut dst_addr = cells_ptr.wrapping_add(cell_idx0.wrapping_mul(16))
 
-                    let old0_hi = ptr_load[u64](builtin.bitcast[i64](dst_addr.wrapping_add(8)), 0)
-                    if ((old0_hi >> 40) & (ATTR_WIDE_CONT as u64)) != 0 && cur_col > 0 {
-                        let prev_addr = dst_addr.wrapping_sub(16)
-                        ptr_store[u64](builtin.bitcast[i64](prev_addr), 0, (builtin.bitcast[u64](32)) | fg_hi)
-                        ptr_store[u64](builtin.bitcast[i64](prev_addr.wrapping_add(8)), 0, pack_cell_hi64(bg, 0, 0))
+                    if cur_col < row_used && cur_col > 0 {
+                        let old0_hi = ptr_load[u64](builtin.bitcast[i64](dst_addr.wrapping_add(8)), 0)
+                        if ((old0_hi >> 40) & (ATTR_WIDE_CONT as u64)) != 0 {
+                            let prev_addr = dst_addr.wrapping_sub(16)
+                            ptr_store[u64](builtin.bitcast[i64](prev_addr), 0, (builtin.bitcast[u64](32)) | fg_hi)
+                            ptr_store[u64](builtin.bitcast[i64](prev_addr.wrapping_add(8)), 0, pack_cell_hi64(bg, 0, 0))
+                        }
                     }
 
                     let mut run: usize = 0
-                    let mut src_addr = bytes.wrapping_add(i)
+                    let src_addr = bytes.wrapping_add(i)
 
                     // Unrolled 8-byte SWAR chunks: 4 bitwise ops check 8 printable ASCII chars at once!
                     while run.wrapping_add(8) <= max_run {
@@ -1717,21 +2102,24 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                         run = run.wrapping_add(1)
                     }
 
-                    if (cur_col.wrapping_add(builtin.truncate[u32](run))) < cols {
+                    let end_col = cur_col.wrapping_add(builtin.truncate[u32](run))
+                    if end_col < row_used && end_col < cols {
                         let tail_hi = ptr_load[u64](builtin.bitcast[i64](dst_addr.wrapping_add(8)), 0)
                         if ((tail_hi >> 40) & (ATTR_WIDE_CONT as u64)) != 0 {
                             ptr_store[u64](builtin.bitcast[i64](dst_addr), 0, (builtin.bitcast[u64](32)) | fg_hi)
                             ptr_store[u64](builtin.bitcast[i64](dst_addr.wrapping_add(8)), 0, pack_cell_hi64(bg, 0, 0))
                         }
                     }
+                    if end_col > row_used {
+                        ptr_store[u32](builtin.bitcast[i64](used_ptr), phys_row as i64, end_col)
+                    }
 
-                    if cur_row < rows {
+                    if !scrolled_all_dirty && cur_row < rows {
                         ptr_store[u8](builtin.bitcast[i64](dirty_ptr), cur_row as i64, 1)
                         let g = ptr_load[u64](builtin.bitcast[i64](gens_ptr), cur_row as i64)
                         ptr_store[u64](builtin.bitcast[i64](gens_ptr), cur_row as i64, g.wrapping_add(1))
                     }
 
-                    let end_col = cur_col.wrapping_add(builtin.truncate[u32](run))
                     if end_col >= cols {
                         cur_col = cols - 1
                         pwrap = true
@@ -1752,23 +2140,172 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                     continue
                 }
 
-                // 3. Zero-copy non-scrolling LF ('\n')
-                if b0 == 10 && cur_row < scroll_bot && (cur_row + 1) < rows {
-                    pwrap = false
-                    cur_row = cur_row + 1
-                    ptr_store[u8](builtin.bitcast[i64](wraps_ptr), cur_row as i64, 0)
-                    total_rx = total_rx.wrapping_add(1)
-                    i = i.wrapping_add(1)
-                    continue
+                // 3. Zero-copy LF ('\n') — both non-scrolling AND O(used_cols) full-screen ring scroll!
+                if b0 == 10 {
+                    if cur_row < scroll_bot && (cur_row + 1) < rows {
+                        pwrap = false
+                        cur_row = cur_row + 1
+                        let nsum = ring_top + cur_row
+                        let nphys = if nsum >= rows { nsum - rows } else { nsum }
+                        ptr_store[u8](builtin.bitcast[i64](wraps_ptr), nphys as i64, 0)
+                        total_rx = total_rx.wrapping_add(1)
+                        i = i.wrapping_add(1)
+                        continue
+                    } else if cur_row == scroll_bot && scroll_top == 0 && scroll_bot == (rows - 1) && rows > 1 {
+                        pwrap = false
+                        let old_top = ring_top
+                        let row_bytes = (cols as usize).wrapping_mul(16)
+                        let old_top_ptr = cells_ptr.wrapping_add((old_top as usize).wrapping_mul(row_bytes))
+                        let old_used = ptr_load[u32](builtin.bitcast[i64](used_ptr), old_top as i64)
+                        if !use_alt {
+                            let lid = ptr_load[u64](builtin.bitcast[i64](lids_ptr), old_top as i64)
+                            let wp = ptr_load[u8](builtin.bitcast[i64](wraps_ptr), old_top as i64) != 0
+                            if len.wrapping_sub(i) >= 1024 {
+                                sb.push_row_direct_compact(lid, cols, wp, old_top_ptr, old_used)
+                            } else {
+                                sb.push_row(lid, cols, wp, old_top_ptr)
+                            }
+                        }
+                        ring_top = if (old_top + 1) >= rows { 0 } else { old_top + 1 }
+                        // Clear only the written prefix when bg is default (or full row for BCE non-default bg)
+                        let blank_lo = (builtin.bitcast[u64](32)) | ((DEFAULT_FG_RGB as u64) << 32)
+                        let blank_hi = pack_cell_hi64(bg, 0, 0)
+                        let clear_cols = if bg == DEFAULT_BG_RGB {
+                            if old_used < cols { old_used } else { cols }
+                        } else {
+                            cols
+                        }
+                        let mut caddr = old_top_ptr
+                        let cend = old_top_ptr.wrapping_add((clear_cols as usize).wrapping_mul(16))
+                        while caddr < cend {
+                            ptr_store[u64](builtin.bitcast[i64](caddr), 0, blank_lo)
+                            ptr_store[u64](builtin.bitcast[i64](caddr.wrapping_add(8)), 0, blank_hi)
+                            caddr = caddr.wrapping_add(16)
+                        }
+                        ptr_store[u32](builtin.bitcast[i64](used_ptr), old_top as i64, if bg == DEFAULT_BG_RGB { 0 } else { cols })
+                        ptr_store[u64](builtin.bitcast[i64](lids_ptr), old_top as i64, s.next_logical_line_id)
+                        s.next_logical_line_id = s.next_logical_line_id.wrapping_add(1)
+                        ptr_store[u8](builtin.bitcast[i64](wraps_ptr), old_top as i64, 0)
+                        scrolled_all_dirty = true
+                        total_rx = total_rx.wrapping_add(1)
+                        i = i.wrapping_add(1)
+                        continue
+                    }
                 }
 
-                // 4. Zero-copy In-Register CSI Fast Path for basic SGR ('m') and CUP ('H'/'f')
+                // 4. Zero-copy In-Register 2-byte & 3-byte UTF-8 / CJK Fast Path
+                if b0 >= 0xc2 && b0 <= 0xef && !pwrap && cur_col < cols {
+                    let psum = ring_top + cur_row
+                    let phys_row = if psum >= rows { psum - rows } else { psum }
+                    let row_base_addr = cells_ptr.wrapping_add(((phys_row.wrapping_mul(cols)) as usize).wrapping_mul(16))
+                    let mut row_used = ptr_load[u32](builtin.bitcast[i64](used_ptr), phys_row as i64)
+                    let mut wrote_any = false
+                    while i < len && !pwrap && cur_col < cols {
+                        let ub0 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i))
+                        let mut cp: u32 = 0
+                        let mut ustep: usize = 0
+                        if ub0 >= 0xe0 && ub0 <= 0xef && i.wrapping_add(3) <= len {
+                            let ub1 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i.wrapping_add(1)))
+                            let ub2 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i.wrapping_add(2)))
+                            if (ub1 & 0xc0) != 0x80 || (ub2 & 0xc0) != 0x80 { break }
+                            cp = (((ub0 & 0x0f) as u32) << 12) | (((ub1 & 0x3f) as u32) << 6) | ((ub2 & 0x3f) as u32)
+                            ustep = 3
+                        } else if ub0 >= 0xc2 && ub0 <= 0xdf && i.wrapping_add(2) <= len {
+                            let ub1 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i.wrapping_add(1)))
+                            if (ub1 & 0xc0) != 0x80 { break }
+                            cp = (((ub0 & 0x1f) as u32) << 6) | ((ub1 & 0x3f) as u32)
+                            ustep = 2
+                        } else {
+                            break
+                        }
+                        let w: u8 = if cp >= 0x4e00 && cp <= 0x9fff { 2 } else { unicode_cell_width(cp) }
+                        if w == 0 {
+                            i = i.wrapping_add(ustep)
+                            total_rx = total_rx.wrapping_add(ustep as u64)
+                            continue
+                        }
+                        if cur_col.wrapping_add(w as u32) > cols { break }
+                        let dst_addr = row_base_addr.wrapping_add((cur_col as usize).wrapping_mul(16))
+                        if cur_col < row_used && cur_col > 0 {
+                            let old_hi = ptr_load[u64](builtin.bitcast[i64](dst_addr.wrapping_add(8)), 0)
+                            if ((old_hi >> 40) & (ATTR_WIDE_CONT as u64)) != 0 {
+                                let prev_addr = dst_addr.wrapping_sub(16)
+                                ptr_store[u64](builtin.bitcast[i64](prev_addr), 0, (builtin.bitcast[u64](32)) | fg_hi)
+                                ptr_store[u64](builtin.bitcast[i64](prev_addr.wrapping_add(8)), 0, pack_cell_hi64(bg, 0, 0))
+                            }
+                        }
+                        if w == 2 {
+                            let two_w: u64 = 2
+                            let hi2 = (bg as u64) | (two_w << 32) | ((attrs as u64) << 40) | ((hlink as u64) << 48)
+                            let hi_cont = (bg as u64) | (((attrs | ATTR_WIDE_CONT) as u64) << 40) | ((hlink as u64) << 48)
+                            ptr_store[u64](builtin.bitcast[i64](dst_addr), 0, (cp as u64) | fg_hi)
+                            ptr_store[u64](builtin.bitcast[i64](dst_addr.wrapping_add(8)), 0, hi2)
+                            ptr_store[u64](builtin.bitcast[i64](dst_addr.wrapping_add(16)), 0, fg_hi)
+                            ptr_store[u64](builtin.bitcast[i64](dst_addr.wrapping_add(24)), 0, hi_cont)
+                            if cur_col.wrapping_add(2) < row_used && cur_col.wrapping_add(2) < cols {
+                                let after_addr = dst_addr.wrapping_add(32)
+                                let after_hi = ptr_load[u64](builtin.bitcast[i64](after_addr.wrapping_add(8)), 0)
+                                if ((after_hi >> 40) & (ATTR_WIDE_CONT as u64)) != 0 {
+                                    ptr_store[u64](builtin.bitcast[i64](after_addr), 0, (builtin.bitcast[u64](32)) | fg_hi)
+                                    ptr_store[u64](builtin.bitcast[i64](after_addr.wrapping_add(8)), 0, pack_cell_hi64(bg, 0, 0))
+                                }
+                            }
+                        } else {
+                            ptr_store[u64](builtin.bitcast[i64](dst_addr), 0, (cp as u64) | fg_hi)
+                            ptr_store[u64](builtin.bitcast[i64](dst_addr.wrapping_add(8)), 0, hi64)
+                            if cur_col.wrapping_add(1) < row_used && cur_col.wrapping_add(1) < cols {
+                                let after_addr = dst_addr.wrapping_add(16)
+                                let after_hi = ptr_load[u64](builtin.bitcast[i64](after_addr.wrapping_add(8)), 0)
+                                if ((after_hi >> 40) & (ATTR_WIDE_CONT as u64)) != 0 {
+                                    ptr_store[u64](builtin.bitcast[i64](after_addr), 0, (builtin.bitcast[u64](32)) | fg_hi)
+                                    ptr_store[u64](builtin.bitcast[i64](after_addr.wrapping_add(8)), 0, pack_cell_hi64(bg, 0, 0))
+                                }
+                            }
+                        }
+                        wrote_any = true
+                        let end_col = cur_col.wrapping_add(w as u32)
+                        if end_col > row_used { row_used = end_col }
+                        if end_col >= cols {
+                            cur_col = cols - 1
+                            pwrap = true
+                        } else {
+                            cur_col = end_col
+                        }
+                        i = i.wrapping_add(ustep)
+                        total_rx = total_rx.wrapping_add(ustep as u64)
+                    }
+                    if wrote_any {
+                        ptr_store[u32](builtin.bitcast[i64](used_ptr), phys_row as i64, row_used)
+                        if !scrolled_all_dirty && cur_row < rows {
+                            ptr_store[u8](builtin.bitcast[i64](dirty_ptr), cur_row as i64, 1)
+                            let g = ptr_load[u64](builtin.bitcast[i64](gens_ptr), cur_row as i64)
+                            ptr_store[u64](builtin.bitcast[i64](gens_ptr), cur_row as i64, g.wrapping_add(1))
+                        }
+                        continue
+                    }
+                }
+
+                // 5. Zero-copy In-Register CSI Fast Path for full SGR (incl. 38;5;n, 48;5;n, 38;2;r;g;b, 48;2;r;g;b) & CUP ('H'/'f')
                 if b0 == 0x1b && i.wrapping_add(2) < len && ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i.wrapping_add(1))) == 91 {
                     let b2 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i.wrapping_add(2)))
+                    if b2 == 109 { // ESC [ m (SGR reset)
+                        fg = DEFAULT_FG_RGB; bg = DEFAULT_BG_RGB; attrs = 0
+                        fg_hi = (fg as u64) << 32
+                        hi64 = pack_cell_hi64(bg, attrs, hlink)
+                        total_rx = total_rx.wrapping_add(3)
+                        i = i.wrapping_add(3)
+                        continue
+                    }
+                    if b2 == 48 && i.wrapping_add(3) < len && ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i.wrapping_add(3))) == 109 { // ESC [ 0 m
+                        fg = DEFAULT_FG_RGB; bg = DEFAULT_BG_RGB; attrs = 0
+                        fg_hi = (fg as u64) << 32
+                        hi64 = pack_cell_hi64(bg, attrs, hlink)
+                        total_rx = total_rx.wrapping_add(4)
+                        i = i.wrapping_add(4)
+                        continue
+                    }
                     if b2 != 63 { // not '?'
                         let mut j = i.wrapping_add(2)
-                        let mut p0: u32 = 0
-                        let mut p1: u32 = 0
                         let mut pcnt: u32 = 0
                         let mut cur_v: u32 = 0
                         let mut has_any = false
@@ -1781,18 +2318,17 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                                 has_any = true
                                 j = j.wrapping_add(1)
                             } else if cb == 59 {
-                                if pcnt == 0 { p0 = cur_v }
-                                else if pcnt == 1 { p1 = cur_v }
-                                else { simple_ok = false; break }
-                                pcnt = pcnt + 1
+                                if pcnt < 16 {
+                                    ptr_store[u32](builtin.bitcast[i64](csi_params), pcnt as i64, cur_v)
+                                    pcnt = pcnt + 1
+                                }
                                 cur_v = 0
                                 has_any = true
                                 j = j.wrapping_add(1)
                             } else if cb >= 0x40 && cb <= 0x7e {
-                                if has_any {
-                                    if pcnt == 0 { p0 = cur_v; pcnt = 1 }
-                                    else if pcnt == 1 { p1 = cur_v; pcnt = 2 }
-                                    else { simple_ok = false }
+                                if has_any && pcnt < 16 {
+                                    ptr_store[u32](builtin.bitcast[i64](csi_params), pcnt as i64, cur_v)
+                                    pcnt = pcnt + 1
                                 }
                                 final_ch = cb
                                 break
@@ -1802,30 +2338,45 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                             }
                         }
 
-                        if simple_ok && final_ch == 109 { // 'm' (0, 1, or 2 basic SGR params)
-                            let mut sgr_handled = false
+                        if simple_ok && final_ch == 109 { // 'm' (0..16 SGR params incl. 256-color & 24-bit TrueColor!)
                             if pcnt == 0 {
                                 fg = DEFAULT_FG_RGB; bg = DEFAULT_BG_RGB; attrs = 0
-                                sgr_handled = true
-                            } else if pcnt == 1 {
-                                let (ok0, f0, b0_c, a0) = apply_sgr_single_code(p0, fg, bg, attrs)
-                                if ok0 { fg = f0; bg = b0_c; attrs = a0; sgr_handled = true }
-                            } else if pcnt == 2 && p0 != 38 && p0 != 48 {
-                                let (ok0, f0, b0_c, a0) = apply_sgr_single_code(p0, fg, bg, attrs)
-                                if ok0 {
-                                    let (ok1, f1, b1_c, a1) = apply_sgr_single_code(p1, f0, b0_c, a0)
-                                    if ok1 { fg = f1; bg = b1_c; attrs = a1; sgr_handled = true }
+                            } else {
+                                let mut k: u32 = 0
+                                while k < pcnt {
+                                    let code = ptr_load[u32](builtin.bitcast[i64](csi_params), k as i64)
+                                    if (code == 38 || code == 48) && (k + 1) < pcnt {
+                                        let mode = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 1) as i64)
+                                        if mode == 5 && (k + 2) < pcnt {
+                                            let cidx = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 2) as i64)
+                                            let rgb = ansi256_to_rgb(cidx)
+                                            if code == 38 { fg = rgb } else { bg = rgb }
+                                            k = k + 3
+                                            continue
+                                        } else if mode == 2 && (k + 4) < pcnt {
+                                            let cr = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 2) as i64) & 0xff
+                                            let cg = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 3) as i64) & 0xff
+                                            let cb_v = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 4) as i64) & 0xff
+                                            let rgb = (cr << 16) | (cg << 8) | cb_v
+                                            if code == 38 { fg = rgb } else { bg = rgb }
+                                            k = k + 5
+                                            continue
+                                        }
+                                    }
+                                    let (ok_c, nf, nb, na) = apply_sgr_single_code(code, fg, bg, attrs)
+                                    if ok_c { fg = nf; bg = nb; attrs = na }
+                                    k = k + 1
                                 }
                             }
-                            if sgr_handled {
-                                fg_hi = (fg as u64) << 32
-                                hi64 = pack_cell_hi64(bg, attrs, hlink)
-                                let consumed = (j.wrapping_sub(i)).wrapping_add(1)
-                                total_rx = total_rx.wrapping_add(consumed as u64)
-                                i = j.wrapping_add(1)
-                                continue
-                            }
+                            fg_hi = (fg as u64) << 32
+                            hi64 = pack_cell_hi64(bg, attrs, hlink)
+                            let consumed = (j.wrapping_sub(i)).wrapping_add(1)
+                            total_rx = total_rx.wrapping_add(consumed as u64)
+                            i = j.wrapping_add(1)
+                            continue
                         } else if simple_ok && (final_ch == 72 || final_ch == 102) { // 'H' or 'f'
+                            let p0: u32 = if pcnt >= 1 { ptr_load[u32](builtin.bitcast[i64](csi_params), 0) } else { 0 }
+                            let p1: u32 = if pcnt >= 2 { ptr_load[u32](builtin.bitcast[i64](csi_params), 1) } else { 0 }
                             let r1: u32 = if pcnt >= 1 && p0 > 0 { p0 } else { 1 }
                             let c1: u32 = if pcnt >= 2 && p1 > 0 { p1 } else { 1 }
                             cur_row = if (r1 - 1) < rows { r1 - 1 } else { rows - 1 }
@@ -1840,14 +2391,16 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                 }
             }
 
-            // Flush register state -> slow/general path -> reload register state
+            // Flush register state -> in-place slow/general path -> reload register state
             if use_alt {
                 s.alternate.cursor_col = cur_col
                 s.alternate.cursor_row = cur_row
+                s.alternate.ring_top = ring_top
                 s.alternate.pending_wrap = pwrap
             } else {
                 s.primary.cursor_col = cur_col
                 s.primary.cursor_row = cur_row
+                s.primary.ring_top = ring_top
                 s.primary.pending_wrap = pwrap
             }
             s.cur_fg = fg
@@ -1855,16 +2408,28 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
             s.cur_attrs = attrs
             s.cur_hyperlink_slot = hlink
             s.total_rx_bytes = total_rx
+            s.sb = sb
+            if scrolled_all_dirty {
+                mark_all_dirty_raw(s)
+                scrolled_all_dirty = false
+            }
+            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
 
             let b = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i))
-            s = feed_single_byte(s, b)
+            feed_single_byte_at(session_ptr, b)
+            s = ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0)
+            sb = s.sb
 
             cols = s.cols
             rows = s.rows
             use_alt = s.use_alternate
             cells_ptr = if use_alt { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+            lids_ptr = if use_alt { s.alternate.row_line_ids_ptr } else { s.primary.row_line_ids_ptr }
             wraps_ptr = if use_alt { s.alternate.row_wrapped_prev_ptr } else { s.primary.row_wrapped_prev_ptr }
+            used_ptr = if use_alt { s.alternate.row_used_cols_ptr } else { s.primary.row_used_cols_ptr }
+            scroll_top = if use_alt { s.alternate.scroll_top } else { s.primary.scroll_top }
             scroll_bot = if use_alt { s.alternate.scroll_bottom } else { s.primary.scroll_bottom }
+            ring_top = if use_alt { s.alternate.ring_top } else { s.primary.ring_top }
             cur_col = if use_alt { s.alternate.cursor_col } else { s.primary.cursor_col }
             cur_row = if use_alt { s.alternate.cursor_row } else { s.primary.cursor_row }
             pwrap = if use_alt { s.alternate.pending_wrap } else { s.primary.pending_wrap }
@@ -1883,10 +2448,12 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     if use_alt {
         s.alternate.cursor_col = cur_col
         s.alternate.cursor_row = cur_row
+        s.alternate.ring_top = ring_top
         s.alternate.pending_wrap = pwrap
     } else {
         s.primary.cursor_col = cur_col
         s.primary.cursor_row = cur_row
+        s.primary.ring_top = ring_top
         s.primary.pending_wrap = pwrap
     }
     s.cur_fg = fg
@@ -1894,6 +2461,10 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     s.cur_attrs = attrs
     s.cur_hyperlink_slot = hlink
     s.total_rx_bytes = total_rx
+    s.sb = sb
+    if scrolled_all_dirty {
+        mark_all_dirty_raw(s)
+    }
     s.frame_generation = s.frame_generation.wrapping_add(1)
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
     return true
@@ -1939,12 +2510,14 @@ fn logical_append_cells(mut ll: ReflowLogicalLine, src_cells: usize, count: usiz
 }
 
 pub fn compute_logical_anchor_for_primary(s: VtSessionObj, vr: u32, vc: u32) -> TrackedAnchorRaw {
-    let lid = unsafe { ptr_load[u64](builtin.bitcast[i64](s.primary.row_line_ids_ptr), vr as i64) }
+    let pvr = plane_phys_row(s.primary, vr)
+    let lid = unsafe { ptr_load[u64](builtin.bitcast[i64](s.primary.row_line_ids_ptr), pvr as i64) }
     let mut prefix: u32 = 0
     let mut r: i32 = (builtin.bitcast[i32](vr)) - 1
     unsafe {
         while r >= 0 {
-            if ptr_load[u64](builtin.bitcast[i64](s.primary.row_line_ids_ptr), r as i64) == lid {
+            let pr = plane_phys_row(s.primary, builtin.bitcast[u32](r))
+            if ptr_load[u64](builtin.bitcast[i64](s.primary.row_line_ids_ptr), pr as i64) == lid {
                 prefix = prefix + s.primary.cols
                 r = r - 1
             } else {
@@ -1952,15 +2525,20 @@ pub fn compute_logical_anchor_for_primary(s: VtSessionObj, vr: u32, vc: u32) -> 
             }
         }
     }
-    let mut sb_i: i64 = (builtin.bitcast[i64](s.sb.lines_len)) - 1
-    while sb_i >= 0 {
-        let m = s.sb.get_meta(builtin.bitcast[usize](sb_i))
-        if m.logical_line_id == lid {
-            prefix = prefix + (m.cols as u32)
-        } else if prefix > 0 {
-            break
+    // Only scan scrollback if the logical line actually reaches row 0 and wraps from scrollback.
+    let p0 = plane_phys_row(s.primary, 0)
+    let row0_wraps = r < 0 && unsafe { ptr_load[u8](builtin.bitcast[i64](s.primary.row_wrapped_prev_ptr), p0 as i64) != 0 }
+    if row0_wraps {
+        let mut sb_i: i64 = (builtin.bitcast[i64](s.sb.lines_len)) - 1
+        while sb_i >= 0 {
+            let m = s.sb.get_meta(builtin.bitcast[usize](sb_i))
+            if m.logical_line_id == lid {
+                prefix = prefix + (m.cols as u32)
+            } else {
+                break
+            }
+            sb_i = sb_i - 1
         }
-        sb_i = sb_i - 1
     }
     return TrackedAnchorRaw {
         logical_line_id: lid,
@@ -1971,6 +2549,7 @@ pub fn compute_logical_anchor_for_primary(s: VtSessionObj, vr: u32, vc: u32) -> 
 fn resize_alternate_plane_raw(mut p: ScreenPlaneRaw, new_c: u32, new_r: u32, next_id: u64) -> (ScreenPlaneRaw, u64) {
     let old_c = p.cols
     let old_r = p.rows
+    let old_ring_top = p.ring_top
     let old_cells = p.cells_ptr
     let old_lids = p.row_line_ids_ptr
     let old_wraps = p.row_wrapped_prev_ptr
@@ -1988,8 +2567,10 @@ fn resize_alternate_plane_raw(mut p: ScreenPlaneRaw, new_c: u32, new_r: u32, nex
         if old_cells != 0 {
             let mut y: u32 = 0
             while y < copy_r {
+                let sum = old_ring_top + y
+                let src_py = if sum >= old_r { sum - old_r } else { sum }
                 let dst = np.cells_ptr.wrapping_add(((y * new_c) as usize) * cell_sz)
-                let src = old_cells.wrapping_add(((y * old_c) as usize) * cell_sz)
+                let src = old_cells.wrapping_add(((src_py * old_c) as usize) * cell_sz)
                 let _ = memcpy(dst, src, (copy_c as usize) * cell_sz)
                 y = y + 1
             }
@@ -2000,6 +2581,7 @@ fn resize_alternate_plane_raw(mut p: ScreenPlaneRaw, new_c: u32, new_r: u32, nex
     }
     np.cursor_col = if saved_cc < new_c { saved_cc } else { new_c - 1 }
     np.cursor_row = if saved_cr < new_r { saved_cr } else { new_r - 1 }
+    mark_plane_all_rows_full_used(np)
     return (np, nid)
 }
 
@@ -2022,14 +2604,27 @@ pub fn vt_session_resize_obj(session_ptr: usize, new_cols: u32, new_rows: u32) -
         }
     }
 
-    // 2. Gather logical lines from scrollback + active primary rows
-    let max_logicals = s.sb.lines_len + (s.primary.rows as usize) + 4
+    // 2. Viewport-first lazy reflow window:
+    // Reflow only the visible primary viewport + newest <= 128 scrollback rows synchronously
+    // (expanded backwards so we never split a wrapped logical line). Older scrollback rows stay
+    // untouched in their compact Arena slabs so 100k-line resizes complete in < 0.5 ms!
+    let sb_total = s.sb.lines_len
+    let mut sb_start: usize = if sb_total > 128 { sb_total - 128 } else { 0 }
+    // Ensure we start on a logical line boundary (not mid-wrap).
+    while sb_start > 0 {
+        let m = s.sb.get_meta(sb_start)
+        if m.wrapped_prev == 0 { break }
+        sb_start = sb_start - 1
+    }
+    let sb_tail_count = sb_total - sb_start
+
+    let max_logicals = sb_tail_count + (s.primary.rows as usize) + 4
     let logicals_ptr = unsafe { kova_pty_pal_calloc(max_logicals, builtin.bitcast[usize](sizeof[ReflowLogicalLine]())) }
     let mut logicals_len: usize = 0
     let tmp_row = unsafe { kova_pty_pal_calloc(1024, builtin.bitcast[usize](sizeof[VtCellC]())) }
 
-    let mut sb_i: usize = 0
-    while sb_i < s.sb.lines_len {
+    let mut sb_i: usize = sb_start
+    while sb_i < sb_total {
         let m = s.sb.get_meta(sb_i)
         let mat_cols = s.sb.materialize_row(sb_i, tmp_row, 1024)
         if logicals_len > 0 {
@@ -2054,8 +2649,9 @@ pub fn vt_session_resize_obj(session_ptr: usize, new_cols: u32, new_rows: u32) -
     let mut pr: i32 = (builtin.bitcast[i32](s.primary.rows)) - 1
     unsafe {
         while pr > last_used_primary {
-            let base = ((builtin.bitcast[u32](pr)) * s.primary.cols) as usize
-            let mut non_blank = ptr_load[u8](builtin.bitcast[i64](s.primary.row_wrapped_prev_ptr), pr as i64) != 0
+            let phys_pr = plane_phys_row(s.primary, builtin.bitcast[u32](pr))
+            let base = (phys_pr * s.primary.cols) as usize
+            let mut non_blank = ptr_load[u8](builtin.bitcast[i64](s.primary.row_wrapped_prev_ptr), phys_pr as i64) != 0
             let mut c: u32 = 0
             while c < s.primary.cols && !non_blank {
                 let cell = ptr_load[VtCellC](builtin.bitcast[i64](s.primary.cells_ptr), builtin.bitcast[i64](base + (c as usize)))
@@ -2073,9 +2669,10 @@ pub fn vt_session_resize_obj(session_ptr: usize, new_cols: u32, new_rows: u32) -
     let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
     let mut r: i32 = 0
     while r <= last_used_primary && r < (builtin.bitcast[i32](s.primary.rows)) {
-        let lid = unsafe { ptr_load[u64](builtin.bitcast[i64](s.primary.row_line_ids_ptr), r as i64) }
-        let wp = unsafe { ptr_load[u8](builtin.bitcast[i64](s.primary.row_wrapped_prev_ptr), r as i64) != 0 }
-        let row_src = s.primary.cells_ptr.wrapping_add((((builtin.bitcast[u32](r)) * s.primary.cols) as usize) * cell_sz)
+        let phys_r = plane_phys_row(s.primary, builtin.bitcast[u32](r))
+        let lid = unsafe { ptr_load[u64](builtin.bitcast[i64](s.primary.row_line_ids_ptr), phys_r as i64) }
+        let wp = unsafe { ptr_load[u8](builtin.bitcast[i64](s.primary.row_wrapped_prev_ptr), phys_r as i64) != 0 }
+        let row_src = s.primary.cells_ptr.wrapping_add(((phys_r * s.primary.cols) as usize) * cell_sz)
         if logicals_len > 0 {
             let last_ll = unsafe { ptr_load[ReflowLogicalLine](builtin.bitcast[i64](logicals_ptr), builtin.bitcast[i64](logicals_len - 1)) }
             if wp || last_ll.line_id == lid {
@@ -2119,7 +2716,7 @@ pub fn vt_session_resize_obj(session_ptr: usize, new_cols: u32, new_rows: u32) -
         }
     }
 
-    // 4. Re-wrap logical lines to new_cols
+    // 4. Re-wrap logical lines in the hot window to new_cols (unwrapped single-row fast path!)
     let mut vis_cap: usize = logicals_len * 2 + 16
     let mut vis_ptr = unsafe { kova_pty_pal_calloc(vis_cap, builtin.bitcast[usize](sizeof[ReflowVisRow]())) }
     let mut vis_len: usize = 0
@@ -2137,6 +2734,26 @@ pub fn vt_session_resize_obj(session_ptr: usize, new_cols: u32, new_rows: u32) -
                 let rc = kova_pty_pal_calloc(new_cols as usize, cell_sz)
                 let mut k: u32 = 0
                 while k < new_cols { ptr_store[VtCellC](builtin.bitcast[i64](rc), k as i64, blank); k = k + 1 }
+                ptr_store[ReflowVisRow](builtin.bitcast[i64](vis_ptr), builtin.bitcast[i64](vis_len), ReflowVisRow {
+                    line_id: ll.line_id,
+                    wrapped_prev: 0,
+                    logical_off: 0,
+                    cells_ptr: rc,
+                })
+                vis_len = vis_len + 1
+            } else if ll.len <= (new_cols as usize) {
+                // Fast path: unwrapped segment fits in new_cols with 1 memcpy!
+                if vis_len >= vis_cap {
+                    vis_cap = vis_cap.wrapping_mul(2)
+                    vis_ptr = realloc(vis_ptr, vis_cap * (builtin.bitcast[usize](sizeof[ReflowVisRow]())))
+                }
+                let rc = kova_pty_pal_calloc(new_cols as usize, cell_sz)
+                let _ = memcpy(rc, ll.cells_ptr, ll.len * cell_sz)
+                let mut k: usize = ll.len
+                while k < (new_cols as usize) {
+                    ptr_store[VtCellC](builtin.bitcast[i64](rc), builtin.bitcast[i64](k), blank)
+                    k = k + 1
+                }
                 ptr_store[ReflowVisRow](builtin.bitcast[i64](vis_ptr), builtin.bitcast[i64](vis_len), ReflowVisRow {
                     line_id: ll.line_id,
                     wrapped_prev: 0,
@@ -2208,8 +2825,13 @@ pub fn vt_session_resize_obj(session_ptr: usize, new_cols: u32, new_rows: u32) -
     let primary_count: usize = if vis_len < (new_rows as usize) { vis_len } else { new_rows as usize }
     let sb_count: usize = vis_len - primary_count
 
+    // Replace ONLY the reflowed tail window in ScrollbackStore; preserve all older Arena rows untouched!
     let mut sb = s.sb
-    sb.clear()
+    if sb_start == 0 {
+        sb.clear()
+    } else if sb_tail_count > 0 {
+        sb.pop_tail_rows(sb_tail_count)
+    }
     let mut si: usize = 0
     while si < sb_count {
         let vr = unsafe { ptr_load[ReflowVisRow](builtin.bitcast[i64](vis_ptr), builtin.bitcast[i64](si)) }
@@ -2258,6 +2880,7 @@ pub fn vt_session_resize_obj(session_ptr: usize, new_cols: u32, new_rows: u32) -
             np.cursor_col = if np.cursor_col < new_cols { np.cursor_col } else { new_cols - 1 }
         }
     }
+    mark_plane_all_rows_full_used(np)
     s.primary = np
 
     if s.has_tracked_selection {
@@ -2347,11 +2970,12 @@ fn resolve_reflow_anchor(
 }
 
 // ============================================================================
-// KVTS v3 Active-First Binary Snapshot Serializer & Incremental Restorer
+// KVTS v3 Active-First Compact Arena Binary Snapshot Serializer & Restorer
 // ============================================================================
 
-const KVTS_HEADER_BYTES: usize = 36
+const KVTS_HEADER_BYTES: usize = 40
 const KVTS_CELL_BYTES: usize = 16
+const KVTS_COMPACT_ROW_HDR: usize = 8
 
 fn pack_cell_16_at(dst: usize, c: VtCellC) -> void {
     write_u32_le_ptr(dst, c.codepoint)
@@ -2379,10 +3003,30 @@ fn unpack_cell_16_at(src: usize) -> VtCellC {
 @io
 pub fn vt_snapshot_serialize_obj(session_ptr: usize, owner_uid: u32, out_blob: usize, buf_cap: usize) -> usize {
     if session_ptr == 0 { return 0 }
-    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    // Ensure all scrollback rows are compacted in the Arena so serialize is compact & deterministic.
+    if s.sb.hot_uncompressed_count > 0 {
+        let mut sb = s.sb
+        let _ = sb.idle_compress_all()
+        s.sb = sb
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
+    }
     let sb_rows = builtin.truncate[u32](s.sb.lines_len)
-    let total_cells = (s.cols as usize) * ((s.rows as usize) + (sb_rows as usize))
-    let needed = KVTS_HEADER_BYTES + total_cells * KVTS_CELL_BYTES
+    let active_bytes = (s.cols as usize) * (s.rows as usize) * KVTS_CELL_BYTES
+    let style_sz = builtin.bitcast[usize](sizeof[SparseStyleSpan]())
+
+    // Compute exact compact Arena history payload size: u32 offset table + compact records
+    let mut hist_data_bytes: usize = 0
+    let mut r: usize = 0
+    while r < (sb_rows as usize) {
+        let m = s.sb.get_meta(r)
+        let ulen = m.utf8_len as usize
+        let u_aligned = (ulen + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+        hist_data_bytes = hist_data_bytes + KVTS_COMPACT_ROW_HDR + u_aligned + (m.style_count as usize) * style_sz
+        r = r + 1
+    }
+    let offsets_bytes = (sb_rows as usize) * 4
+    let needed = KVTS_HEADER_BYTES + active_bytes + offsets_bytes + hist_data_bytes
     if out_blob == 0 { return needed }
     if buf_cap < needed { return 0 }
 
@@ -2395,42 +3039,64 @@ pub fn vt_snapshot_serialize_obj(session_ptr: usize, owner_uid: u32, out_blob: u
     write_u32_le_ptr(out_blob.wrapping_add(24), s.primary.cursor_row)
     write_u32_le_ptr(out_blob.wrapping_add(28), sb_rows)
     write_u32_le_ptr(out_blob.wrapping_add(32), 0)
+    write_u32_le_ptr(out_blob.wrapping_add(36), builtin.truncate[u32](needed))
 
-    let active_cells = (s.cols as usize) * (s.rows as usize)
+    // Active frame in logical row order (respecting primary.ring_top)
     let mut off = KVTS_HEADER_BYTES
-    let mut i: usize = 0
+    let mut pr: u32 = 0
     unsafe {
-        while i < active_cells {
-            let c = ptr_load[VtCellC](builtin.bitcast[i64](s.primary.cells_ptr), builtin.bitcast[i64](i))
-            pack_cell_16_at(out_blob.wrapping_add(off), c)
-            off = off + KVTS_CELL_BYTES
-            i = i + 1
-        }
-    }
-
-    let row_tmp = unsafe { kova_pty_pal_calloc(1024, builtin.bitcast[usize](sizeof[VtCellC]())) }
-    let blank = make_blank_cell(DEFAULT_FG_RGB, DEFAULT_BG_RGB)
-    let mut r: usize = 0
-    unsafe {
-        while r < (sb_rows as usize) {
-            let mat = s.sb.materialize_row(r, row_tmp, 1024)
+        while pr < s.rows {
+            let phys_r = plane_phys_row(s.primary, pr)
+            let row_base = (phys_r * s.cols) as usize
             let mut c: usize = 0
             while c < (s.cols as usize) {
-                let cell = if c < mat { ptr_load[VtCellC](builtin.bitcast[i64](row_tmp), builtin.bitcast[i64](c)) } else { blank }
+                let cell = ptr_load[VtCellC](builtin.bitcast[i64](s.primary.cells_ptr), builtin.bitcast[i64](row_base + c))
                 pack_cell_16_at(out_blob.wrapping_add(off), cell)
                 off = off + KVTS_CELL_BYTES
                 c = c + 1
             }
-            r = r + 1
+            pr = pr + 1
         }
-        kova_pty_pal_free(row_tmp)
     }
 
-    let crc = crc32_bytes_raw(out_blob, 32) ^ crc32_bytes_raw(out_blob.wrapping_add(KVTS_HEADER_BYTES), needed - KVTS_HEADER_BYTES)
+    // Compact Arena history: offset table followed by UTF-8 + sparse style records
+    let off_table_base = out_blob.wrapping_add(off)
+    let data_base = off_table_base.wrapping_add(offsets_bytes)
+    let mut rel_off: usize = 0
+    r = 0
+    unsafe {
+        while r < (sb_rows as usize) {
+            write_u32_le_ptr(off_table_base.wrapping_add(r * 4), builtin.truncate[u32](rel_off))
+            let m = s.sb.get_meta(r)
+            let rec = data_base.wrapping_add(rel_off)
+            let hdr0 = (m.cols as u32) | ((m.wrapped_prev as u32) << 16)
+            let hdr1 = (m.utf8_len as u32) | ((m.style_count as u32) << 16)
+            write_u32_le_ptr(rec, hdr0)
+            write_u32_le_ptr(rec.wrapping_add(4), hdr1)
+            let ulen = m.utf8_len as usize
+            let u_aligned = (ulen + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+            let sbytes = (m.style_count as usize) * style_sz
+            let (uptr, sptr) = s.sb.get_slab_row_ptrs(m)
+            if ulen > 0 && uptr != 0 {
+                let _ = memcpy(rec.wrapping_add(KVTS_COMPACT_ROW_HDR), uptr, ulen)
+            }
+            if u_aligned > ulen {
+                let _ = memset(rec.wrapping_add(KVTS_COMPACT_ROW_HDR + ulen), 0, u_aligned - ulen)
+            }
+            if sbytes > 0 && sptr != 0 {
+                let _ = memcpy(rec.wrapping_add(KVTS_COMPACT_ROW_HDR + u_aligned), sptr, sbytes)
+            }
+            rel_off = rel_off + KVTS_COMPACT_ROW_HDR + u_aligned + sbytes
+            r = r + 1
+        }
+    }
+
+    let crc = crc32_bytes_raw(out_blob, 32) ^ crc32_bytes_raw(out_blob.wrapping_add(36), needed - 36)
     write_u32_le_ptr(out_blob.wrapping_add(32), crc)
     return needed
 }
 
+@io
 fn validate_kvts_header(
     blob: usize,
     blob_len: usize,
@@ -2447,14 +3113,13 @@ fn validate_kvts_header(
     let ccol = read_u32_le_ptr(blob.wrapping_add(20))
     let crow = read_u32_le_ptr(blob.wrapping_add(24))
     let sb_rows = read_u32_le_ptr(blob.wrapping_add(28))
+    let expected = read_u32_le_ptr(blob.wrapping_add(36)) as usize
     if cols == 0 || rows == 0 { return (SNAPSHOT_ERR_TRUNCATED, 0, 0, 0, 0, 0) }
-
-    let total_cells = (cols as usize) * ((rows as usize) + (sb_rows as usize))
-    let expected = KVTS_HEADER_BYTES + total_cells * KVTS_CELL_BYTES
-    if blob_len < expected { return (SNAPSHOT_ERR_TRUNCATED, 0, 0, 0, 0, 0) }
+    let min_expected = KVTS_HEADER_BYTES + (cols as usize) * (rows as usize) * KVTS_CELL_BYTES + (sb_rows as usize) * 4
+    if expected < min_expected || blob_len < expected { return (SNAPSHOT_ERR_TRUNCATED, 0, 0, 0, 0, 0) }
 
     let stored_crc = read_u32_le_ptr(blob.wrapping_add(32))
-    let actual_crc = crc32_bytes_raw(blob, 32) ^ crc32_bytes_raw(blob.wrapping_add(KVTS_HEADER_BYTES), expected - KVTS_HEADER_BYTES)
+    let actual_crc = crc32_bytes_raw(blob, 32) ^ crc32_bytes_raw(blob.wrapping_add(36), expected - 36)
     if stored_crc != actual_crc { return (SNAPSHOT_ERR_CHECKSUM, 0, 0, 0, 0, 0) }
     return (SNAPSHOT_OK, cols, rows, ccol, crow, sb_rows)
 }
@@ -2509,6 +3174,7 @@ pub fn vt_snapshot_restore_active_obj(
     }
     s.primary.cursor_col = if ccol < cols { ccol } else { cols - 1 }
     s.primary.cursor_row = if crow < rows { crow } else { rows - 1 }
+    mark_plane_all_rows_full_used(s.primary)
     s.frame_generation = s.frame_generation + 1
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](target_session_ptr), 0, s) }
 
@@ -2541,7 +3207,12 @@ pub fn vt_snapshot_restore_history_obj(
 
     let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](target_session_ptr), 0) }
     let active_bytes = (cols as usize) * (rows as usize) * KVTS_CELL_BYTES
-    let sb_base = blob.wrapping_add(KVTS_HEADER_BYTES + active_bytes)
+    let off_table_base = blob.wrapping_add(KVTS_HEADER_BYTES + active_bytes)
+    let data_base = off_table_base.wrapping_add((sb_rows as usize) * 4)
+    let expected = read_u32_le_ptr(blob.wrapping_add(36)) as usize
+    let blob_end = blob.wrapping_add(expected)
+    let style_sz = builtin.bitcast[usize](sizeof[SparseStyleSpan]())
+
     let end_row: u32 = if start_history_row >= sb_rows {
         sb_rows
     } else {
@@ -2549,24 +3220,28 @@ pub fn vt_snapshot_restore_history_obj(
         if cand < sb_rows { cand } else { sb_rows }
     }
 
-    let row_tmp = unsafe { kova_pty_pal_calloc(cols as usize, builtin.bitcast[usize](sizeof[VtCellC]())) }
     let mut sb = s.sb
     let mut loaded: u32 = 0
     let mut r = start_history_row
-    unsafe {
-        while r < end_row {
-            let rptr = sb_base.wrapping_add((r as usize) * (cols as usize) * KVTS_CELL_BYTES)
-            let mut c: usize = 0
-            while c < (cols as usize) {
-                ptr_store[VtCellC](builtin.bitcast[i64](row_tmp), builtin.bitcast[i64](c), unpack_cell_16_at(rptr.wrapping_add(c * KVTS_CELL_BYTES)))
-                c = c + 1
-            }
-            sb.push_row(s.next_logical_line_id, cols, false, row_tmp)
-            s.next_logical_line_id = s.next_logical_line_id + 1
-            loaded = loaded + 1
-            r = r + 1
-        }
-        kova_pty_pal_free(row_tmp)
+    while r < end_row {
+        let rel = read_u32_le_ptr(off_table_base.wrapping_add((r as usize) * 4)) as usize
+        let rec = data_base.wrapping_add(rel)
+        if rec.wrapping_add(KVTS_COMPACT_ROW_HDR) > blob_end { break }
+        let hdr0 = read_u32_le_ptr(rec)
+        let hdr1 = read_u32_le_ptr(rec.wrapping_add(4))
+        let rcols = hdr0 & 0xffff
+        let wrapped = ((hdr0 >> 16) & 0xff) != 0
+        let ulen = (hdr1 & 0xffff) as usize
+        let scount = ((hdr1 >> 16) & 0xffff) as usize
+        let u_aligned = (ulen + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+        let rec_end = rec.wrapping_add(KVTS_COMPACT_ROW_HDR + u_aligned + scount * style_sz)
+        if rec_end > blob_end { break }
+        let uptr = if ulen > 0 { rec.wrapping_add(KVTS_COMPACT_ROW_HDR) } else { 0 }
+        let sptr = if scount > 0 { rec.wrapping_add(KVTS_COMPACT_ROW_HDR + u_aligned) } else { 0 }
+        sb.push_row_compact(s.next_logical_line_id, if rcols > 0 { rcols } else { cols }, wrapped, uptr, ulen, sptr, scount)
+        s.next_logical_line_id = s.next_logical_line_id + 1
+        loaded = loaded + 1
+        r = r + 1
     }
     s.sb = sb
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](target_session_ptr), 0, s) }

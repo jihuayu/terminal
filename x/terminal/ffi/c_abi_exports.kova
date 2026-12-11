@@ -27,7 +27,7 @@ import x.terminal.core.scrollback_arena.{
 }
 import x.terminal.core.vt_engine.{
     CommandBlockRaw, HyperlinkSlotRaw, KittyImageRaw, VtSessionObj,
-    compute_logical_anchor_for_primary, mark_all_dirty_raw,
+    compute_logical_anchor_for_primary, mark_all_dirty_raw, plane_phys_row,
     vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, vt_session_resize_obj,
     vt_snapshot_restore_active_obj, vt_snapshot_restore_history_obj, vt_snapshot_serialize_obj,
 }
@@ -101,9 +101,10 @@ pub fn kova_vt_session_read_row(session: usize, row: u32, out_cells: usize, max_
     if session == 0 || out_cells == 0 { return false }
     let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
     if row >= s.rows || max_cells < (s.cols as usize) { return false }
-    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let pr = plane_phys_row(p, row)
     let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
-    let src = cells.wrapping_add(((row * s.cols) as usize) * cell_sz)
+    let src = p.cells_ptr.wrapping_add(((pr * s.cols) as usize) * cell_sz)
     unsafe { let _ = memcpy(out_cells, src, (s.cols as usize) * cell_sz) }
     return true
 }
@@ -341,32 +342,45 @@ pub fn kova_pty_actor_pump(actor: usize, max_batch_bytes: usize) -> usize {
     if a.vt == 0 { return 0 }
     a = pty_actor_flush_tx(a)
 
-    // 64 KiB coalesced non-blocking PTY read into bounded ring buffer
-    if a.pal_pty != 0 && a.rx_ring.len < a.ring_capacity {
-        while a.rx_ring.len < a.ring_capacity {
-            let space = a.ring_capacity - a.rx_ring.len
-            let max_chunk: usize = if space < 65536 { space } else { 65536 }
-            let want = if max_chunk < a.io_scratch_cap { max_chunk } else { a.io_scratch_cap }
-            let n = unsafe { kova_pal_pty_read(a.pal_pty, a.io_scratch_ptr, want) }
-            if n > 0 {
-                let mut rr = a.rx_ring
-                let _ = rr.push_bytes(a.io_scratch_ptr, builtin.bitcast[usize](n))
-                a.rx_ring = rr
-            } else {
-                break
+    let mut feed_n: usize = 0
+    if a.rx_ring.len == 0 && a.pal_pty != 0 && max_batch_bytes > 0 {
+        // Zero-copy pass-through when rx_ring is empty: read straight into io_scratch and feed VT!
+        let mut want: usize = if max_batch_bytes < a.ring_capacity { max_batch_bytes } else { a.ring_capacity }
+        if want > a.io_scratch_cap { want = a.io_scratch_cap }
+        let n = unsafe { kova_pal_pty_read(a.pal_pty, a.io_scratch_ptr, want) }
+        if n > 0 {
+            let got = builtin.bitcast[usize](n)
+            let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
+            a.total_fed = a.total_fed + (got as u64)
+            feed_n = got
+        }
+    } else {
+        // Buffered path when rx_ring already has pending bytes
+        if a.pal_pty != 0 && a.rx_ring.len < a.ring_capacity {
+            while a.rx_ring.len < a.ring_capacity {
+                let space = a.ring_capacity - a.rx_ring.len
+                let max_chunk: usize = if space < 65536 { space } else { 65536 }
+                let want = if max_chunk < a.io_scratch_cap { max_chunk } else { a.io_scratch_cap }
+                let n = unsafe { kova_pal_pty_read(a.pal_pty, a.io_scratch_ptr, want) }
+                if n > 0 {
+                    let mut rr = a.rx_ring
+                    let _ = rr.push_bytes(a.io_scratch_ptr, builtin.bitcast[usize](n))
+                    a.rx_ring = rr
+                } else {
+                    break
+                }
             }
         }
-    }
-
-    let mut feed_n: usize = if max_batch_bytes < a.rx_ring.len { max_batch_bytes } else { a.rx_ring.len }
-    if feed_n > a.io_scratch_cap { feed_n = a.io_scratch_cap }
-    if feed_n > 0 {
-        let mut rr = a.rx_ring
-        let got = rr.drain(a.io_scratch_ptr, feed_n)
-        a.rx_ring = rr
-        let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
-        a.total_fed = a.total_fed + (got as u64)
-        feed_n = got
+        let mut take: usize = if max_batch_bytes < a.rx_ring.len { max_batch_bytes } else { a.rx_ring.len }
+        if take > a.io_scratch_cap { take = a.io_scratch_cap }
+        if take > 0 {
+            let mut rr = a.rx_ring
+            let got = rr.drain(a.io_scratch_ptr, take)
+            a.rx_ring = rr
+            let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
+            a.total_fed = a.total_fed + (got as u64)
+            feed_n = got
+        }
     }
 
     // Always flush pending DSR/DA terminal replies back into PTY master (not VT input!)
@@ -678,15 +692,12 @@ pub fn kova_vt_session_get_tracked_selection(
 @io
 pub fn kova_vt_search_create(session: usize, utf8_needle: usize, needle_len: usize) -> usize {
     if session == 0 || utf8_needle == 0 || needle_len == 0 { return 0 }
-    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
-    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
-    // Snapshot ScrollbackStore struct into dedicated heap block referenced by search object
-    let sb_box = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[ScrollbackStore]())) }
-    if sb_box == 0 { return 0 }
-    unsafe { ptr_store[ScrollbackStore](builtin.bitcast[i64](sb_box), 0, s.sb) }
-    let q = search_create_from_store(sb_box, cells, s.cols, s.rows, utf8_needle, needle_len)
-    if q == 0 {
-        unsafe { kova_pty_pal_free(sb_box) }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let q = search_create_from_store(session, s.sb, p.cells_ptr, s.cols, s.rows, p.ring_top, utf8_needle, needle_len)
+    if q != 0 {
+        s.sb.active_searches = s.sb.active_searches + 1
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
     }
     return q
 }
@@ -697,7 +708,14 @@ pub fn kova_vt_search_destroy(search: usize) -> void {
     if search == 0 { return }
     let obj = unsafe { ptr_load[VtSearchObj](builtin.bitcast[i64](search), 0) }
     if obj.session_sb_addr != 0 {
-        unsafe { kova_pty_pal_free(obj.session_sb_addr) }
+        let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](obj.session_sb_addr), 0) }
+        if s.sb.active_searches > 0 { s.sb.active_searches = s.sb.active_searches - 1 }
+        if s.sb.active_searches == 0 && s.sb.has_retired_slabs != 0 {
+            let mut sb = s.sb
+            sb.sweep_retired_slabs()
+            s.sb = sb
+        }
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](obj.session_sb_addr), 0, s) }
     }
     search_destroy_obj(search)
 }
@@ -705,7 +723,11 @@ pub fn kova_vt_search_destroy(search: usize) -> void {
 @export
 @io
 pub fn kova_vt_search_tick(search: usize, max_rows_budget: u32) -> u32 {
-    return search_tick_obj(search, max_rows_budget)
+    if search == 0 { return SEARCH_CANCELED }
+    let obj = unsafe { ptr_load[VtSearchObj](builtin.bitcast[i64](search), 0) }
+    if obj.session_sb_addr == 0 { return SEARCH_CANCELED }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](obj.session_sb_addr), 0) }
+    return search_tick_obj(search, s.sb, max_rows_budget)
 }
 
 @export
@@ -764,8 +786,9 @@ pub fn kova_vt_session_cell_hyperlink(session: usize, col: u32, row: u32, out_bu
     if session == 0 { return 0 }
     let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
     if row >= s.rows || col >= s.cols { return 0 }
-    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
-    let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](cells), ((row * s.cols) + col) as i64) }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let pr = plane_phys_row(p, row)
+    let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), ((pr * s.cols) + col) as i64) }
     if cell.reserved == 0 || (cell.reserved as usize) > s.hyperlinks_len { return 0 }
     let slot = unsafe { ptr_load[HyperlinkSlotRaw](builtin.bitcast[i64](s.hyperlinks_ptr), (cell.reserved - 1) as i64) }
     return copy_to_cbuf_ret_full(slot.buf.ptr, slot.buf.len, out_buf, buf_cap)
@@ -893,13 +916,14 @@ pub fn kova_terminal_detect_url_at(session: usize, col: u32, row: u32, out_buf: 
     let osc8_n = kova_vt_session_cell_hyperlink(session, col, row, out_buf, buf_cap)
     if osc8_n > 0 { return osc8_n }
 
-    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let pr = plane_phys_row(p, row)
     let mut ascii_row = RawBuf.empty()
     let _ = ascii_row.reserve((s.cols as usize) + 2)
     let mut c: u32 = 0
     unsafe {
         while c < s.cols {
-            let cp = ptr_load[VtCellC](builtin.bitcast[i64](cells), ((row * s.cols) + c) as i64).codepoint
+            let cp = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), ((pr * s.cols) + c) as i64).codepoint
             let ch: u8 = if cp >= 33 && cp < 127 { builtin.truncate[u8](cp) } else { 32 }
             let _ = ascii_row.push_u8(ch)
             c = c + 1
@@ -941,8 +965,9 @@ pub fn kova_terminal_project_a11y_row(session: usize, row: u32, out_utf8: usize,
     if session == 0 { return 0 }
     let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
     if row >= s.rows { return 0 }
-    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
-    let row_base = (row * s.cols) as i64
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let cells = p.cells_ptr
+    let row_base = (plane_phys_row(p, row) * s.cols) as i64
 
     let mut last_non_space: i32 = -1
     let mut ci: i32 = (builtin.bitcast[i32](s.cols)) - 1
@@ -1103,7 +1128,8 @@ fn vt_cursor_row_has_secret_prompt(session: usize) -> bool {
     if p.cells_ptr == 0 || p.cursor_row >= s.rows { return false }
     let end_col = if p.cursor_col < s.cols { p.cursor_col } else { s.cols }
     if end_col == 0 { return false }
-    let base = (p.cursor_row as usize).wrapping_mul(s.cols as usize)
+    let pr = plane_phys_row(p, p.cursor_row)
+    let base = (pr as usize).wrapping_mul(s.cols as usize)
     let mut line = RawBuf.empty()
     let mut c: u32 = 0
     while c < end_col {
@@ -2446,7 +2472,8 @@ fn extract_tracked_selection_into(s: VtSessionObj, mut out: RawBuf) -> RawBuf {
     }
     if sr >= s.rows { return out }
     if er >= s.rows { er = s.rows - 1 }
-    let cells = if s.use_alternate { s.alternate.cells_ptr } else { s.primary.cells_ptr }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let cells = p.cells_ptr
     let mut r = sr
     while r <= er {
         let c_start = if r == sr { sc } else { 0 }
@@ -2456,7 +2483,7 @@ fn extract_tracked_selection_into(s: VtSessionObj, mut out: RawBuf) -> RawBuf {
             s.cols
         }
         if c_start < c_limit {
-            let row_base = (r * s.cols) as i64
+            let row_base = (plane_phys_row(p, r) * s.cols) as i64
             let mut last_non_space = c_start
             let mut scan = c_start
             while scan < c_limit {
