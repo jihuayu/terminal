@@ -1,17 +1,53 @@
-//! Idle-gated native UI command editor & VirtualList-virtualized command block view (KOV-1010).
-//! Disables native editor whenever shell is running, in password/no-echo mode, in TUI, or unverified.
+//! Idle-gated native UI multiline command editor, history ghost completion,
+//! zero-latency password/no-echo Raw PTY fallback & VirtualList command block view (KOV-1010 / TERMINA-15).
+//! Disables native editor whenever shell is running, in password/no-echo mode, in TUI, in REPL/SSH, or unverified.
 
 package x.terminal.workbench.command_editor_blocks
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.text.{byte_len, byte_slice}
+import std.text.{byte_at, byte_len, byte_slice}
+import x.terminal.core.input_encoder.{
+    KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP,
+    KEY_BACKSPACE, KEY_DELETE, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_HOME,
+}
+import x.terminal.core.raw_mem.{
+    RawBuf, SHELL_PHASE_COMMAND_IDLE,
+    ascii_contains_ci, copy_to_cbuf_ret_full, encode_utf8_to_ptr,
+    kova_pty_pal_calloc, kova_pty_pal_free, memcpy, memset,
+}
 import x.terminal.view.terminal_view.{TerminalView, TerminalViewProps}
 import x.terminal.workbench.block_index.{ShellIntegrationPhase}
 import x.ui.{
     Column, ColumnProps, Container, ContainerProps, FontToken, Input, InputProps, ListItems, Role,
     Row, RowProps, Rx, Style, Text, TextProps, UiChildren, UiNode, VirtualList, VirtualListProps,
 }
+
+extern "c" fn kova_pal_clipboard_set_utf8(utf8: usize, len: usize) -> bool
+extern "c" fn kova_pal_clipboard_get_utf8(out_buf: usize, buf_cap: usize) -> i64
+
+pub const CMD_FALLBACK_NONE: u32 = 0
+pub const CMD_FALLBACK_OPT_OUT: u32 = 1
+pub const CMD_FALLBACK_NOT_IDLE: u32 = 2
+pub const CMD_FALLBACK_ALT_SCREEN: u32 = 3
+pub const CMD_FALLBACK_NO_ECHO_SECRET: u32 = 4
+pub const CMD_FALLBACK_UNVERIFIED_SUBSHELL_OR_SSH: u32 = 5
+pub const CMD_FALLBACK_REPL_PROMPT: u32 = 6
+pub const CMD_FALLBACK_SUBMITTED: u32 = 7
+pub const CMD_FALLBACK_CTRL_C: u32 = 8
+
+pub const CMD_ED_ACT_BYPASS_RAW: u32 = 0
+pub const CMD_ED_ACT_UPDATED: u32 = 1
+pub const CMD_ED_ACT_SUBMITTED: u32 = 2
+pub const CMD_ED_ACT_CTRL_C_RAW: u32 = 3
+
+const MOD_SHIFT: u8 = 0x01
+const MOD_CTRL: u8 = 0x02
+const MOD_ALT: u8 = 0x04
+const MOD_SUPER: u8 = 0x08
+
+const MAX_UNDO_ENTRIES: usize = 64
+const MAX_HISTORY_ENTRIES: usize = 256
 
 @pure
 @no_alloc
@@ -32,6 +68,200 @@ pub fn can_enable_native_command_editor(
     return phase == ShellIntegrationPhase.CommandInputIdle
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn ce_ascii_lower(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ce_is_word_byte(b: i64) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+fn ce_contains_ci(hay: String, needle: String) -> bool {
+    let hn = byte_len(hay)
+    let nn = byte_len(needle)
+    if nn == 0 || hn < nn { return false }
+    let mut i: i64 = 0
+    while i + nn <= hn {
+        let mut j: i64 = 0
+        let mut ok = true
+        while j < nn {
+            if ce_ascii_lower(byte_at(hay, i + j)) != ce_ascii_lower(byte_at(needle, j)) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn ce_trim_ascii(s: String) -> String {
+    let n = byte_len(s)
+    let mut start: i64 = 0
+    while start < n {
+        let b = byte_at(s, start)
+        if b != 32 && b != 9 && b != 13 && b != 10 { break }
+        start = start + 1
+    }
+    let mut end: i64 = n
+    while end > start {
+        let b = byte_at(s, end - 1)
+        if b != 32 && b != 9 && b != 13 && b != 10 { break }
+        end = end - 1
+    }
+    if end <= start { return "" }
+    return byte_slice(s, start, end)
+}
+
+fn ce_starts_with(s: String, prefix: String) -> bool {
+    let sn = byte_len(s)
+    let pn = byte_len(prefix)
+    if sn < pn { return false }
+    return byte_slice(s, 0, pn) == prefix
+}
+
+/// Detects password / passphrase / sudo / GPG / 2FA prompts for zero-latency secret fallback
+/// (essential on Windows ConPTY where slave ENABLE_ECHO_INPUT is not exposed via tcgetattr).
+pub fn detect_secret_prompt_line(prompt_line: String) -> bool {
+    let trimmed = ce_trim_ascii(prompt_line)
+    let n = byte_len(trimmed)
+    if n == 0 { return false }
+    let last = byte_at(trimmed, n - 1)
+    if last != 58 && last != 63 { // ':' or '?'
+        return false
+    }
+    if ce_contains_ci(trimmed, "password") ||
+        ce_contains_ci(trimmed, "passphrase") ||
+        ce_contains_ci(trimmed, "passcode") ||
+        ce_contains_ci(trimmed, "verification code") ||
+        ce_contains_ci(trimmed, "secret") ||
+        ce_contains_ci(trimmed, "otp:") ||
+        ce_contains_ci(trimmed, "2fa") ||
+        ce_contains_ci(trimmed, "token:") ||
+        ce_contains_ci(trimmed, "[sudo]") {
+        return true
+    }
+    // Standalone word "pin:" (avoid matching "spin:")
+    if n >= 4 {
+        let p0 = ce_ascii_lower(byte_at(trimmed, n - 4))
+        let p1 = ce_ascii_lower(byte_at(trimmed, n - 3))
+        let p2 = ce_ascii_lower(byte_at(trimmed, n - 2))
+        if p0 == 112 && p1 == 105 && p2 == 110 && last == 58 {
+            if n == 4 { return true }
+            let prev = ce_ascii_lower(byte_at(trimmed, n - 5))
+            if prev < 97 || prev > 122 { return true }
+        }
+    }
+    return false
+}
+
+/// Detects common unverified interactive REPL / DB / debugger prompts where raw PTY must own keys.
+pub fn detect_unverified_repl_prompt(prompt_line: String) -> bool {
+    let t = ce_trim_ascii(prompt_line)
+    if byte_len(t) == 0 { return false }
+    return t == ">>>" ||
+        t == "..." ||
+        ce_starts_with(t, ">>> ") ||
+        ce_starts_with(t, "... ") ||
+        ce_starts_with(t, "In [") ||
+        ce_starts_with(t, "irb(") ||
+        ce_starts_with(t, "pry(") ||
+        ce_starts_with(t, "mysql>") ||
+        ce_starts_with(t, "MariaDB [") ||
+        ce_starts_with(t, "postgres=#") ||
+        ce_starts_with(t, "postgres-#") ||
+        ce_starts_with(t, "sqlite>") ||
+        ce_starts_with(t, "lua>") ||
+        ce_starts_with(t, "(gdb)") ||
+        ce_starts_with(t, "(pdb)") ||
+        ce_starts_with(t, "(lldb)") ||
+        ce_starts_with(t, "node>")
+}
+
+fn ce_utf8_prev(s: String, off: i64) -> i64 {
+    if off <= 0 { return 0 }
+    let mut p = off - 1
+    while p > 0 && ((byte_at(s, p) & 0xC0) == 0x80) {
+        p = p - 1
+    }
+    return p
+}
+
+fn ce_utf8_next(s: String, off: i64) -> i64 {
+    let n = byte_len(s)
+    if off >= n { return n }
+    let mut p = off + 1
+    while p < n && ((byte_at(s, p) & 0xC0) == 0x80) {
+        p = p + 1
+    }
+    return p
+}
+
+fn ce_prev_word(s: String, off: i64) -> i64 {
+    let mut p = off
+    while p > 0 {
+        let prev = ce_utf8_prev(s, p)
+        if ce_is_word_byte(byte_at(s, prev)) { break }
+        p = prev
+    }
+    while p > 0 {
+        let prev = ce_utf8_prev(s, p)
+        if !ce_is_word_byte(byte_at(s, prev)) { break }
+        p = prev
+    }
+    return p
+}
+
+fn ce_next_word(s: String, off: i64) -> i64 {
+    let n = byte_len(s)
+    let mut p = off
+    while p < n && !ce_is_word_byte(byte_at(s, p)) {
+        p = ce_utf8_next(s, p)
+    }
+    while p < n && ce_is_word_byte(byte_at(s, p)) {
+        p = ce_utf8_next(s, p)
+    }
+    return p
+}
+
+fn ce_normalize_newlines(raw: String) -> String {
+    let n = byte_len(raw)
+    let mut out = ""
+    let mut seg_start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(raw, i) == 13 {
+            if i > seg_start {
+                out = out + byte_slice(raw, seg_start, i)
+            }
+            if i + 1 < n && byte_at(raw, i + 1) == 10 {
+                out = out + "\n"
+                i = i + 2
+            } else {
+                out = out + "\n"
+                i = i + 1
+            }
+            seg_start = i
+        } else {
+            i = i + 1
+        }
+    }
+    if seg_start == 0 { return raw }
+    if seg_start < n {
+        out = out + byte_slice(raw, seg_start, n)
+    }
+    return out
+}
+
 pub enum CommandEditorAction {
     UpdateBufferOnly,
     SubmitCommandToPty(String),
@@ -39,24 +269,80 @@ pub enum CommandEditorAction {
     BypassToRawTerminal,
 }
 
+pub struct EditorUndoEntry {
+    pub text: String,
+    pub caret: i64,
+}
+
 pub struct NativeCommandEditorModel {
     pub buffer: String = "",
     pub caret_byte_offset: i64 = 0,
+    pub sel_anchor: i64 = -1,
     pub ime_preedit: String = "",
     pub editor_enabled: bool = false,
+    pub secret_mode_active: bool = false,
+    pub fallback_reason: u32 = CMD_FALLBACK_OPT_OUT,
     pub history_cursor: i64 = -1,
     pub history: Vec[String],
+    pub undo_stack: Vec[EditorUndoEntry],
+    pub redo_stack: Vec[EditorUndoEntry],
 }
 
 impl NativeCommandEditorModel {
     pub fn create() -> NativeCommandEditorModel {
         return NativeCommandEditorModel {
             history: Vec[String].with_capacity(32),
+            undo_stack: Vec[EditorUndoEntry].with_capacity(32),
+            redo_stack: Vec[EditorUndoEntry].with_capacity(16),
         }
     }
 
     pub fn destroy(self) -> void {
-        self.history.destroy()
+        let h = self.history
+        let u = self.undo_stack
+        let r = self.redo_stack
+        h.destroy()
+        u.destroy()
+        r.destroy()
+    }
+
+    fn clear_undo_redo(mut self) -> void {
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+    }
+
+    fn push_undo(mut self) -> void {
+        self.undo_stack.push(EditorUndoEntry {
+            text: self.buffer,
+            caret: self.caret_byte_offset,
+        })
+        self.redo_stack.clear()
+    }
+
+    pub fn has_selection(self) -> bool {
+        return self.sel_anchor >= 0 && self.sel_anchor != self.caret_byte_offset
+    }
+
+    pub fn selection_bounds(self) -> (i64, i64) {
+        if !self.has_selection() {
+            return (self.caret_byte_offset, self.caret_byte_offset)
+        }
+        if self.sel_anchor < self.caret_byte_offset {
+            return (self.sel_anchor, self.caret_byte_offset)
+        }
+        return (self.caret_byte_offset, self.sel_anchor)
+    }
+
+    fn delete_selection_no_undo(mut self) -> bool {
+        if !self.has_selection() { return false }
+        let (a, b) = self.selection_bounds()
+        let n = byte_len(self.buffer)
+        let left = if a > 0 { byte_slice(self.buffer, 0, a) } else { "" }
+        let right = if b < n { byte_slice(self.buffer, b, n) } else { "" }
+        self.buffer = left + right
+        self.caret_byte_offset = a
+        self.sel_anchor = -1
+        return true
     }
 
     pub fn sync_shell_state(
@@ -67,30 +353,302 @@ impl NativeCommandEditorModel {
         termios_echo_enabled: bool,
         subshell_or_ssh_unverified: bool,
     ) -> bool {
-        self.editor_enabled = can_enable_native_command_editor(
+        return self.sync_shell_state_full(
             opt_in_shell_integration,
             phase,
             alternate_screen_active,
             termios_echo_enabled,
             subshell_or_ssh_unverified,
+            "",
         )
-        return self.editor_enabled
+    }
+
+    pub fn sync_shell_state_full(
+        mut self,
+        opt_in_command_editor: bool,
+        phase: ShellIntegrationPhase,
+        alternate_screen_active: bool,
+        termios_echo_enabled: bool,
+        subshell_or_ssh_unverified: bool,
+        prompt_line: String,
+    ) -> bool {
+        let is_secret = !termios_echo_enabled || detect_secret_prompt_line(prompt_line)
+        if is_secret {
+            self.editor_enabled = false
+            self.secret_mode_active = true
+            self.fallback_reason = CMD_FALLBACK_NO_ECHO_SECRET
+            // Strict secret isolation: immediately purge any draft/undo buffers
+            self.buffer = ""
+            self.caret_byte_offset = 0
+            self.sel_anchor = -1
+            self.ime_preedit = ""
+            self.clear_undo_redo()
+            return false
+        }
+        self.secret_mode_active = false
+        if !opt_in_command_editor {
+            self.editor_enabled = false
+            self.fallback_reason = CMD_FALLBACK_OPT_OUT
+            return false
+        }
+        if alternate_screen_active {
+            self.editor_enabled = false
+            self.fallback_reason = CMD_FALLBACK_ALT_SCREEN
+            return false
+        }
+        if subshell_or_ssh_unverified {
+            self.editor_enabled = false
+            self.fallback_reason = CMD_FALLBACK_UNVERIFIED_SUBSHELL_OR_SSH
+            return false
+        }
+        if detect_unverified_repl_prompt(prompt_line) {
+            self.editor_enabled = false
+            self.fallback_reason = CMD_FALLBACK_REPL_PROMPT
+            return false
+        }
+        if phase != ShellIntegrationPhase.CommandInputIdle {
+            self.editor_enabled = false
+            self.fallback_reason = CMD_FALLBACK_NOT_IDLE
+            return false
+        }
+        self.editor_enabled = true
+        self.fallback_reason = CMD_FALLBACK_NONE
+        return true
     }
 
     pub fn set_text(mut self, text: String) -> void {
+        if self.secret_mode_active { return }
+        self.push_undo()
         self.buffer = text
         self.caret_byte_offset = byte_len(text)
+        self.sel_anchor = -1
     }
 
-    // Multiline Shift+Enter inserts literal newline into command editor without premature execution.
+    pub fn insert_text(mut self, text: String) -> void {
+        if !self.editor_enabled || self.secret_mode_active { return }
+        let clean = ce_normalize_newlines(text)
+        if byte_len(clean) == 0 { return }
+        self.push_undo()
+        let _ = self.delete_selection_no_undo()
+        let n = byte_len(self.buffer)
+        let pos = if self.caret_byte_offset > n { n } else if self.caret_byte_offset < 0 { 0 } else { self.caret_byte_offset }
+        let left = if pos > 0 { byte_slice(self.buffer, 0, pos) } else { "" }
+        let right = if pos < n { byte_slice(self.buffer, pos, n) } else { "" }
+        self.buffer = left + clean + right
+        self.caret_byte_offset = pos + byte_len(clean)
+        self.sel_anchor = -1
+    }
+
+    // Multiline Shift+Enter inserts literal newline at caret without premature execution.
     pub fn insert_multiline_newline(mut self) -> void {
-        self.buffer = self.buffer + "\n"
+        if self.secret_mode_active { return }
+        self.push_undo()
+        let _ = self.delete_selection_no_undo()
+        let n = byte_len(self.buffer)
+        let pos = if self.caret_byte_offset > n { n } else if self.caret_byte_offset < 0 { 0 } else { self.caret_byte_offset }
+        let left = if pos > 0 { byte_slice(self.buffer, 0, pos) } else { "" }
+        let right = if pos < n { byte_slice(self.buffer, pos, n) } else { "" }
+        self.buffer = left + "\n" + right
+        self.caret_byte_offset = pos + 1
+        self.sel_anchor = -1
+    }
+
+    pub fn line_count(self) -> i64 {
+        let n = byte_len(self.buffer)
+        let mut lines: i64 = 1
+        let mut i: i64 = 0
+        while i < n {
+            if byte_at(self.buffer, i) == 10 { lines = lines + 1 }
+            i = i + 1
+        }
+        return lines
+    }
+
+    pub fn caret_line_col(self) -> (i64, i64) {
+        let n = byte_len(self.buffer)
+        let lim = if self.caret_byte_offset > n { n } else if self.caret_byte_offset < 0 { 0 } else { self.caret_byte_offset }
+        let mut row: i64 = 0
+        let mut col: i64 = 0
+        let mut i: i64 = 0
+        while i < lim {
+            let b = byte_at(self.buffer, i)
+            if b == 10 {
+                row = row + 1
+                col = 0
+                i = i + 1
+            } else {
+                col = col + 1
+                i = ce_utf8_next(self.buffer, i)
+            }
+        }
+        return (row, col)
+    }
+
+    pub fn click_position(mut self, target_row: i64, target_col: i64, extend_selection: bool) -> i64 {
+        let n = byte_len(self.buffer)
+        let want_row = if target_row < 0 { 0 } else { target_row }
+        let want_col = if target_col < 0 { 0 } else { target_col }
+        let mut cur_row: i64 = 0
+        let mut line_start: i64 = 0
+        let mut i: i64 = 0
+        while i < n && cur_row < want_row {
+            if byte_at(self.buffer, i) == 10 {
+                cur_row = cur_row + 1
+                line_start = i + 1
+            }
+            i = i + 1
+        }
+        let mut pos = line_start
+        let mut col: i64 = 0
+        while pos < n && byte_at(self.buffer, pos) != 10 && col < want_col {
+            pos = ce_utf8_next(self.buffer, pos)
+            col = col + 1
+        }
+        if extend_selection {
+            if self.sel_anchor < 0 { self.sel_anchor = self.caret_byte_offset }
+        } else {
+            self.sel_anchor = -1
+        }
+        self.caret_byte_offset = pos
+        return pos
+    }
+
+    pub fn select_all(mut self) -> void {
+        self.sel_anchor = 0
         self.caret_byte_offset = byte_len(self.buffer)
+    }
+
+    pub fn selected_text(self) -> String {
+        if !self.has_selection() { return "" }
+        let (a, b) = self.selection_bounds()
+        return byte_slice(self.buffer, a, b)
+    }
+
+    pub fn cut_selection(mut self) -> String {
+        if !self.has_selection() { return "" }
+        let text = self.selected_text()
+        self.push_undo()
+        let _ = self.delete_selection_no_undo()
+        return text
+    }
+
+    pub fn paste_text(mut self, raw: String) -> void {
+        self.insert_text(raw)
+    }
+
+    pub fn backspace(mut self) -> void {
+        if !self.editor_enabled || self.secret_mode_active { return }
+        if self.has_selection() {
+            self.push_undo()
+            let _ = self.delete_selection_no_undo()
+            return
+        }
+        if self.caret_byte_offset <= 0 { return }
+        self.push_undo()
+        let prev = ce_utf8_prev(self.buffer, self.caret_byte_offset)
+        let n = byte_len(self.buffer)
+        let left = if prev > 0 { byte_slice(self.buffer, 0, prev) } else { "" }
+        let right = if self.caret_byte_offset < n { byte_slice(self.buffer, self.caret_byte_offset, n) } else { "" }
+        self.buffer = left + right
+        self.caret_byte_offset = prev
+    }
+
+    pub fn delete_forward(mut self) -> void {
+        if !self.editor_enabled || self.secret_mode_active { return }
+        if self.has_selection() {
+            self.push_undo()
+            let _ = self.delete_selection_no_undo()
+            return
+        }
+        let n = byte_len(self.buffer)
+        if self.caret_byte_offset >= n { return }
+        self.push_undo()
+        let next = ce_utf8_next(self.buffer, self.caret_byte_offset)
+        let left = if self.caret_byte_offset > 0 { byte_slice(self.buffer, 0, self.caret_byte_offset) } else { "" }
+        let right = if next < n { byte_slice(self.buffer, next, n) } else { "" }
+        self.buffer = left + right
+    }
+
+    pub fn delete_word_backward(mut self) -> void {
+        if !self.editor_enabled || self.secret_mode_active { return }
+        if self.has_selection() {
+            self.push_undo()
+            let _ = self.delete_selection_no_undo()
+            return
+        }
+        if self.caret_byte_offset <= 0 { return }
+        self.push_undo()
+        let prev = ce_prev_word(self.buffer, self.caret_byte_offset)
+        let n = byte_len(self.buffer)
+        let left = if prev > 0 { byte_slice(self.buffer, 0, prev) } else { "" }
+        let right = if self.caret_byte_offset < n { byte_slice(self.buffer, self.caret_byte_offset, n) } else { "" }
+        self.buffer = left + right
+        self.caret_byte_offset = prev
+    }
+
+    pub fn delete_word_forward(mut self) -> void {
+        if !self.editor_enabled || self.secret_mode_active { return }
+        if self.has_selection() {
+            self.push_undo()
+            let _ = self.delete_selection_no_undo()
+            return
+        }
+        let n = byte_len(self.buffer)
+        if self.caret_byte_offset >= n { return }
+        self.push_undo()
+        let next = ce_next_word(self.buffer, self.caret_byte_offset)
+        let left = if self.caret_byte_offset > 0 { byte_slice(self.buffer, 0, self.caret_byte_offset) } else { "" }
+        let right = if next < n { byte_slice(self.buffer, next, n) } else { "" }
+        self.buffer = left + right
+    }
+
+    pub fn move_word_left(mut self, extend_sel: bool) -> void {
+        if extend_sel {
+            if self.sel_anchor < 0 { self.sel_anchor = self.caret_byte_offset }
+        } else {
+            self.sel_anchor = -1
+        }
+        self.caret_byte_offset = ce_prev_word(self.buffer, self.caret_byte_offset)
+    }
+
+    pub fn move_word_right(mut self, extend_sel: bool) -> void {
+        if extend_sel {
+            if self.sel_anchor < 0 { self.sel_anchor = self.caret_byte_offset }
+        } else {
+            self.sel_anchor = -1
+        }
+        self.caret_byte_offset = ce_next_word(self.buffer, self.caret_byte_offset)
+    }
+
+    pub fn undo(mut self) -> bool {
+        if self.undo_stack.len() == 0 { return false }
+        let entry = self.undo_stack.pop() ?? { return false }
+        self.redo_stack.push(EditorUndoEntry {
+            text: self.buffer,
+            caret: self.caret_byte_offset,
+        })
+        self.buffer = entry.text
+        self.caret_byte_offset = entry.caret
+        self.sel_anchor = -1
+        return true
+    }
+
+    pub fn redo(mut self) -> bool {
+        if self.redo_stack.len() == 0 { return false }
+        let entry = self.redo_stack.pop() ?? { return false }
+        self.undo_stack.push(EditorUndoEntry {
+            text: self.buffer,
+            caret: self.caret_byte_offset,
+        })
+        self.buffer = entry.text
+        self.caret_byte_offset = entry.caret
+        self.sel_anchor = -1
+        return true
     }
 
     pub fn suggest_from_history(self) -> Option[String] {
         let prefix_n = byte_len(self.buffer)
-        if prefix_n == 0 {
+        if prefix_n == 0 || self.secret_mode_active {
             return None
         }
         let mut i: i64 = self.history.len() - 1
@@ -104,9 +662,49 @@ impl NativeCommandEditorModel {
         return None
     }
 
+    pub fn ghost_suffix(self) -> String {
+        if !self.editor_enabled || self.secret_mode_active || self.has_selection() {
+            return ""
+        }
+        let n = byte_len(self.buffer)
+        if n == 0 || self.caret_byte_offset != n {
+            return ""
+        }
+        let full = self.suggest_from_history() ?? { return "" }
+        let fn_len = byte_len(full)
+        if fn_len <= n { return "" }
+        return byte_slice(full, n, fn_len)
+    }
+
+    pub fn accept_ghost_completion(mut self) -> bool {
+        let tail = self.ghost_suffix()
+        if byte_len(tail) == 0 { return false }
+        self.push_undo()
+        self.buffer = self.buffer + tail
+        self.caret_byte_offset = byte_len(self.buffer)
+        self.sel_anchor = -1
+        return true
+    }
+
+    pub fn move_right(mut self, extend_sel: bool) -> bool {
+        if !extend_sel && !self.has_selection() && self.caret_byte_offset == byte_len(self.buffer) {
+            if self.accept_ghost_completion() { return true }
+        }
+        if extend_sel {
+            if self.sel_anchor < 0 { self.sel_anchor = self.caret_byte_offset }
+        } else if self.has_selection() {
+            let (_, b) = self.selection_bounds()
+            self.caret_byte_offset = b
+            self.sel_anchor = -1
+            return false
+        }
+        self.caret_byte_offset = ce_utf8_next(self.buffer, self.caret_byte_offset)
+        return false
+    }
+
     // Submitting command immediately switches out of native editor into raw PTY execution mode.
     pub fn submit_command(mut self) -> CommandEditorAction {
-        if !self.editor_enabled {
+        if !self.editor_enabled || self.secret_mode_active {
             return CommandEditorAction.BypassToRawTerminal
         }
         let cmd = self.buffer
@@ -115,20 +713,938 @@ impl NativeCommandEditorModel {
         }
         self.buffer = ""
         self.caret_byte_offset = 0
+        self.sel_anchor = -1
         self.ime_preedit = ""
         self.history_cursor = -1
+        self.clear_undo_redo()
         self.editor_enabled = false
+        self.fallback_reason = CMD_FALLBACK_SUBMITTED
         return CommandEditorAction.SubmitCommandToPty(cmd + "\n")
     }
 
     pub fn handle_ctrl_c(mut self) -> CommandEditorAction {
         self.buffer = ""
         self.caret_byte_offset = 0
+        self.sel_anchor = -1
         self.ime_preedit = ""
+        self.clear_undo_redo()
         self.editor_enabled = false
+        self.fallback_reason = CMD_FALLBACK_CTRL_C
         return CommandEditorAction.SendRawCtrlCToPty
     }
 }
+
+// ============================================================================
+// C11 FFI Zero-Leak RawBuf Command Editor Runtime (TERMINA-15)
+// ============================================================================
+
+@repr(c)
+pub struct CmdEditorSnapshotC {
+    pub enabled: bool,
+    pub secret_mode_active: bool,
+    pub has_selection: bool,
+    pub fallback_reason: u32,
+    pub caret_byte_offset: u32,
+    pub caret_row: u32,
+    pub caret_col: u32,
+    pub line_count: u32,
+    pub sel_start: u32,
+    pub sel_end: u32,
+    pub buffer_len: u32,
+    pub ghost_len: u32,
+    pub history_count: u32,
+}
+
+@repr(c)
+struct RawSnapEntry {
+    buf: RawBuf,
+    caret: usize,
+}
+
+@repr(c)
+pub struct CmdEditorRuntimeObj {
+    pub opt_in: bool,
+    pub enabled: bool,
+    pub secret_mode_active: bool,
+    pub fallback_reason: u32,
+    pub buffer: RawBuf,
+    pub caret: usize,
+    pub sel_anchor: i64,
+    pub undo_ptr: usize,
+    pub undo_len: usize,
+    pub redo_ptr: usize,
+    pub redo_len: usize,
+    pub history_ptr: usize,
+    pub history_len: usize,
+}
+
+@no_alloc
+@no_suspend
+fn raw_byte_at(buf: RawBuf, idx: usize) -> u8 {
+    return unsafe { ptr_load[u8](builtin.bitcast[i64](buf.ptr), builtin.bitcast[i64](idx)) }
+}
+
+@no_alloc
+@no_suspend
+fn raw_utf8_prev(buf: RawBuf, off: usize) -> usize {
+    if off == 0 { return 0 }
+    let mut p = off - 1
+    while p > 0 && ((raw_byte_at(buf, p) & 0xC0) == 0x80) {
+        p = p - 1
+    }
+    return p
+}
+
+@no_alloc
+@no_suspend
+fn raw_utf8_next(buf: RawBuf, off: usize) -> usize {
+    if off >= buf.len { return buf.len }
+    let mut p = off + 1
+    while p < buf.len && ((raw_byte_at(buf, p) & 0xC0) == 0x80) {
+        p = p + 1
+    }
+    return p
+}
+
+@no_alloc
+@no_suspend
+fn raw_is_word(b: u8) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+@no_alloc
+@no_suspend
+fn raw_prev_word(buf: RawBuf, off: usize) -> usize {
+    let mut p = off
+    while p > 0 {
+        let prev = raw_utf8_prev(buf, p)
+        if raw_is_word(raw_byte_at(buf, prev)) { break }
+        p = prev
+    }
+    while p > 0 {
+        let prev = raw_utf8_prev(buf, p)
+        if !raw_is_word(raw_byte_at(buf, prev)) { break }
+        p = prev
+    }
+    return p
+}
+
+@no_alloc
+@no_suspend
+fn raw_next_word(buf: RawBuf, off: usize) -> usize {
+    let mut p = off
+    while p < buf.len && !raw_is_word(raw_byte_at(buf, p)) {
+        p = raw_utf8_next(buf, p)
+    }
+    while p < buf.len && raw_is_word(raw_byte_at(buf, p)) {
+        p = raw_utf8_next(buf, p)
+    }
+    return p
+}
+
+@io
+fn raw_buf_wipe_and_destroy(mut b: RawBuf) -> void {
+    if b.ptr != 0 && b.len > 0 {
+        unsafe { let _ = memset(b.ptr, 0, b.len) }
+    }
+    b.destroy()
+}
+
+@io
+fn clear_snap_ring(ptr: usize, len: usize) -> void {
+    if ptr == 0 { return }
+    let mut i: usize = 0
+    while i < len {
+        let e = unsafe { ptr_load[RawSnapEntry](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i)) }
+        raw_buf_wipe_and_destroy(e.buf)
+        i = i + 1
+    }
+}
+
+@io
+fn raw_push_undo(mut ed: CmdEditorRuntimeObj) -> CmdEditorRuntimeObj {
+    clear_snap_ring(ed.redo_ptr, ed.redo_len)
+    ed.redo_len = 0
+    if ed.undo_ptr == 0 { return ed }
+    if ed.undo_len >= MAX_UNDO_ENTRIES {
+        let oldest = unsafe { ptr_load[RawSnapEntry](builtin.bitcast[i64](ed.undo_ptr), 0) }
+        raw_buf_wipe_and_destroy(oldest.buf)
+        let mut k: usize = 1
+        while k < ed.undo_len {
+            let item = unsafe { ptr_load[RawSnapEntry](builtin.bitcast[i64](ed.undo_ptr), builtin.bitcast[i64](k)) }
+            unsafe { ptr_store[RawSnapEntry](builtin.bitcast[i64](ed.undo_ptr), builtin.bitcast[i64](k - 1), item) }
+            k = k + 1
+        }
+        ed.undo_len = ed.undo_len - 1
+    }
+    let mut copy = RawBuf.empty()
+    if ed.buffer.len > 0 {
+        let _ = copy.append_bytes(ed.buffer.ptr, ed.buffer.len)
+    }
+    unsafe {
+        ptr_store[RawSnapEntry](
+            builtin.bitcast[i64](ed.undo_ptr),
+            builtin.bitcast[i64](ed.undo_len),
+            RawSnapEntry { buf: copy, caret: ed.caret },
+        )
+    }
+    ed.undo_len = ed.undo_len + 1
+    return ed
+}
+
+@no_alloc
+@no_suspend
+fn raw_has_sel(ed: CmdEditorRuntimeObj) -> bool {
+    return ed.sel_anchor >= 0 && builtin.bitcast[usize](ed.sel_anchor) != ed.caret
+}
+
+@no_alloc
+@no_suspend
+fn raw_sel_bounds(ed: CmdEditorRuntimeObj) -> (usize, usize) {
+    if !raw_has_sel(ed) { return (ed.caret, ed.caret) }
+    let anc = builtin.bitcast[usize](ed.sel_anchor)
+    return if anc < ed.caret { (anc, ed.caret) } else { (ed.caret, anc) }
+}
+
+@io
+fn raw_replace_range(mut ed: CmdEditorRuntimeObj, start: usize, end: usize, ins_ptr: usize, ins_len: usize) -> CmdEditorRuntimeObj {
+    let mut next = RawBuf.empty()
+    if start > 0 && ed.buffer.ptr != 0 {
+        let _ = next.append_bytes(ed.buffer.ptr, start)
+    }
+    if ins_len > 0 && ins_ptr != 0 {
+        // Normalize CRLF / CR -> LF cleanly
+        let mut i: usize = 0
+        while i < ins_len {
+            let b = unsafe { ptr_load[u8](builtin.bitcast[i64](ins_ptr), builtin.bitcast[i64](i)) }
+            if b == 13 {
+                let _ = next.push_u8(10)
+                if i + 1 < ins_len {
+                    let b2 = unsafe { ptr_load[u8](builtin.bitcast[i64](ins_ptr), builtin.bitcast[i64](i + 1)) }
+                    if b2 == 10 { i = i + 2; continue }
+                }
+                i = i + 1
+            } else {
+                let _ = next.push_u8(b)
+                i = i + 1
+            }
+        }
+    }
+    let new_caret = next.len
+    if end < ed.buffer.len && ed.buffer.ptr != 0 {
+        let _ = next.append_bytes(ed.buffer.ptr.wrapping_add(end), ed.buffer.len - end)
+    }
+    let old_buf = ed.buffer
+    ed.buffer = next
+    raw_buf_wipe_and_destroy(old_buf)
+    ed.caret = new_caret
+    ed.sel_anchor = -1
+    return ed
+}
+
+@io
+fn raw_delete_sel(mut ed: CmdEditorRuntimeObj) -> CmdEditorRuntimeObj {
+    if !raw_has_sel(ed) { return ed }
+    let (a, b) = raw_sel_bounds(ed)
+    return raw_replace_range(ed, a, b, 0, 0)
+}
+
+fn raw_find_ghost_entry(ed: CmdEditorRuntimeObj) -> (bool, RawBuf) {
+    let empty = RawBuf.empty()
+    if !ed.enabled || ed.secret_mode_active || raw_has_sel(ed) || ed.buffer.len == 0 || ed.caret != ed.buffer.len {
+        return (false, empty)
+    }
+    if ed.history_ptr == 0 || ed.history_len == 0 { return (false, empty) }
+    let mut i: i64 = builtin.bitcast[i64](ed.history_len) - 1
+    while i >= 0 {
+        let h = unsafe { ptr_load[RawBuf](builtin.bitcast[i64](ed.history_ptr), i) }
+        if h.len > ed.buffer.len && h.ptr != 0 && ed.buffer.ptr != 0 {
+            let mut k: usize = 0
+            let mut match_ok = true
+            while k < ed.buffer.len {
+                if raw_byte_at(h, k) != raw_byte_at(ed.buffer, k) {
+                    match_ok = false
+                    break
+                }
+                k = k + 1
+            }
+            if match_ok { return (true, h) }
+        }
+        i = i - 1
+    }
+    return (false, empty)
+}
+
+@io
+pub fn cmd_editor_runtime_create_obj() -> usize {
+    let p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[CmdEditorRuntimeObj]())) }
+    if p == 0 { return 0 }
+    let undo_p = unsafe { kova_pty_pal_calloc(MAX_UNDO_ENTRIES, builtin.bitcast[usize](sizeof[RawSnapEntry]())) }
+    let redo_p = unsafe { kova_pty_pal_calloc(MAX_UNDO_ENTRIES, builtin.bitcast[usize](sizeof[RawSnapEntry]())) }
+    let hist_p = unsafe { kova_pty_pal_calloc(MAX_HISTORY_ENTRIES, builtin.bitcast[usize](sizeof[RawBuf]())) }
+    if undo_p == 0 || redo_p == 0 || hist_p == 0 {
+        if undo_p != 0 { unsafe { kova_pty_pal_free(undo_p) } }
+        if redo_p != 0 { unsafe { kova_pty_pal_free(redo_p) } }
+        if hist_p != 0 { unsafe { kova_pty_pal_free(hist_p) } }
+        unsafe { kova_pty_pal_free(p) }
+        return 0
+    }
+    unsafe {
+        ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, CmdEditorRuntimeObj {
+            opt_in: false,
+            enabled: false,
+            secret_mode_active: false,
+            fallback_reason: CMD_FALLBACK_OPT_OUT,
+            buffer: RawBuf.empty(),
+            caret: 0,
+            sel_anchor: -1,
+            undo_ptr: undo_p,
+            undo_len: 0,
+            redo_ptr: redo_p,
+            redo_len: 0,
+            history_ptr: hist_p,
+            history_len: 0,
+        })
+    }
+    return p
+}
+
+@io
+pub fn cmd_editor_runtime_destroy_obj(p: usize) -> void {
+    if p == 0 { return }
+    let ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
+    let old_buf = ed.buffer
+    let undo_ptr = ed.undo_ptr
+    let undo_len = ed.undo_len
+    let redo_ptr = ed.redo_ptr
+    let redo_len = ed.redo_len
+    let hist_ptr = ed.history_ptr
+    let hist_len = ed.history_len
+    raw_buf_wipe_and_destroy(old_buf)
+    clear_snap_ring(undo_ptr, undo_len)
+    clear_snap_ring(redo_ptr, redo_len)
+    if hist_ptr != 0 {
+        let mut i: usize = 0
+        while i < hist_len {
+            let mut h = unsafe { ptr_load[RawBuf](builtin.bitcast[i64](hist_ptr), builtin.bitcast[i64](i)) }
+            h.destroy()
+            i = i + 1
+        }
+        unsafe { kova_pty_pal_free(hist_ptr) }
+    }
+    if undo_ptr != 0 { unsafe { kova_pty_pal_free(undo_ptr) } }
+    if redo_ptr != 0 { unsafe { kova_pty_pal_free(redo_ptr) } }
+    unsafe { kova_pty_pal_free(p) }
+}
+
+@io
+pub fn cmd_editor_runtime_add_history_obj(p: usize, ptr: usize, len: usize) -> bool {
+    if p == 0 || ptr == 0 || len == 0 { return false }
+    let mut ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
+    if ed.secret_mode_active || ed.history_ptr == 0 { return false }
+    if ed.history_len >= MAX_HISTORY_ENTRIES {
+        let mut oldest = unsafe { ptr_load[RawBuf](builtin.bitcast[i64](ed.history_ptr), 0) }
+        oldest.destroy()
+        let mut k: usize = 1
+        while k < ed.history_len {
+            let item = unsafe { ptr_load[RawBuf](builtin.bitcast[i64](ed.history_ptr), builtin.bitcast[i64](k)) }
+            unsafe { ptr_store[RawBuf](builtin.bitcast[i64](ed.history_ptr), builtin.bitcast[i64](k - 1), item) }
+            k = k + 1
+        }
+        ed.history_len = ed.history_len - 1
+    }
+    let mut entry = RawBuf.empty()
+    entry.append_bytes(ptr, len)
+    unsafe {
+        ptr_store[RawBuf](builtin.bitcast[i64](ed.history_ptr), builtin.bitcast[i64](ed.history_len), entry)
+    }
+    ed.history_len = ed.history_len + 1
+    unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+    return true
+}
+
+fn raw_bytes_has_secret_prompt(ptr: usize, len: usize) -> bool {
+    if ptr == 0 || len == 0 { return false }
+    let mut end = len
+    while end > 0 {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](end - 1)) }
+        if b != 32 && b != 9 && b != 13 && b != 10 { break }
+        end = end - 1
+    }
+    if end == 0 { return false }
+    let last = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](end - 1)) }
+    if last != 58 && last != 63 { return false }
+    if ascii_contains_ci(ptr, end, "password") ||
+        ascii_contains_ci(ptr, end, "passphrase") ||
+        ascii_contains_ci(ptr, end, "passcode") ||
+        ascii_contains_ci(ptr, end, "verification code") ||
+        ascii_contains_ci(ptr, end, "secret") ||
+        ascii_contains_ci(ptr, end, "otp:") ||
+        ascii_contains_ci(ptr, end, "2fa") ||
+        ascii_contains_ci(ptr, end, "token:") ||
+        ascii_contains_ci(ptr, end, "[sudo]") {
+        return true
+    }
+    if end >= 4 && last == 58 {
+        let p0 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](end - 4)) }
+        let p1 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](end - 3)) }
+        let p2 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](end - 2)) }
+        let is_pin = (p0 == 112 || p0 == 80) && (p1 == 105 || p1 == 73) && (p2 == 110 || p2 == 78)
+        if is_pin {
+            if end == 4 { return true }
+            let prev = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](end - 5)) }
+            let alpha = (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122)
+            if !alpha { return true }
+        }
+    }
+    return false
+}
+
+fn raw_bytes_starts_lit(ptr: usize, len: usize, lit: String) -> bool {
+    let ln = byte_len(lit)
+    if ln <= 0 || len < builtin.bitcast[usize](ln) { return false }
+    let mut i: i64 = 0
+    while i < ln {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), i) }
+        if (b as i64) != byte_at(lit, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn raw_bytes_has_repl_prompt(ptr: usize, len: usize) -> bool {
+    if ptr == 0 || len == 0 { return false }
+    let mut start: usize = 0
+    while start < len {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](start)) }
+        if b != 32 && b != 9 && b != 13 && b != 10 { break }
+        start = start + 1
+    }
+    let mut end = len
+    while end > start {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](end - 1)) }
+        if b != 32 && b != 9 && b != 13 && b != 10 { break }
+        end = end - 1
+    }
+    let tlen = end - start
+    if tlen == 0 { return false }
+    let tp = ptr.wrapping_add(start)
+    return raw_bytes_starts_lit(tp, tlen, ">>>") ||
+        raw_bytes_starts_lit(tp, tlen, "...") ||
+        raw_bytes_starts_lit(tp, tlen, "In [") ||
+        raw_bytes_starts_lit(tp, tlen, "irb(") ||
+        raw_bytes_starts_lit(tp, tlen, "pry(") ||
+        raw_bytes_starts_lit(tp, tlen, "mysql>") ||
+        raw_bytes_starts_lit(tp, tlen, "MariaDB [") ||
+        raw_bytes_starts_lit(tp, tlen, "postgres=#") ||
+        raw_bytes_starts_lit(tp, tlen, "postgres-#") ||
+        raw_bytes_starts_lit(tp, tlen, "sqlite>") ||
+        raw_bytes_starts_lit(tp, tlen, "lua>") ||
+        raw_bytes_starts_lit(tp, tlen, "(gdb)") ||
+        raw_bytes_starts_lit(tp, tlen, "(pdb)") ||
+        raw_bytes_starts_lit(tp, tlen, "(lldb)") ||
+        raw_bytes_starts_lit(tp, tlen, "node>")
+}
+
+@io
+pub fn cmd_editor_runtime_sync_obj(
+    p: usize,
+    opt_in: bool,
+    shell_phase: u32,
+    alt_screen: bool,
+    echo_enabled: bool,
+    unverified_subshell_or_ssh: bool,
+    prompt_ptr: usize,
+    prompt_len: usize,
+) -> bool {
+    if p == 0 { return false }
+    let mut ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
+    ed.opt_in = opt_in
+    let is_secret = !echo_enabled || raw_bytes_has_secret_prompt(prompt_ptr, prompt_len)
+    if is_secret {
+        ed.enabled = false
+        ed.secret_mode_active = true
+        ed.fallback_reason = CMD_FALLBACK_NO_ECHO_SECRET
+        if ed.buffer.ptr != 0 && ed.buffer.len > 0 {
+            unsafe { let _ = memset(ed.buffer.ptr, 0, ed.buffer.len) }
+        }
+        ed.buffer.len = 0
+        ed.caret = 0
+        ed.sel_anchor = -1
+        clear_snap_ring(ed.undo_ptr, ed.undo_len)
+        ed.undo_len = 0
+        clear_snap_ring(ed.redo_ptr, ed.redo_len)
+        ed.redo_len = 0
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return false
+    }
+    ed.secret_mode_active = false
+    if !opt_in {
+        ed.enabled = false
+        ed.fallback_reason = CMD_FALLBACK_OPT_OUT
+    } else if alt_screen {
+        ed.enabled = false
+        ed.fallback_reason = CMD_FALLBACK_ALT_SCREEN
+    } else if unverified_subshell_or_ssh {
+        ed.enabled = false
+        ed.fallback_reason = CMD_FALLBACK_UNVERIFIED_SUBSHELL_OR_SSH
+    } else if raw_bytes_has_repl_prompt(prompt_ptr, prompt_len) {
+        ed.enabled = false
+        ed.fallback_reason = CMD_FALLBACK_REPL_PROMPT
+    } else if shell_phase != SHELL_PHASE_COMMAND_IDLE {
+        ed.enabled = false
+        ed.fallback_reason = CMD_FALLBACK_NOT_IDLE
+    } else {
+        ed.enabled = true
+        ed.fallback_reason = CMD_FALLBACK_NONE
+    }
+    unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+    return ed.enabled
+}
+
+pub fn cmd_editor_runtime_snapshot_obj(p: usize, out_snap: usize) -> bool {
+    if p == 0 || out_snap == 0 { return false }
+    let ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
+    let mut lines: u32 = 1
+    let mut crow: u32 = 0
+    let mut ccol: u32 = 0
+    let mut i: usize = 0
+    while i < ed.buffer.len {
+        let b = raw_byte_at(ed.buffer, i)
+        if b == 10 { lines = lines + 1 }
+        if i < ed.caret {
+            if b == 10 {
+                crow = crow + 1
+                ccol = 0
+                i = i + 1
+            } else {
+                ccol = ccol + 1
+                i = raw_utf8_next(ed.buffer, i)
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    let has_sel = raw_has_sel(ed)
+    let (sa, sb) = raw_sel_bounds(ed)
+    let (has_ghost, ghost_entry) = raw_find_ghost_entry(ed)
+    let ghost_len: u32 = if has_ghost && ghost_entry.len > ed.buffer.len {
+        builtin.truncate[u32](ghost_entry.len - ed.buffer.len)
+    } else {
+        0
+    }
+    unsafe {
+        ptr_store[CmdEditorSnapshotC](builtin.bitcast[i64](out_snap), 0, CmdEditorSnapshotC {
+            enabled: ed.enabled,
+            secret_mode_active: ed.secret_mode_active,
+            has_selection: has_sel,
+            fallback_reason: ed.fallback_reason,
+            caret_byte_offset: builtin.truncate[u32](ed.caret),
+            caret_row: crow,
+            caret_col: ccol,
+            line_count: lines,
+            sel_start: builtin.truncate[u32](sa),
+            sel_end: builtin.truncate[u32](sb),
+            buffer_len: builtin.truncate[u32](ed.buffer.len),
+            ghost_len: ghost_len,
+            history_count: builtin.truncate[u32](ed.history_len),
+        })
+    }
+    return true
+}
+
+@io
+pub fn cmd_editor_runtime_get_ghost_obj(p: usize, out_buf: usize, buf_cap: usize) -> usize {
+    if p == 0 { return 0 }
+    let ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
+    let (has_ghost, h) = raw_find_ghost_entry(ed)
+    if !has_ghost || h.len <= ed.buffer.len {
+        if out_buf != 0 && buf_cap > 0 {
+            unsafe { ptr_store[u8](builtin.bitcast[i64](out_buf), 0, 0) }
+        }
+        return 0
+    }
+    return copy_to_cbuf_ret_full(h.ptr.wrapping_add(ed.buffer.len), h.len - ed.buffer.len, out_buf, buf_cap)
+}
+
+@io
+pub fn cmd_editor_runtime_click_obj(p: usize, target_row: i32, target_col: i32, extend_sel: bool) -> u32 {
+    if p == 0 { return 0 }
+    let mut ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
+    let want_row: i32 = if target_row < 0 { 0 } else { target_row }
+    let want_col: i32 = if target_col < 0 { 0 } else { target_col }
+    let mut cur_row: i32 = 0
+    let mut line_start: usize = 0
+    let mut i: usize = 0
+    while i < ed.buffer.len && cur_row < want_row {
+        if raw_byte_at(ed.buffer, i) == 10 {
+            cur_row = cur_row + 1
+            line_start = i + 1
+        }
+        i = i + 1
+    }
+    let mut pos = line_start
+    let mut col: i32 = 0
+    while pos < ed.buffer.len && raw_byte_at(ed.buffer, pos) != 10 && col < want_col {
+        pos = raw_utf8_next(ed.buffer, pos)
+        col = col + 1
+    }
+    if extend_sel {
+        if ed.sel_anchor < 0 { ed.sel_anchor = builtin.bitcast[i64](ed.caret) }
+    } else {
+        ed.sel_anchor = -1
+    }
+    ed.caret = pos
+    unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+    return builtin.truncate[u32](pos)
+}
+
+@io
+pub fn cmd_editor_runtime_insert_obj(p: usize, utf8_ptr: usize, utf8_len: usize) -> bool {
+    if p == 0 || utf8_ptr == 0 || utf8_len == 0 { return false }
+    let mut ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
+    if !ed.enabled || ed.secret_mode_active { return false }
+    ed = raw_push_undo(ed)
+    if raw_has_sel(ed) {
+        let (a, b) = raw_sel_bounds(ed)
+        ed = raw_replace_range(ed, a, b, utf8_ptr, utf8_len)
+    } else {
+        ed = raw_replace_range(ed, ed.caret, ed.caret, utf8_ptr, utf8_len)
+    }
+    unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+    return true
+}
+
+@io
+pub fn cmd_editor_runtime_handle_key_obj(
+    p: usize,
+    key_code: u32,
+    modifiers: u8,
+    out_payload: usize,
+    payload_cap: usize,
+    out_payload_len: usize,
+) -> u32 {
+    if out_payload_len != 0 {
+        unsafe { ptr_store[usize](builtin.bitcast[i64](out_payload_len), 0, 0) }
+    }
+    if p == 0 { return CMD_ED_ACT_BYPASS_RAW }
+    let mut ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
+    if !ed.enabled || ed.secret_mode_active {
+        return CMD_ED_ACT_BYPASS_RAW
+    }
+    let shift = (modifiers & MOD_SHIFT) != 0
+    let ctrl = (modifiers & MOD_CTRL) != 0
+    let alt = (modifiers & MOD_ALT) != 0
+    let super_mod = (modifiers & MOD_SUPER) != 0
+    let primary_mod = ctrl || super_mod
+    let word_mod = ctrl || alt
+
+    // Enter / Shift+Enter
+    if key_code == KEY_ENTER {
+        if shift {
+            ed = raw_push_undo(ed)
+            let nl: u8 = 10
+            let mut tmp = RawBuf.empty()
+            let _ = tmp.push_u8(nl)
+            if raw_has_sel(ed) {
+                let (a, b) = raw_sel_bounds(ed)
+                ed = raw_replace_range(ed, a, b, tmp.ptr, tmp.len)
+            } else {
+                ed = raw_replace_range(ed, ed.caret, ed.caret, tmp.ptr, tmp.len)
+            }
+            tmp.destroy()
+            unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+            return CMD_ED_ACT_UPDATED
+        }
+        // Submit command -> record non-empty in history, emit payload + "\n", drop to raw mode!
+        let mut payload = RawBuf.empty()
+        if ed.buffer.len > 0 {
+            let _ = payload.append_bytes(ed.buffer.ptr, ed.buffer.len)
+        }
+        let _ = payload.push_u8(10)
+        if ed.buffer.len > 0 && !ed.secret_mode_active {
+            unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+            let _ = cmd_editor_runtime_add_history_obj(p, ed.buffer.ptr, ed.buffer.len)
+            ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
+        }
+        let full_n = copy_to_cbuf_ret_full(payload.ptr, payload.len, out_payload, payload_cap)
+        if out_payload_len != 0 {
+            unsafe { ptr_store[usize](builtin.bitcast[i64](out_payload_len), 0, full_n) }
+        }
+        payload.destroy()
+        if ed.buffer.ptr != 0 && ed.buffer.len > 0 {
+            unsafe { let _ = memset(ed.buffer.ptr, 0, ed.buffer.len) }
+        }
+        ed.buffer.len = 0
+        ed.caret = 0
+        ed.sel_anchor = -1
+        clear_snap_ring(ed.undo_ptr, ed.undo_len)
+        ed.undo_len = 0
+        clear_snap_ring(ed.redo_ptr, ed.redo_len)
+        ed.redo_len = 0
+        ed.enabled = false
+        ed.fallback_reason = CMD_FALLBACK_SUBMITTED
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return CMD_ED_ACT_SUBMITTED
+    }
+
+    // Ctrl/Cmd shortcuts (A, Z, X, C, V)
+    if primary_mod {
+        let low = if key_code >= 65 && key_code <= 90 { key_code + 32 } else { key_code }
+        if low == 97 { // Ctrl/Cmd + A -> select all
+            ed.sel_anchor = 0
+            ed.caret = ed.buffer.len
+            unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+            return CMD_ED_ACT_UPDATED
+        }
+        if low == 122 { // Ctrl/Cmd + Z (Undo) / Ctrl+Shift+Z (Redo)
+            if shift {
+                if ed.redo_len > 0 && ed.redo_ptr != 0 {
+                    let entry = unsafe { ptr_load[RawSnapEntry](builtin.bitcast[i64](ed.redo_ptr), builtin.bitcast[i64](ed.redo_len - 1)) }
+                    ed.redo_len = ed.redo_len - 1
+                    if ed.undo_len < MAX_UNDO_ENTRIES && ed.undo_ptr != 0 {
+                        let mut cur = RawBuf.empty()
+                        if ed.buffer.len > 0 { cur.append_bytes(ed.buffer.ptr, ed.buffer.len) }
+                        unsafe {
+                            ptr_store[RawSnapEntry](
+                                builtin.bitcast[i64](ed.undo_ptr),
+                                builtin.bitcast[i64](ed.undo_len),
+                                RawSnapEntry { buf: cur, caret: ed.caret },
+                            )
+                        }
+                        ed.undo_len = ed.undo_len + 1
+                    }
+                    let old_buf = ed.buffer
+                    ed.buffer = entry.buf
+                    raw_buf_wipe_and_destroy(old_buf)
+                    ed.caret = entry.caret
+                    ed.sel_anchor = -1
+                    unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+                }
+                return CMD_ED_ACT_UPDATED
+            } else {
+                if ed.undo_len > 0 && ed.undo_ptr != 0 {
+                    let entry = unsafe { ptr_load[RawSnapEntry](builtin.bitcast[i64](ed.undo_ptr), builtin.bitcast[i64](ed.undo_len - 1)) }
+                    ed.undo_len = ed.undo_len - 1
+                    if ed.redo_len < MAX_UNDO_ENTRIES && ed.redo_ptr != 0 {
+                        let mut cur = RawBuf.empty()
+                        if ed.buffer.len > 0 { let _ = cur.append_bytes(ed.buffer.ptr, ed.buffer.len) }
+                        unsafe {
+                            ptr_store[RawSnapEntry](
+                                builtin.bitcast[i64](ed.redo_ptr),
+                                builtin.bitcast[i64](ed.redo_len),
+                                RawSnapEntry { buf: cur, caret: ed.caret },
+                            )
+                        }
+                        ed.redo_len = ed.redo_len + 1
+                    }
+                    let old_buf = ed.buffer
+                    ed.buffer = entry.buf
+                    raw_buf_wipe_and_destroy(old_buf)
+                    ed.caret = entry.caret
+                    ed.sel_anchor = -1
+                    unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+                }
+                return CMD_ED_ACT_UPDATED
+            }
+        }
+        if low == 120 { // Ctrl/Cmd + X -> Cut selection to OS clipboard
+            if raw_has_sel(ed) {
+                let (a, b) = raw_sel_bounds(ed)
+                let _ = unsafe { kova_pal_clipboard_set_utf8(ed.buffer.ptr.wrapping_add(a), b - a) }
+                ed = raw_push_undo(ed)
+                ed = raw_delete_sel(ed)
+                unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+            }
+            return CMD_ED_ACT_UPDATED
+        }
+        if low == 99 { // Ctrl/Cmd + C -> Copy selection if non-empty, else Raw Ctrl+C fallback!
+            if raw_has_sel(ed) {
+                let (a, b) = raw_sel_bounds(ed)
+                let _ = unsafe { kova_pal_clipboard_set_utf8(ed.buffer.ptr.wrapping_add(a), b - a) }
+                return CMD_ED_ACT_UPDATED
+            }
+            if ctrl {
+                let mut etx = RawBuf.empty()
+                let _ = etx.push_u8(3)
+                let full_n = copy_to_cbuf_ret_full(etx.ptr, etx.len, out_payload, payload_cap)
+                if out_payload_len != 0 {
+                    unsafe { ptr_store[usize](builtin.bitcast[i64](out_payload_len), 0, full_n) }
+                }
+                etx.destroy()
+                if ed.buffer.ptr != 0 && ed.buffer.len > 0 {
+                    unsafe { let _ = memset(ed.buffer.ptr, 0, ed.buffer.len) }
+                }
+                ed.buffer.len = 0
+                ed.caret = 0
+                ed.sel_anchor = -1
+                clear_snap_ring(ed.undo_ptr, ed.undo_len)
+                ed.undo_len = 0
+                clear_snap_ring(ed.redo_ptr, ed.redo_len)
+                ed.redo_len = 0
+                ed.enabled = false
+                ed.fallback_reason = CMD_FALLBACK_CTRL_C
+                unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+                return CMD_ED_ACT_CTRL_C_RAW
+            }
+            return CMD_ED_ACT_UPDATED
+        }
+        if low == 118 { // Ctrl/Cmd + V -> Paste from OS clipboard
+            let need = unsafe { kova_pal_clipboard_get_utf8(0, 0) }
+            if need > 0 {
+                let raw_len = builtin.bitcast[usize](need)
+                let tmp = unsafe { kova_pty_pal_calloc(raw_len + 1, 1) }
+                if tmp != 0 {
+                    let got = unsafe { kova_pal_clipboard_get_utf8(tmp, raw_len) }
+                    if got > 0 {
+                        ed = raw_push_undo(ed)
+                        if raw_has_sel(ed) {
+                            let (a, b) = raw_sel_bounds(ed)
+                            ed = raw_replace_range(ed, a, b, tmp, builtin.bitcast[usize](got))
+                        } else {
+                            ed = raw_replace_range(ed, ed.caret, ed.caret, tmp, builtin.bitcast[usize](got))
+                        }
+                        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+                    }
+                    unsafe { kova_pty_pal_free(tmp) }
+                }
+            }
+            return CMD_ED_ACT_UPDATED
+        }
+    }
+
+    // Backspace / Ctrl+Backspace / Alt+Backspace
+    if key_code == KEY_BACKSPACE {
+        if raw_has_sel(ed) {
+            ed = raw_push_undo(ed)
+            ed = raw_delete_sel(ed)
+        } else if ed.caret > 0 {
+            ed = raw_push_undo(ed)
+            let target = if word_mod { raw_prev_word(ed.buffer, ed.caret) } else { raw_utf8_prev(ed.buffer, ed.caret) }
+            ed = raw_replace_range(ed, target, ed.caret, 0, 0)
+        }
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return CMD_ED_ACT_UPDATED
+    }
+
+    // Delete / Ctrl+Delete / Alt+Delete
+    if key_code == KEY_DELETE {
+        if raw_has_sel(ed) {
+            ed = raw_push_undo(ed)
+            ed = raw_delete_sel(ed)
+        } else if ed.caret < ed.buffer.len {
+            ed = raw_push_undo(ed)
+            let target = if word_mod { raw_next_word(ed.buffer, ed.caret) } else { raw_utf8_next(ed.buffer, ed.caret) }
+            ed = raw_replace_range(ed, ed.caret, target, 0, 0)
+        }
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return CMD_ED_ACT_UPDATED
+    }
+
+    // Left / Ctrl+Left / Alt+Left
+    if key_code == KEY_ARROW_LEFT {
+        if shift {
+            if ed.sel_anchor < 0 { ed.sel_anchor = builtin.bitcast[i64](ed.caret) }
+            ed.caret = if word_mod { raw_prev_word(ed.buffer, ed.caret) } else { raw_utf8_prev(ed.buffer, ed.caret) }
+        } else if raw_has_sel(ed) && !word_mod {
+            let (a, _) = raw_sel_bounds(ed)
+            ed.caret = a
+            ed.sel_anchor = -1
+        } else {
+            ed.sel_anchor = -1
+            ed.caret = if word_mod { raw_prev_word(ed.buffer, ed.caret) } else { raw_utf8_prev(ed.buffer, ed.caret) }
+        }
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return CMD_ED_ACT_UPDATED
+    }
+
+    // Right / Ctrl+Right / Alt+Right (Right at end accepts ghost suggestion!)
+    if key_code == KEY_ARROW_RIGHT {
+        if !shift && !word_mod && !raw_has_sel(ed) && ed.caret == ed.buffer.len {
+            let (has_ghost, h) = raw_find_ghost_entry(ed)
+            if has_ghost && h.len > ed.buffer.len {
+                ed = raw_push_undo(ed)
+                ed = raw_replace_range(ed, ed.caret, ed.caret, h.ptr.wrapping_add(ed.buffer.len), h.len - ed.buffer.len)
+                unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+                return CMD_ED_ACT_UPDATED
+            }
+        }
+        if shift {
+            if ed.sel_anchor < 0 { ed.sel_anchor = builtin.bitcast[i64](ed.caret) }
+            ed.caret = if word_mod { raw_next_word(ed.buffer, ed.caret) } else { raw_utf8_next(ed.buffer, ed.caret) }
+        } else if raw_has_sel(ed) && !word_mod {
+            let (_, b) = raw_sel_bounds(ed)
+            ed.caret = b
+            ed.sel_anchor = -1
+        } else {
+            ed.sel_anchor = -1
+            ed.caret = if word_mod { raw_next_word(ed.buffer, ed.caret) } else { raw_utf8_next(ed.buffer, ed.caret) }
+        }
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return CMD_ED_ACT_UPDATED
+    }
+
+    // Home / End (End at end accepts ghost suggestion!)
+    if key_code == KEY_HOME {
+        if shift {
+            if ed.sel_anchor < 0 { ed.sel_anchor = builtin.bitcast[i64](ed.caret) }
+        } else {
+            ed.sel_anchor = -1
+        }
+        ed.caret = 0
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return CMD_ED_ACT_UPDATED
+    }
+    if key_code == KEY_END {
+        if !shift && !raw_has_sel(ed) && ed.caret == ed.buffer.len {
+            let (has_ghost, h) = raw_find_ghost_entry(ed)
+            if has_ghost && h.len > ed.buffer.len {
+                ed = raw_push_undo(ed)
+                ed = raw_replace_range(ed, ed.caret, ed.caret, h.ptr.wrapping_add(ed.buffer.len), h.len - ed.buffer.len)
+                unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+                return CMD_ED_ACT_UPDATED
+            }
+        }
+        if shift {
+            if ed.sel_anchor < 0 { ed.sel_anchor = builtin.bitcast[i64](ed.caret) }
+        } else {
+            ed.sel_anchor = -1
+        }
+        ed.caret = ed.buffer.len
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return CMD_ED_ACT_UPDATED
+    }
+
+    if key_code == KEY_ESCAPE {
+        ed.sel_anchor = -1
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return CMD_ED_ACT_UPDATED
+    }
+
+    // Printable Unicode codepoint (when no ctrl/alt/super)
+    if key_code >= 32 && key_code < 0x110000 && !ctrl && !alt && !super_mod {
+        let mut utf = RawBuf.empty()
+        let _ = utf.reserve(4)
+        let enc_n = encode_utf8_to_ptr(utf.ptr, key_code)
+        utf.len = enc_n
+        ed = raw_push_undo(ed)
+        if raw_has_sel(ed) {
+            let (a, b) = raw_sel_bounds(ed)
+            ed = raw_replace_range(ed, a, b, utf.ptr, utf.len)
+        } else {
+            ed = raw_replace_range(ed, ed.caret, ed.caret, utf.ptr, utf.len)
+        }
+        utf.destroy()
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return CMD_ED_ACT_UPDATED
+    }
+
+    return CMD_ED_ACT_BYPASS_RAW
+}
+
+// ============================================================================
+// Virtualized Warp-Style Block Workbench UI Node
+// ============================================================================
 
 pub struct VirtualBlockRow {
     pub row_index: i64,

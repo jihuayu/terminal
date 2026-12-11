@@ -37,6 +37,7 @@ static BOOL CALLBACK init_pty_once(PINIT_ONCE o, PVOID p, PVOID* c) {
 struct kova_pal_pty {
     HPCON hpc;
     HANDLE pipe_in_write, pipe_out_read, child_proc, reader_thread;
+    DWORD child_pid;
     _Atomic uint32_t rx_head, rx_tail;
     _Atomic bool rx_eof, stop_flag;
     bool child_done, exited;
@@ -167,7 +168,7 @@ kova_pal_pty_t* kova_pal_pty_spawn(const char* prog, const char* const* argv, ui
     if (!ok) { g_pty.close_fn(hpc); CloseHandle(in_w); CloseHandle(out_r); return NULL; }
     CloseHandle(pi.hThread);
     kova_pal_pty_t* p = (kova_pal_pty_t*)calloc(1, sizeof(kova_pal_pty_t));
-    p->hpc = hpc; p->pipe_in_write = in_w; p->pipe_out_read = out_r; p->child_proc = pi.hProcess;
+    p->hpc = hpc; p->pipe_in_write = in_w; p->pipe_out_read = out_r; p->child_proc = pi.hProcess; p->child_pid = pi.dwProcessId;
     p->reader_thread = CreateThread(NULL, 0, conpty_reader_main, p, 0, NULL);
     return p;
 }
@@ -217,5 +218,19 @@ bool kova_pal_pty_poll_exit(kova_pal_pty_t* pty, int32_t* out_exit_code) {
     if (pty->exited && out_exit_code) *out_exit_code = pty->exit_code;
     return pty->exited;
 }
-bool kova_pal_pty_is_echo_enabled(const kova_pal_pty_t* pty) { return pty != NULL; }
+bool kova_pty_pal_query_tty_flags(const kova_pal_pty_t* pty, uint32_t* flags_out) {
+    if (flags_out) *flags_out = 0u;
+    if (!pty || !pty->child_proc || pty->exited) return false;
+    DWORD st = WaitForSingleObject(pty->child_proc, 0);
+    if (st != WAIT_TIMEOUT) {
+        if (flags_out) *flags_out = KOVA_TTY_FLAG_KNOWN;
+        return true;
+    }
+    if (flags_out) *flags_out = KOVA_TTY_FLAG_KNOWN | KOVA_TTY_FLAG_ECHO | KOVA_TTY_FLAG_ICANON;
+    return true;
+}
+bool kova_pal_pty_is_echo_enabled(const kova_pal_pty_t* pty) {
+    uint32_t flags = 0u;
+    return kova_pty_pal_query_tty_flags(pty, &flags) && ((flags & KOVA_TTY_FLAG_ECHO) != 0u);
+}
 #endif

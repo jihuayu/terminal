@@ -1,0 +1,176 @@
+//! Pure-Kova unit test suite for TERMINA-15:
+//! Idle-gated native multiline command editor, history ghost completion,
+//! config toggle, and zero-latency password/no-echo/alt-screen/REPL/SSH fallback.
+
+package tests.command_editor.test_command_editor
+
+import x.terminal.workbench.block_index.{ShellIntegrationPhase}
+import x.terminal.workbench.command_editor_blocks.{
+    CMD_FALLBACK_ALT_SCREEN, CMD_FALLBACK_CTRL_C, CMD_FALLBACK_NONE,
+    CMD_FALLBACK_NOT_IDLE, CMD_FALLBACK_NO_ECHO_SECRET, CMD_FALLBACK_OPT_OUT,
+    CMD_FALLBACK_REPL_PROMPT, CMD_FALLBACK_SUBMITTED,
+    CMD_FALLBACK_UNVERIFIED_SUBSHELL_OR_SSH,
+    CommandEditorAction, NativeCommandEditorModel,
+    can_enable_native_command_editor, detect_secret_prompt_line, detect_unverified_repl_prompt,
+}
+import x.terminal.workbench.config.{default_terminal_config, parse_terminal_config_toml}
+
+fn assert_true(cond: bool, msg: String) -> void {
+    if !cond {
+        println("[FAIL] " + msg)
+        assert(false)
+    }
+}
+
+fn test_config_command_editor_toggle() -> void {
+    let def = default_terminal_config()
+    assert_true(!def.command_editor, "command_editor defaults to false (explicit opt-in)")
+
+    let r1 = parse_terminal_config_toml("command_editor = true\n", def)
+    assert_true(r1.ok && r1.config.command_editor, "parse top-level command_editor = true")
+
+    let r2 = parse_terminal_config_toml("[editor]\nenabled = true\n", def)
+    assert_true(r2.ok && r2.config.command_editor, "parse [editor] enabled = true")
+
+    let r3 = parse_terminal_config_toml("command_editor = maybe\n", def)
+    assert_true(!r3.ok && r3.error_line == 1, "invalid command_editor bool rejected with line number")
+}
+
+fn test_multiline_editing_click_undo_word_and_ghost() -> void {
+    let mut ed = NativeCommandEditorModel.create()
+    defer ed.destroy()
+
+    // Disabled by default (opt-in required)
+    assert_true(!ed.sync_shell_state_full(false, ShellIntegrationPhase.CommandInputIdle, false, true, false, "$ "),
+        "disabled when opt-in is false")
+    assert_true(ed.fallback_reason == CMD_FALLBACK_OPT_OUT, "opt-out fallback reason")
+
+    // Enabled on verified idle prompt
+    assert_true(ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, false, "$ "),
+        "enabled when idle + opt-in + echo + primary + local")
+    assert_true(ed.fallback_reason == CMD_FALLBACK_NONE, "no fallback when active")
+
+    // Multiline Shift+Enter + click positioning
+    ed.insert_text("echo hello")
+    ed.insert_multiline_newline()
+    ed.insert_text("echo world")
+    ed.insert_multiline_newline()
+    ed.insert_text("echo end")
+    assert_true(ed.line_count() == 3, "3 lines after two Shift+Enter")
+    let (r_end, c_end) = ed.caret_line_col()
+    assert_true(r_end == 2 && c_end == 8, "caret at row 2 col 8")
+
+    let clicked = ed.click_position(1, 5, false)
+    assert_true(clicked == 16, "click row 1 col 5 lands before 'world'")
+    ed.insert_text("kova ")
+    assert_true(ed.buffer == "echo hello\necho kova world\necho end", "mid-line insert at clicked position")
+
+    // Undo / Redo
+    assert_true(ed.undo(), "undo mid-line insert")
+    assert_true(ed.buffer == "echo hello\necho world\necho end", "buffer restored after undo")
+    assert_true(ed.redo(), "redo mid-line insert")
+    assert_true(ed.buffer == "echo hello\necho kova world\necho end", "buffer restored after redo")
+
+    // Select all, cut, paste with CRLF normalization
+    ed.select_all()
+    assert_true(ed.has_selection(), "select_all sets selection")
+    let cut = ed.cut_selection()
+    assert_true(cut == "echo hello\necho kova world\necho end", "cut returned full text")
+    assert_true(ed.buffer == "", "buffer empty after cut")
+    ed.paste_text("git status\r\ngit diff")
+    assert_true(ed.buffer == "git status\ngit diff", "paste normalized CRLF to LF")
+
+    // Word motion & word delete
+    ed.move_word_left(false)
+    ed.delete_word_forward()
+    assert_true(ed.buffer == "git status\ngit ", "delete_word_forward removed 'diff'")
+    ed.delete_word_backward()
+    assert_true(ed.buffer == "git status\n", "delete_word_backward removed 'git '")
+
+    // Submit -> immediately drops to raw PTY mode and pushes to history
+    ed.set_text("cargo test --workspace --release")
+    match ed.submit_command() {
+        .SubmitCommandToPty(payload) => {
+            assert_true(payload == "cargo test --workspace --release\n", "submit emits command + LF")
+        },
+        _ => { assert_true(false, "expected SubmitCommandToPty") },
+    }
+    assert_true(!ed.editor_enabled && ed.fallback_reason == CMD_FALLBACK_SUBMITTED, "submit drops to raw mode immediately")
+
+    // Re-enable on next idle prompt and test prefix ghost completion + Right-arrow accept
+    assert_true(ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, false, "$ "),
+        "re-enabled on next idle prompt")
+    ed.insert_text("cargo t")
+    assert_true(ed.ghost_suffix() == "est --workspace --release", "prefix ghost suffix matches")
+    assert_true(ed.move_right(false), "Right arrow at end accepts ghost completion")
+    assert_true(ed.buffer == "cargo test --workspace --release", "buffer equals accepted history suggestion")
+    assert_true(ed.ghost_suffix() == "", "ghost cleared once fully matched")
+}
+
+fn test_raw_fallbacks_and_secret_isolation() -> void {
+    let mut ed = NativeCommandEditorModel.create()
+    defer ed.destroy()
+
+    // Prompt detectors
+    assert_true(detect_secret_prompt_line("[sudo] password for alice: "), "sudo password prompt detected")
+    assert_true(detect_secret_prompt_line("Enter passphrase for key '/home/alice/.ssh/id_ed25519':"), "ssh passphrase detected")
+    assert_true(detect_secret_prompt_line("PIN: "), "PIN prompt detected")
+    assert_true(!detect_secret_prompt_line("spin: ok"), "spin: does not false-trigger PIN detector")
+    assert_true(detect_unverified_repl_prompt(">>> "), "python REPL detected")
+    assert_true(detect_unverified_repl_prompt("mysql> "), "mysql REPL detected")
+    assert_true(detect_unverified_repl_prompt("(gdb) "), "gdb prompt detected")
+    assert_true(!detect_unverified_repl_prompt("user@host:~$ "), "normal shell prompt not flagged as REPL")
+
+    // Active editor -> Ctrl+C immediately clears draft & drops to raw PTY without adding to history
+    assert_true(ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, false, "$ "), "active")
+    ed.insert_text("rm -rf /tmp/scratch")
+    let hist_before = ed.history.len()
+    match ed.handle_ctrl_c() {
+        .SendRawCtrlCToPty => {},
+        _ => { assert_true(false, "expected SendRawCtrlCToPty") },
+    }
+    assert_true(!ed.editor_enabled && ed.fallback_reason == CMD_FALLBACK_CTRL_C, "Ctrl+C drops to raw mode")
+    assert_true(ed.buffer == "" && ed.history.len() == hist_before, "Ctrl+C wipes draft & does not push history")
+
+    // ECHO=off (sudo/ssh/gpg) wipes draft/undo and blocks all capture into buffer/history
+    assert_true(ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, false, "$ "), "re-active")
+    ed.insert_text("partial_draft")
+    assert_true(!ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, false, false, "[sudo] password for dev: "),
+        "ECHO=off disables native editor")
+    assert_true(ed.secret_mode_active && ed.fallback_reason == CMD_FALLBACK_NO_ECHO_SECRET, "secret mode active")
+    assert_true(ed.buffer == "" && ed.undo_stack.len() == 0, "draft and undo stack purged on secret mode")
+    ed.insert_text("TopSecretPassword!")
+    assert_true(ed.buffer == "", "secret typing never enters editor buffer")
+    match ed.submit_command() {
+        .BypassToRawTerminal => {},
+        _ => { assert_true(false, "submit during secret mode must bypass to raw terminal") },
+    }
+    assert_true(ed.history.len() == hist_before, "secret input never enters command history")
+
+    // Alt-screen (vim/btop), unverified SSH/subshell, REPL, and running command all disable cleanly
+    assert_true(!ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, true, true, false, ""),
+        "alt-screen disables editor")
+    assert_true(ed.fallback_reason == CMD_FALLBACK_ALT_SCREEN, "alt-screen fallback reason")
+
+    assert_true(!ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, true, "$ "),
+        "unverified SSH/subshell disables editor")
+    assert_true(ed.fallback_reason == CMD_FALLBACK_UNVERIFIED_SUBSHELL_OR_SSH, "ssh/subshell fallback reason")
+
+    assert_true(!ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, false, ">>> "),
+        "Python REPL disables editor")
+    assert_true(ed.fallback_reason == CMD_FALLBACK_REPL_PROMPT, "REPL fallback reason")
+
+    assert_true(!ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandExecuting, false, true, false, ""),
+        "running command disables editor")
+    assert_true(ed.fallback_reason == CMD_FALLBACK_NOT_IDLE, "not-idle fallback reason")
+
+    assert_true(!can_enable_native_command_editor(true, ShellIntegrationPhase.CommandInputIdle, false, false, false),
+        "pure gate rejects echo=false")
+}
+
+fn main() {
+    test_config_command_editor_toggle()
+    test_multiline_editing_click_undo_word_and_ghost()
+    test_raw_fallbacks_and_secret_isolation()
+    println("[PASS] Pure-Kova TERMINA-15 command_editor unit tests passed")
+}

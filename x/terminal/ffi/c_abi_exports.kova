@@ -29,6 +29,8 @@ import x.terminal.core.raw_mem.{
     find_byte_in_range, kova_pty_pal_calloc, kova_pty_pal_free,
     kova_pal_pty_backend_kind, kova_pal_pty_destroy, kova_pal_pty_is_echo_enabled,
     kova_pal_pty_poll_exit, kova_pal_pty_read, kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
+    KOVA_TTY_FLAG_ECHO, KOVA_TTY_FLAG_ICANON, KOVA_TTY_FLAG_KNOWN, kova_pty_pal_query_tty_flags,
+    encode_utf8_to_ptr,
     make_blank_cell, memcpy, memset, parse_signed_i32_bytes, realloc,
 }
 import x.terminal.core.scrollback_arena.{
@@ -63,6 +65,15 @@ import x.terminal.view.interaction_a11y.{
 }
 import x.terminal.view.sticky_header.{StickyHeaderStateC, resolve_active_sticky_block}
 import x.terminal.view.terminal_view.{MonospaceCellMetrics}
+import x.terminal.workbench.command_editor_blocks.{
+    CMD_ED_ACT_CTRL_C_RAW, CMD_ED_ACT_SUBMITTED,
+    CmdEditorRuntimeObj, CmdEditorSnapshotC,
+    cmd_editor_runtime_add_history_obj, cmd_editor_runtime_click_obj,
+    cmd_editor_runtime_create_obj, cmd_editor_runtime_destroy_obj,
+    cmd_editor_runtime_get_ghost_obj, cmd_editor_runtime_handle_key_obj,
+    cmd_editor_runtime_insert_obj, cmd_editor_runtime_snapshot_obj,
+    cmd_editor_runtime_sync_obj,
+}
 import x.terminal.workbench.config.{
     TerminalConfig, clone_terminal_config, default_terminal_config, parse_terminal_config_toml,
     resolve_default_config_path,
@@ -6622,4 +6633,248 @@ pub fn kova_vt_session_get_cell_decor(
         if out_overline != 0 { ptr_store[bool](builtin.bitcast[i64](out_overline), 0, overline) }
     }
     return true
+}
+
+// ============================================================================
+// TERMINA-15: PTY TTY Flags Probe & Idle-Gated Native Multiline Command Editor
+// ============================================================================
+
+@io
+fn vt_extract_cursor_row_utf8(vt: usize) -> RawBuf {
+    let mut line = RawBuf.empty()
+    if vt == 0 { return line }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt), 0) }
+    let plane = if s.use_alternate { s.alternate } else { s.primary }
+    if plane.cells_ptr == 0 || s.rows == 0 || s.cols == 0 { return line }
+    let r = if plane.cursor_row < s.rows { plane.cursor_row } else { s.rows - 1 }
+    let phys_r = plane_phys_row(plane, r)
+    let row_base = (phys_r * s.cols) as usize
+    let mut c: u32 = 0
+    while c < s.cols {
+        let cell = unsafe {
+            ptr_load[VtCellC](builtin.bitcast[i64](plane.cells_ptr), builtin.bitcast[i64](row_base + (c as usize)))
+        }
+        if (cell.attrs & ATTR_WIDE_CONT) == 0 {
+            let cp: u32 = if cell.codepoint == 0 { 32 } else { cell.codepoint }
+            let _ = line.reserve(line.len + 4)
+            let enc = encode_utf8_to_ptr(line.ptr.wrapping_add(line.len), cp)
+            line.len = line.len + enc
+        }
+        c = c + 1
+    }
+    while line.len > 0 {
+        let last = unsafe { ptr_load[u8](builtin.bitcast[i64](line.ptr), builtin.bitcast[i64](line.len - 1)) }
+        if last != 32 { break }
+        line.len = line.len - 1
+    }
+    return line
+}
+
+@export
+@io
+pub fn kova_pty_actor_query_tty_flags(actor: usize, out_flags: usize) -> bool {
+    if out_flags != 0 {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](out_flags), 0, 0) }
+    }
+    if actor == 0 { return false }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.pal_pty == 0 { return false }
+    let box_ptr = a.io_scratch_ptr
+    if box_ptr == 0 { return false }
+    let ok = unsafe { kova_pty_pal_query_tty_flags(a.pal_pty, box_ptr) }
+    if !ok { return false }
+    let mut flags = unsafe { ptr_load[u32](builtin.bitcast[i64](box_ptr), 0) }
+    if unsafe { kova_pal_pty_backend_kind() } == 3 && a.vt != 0 {
+        let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](a.vt), 0) }
+        if s.use_alternate || vt_cursor_row_has_secret_prompt(a.vt) {
+            flags = flags & (~KOVA_TTY_FLAG_ECHO)
+        }
+    }
+    if out_flags != 0 {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](out_flags), 0, flags) }
+    }
+    return true
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_create() -> usize {
+    return cmd_editor_runtime_create_obj()
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_destroy(ed: usize) -> void {
+    cmd_editor_runtime_destroy_obj(ed)
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_set_opt_in(ed: usize, enabled: bool) -> bool {
+    if ed == 0 { return false }
+    let mut obj = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](ed), 0) }
+    obj.opt_in = enabled
+    if !enabled {
+        obj.enabled = false
+    }
+    unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](ed), 0, obj) }
+    return true
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_sync_state(
+    ed: usize,
+    opt_in: bool,
+    shell_phase: u32,
+    alt_screen: bool,
+    echo_enabled: bool,
+    unverified_subshell_or_ssh: bool,
+    prompt_cstr: usize,
+) -> bool {
+    let plen = if prompt_cstr != 0 { cstr_len(prompt_cstr) } else { 0 }
+    return cmd_editor_runtime_sync_obj(
+        ed,
+        opt_in,
+        shell_phase,
+        alt_screen,
+        echo_enabled,
+        unverified_subshell_or_ssh,
+        prompt_cstr,
+        plen,
+    )
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_sync_pty(
+    ed: usize,
+    actor: usize,
+    subshell_or_ssh_unverified: bool,
+) -> bool {
+    if ed == 0 || actor == 0 { return false }
+    let obj = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](ed), 0) }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.vt == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](a.vt), 0) }
+    let mut flags: u32 = 0
+    let box_ptr = a.io_scratch_ptr
+    let mut echo_ok = false
+    if box_ptr != 0 && kova_pty_actor_query_tty_flags(actor, box_ptr) {
+        flags = unsafe { ptr_load[u32](builtin.bitcast[i64](box_ptr), 0) }
+        echo_ok = (flags & KOVA_TTY_FLAG_ECHO) != 0
+    }
+    let mut prompt = vt_extract_cursor_row_utf8(a.vt)
+    let opt = obj.opt_in && s.shell_integration_opt_in
+    let res = cmd_editor_runtime_sync_obj(
+        ed,
+        opt,
+        s.shell_phase,
+        s.use_alternate,
+        echo_ok,
+        subshell_or_ssh_unverified,
+        prompt.ptr,
+        prompt.len,
+    )
+    prompt.destroy()
+    return res
+}
+
+@export
+pub fn kova_terminal_cmd_editor_snapshot(ed: usize, out_snap: usize) -> bool {
+    return cmd_editor_runtime_snapshot_obj(ed, out_snap)
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_get_buffer(ed: usize, out_buf: usize, buf_cap: usize) -> usize {
+    if ed == 0 { return 0 }
+    let obj = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](ed), 0) }
+    return copy_to_cbuf_ret_full(obj.buffer.ptr, obj.buffer.len, out_buf, buf_cap)
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_get_ghost_suffix(ed: usize, out_buf: usize, buf_cap: usize) -> usize {
+    return cmd_editor_runtime_get_ghost_obj(ed, out_buf, buf_cap)
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_add_history(ed: usize, cmd_cstr: usize) -> bool {
+    if ed == 0 || cmd_cstr == 0 { return false }
+    let n = cstr_len(cmd_cstr)
+    if n == 0 { return false }
+    return cmd_editor_runtime_add_history_obj(ed, cmd_cstr, n)
+}
+
+@export
+pub fn kova_terminal_cmd_editor_history_count(ed: usize) -> usize {
+    if ed == 0 { return 0 }
+    let obj = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](ed), 0) }
+    return obj.history_len
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_history_get(ed: usize, index: usize, out_buf: usize, buf_cap: usize) -> usize {
+    if ed == 0 { return 0 }
+    let obj = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](ed), 0) }
+    if obj.history_ptr == 0 || index >= obj.history_len { return 0 }
+    let h = unsafe { ptr_load[RawBuf](builtin.bitcast[i64](obj.history_ptr), builtin.bitcast[i64](index)) }
+    return copy_to_cbuf_ret_full(h.ptr, h.len, out_buf, buf_cap)
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_click(ed: usize, row: i32, col: i32, extend_sel: bool) -> u32 {
+    return cmd_editor_runtime_click_obj(ed, row, col, extend_sel)
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_insert_text(ed: usize, utf8_ptr: usize, utf8_len: usize) -> bool {
+    return cmd_editor_runtime_insert_obj(ed, utf8_ptr, utf8_len)
+}
+
+@export
+@io
+pub fn kova_terminal_cmd_editor_handle_key(
+    ed: usize,
+    key_code: u32,
+    modifiers: u8,
+    optional_pty_actor: usize,
+    out_payload: usize,
+    payload_cap: usize,
+    out_payload_len: usize,
+) -> u32 {
+    let mut local_len: usize = 0
+    let len_ptr = if out_payload_len != 0 {
+        out_payload_len
+    } else {
+        0
+    }
+    let act = cmd_editor_runtime_handle_key_obj(
+        ed,
+        key_code,
+        modifiers,
+        out_payload,
+        payload_cap,
+        len_ptr,
+    )
+    if optional_pty_actor != 0 && (act == CMD_ED_ACT_SUBMITTED || act == CMD_ED_ACT_CTRL_C_RAW) {
+        if out_payload != 0 && out_payload_len != 0 {
+            local_len = unsafe { ptr_load[usize](builtin.bitcast[i64](out_payload_len), 0) }
+            let send_n = if local_len < payload_cap { local_len } else { payload_cap }
+            if send_n > 0 {
+                let _ = kova_pty_actor_write(optional_pty_actor, out_payload, send_n)
+            }
+        } else if act == CMD_ED_ACT_CTRL_C_RAW {
+            let mut etx = RawBuf.empty()
+            let _ = etx.push_u8(3)
+            let _ = kova_pty_actor_write(optional_pty_actor, etx.ptr, etx.len)
+            etx.destroy()
+        }
+    }
+    return act
 }
