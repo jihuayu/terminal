@@ -1,0 +1,106 @@
+package tests.inspector.test_terminal_inspector
+
+import x.terminal.view.interaction_a11y.{format_semantic_cdp_row_json, is_sensitive_prompt_text}
+import x.terminal.workbench.inspector.{
+    AGENT_CAP_ALL, AGENT_CAP_READ_VIEWPORT, AgentBridgeStatus, AgentDetectionTier, AgentOpState,
+    ControlledAgentBridge, InspectorHoverCell, InspectorModeSnapshot, InspectorPerfLedger,
+    Osc7577SigState, TRACE_CAT_CSI, TRACE_DIR_RX, TRACE_DIR_TX, TerminalInspectorSidebar,
+    TerminalInspectorState, compute_atlas_hit_rate_permille,
+}
+
+@test("TERMINA-22: inspector zero-overhead closed, trace pause/filter/masking, telemetry & sidebar UI")
+fn test_inspector_pure_kova() {
+    let mut ins = TerminalInspectorState.create(8)
+    defer ins.destroy()
+    assert(!ins.open)
+    // Closed -> zero traces recorded
+    assert(!ins.record_trace(TRACE_DIR_RX, "\x1b[32mhi", 100, true, ""))
+    assert_eq(ins.traces.len(), 0)
+
+    assert(ins.toggle_open())
+    assert(ins.record_trace(TRACE_DIR_RX, "\x1b[32mhi", 101, true, ""))
+    // Password prompt / echo-off masks TX automatically
+    assert(ins.record_trace(TRACE_DIR_TX, "super_secret", 102, false, ""))
+    assert(ins.record_trace(TRACE_DIR_TX, "otp_9922", 103, true, "Verification code: "))
+    assert_eq(ins.traces.len(), 3)
+    let e1 = ins.traces.get(1) ?? { assert(false); return }
+    let e2 = ins.traces.get(2) ?? { assert(false); return }
+    assert(e1.masked && e1.decoded == "[MASKED:SENSITIVE_INPUT]")
+    assert(e2.masked && e2.decoded == "[MASKED:SENSITIVE_INPUT]")
+
+    ins.set_trace_paused(true)
+    assert(!ins.record_trace(TRACE_DIR_RX, "\x1b[0m", 104, true, ""))
+    ins.set_trace_paused(false)
+    ins.set_trace_filter(TRACE_DIR_RX, TRACE_CAT_CSI)
+    assert(!ins.record_trace(TRACE_DIR_TX, "ls", 105, true, ""))
+    assert(ins.record_trace(TRACE_DIR_RX, "\x1b[?1049h", 106, true, ""))
+
+    ins.record_osc7501("agent=kova-agent;status=running;task=t7", 200)
+    ins.record_osc7577_sig(Osc7577SigState.Verified, "ed25519:pub1")
+    assert_eq(ins.agent_telemetry.osc7501_agent_name, "kova-agent")
+    assert_eq(ins.agent_telemetry.osc7501_status, "running")
+    assert(ins.agent_telemetry.detection_tier == AgentDetectionTier.Tier1OscExplicit)
+    assert(ins.agent_telemetry.osc7577_sig_state == Osc7577SigState.Verified)
+    assert_eq(compute_atlas_hit_rate_permille(980, 20), 980)
+
+    let collapsed = TerminalInspectorSidebar(false, InspectorHoverCell {}, InspectorModeSnapshot {}, InspectorPerfLedger {}, ins.agent_telemetry)
+    assert_eq(collapsed.children.len(), 0)
+    let expanded = TerminalInspectorSidebar(true, InspectorHoverCell {}, InspectorModeSnapshot {}, InspectorPerfLedger {}, ins.agent_telemetry)
+    assert_eq(expanded.children.len(), 4)
+}
+
+@test("TERMINA-22: controlled Agent/CDP bridge auth, privacy lock, anti-escalation & human takeover")
+fn test_agent_bridge_security_pure_kova() {
+    assert(is_sensitive_prompt_text("sudo Password: "))
+    assert(is_sensitive_prompt_text("Enter passphrase:"))
+    assert(!is_sensitive_prompt_text("$ git status"))
+    assert_eq(format_semantic_cdp_row_json(0, "secret", true), "{\"row\":0,\"text\":\"[REDACTED]\",\"redacted\":true}")
+
+    let mut br = ControlledAgentBridge.create()
+    defer br.destroy()
+
+    // Untrusted terminal output cannot register tokens or submit commands
+    assert(br.register_token(1, "evil", AGENT_CAP_ALL, 99999, true, 100) == AgentBridgeStatus.ErrUntrustedOutputBlocked)
+    assert(br.register_token(1, "tok-1", AGENT_CAP_ALL, 5000, false, 101) == AgentBridgeStatus.Ok)
+    assert(br.register_token(2, "tok-ro", AGENT_CAP_READ_VIEWPORT, 5000, false, 102) == AgentBridgeStatus.Ok)
+
+    // Wrong secret / insufficient cap / expired / untrusted output all rejected
+    let (st_bad, _) = br.submit_command(1, "wrong", "ls", 1, false, 200)
+    assert(st_bad == AgentBridgeStatus.ErrUnauthorized)
+    let (st_ro, _) = br.submit_command(2, "tok-ro", "ls", 1, false, 201)
+    assert(st_ro == AgentBridgeStatus.ErrUnauthorized)
+    let (st_exp, _) = br.submit_command(1, "tok-1", "ls", 1, false, 9000)
+    assert(st_exp == AgentBridgeStatus.ErrUnauthorized)
+    let (st_inj, _) = br.submit_command(1, "tok-1", "rm -rf /", 1, true, 202)
+    assert(st_inj == AgentBridgeStatus.ErrUntrustedOutputBlocked)
+
+    // Privacy lock blocks viewport read, block read, and submit
+    br.update_pty_privacy_state(false, "")
+    assert(br.can_read_semantic_viewport(2, "tok-ro", 300) == AgentBridgeStatus.ErrSensitiveMode)
+    assert(br.can_read_block_output(1, "tok-1", 301) == AgentBridgeStatus.ErrSensitiveMode)
+    let (st_sens, _) = br.submit_command(1, "tok-1", "echo 1", 1, false, 302)
+    assert(st_sens == AgentBridgeStatus.ErrSensitiveMode)
+    br.update_pty_privacy_state(true, "$ ")
+    assert(br.can_read_semantic_viewport(2, "tok-ro", 303) == AgentBridgeStatus.Ok)
+
+    // Authorized submit + One-Click Human Takeover cancels running op & blocks subsequent submits
+    let (st_ok, op1) = br.submit_command(1, "tok-1", "kova test", 7, false, 400)
+    assert(st_ok == AgentBridgeStatus.Ok && op1 == 1)
+    assert_eq(br.human_takeover_interrupt(410), 1)
+    let (st_aw, op_st) = br.await_block_exit(1, "tok-1", op1, 411)
+    assert(st_aw == AgentBridgeStatus.ErrCanceled)
+    match op_st {
+        .CanceledByHumanTakeover => {},
+        _ => { assert(false) },
+    }
+    let (st_blk, _) = br.submit_command(1, "tok-1", "echo 2", 8, false, 412)
+    assert(st_blk == AgentBridgeStatus.ErrHumanTakeoverActive)
+    br.resume_agent_after_human_takeover(420)
+    assert(br.revoke_token(1, 430))
+    assert(br.send_interrupt(1, "tok-1", 431) == AgentBridgeStatus.ErrUnauthorized)
+}
+
+fn main() {
+    test_inspector_pure_kova()
+    test_agent_bridge_security_pure_kova()
+}

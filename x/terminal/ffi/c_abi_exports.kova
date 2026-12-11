@@ -52,6 +52,11 @@ import x.terminal.workbench.config.{
     TerminalConfig, clone_terminal_config, default_terminal_config, parse_terminal_config_toml,
     resolve_default_config_path,
 }
+import x.terminal.workbench.inspector.{
+    AGENT_CAP_INTERRUPT, AGENT_CAP_READ_BLOCK, AGENT_CAP_READ_VIEWPORT, AGENT_CAP_SUBMIT_CMD,
+    TRACE_CAT_ALL, TRACE_CAT_APC_DCS, TRACE_CAT_CONTROL, TRACE_CAT_CSI, TRACE_CAT_ESC,
+    TRACE_CAT_OSC, TRACE_CAT_TEXT, TRACE_DIR_ALL, TRACE_DIR_TX, compute_atlas_hit_rate_permille,
+}
 import x.terminal.workbench.split_tabs_workbench.{
     BUILTIN_THEME_COUNT, TerminalThemePalette, builtin_theme_by_index, lookup_builtin_theme,
     clamp_split_ratio_x1000, derive_pane_grid_cells, wcag_contrast_ratio_x100,
@@ -4973,4 +4978,1177 @@ pub fn kova_vt_session_toggle_block_collapsed(session: usize, block_id: u64) -> 
         }
     }
     return false
+}
+
+// TERMINA-22: Built-in Terminal Inspector Sidebar & Controlled Agent/CDP Bridge
+// ============================================================================
+
+@repr(c)
+pub struct InspectorCellInfoC {
+    pub col: u32,
+    pub row: u32,
+    pub codepoint: u32,
+    pub fg_rgb: u32,
+    pub bg_rgb: u32,
+    pub display_width: u8,
+    pub attrs: u8,
+    pub is_wide_cont: bool,
+    pub pad0: u8,
+    pub hyperlink_kind: u32,
+    pub hyperlink_line: u32,
+    pub hyperlink_col: u32,
+}
+
+@repr(c)
+pub struct InspectorModesC {
+    pub cols: u32,
+    pub rows: u32,
+    pub cursor_col: u32,
+    pub cursor_row: u32,
+    pub scroll_top: u32,
+    pub scroll_bottom: u32,
+    pub kitty_kbd_flags: u32,
+    pub cursor_visible: bool,
+    pub alternate_screen: bool,
+    pub app_cursor_keys: bool,
+    pub auto_wrap: bool,
+    pub origin_mode: bool,
+    pub bracketed_paste: bool,
+    pub focus_reporting: bool,
+    pub mouse_sgr_1006: bool,
+    pub sync_output_2026: bool,
+}
+
+@repr(c)
+pub struct InspectorTraceEntryC {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub direction: u8,
+    pub category: u8,
+    pub masked: bool,
+    pub pad0: u8,
+    pub raw_byte_len: u32,
+}
+
+@repr(c)
+struct InspectorTraceSlotRaw {
+    seq: u64,
+    timestamp_ms: u64,
+    direction: u8,
+    category: u8,
+    masked: bool,
+    pad0: u8,
+    raw_byte_len: u32,
+    decoded: RawBuf,
+}
+
+@repr(c)
+pub struct InspectorPerfLedgerC {
+    pub dirty_rows_last_frame: u32,
+    pub glyph_draws_last_frame: u32,
+    pub atlas_hit_rate_permille: u32,
+    pub parse_us: u32,
+    pub render_us: u32,
+    pub scrollback_active_lines: u32,
+    pub scrollback_compressed_lines: u32,
+    pub pad0: u32,
+    pub atlas_hits: u64,
+    pub atlas_misses: u64,
+    pub scrollback_active_bytes: u64,
+    pub scrollback_saved_bytes: u64,
+}
+
+@repr(c)
+pub struct InspectorAgentTelemetryC {
+    pub osc7501_updated_ms: u64,
+    pub osc7577_resume_present: bool,
+    pub pad0: u8,
+    pub pad1: u16,
+    pub osc7577_sig_state: u32, // 0=None, 1=Verified, 2=InvalidSignature, 3=UntrustedKey
+    pub detection_tier: u32,    // 0=None, 1=OscExplicit, 2=ProcessHeuristic, 3=PromptPattern
+}
+
+@repr(c)
+struct TerminalInspectorObj {
+    open: bool,
+    trace_paused: bool,
+    filter_dir_mask: u8,
+    filter_cat_mask: u8,
+    pad0: u32,
+    max_traces: usize,
+    next_trace_seq: u64,
+    traces_ptr: usize,
+    traces_len: usize,
+    perf: InspectorPerfLedgerC,
+    tel_meta: InspectorAgentTelemetryC,
+    osc7501_agent: RawBuf,
+    osc7501_status: RawBuf,
+    osc7501_task: RawBuf,
+    osc7577_signer: RawBuf,
+    detection_label: RawBuf,
+}
+
+@export
+@io
+pub fn kova_terminal_inspector_create(max_trace_entries: u32) -> usize {
+    let ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalInspectorObj]())) }
+    if ptr == 0 { return 0 }
+    let cap: usize = if max_trace_entries > 0 { max_trace_entries as usize } else { 256 }
+    let traces = unsafe { kova_pty_pal_calloc(cap, builtin.bitcast[usize](sizeof[InspectorTraceSlotRaw]())) }
+    if traces == 0 {
+        unsafe { kova_pty_pal_free(ptr) }
+        return 0
+    }
+    let mut obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ptr), 0) }
+    obj.open = false
+    obj.trace_paused = false
+    obj.filter_dir_mask = TRACE_DIR_ALL
+    obj.filter_cat_mask = TRACE_CAT_ALL
+    obj.max_traces = cap
+    obj.next_trace_seq = 1
+    obj.traces_ptr = traces
+    obj.traces_len = 0
+    obj.perf.atlas_hit_rate_permille = 1000
+    let _ = obj.osc7501_status.set_lit("idle")
+    unsafe { ptr_store[TerminalInspectorObj](builtin.bitcast[i64](ptr), 0, obj) }
+    return ptr
+}
+
+@export
+@io
+pub fn kova_terminal_inspector_destroy(ins_ptr: usize) -> void {
+    if ins_ptr == 0 { return }
+    let mut obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < obj.traces_len {
+            let mut slot = ptr_load[InspectorTraceSlotRaw](builtin.bitcast[i64](obj.traces_ptr), builtin.bitcast[i64](i))
+            slot.decoded.destroy()
+            i = i + 1
+        }
+        if obj.traces_ptr != 0 { kova_pty_pal_free(obj.traces_ptr) }
+        if obj.osc7501_agent.ptr != 0 { kova_pty_pal_free(obj.osc7501_agent.ptr) }
+        if obj.osc7501_status.ptr != 0 { kova_pty_pal_free(obj.osc7501_status.ptr) }
+        if obj.osc7501_task.ptr != 0 { kova_pty_pal_free(obj.osc7501_task.ptr) }
+        if obj.osc7577_signer.ptr != 0 { kova_pty_pal_free(obj.osc7577_signer.ptr) }
+        if obj.detection_label.ptr != 0 { kova_pty_pal_free(obj.detection_label.ptr) }
+        kova_pty_pal_free(ins_ptr)
+    }
+}
+
+@export
+pub fn kova_terminal_inspector_set_open(ins_ptr: usize, open: bool) -> void {
+    if ins_ptr == 0 { return }
+    let mut obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    obj.open = open
+    unsafe { ptr_store[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0, obj) }
+}
+
+@export
+pub fn kova_terminal_inspector_is_open(ins_ptr: usize) -> bool {
+    if ins_ptr == 0 { return false }
+    return unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }.open
+}
+
+@export
+pub fn kova_terminal_inspector_set_trace_paused(ins_ptr: usize, paused: bool) -> void {
+    if ins_ptr == 0 { return }
+    let mut obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    obj.trace_paused = paused
+    unsafe { ptr_store[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0, obj) }
+}
+
+@export
+pub fn kova_terminal_inspector_set_trace_filter(ins_ptr: usize, dir_mask: u8, cat_mask: u8) -> void {
+    if ins_ptr == 0 { return }
+    let mut obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    obj.filter_dir_mask = dir_mask
+    obj.filter_cat_mask = cat_mask
+    unsafe { ptr_store[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0, obj) }
+}
+
+@export
+@io
+pub fn kova_terminal_inspector_inspect_cell(
+    session: usize,
+    col: u32,
+    row: u32,
+    out_cell: usize,
+    out_link_buf: usize,
+    link_cap: usize,
+) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if row >= s.rows || col >= s.cols { return false }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let pr = plane_phys_row(p, row)
+    let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), ((pr * s.cols) + col) as i64) }
+
+    let mut hmeta = TerminalHoverTargetC { kind: 0, col_start: 0, col_end: 0, line: 0, column: 0, target_len: 0 }
+    let hmeta_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalHoverTargetC]())) }
+    if hmeta_ptr != 0 {
+        let _ = kova_terminal_scan_hover_at(session, col, row, true, hmeta_ptr, out_link_buf, link_cap)
+        hmeta = unsafe { ptr_load[TerminalHoverTargetC](builtin.bitcast[i64](hmeta_ptr), 0) }
+        unsafe { kova_pty_pal_free(hmeta_ptr) }
+    }
+    if out_cell != 0 {
+        unsafe {
+            ptr_store[InspectorCellInfoC](builtin.bitcast[i64](out_cell), 0, InspectorCellInfoC {
+                col: col,
+                row: row,
+                codepoint: cell.codepoint,
+                fg_rgb: cell.fg_rgb,
+                bg_rgb: cell.bg_rgb,
+                display_width: cell.width,
+                attrs: cell.attrs,
+                is_wide_cont: (cell.attrs & ATTR_WIDE_CONT) != 0,
+                pad0: 0,
+                hyperlink_kind: hmeta.kind,
+                hyperlink_line: hmeta.line,
+                hyperlink_col: hmeta.column,
+            })
+        }
+    }
+    return true
+}
+
+@export
+pub fn kova_terminal_inspector_snapshot_modes(
+    session: usize,
+    kitty_kbd_flags: u32,
+    out_modes: usize,
+) -> bool {
+    if session == 0 || out_modes == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    unsafe {
+        ptr_store[InspectorModesC](builtin.bitcast[i64](out_modes), 0, InspectorModesC {
+            cols: s.cols,
+            rows: s.rows,
+            cursor_col: p.cursor_col,
+            cursor_row: p.cursor_row,
+            scroll_top: p.scroll_top,
+            scroll_bottom: p.scroll_bottom,
+            kitty_kbd_flags: kitty_kbd_flags,
+            cursor_visible: s.cursor_visible,
+            alternate_screen: s.use_alternate,
+            app_cursor_keys: s.app_cursor_keys,
+            auto_wrap: s.decawm,
+            origin_mode: s.decom,
+            bracketed_paste: s.bracketed_paste,
+            focus_reporting: s.focus_reporting,
+            mouse_sgr_1006: s.mouse_sgr_1006,
+            sync_output_2026: s.sync_output_2026,
+        })
+    }
+    return true
+}
+
+@export
+@io
+pub fn kova_terminal_inspector_record_trace(
+    ins_ptr: usize,
+    session: usize,
+    direction: u8,
+    bytes: usize,
+    len: usize,
+    timestamp_ms: u64,
+    pty_echo_enabled: bool,
+) -> bool {
+    if ins_ptr == 0 { return false }
+    let mut obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    // Zero-overhead fast return when closed or paused!
+    if !obj.open || obj.trace_paused { return false }
+    if (direction & obj.filter_dir_mask) == 0 { return false }
+
+    let sensitive = !pty_echo_enabled || (session != 0 && vt_cursor_row_has_secret_prompt(session))
+    let mut cat: u8 = TRACE_CAT_TEXT
+    let mut masked = false
+    let mut summary = RawBuf.empty()
+    if sensitive && direction == TRACE_DIR_TX {
+        cat = TRACE_CAT_CONTROL
+        masked = true
+        let _ = summary.set_lit("[MASKED:SENSITIVE_INPUT]")
+    } else if bytes == 0 || len == 0 {
+        cat = TRACE_CAT_TEXT
+        let _ = summary.set_lit("EMPTY")
+    } else {
+        let b0 = unsafe { ptr_load[u8](builtin.bitcast[i64](bytes), 0) }
+        if b0 == 0x1b {
+            if len >= 2 {
+                let b1 = unsafe { ptr_load[u8](builtin.bitcast[i64](bytes), 1) }
+                let copy_n: usize = if (len - 2) > 48 { 48 } else { len - 2 }
+                if b1 == 91 {
+                    cat = TRACE_CAT_CSI
+                    let _ = summary.append_lit("CSI ")
+                    if copy_n > 0 { let _ = summary.append_bytes(bytes.wrapping_add(2), copy_n) }
+                } else if b1 == 93 {
+                    cat = TRACE_CAT_OSC
+                    let _ = summary.append_lit("OSC ")
+                    let mut osc_n: usize = copy_n
+                    if osc_n > 0 && unsafe { ptr_load[u8](builtin.bitcast[i64](bytes.wrapping_add(2)), builtin.bitcast[i64](osc_n - 1)) } == 7 {
+                        osc_n = osc_n - 1
+                    }
+                    if osc_n > 0 { let _ = summary.append_bytes(bytes.wrapping_add(2), osc_n) }
+                } else if b1 == 95 || b1 == 80 {
+                    cat = TRACE_CAT_APC_DCS
+                    if b1 == 95 { let _ = summary.append_lit("APC ") } else { let _ = summary.append_lit("DCS ") }
+                    if copy_n > 0 { let _ = summary.append_bytes(bytes.wrapping_add(2), copy_n) }
+                } else {
+                    cat = TRACE_CAT_ESC
+                    let _ = summary.append_lit("ESC ")
+                    let esc_n: usize = if (len - 1) > 16 { 16 } else { len - 1 }
+                    let _ = summary.append_bytes(bytes.wrapping_add(1), esc_n)
+                }
+            } else {
+                cat = TRACE_CAT_ESC
+                let _ = summary.set_lit("ESC")
+            }
+        } else if b0 < 32 {
+            cat = TRACE_CAT_CONTROL
+            let _ = summary.append_lit("CTRL 0x")
+            summary.append_u64_dec(b0 as u64)
+        } else {
+            cat = TRACE_CAT_TEXT
+            let copy_n: usize = if len > 48 { 48 } else { len }
+            let _ = summary.append_lit("TEXT ")
+            let _ = summary.append_bytes(bytes, copy_n)
+        }
+    }
+
+    if (cat & obj.filter_cat_mask) == 0 {
+        summary.destroy()
+        return false
+    }
+
+    let seq = obj.next_trace_seq
+    obj.next_trace_seq = obj.next_trace_seq + 1
+    let slot_idx: usize = if obj.traces_len < obj.max_traces {
+        let idx = obj.traces_len
+        obj.traces_len = obj.traces_len + 1
+        idx
+    } else {
+        builtin.lossy_to[usize]((seq - 1) % (obj.max_traces as u64))
+    }
+    unsafe {
+        let mut old = ptr_load[InspectorTraceSlotRaw](builtin.bitcast[i64](obj.traces_ptr), builtin.bitcast[i64](slot_idx))
+        if old.decoded.ptr != 0 { kova_pty_pal_free(old.decoded.ptr) }
+        ptr_store[InspectorTraceSlotRaw](builtin.bitcast[i64](obj.traces_ptr), builtin.bitcast[i64](slot_idx), InspectorTraceSlotRaw {
+            seq: seq,
+            timestamp_ms: timestamp_ms,
+            direction: direction,
+            category: cat,
+            masked: masked,
+            pad0: 0,
+            raw_byte_len: builtin.truncate[u32](len),
+            decoded: summary,
+        })
+        ptr_store[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0, obj)
+    }
+    return true
+}
+
+@export
+pub fn kova_terminal_inspector_trace_count(ins_ptr: usize) -> usize {
+    if ins_ptr == 0 { return 0 }
+    return unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }.traces_len
+}
+
+@export
+@io
+pub fn kova_terminal_inspector_get_trace(
+    ins_ptr: usize,
+    index: usize,
+    out_entry: usize,
+    out_decoded_buf: usize,
+    buf_cap: usize,
+) -> bool {
+    if ins_ptr == 0 { return false }
+    let obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    if index >= obj.traces_len { return false }
+    let slot = unsafe { ptr_load[InspectorTraceSlotRaw](builtin.bitcast[i64](obj.traces_ptr), builtin.bitcast[i64](index)) }
+    if out_entry != 0 {
+        unsafe {
+            ptr_store[InspectorTraceEntryC](builtin.bitcast[i64](out_entry), 0, InspectorTraceEntryC {
+                seq: slot.seq,
+                timestamp_ms: slot.timestamp_ms,
+                direction: slot.direction,
+                category: slot.category,
+                masked: slot.masked,
+                pad0: 0,
+                raw_byte_len: slot.raw_byte_len,
+            })
+        }
+    }
+    let _ = copy_to_cbuf_ret_full(slot.decoded.ptr, slot.decoded.len, out_decoded_buf, buf_cap)
+    return true
+}
+
+@export
+pub fn kova_terminal_inspector_record_perf(
+    ins_ptr: usize,
+    session: usize,
+    dirty_rows: u32,
+    glyph_draws: u32,
+    atlas_hits: u64,
+    atlas_misses: u64,
+    parse_us: u32,
+    render_us: u32,
+) -> bool {
+    if ins_ptr == 0 { return false }
+    let mut obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    if !obj.open { return false }
+    let mut sb_lines: u32 = 0
+    let mut sb_comp: u32 = 0
+    let mut sb_bytes: u64 = 0
+    let mut sb_saved: u64 = 0
+    if session != 0 {
+        let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+        sb_lines = builtin.truncate[u32](s.sb.lines_len)
+        sb_comp = s.sb.compressed_lines
+        sb_bytes = s.sb.active_bytes
+        sb_saved = s.sb.saved_compressed_bytes
+    }
+    obj.perf = InspectorPerfLedgerC {
+        dirty_rows_last_frame: dirty_rows,
+        glyph_draws_last_frame: glyph_draws,
+        atlas_hit_rate_permille: compute_atlas_hit_rate_permille(atlas_hits, atlas_misses),
+        parse_us: parse_us,
+        render_us: render_us,
+        scrollback_active_lines: sb_lines,
+        scrollback_compressed_lines: sb_comp,
+        pad0: 0,
+        atlas_hits: atlas_hits,
+        atlas_misses: atlas_misses,
+        scrollback_active_bytes: sb_bytes,
+        scrollback_saved_bytes: sb_saved,
+    }
+    unsafe { ptr_store[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0, obj) }
+    return true
+}
+
+@export
+pub fn kova_terminal_inspector_get_perf(ins_ptr: usize, out_perf: usize) -> bool {
+    if ins_ptr == 0 || out_perf == 0 { return false }
+    let obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    unsafe { ptr_store[InspectorPerfLedgerC](builtin.bitcast[i64](out_perf), 0, obj.perf) }
+    return true
+}
+
+@export
+@io
+pub fn kova_terminal_inspector_record_osc7501(
+    ins_ptr: usize,
+    payload: usize,
+    payload_len: usize,
+    now_ms: u64,
+) -> bool {
+    if ins_ptr == 0 || payload == 0 || payload_len == 0 { return false }
+    let mut obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    // Parse "agent=...;status=...;task=..." strictly read-only
+    let mut pos: usize = 0
+    unsafe {
+        while pos < payload_len {
+            let mut sep = pos
+            while sep < payload_len && ptr_load[u8](builtin.bitcast[i64](payload), builtin.bitcast[i64](sep)) != 59 {
+                sep = sep + 1
+            }
+            let mut eq = sep
+            let mut i = pos
+            while i < sep {
+                if ptr_load[u8](builtin.bitcast[i64](payload), builtin.bitcast[i64](i)) == 61 { eq = i; break }
+                i = i + 1
+            }
+            if eq > pos && eq < sep {
+                let kptr = payload.wrapping_add(pos)
+                let klen = eq - pos
+                let vptr = payload.wrapping_add(eq + 1)
+                let vlen = sep - (eq + 1)
+                if bytes_eq_lit(kptr, klen, "agent") {
+                    obj.osc7501_agent.clear()
+                    let _ = obj.osc7501_agent.append_bytes(vptr, vlen)
+                } else if bytes_eq_lit(kptr, klen, "status") {
+                    obj.osc7501_status.clear()
+                    let _ = obj.osc7501_status.append_bytes(vptr, vlen)
+                } else if bytes_eq_lit(kptr, klen, "task") {
+                    obj.osc7501_task.clear()
+                    let _ = obj.osc7501_task.append_bytes(vptr, vlen)
+                }
+            }
+            pos = sep + 1
+        }
+    }
+    obj.tel_meta.osc7501_updated_ms = now_ms
+    obj.tel_meta.detection_tier = 1
+    unsafe { ptr_store[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0, obj) }
+    return true
+}
+
+@export
+@io
+pub fn kova_terminal_inspector_record_osc7577(
+    ins_ptr: usize,
+    sig_state: u32,
+    signer_id: usize,
+) -> bool {
+    if ins_ptr == 0 { return false }
+    let mut obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    obj.tel_meta.osc7577_resume_present = true
+    obj.tel_meta.osc7577_sig_state = sig_state
+    obj.osc7577_signer.clear()
+    let slen = cstr_len(signer_id)
+    if slen > 0 { let _ = obj.osc7577_signer.append_bytes(signer_id, slen) }
+    unsafe { ptr_store[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0, obj) }
+    return true
+}
+
+@export
+@io
+pub fn kova_terminal_inspector_set_detection_tier(
+    ins_ptr: usize,
+    tier: u32,
+    label: usize,
+) -> bool {
+    if ins_ptr == 0 { return false }
+    let mut obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    obj.tel_meta.detection_tier = tier
+    obj.detection_label.clear()
+    let llen = cstr_len(label)
+    if llen > 0 { let _ = obj.detection_label.append_bytes(label, llen) }
+    unsafe { ptr_store[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0, obj) }
+    return true
+}
+
+@export
+@io
+pub fn kova_terminal_inspector_get_agent_telemetry(
+    ins_ptr: usize,
+    out_meta: usize,
+    out_agent_buf: usize,
+    agent_cap: usize,
+    out_status_buf: usize,
+    status_cap: usize,
+    out_signer_buf: usize,
+    signer_cap: usize,
+) -> bool {
+    if ins_ptr == 0 { return false }
+    let obj = unsafe { ptr_load[TerminalInspectorObj](builtin.bitcast[i64](ins_ptr), 0) }
+    if out_meta != 0 {
+        unsafe { ptr_store[InspectorAgentTelemetryC](builtin.bitcast[i64](out_meta), 0, obj.tel_meta) }
+    }
+    let _ = copy_to_cbuf_ret_full(obj.osc7501_agent.ptr, obj.osc7501_agent.len, out_agent_buf, agent_cap)
+    let _ = copy_to_cbuf_ret_full(obj.osc7501_status.ptr, obj.osc7501_status.len, out_status_buf, status_cap)
+    let _ = copy_to_cbuf_ret_full(obj.osc7577_signer.ptr, obj.osc7577_signer.len, out_signer_buf, signer_cap)
+    return true
+}
+
+// Controlled Agent Structured Session & On-Demand CDP/A11y Semantic Viewport Bridge C11 ABI
+@repr(c)
+struct AgentTokenRaw {
+    token_id: u32,
+    caps_mask: u32,
+    expires_at_ms: u64,
+    revoked: bool,
+    pad0: u8,
+    pad1: u16,
+    pad2: u32,
+    secret: RawBuf,
+}
+
+@repr(c)
+struct AgentOpRaw {
+    op_id: u64,
+    token_id: u32,
+    state: u32, // 0=Running, 1=Exited, 2=CanceledByHumanTakeover
+    exit_code: i32,
+    pad0: u32,
+    block_id: u64,
+}
+
+@repr(c)
+struct AgentAuditRaw {
+    seq: u64,
+    timestamp_ms: u64,
+    token_id: u32,
+    outcome: u32,
+    actor: RawBuf,
+    action: RawBuf,
+    detail: RawBuf,
+}
+
+@repr(c)
+pub struct AgentAuditEntryC {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub token_id: u32,
+    pub outcome: u32,
+}
+
+@repr(c)
+struct AgentBridgeObj {
+    next_op_id: u64,
+    next_audit_seq: u64,
+    pty_echo_enabled: bool,
+    sensitive_prompt_override: bool,
+    human_takeover_active: bool,
+    pad0: u8,
+    interrupts_sent: u32,
+    tokens_ptr: usize,
+    tokens_len: usize,
+    tokens_cap: usize,
+    ops_ptr: usize,
+    ops_len: usize,
+    ops_cap: usize,
+    audits_ptr: usize,
+    audits_len: usize,
+    audits_cap: usize,
+}
+
+@io
+fn agent_bridge_push_audit(
+    mut br: AgentBridgeObj,
+    ts_ms: u64,
+    actor_lit: String,
+    token_id: u32,
+    action_lit: String,
+    detail_ptr: usize,
+    detail_len: usize,
+    outcome: u32,
+) -> AgentBridgeObj {
+    if br.audits_len >= br.audits_cap {
+        let next: usize = if br.audits_cap == 0 { 16 } else { br.audits_cap.wrapping_mul(2) }
+        let elem = builtin.bitcast[usize](sizeof[AgentAuditRaw]())
+        let np = unsafe { if br.audits_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(br.audits_ptr, next * elem) } }
+        if np == 0 { return br }
+        br.audits_ptr = np
+        br.audits_cap = next
+    }
+    let mut ab = RawBuf.empty(); let _ = ab.set_lit(actor_lit)
+    let mut act = RawBuf.empty(); let _ = act.set_lit(action_lit)
+    let mut det = RawBuf.empty()
+    if detail_ptr != 0 && detail_len > 0 { let _ = det.append_bytes(detail_ptr, detail_len) }
+    let seq = br.next_audit_seq
+    br.next_audit_seq = br.next_audit_seq + 1
+    unsafe {
+        ptr_store[AgentAuditRaw](builtin.bitcast[i64](br.audits_ptr), builtin.bitcast[i64](br.audits_len), AgentAuditRaw {
+            seq: seq,
+            timestamp_ms: ts_ms,
+            token_id: token_id,
+            outcome: outcome,
+            actor: ab,
+            action: act,
+            detail: det,
+        })
+    }
+    br.audits_len = br.audits_len + 1
+    return br
+}
+
+fn agent_bridge_secret_eq(stored: RawBuf, cstr: usize, clen: usize) -> bool {
+    if stored.len != clen || clen == 0 || stored.ptr == 0 || cstr == 0 { return false }
+    let mut diff: u8 = 0
+    let mut i: usize = 0
+    unsafe {
+        while i < clen {
+            let a = ptr_load[u8](builtin.bitcast[i64](stored.ptr), builtin.bitcast[i64](i))
+            let b = ptr_load[u8](builtin.bitcast[i64](cstr), builtin.bitcast[i64](i))
+            diff = diff | (a ^ b)
+            i = i + 1
+        }
+    }
+    return diff == 0
+}
+
+fn agent_bridge_check_auth(
+    br: AgentBridgeObj,
+    token_id: u32,
+    secret_cstr: usize,
+    required_cap: u32,
+    now_ms: u64,
+) -> bool {
+    let slen = cstr_len(secret_cstr)
+    if token_id == 0 || slen == 0 { return false }
+    let mut i: usize = 0
+    unsafe {
+        while i < br.tokens_len {
+            let t = ptr_load[AgentTokenRaw](builtin.bitcast[i64](br.tokens_ptr), builtin.bitcast[i64](i))
+            if t.token_id == token_id {
+                if t.revoked { return false }
+                if t.expires_at_ms > 0 && now_ms > t.expires_at_ms { return false }
+                if (t.caps_mask & required_cap) != required_cap { return false }
+                return agent_bridge_secret_eq(t.secret, secret_cstr, slen)
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+fn agent_bridge_is_sensitive(br: AgentBridgeObj, session: usize) -> bool {
+    if !br.pty_echo_enabled || br.sensitive_prompt_override { return true }
+    if session != 0 && vt_cursor_row_has_secret_prompt(session) { return true }
+    return false
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_create() -> usize {
+    let ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[AgentBridgeObj]())) }
+    if ptr == 0 { return 0 }
+    let mut br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](ptr), 0) }
+    br.next_op_id = 1
+    br.next_audit_seq = 1
+    br.pty_echo_enabled = true
+    unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](ptr), 0, br) }
+    return ptr
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_destroy(br_ptr: usize) -> void {
+    if br_ptr == 0 { return }
+    let br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < br.tokens_len {
+            let mut t = ptr_load[AgentTokenRaw](builtin.bitcast[i64](br.tokens_ptr), builtin.bitcast[i64](i))
+            if t.secret.ptr != 0 {
+                let _ = memset(t.secret.ptr, 0, t.secret.len)
+                kova_pty_pal_free(t.secret.ptr)
+            }
+            i = i + 1
+        }
+        let mut k: usize = 0
+        while k < br.audits_len {
+            let mut a = ptr_load[AgentAuditRaw](builtin.bitcast[i64](br.audits_ptr), builtin.bitcast[i64](k))
+            if a.actor.ptr != 0 { kova_pty_pal_free(a.actor.ptr) }
+            if a.action.ptr != 0 { kova_pty_pal_free(a.action.ptr) }
+            if a.detail.ptr != 0 { kova_pty_pal_free(a.detail.ptr) }
+            k = k + 1
+        }
+        if br.tokens_ptr != 0 { kova_pty_pal_free(br.tokens_ptr) }
+        if br.ops_ptr != 0 { kova_pty_pal_free(br.ops_ptr) }
+        if br.audits_ptr != 0 { kova_pty_pal_free(br.audits_ptr) }
+        kova_pty_pal_free(br_ptr)
+    }
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_register_token(
+    br_ptr: usize,
+    token_id: u32,
+    secret_cstr: usize,
+    caps_mask: u32,
+    expires_at_ms: u64,
+    from_terminal_output: bool,
+    now_ms: u64,
+) -> u32 {
+    if br_ptr == 0 { return 1 }
+    let mut br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    if from_terminal_output {
+        br = agent_bridge_push_audit(br, now_ms, "UntrustedOutput", token_id, "register_token", 0, 0, 4)
+        unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+        return 4 // ERR_UNTRUSTED_OUTPUT_BLOCKED
+    }
+    let slen = cstr_len(secret_cstr)
+    if token_id == 0 || slen == 0 { return 1 }
+    if br.tokens_len >= br.tokens_cap {
+        let next: usize = if br.tokens_cap == 0 { 8 } else { br.tokens_cap.wrapping_mul(2) }
+        let elem = builtin.bitcast[usize](sizeof[AgentTokenRaw]())
+        let np = unsafe { if br.tokens_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(br.tokens_ptr, next * elem) } }
+        if np == 0 { return 1 }
+        br.tokens_ptr = np
+        br.tokens_cap = next
+    }
+    let mut sbuf = RawBuf.empty()
+    let _ = sbuf.append_bytes(secret_cstr, slen)
+    unsafe {
+        ptr_store[AgentTokenRaw](builtin.bitcast[i64](br.tokens_ptr), builtin.bitcast[i64](br.tokens_len), AgentTokenRaw {
+            token_id: token_id,
+            caps_mask: caps_mask,
+            expires_at_ms: expires_at_ms,
+            revoked: false,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+            secret: sbuf,
+        })
+    }
+    br.tokens_len = br.tokens_len + 1
+    br = agent_bridge_push_audit(br, now_ms, "Host", token_id, "register_token", 0, 0, 0)
+    unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+    return 0
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_revoke_token(br_ptr: usize, token_id: u32, now_ms: u64) -> bool {
+    if br_ptr == 0 || token_id == 0 { return false }
+    let mut br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < br.tokens_len {
+            let mut t = ptr_load[AgentTokenRaw](builtin.bitcast[i64](br.tokens_ptr), builtin.bitcast[i64](i))
+            if t.token_id == token_id {
+                t.revoked = true
+                ptr_store[AgentTokenRaw](builtin.bitcast[i64](br.tokens_ptr), builtin.bitcast[i64](i), t)
+                br = agent_bridge_push_audit(br, now_ms, "Host", token_id, "revoke_token", 0, 0, 0)
+                ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br)
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_terminal_agent_bridge_set_privacy_state(
+    br_ptr: usize,
+    pty_echo_enabled: bool,
+    sensitive_prompt_override: bool,
+) -> void {
+    if br_ptr == 0 { return }
+    let mut br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    br.pty_echo_enabled = pty_echo_enabled
+    br.sensitive_prompt_override = sensitive_prompt_override
+    unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_submit_command(
+    br_ptr: usize,
+    session: usize,
+    pty_actor: usize,
+    token_id: u32,
+    secret_cstr: usize,
+    cmd_utf8: usize,
+    cmd_len: usize,
+    block_id: u64,
+    from_terminal_output: bool,
+    now_ms: u64,
+    out_op_id: usize,
+) -> u32 {
+    if br_ptr == 0 { return 1 }
+    let mut br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    if from_terminal_output {
+        br = agent_bridge_push_audit(br, now_ms, "UntrustedOutput", token_id, "submit_command", 0, 0, 4)
+        unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+        return 4
+    }
+    if !agent_bridge_check_auth(br, token_id, secret_cstr, AGENT_CAP_SUBMIT_CMD, now_ms) {
+        br = agent_bridge_push_audit(br, now_ms, "Agent", token_id, "submit_command", 0, 0, 1)
+        unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+        return 1
+    }
+    if br.human_takeover_active {
+        br = agent_bridge_push_audit(br, now_ms, "Agent", token_id, "submit_command", 0, 0, 3)
+        unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+        return 3
+    }
+    if agent_bridge_is_sensitive(br, session) {
+        br = agent_bridge_push_audit(br, now_ms, "Agent", token_id, "submit_command", 0, 0, 2)
+        unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+        return 2
+    }
+
+    if br.ops_len >= br.ops_cap {
+        let next: usize = if br.ops_cap == 0 { 16 } else { br.ops_cap.wrapping_mul(2) }
+        let elem = builtin.bitcast[usize](sizeof[AgentOpRaw]())
+        let np = unsafe { if br.ops_ptr == 0 { kova_pty_pal_calloc(next, elem) } else { realloc(br.ops_ptr, next * elem) } }
+        if np == 0 { return 1 }
+        br.ops_ptr = np
+        br.ops_cap = next
+    }
+    let op_id = br.next_op_id
+    br.next_op_id = br.next_op_id + 1
+    unsafe {
+        ptr_store[AgentOpRaw](builtin.bitcast[i64](br.ops_ptr), builtin.bitcast[i64](br.ops_len), AgentOpRaw {
+            op_id: op_id,
+            token_id: token_id,
+            state: 0,
+            exit_code: 0,
+            pad0: 0,
+            block_id: block_id,
+        })
+    }
+    br.ops_len = br.ops_len + 1
+    br = agent_bridge_push_audit(br, now_ms, "Agent", token_id, "submit_command", cmd_utf8, cmd_len, 0)
+    unsafe {
+        ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br)
+        if out_op_id != 0 { ptr_store[u64](builtin.bitcast[i64](out_op_id), 0, op_id) }
+    }
+    if cmd_utf8 != 0 && cmd_len > 0 {
+        if pty_actor != 0 {
+            let _ = kova_pty_actor_write(pty_actor, cmd_utf8, cmd_len)
+        } else if session != 0 {
+            let _ = vt_session_feed_fast(session, cmd_utf8, cmd_len)
+        }
+    }
+    return 0
+}
+
+@export
+pub fn kova_terminal_agent_bridge_mark_op_exited(br_ptr: usize, op_id: u64, exit_code: i32) -> bool {
+    if br_ptr == 0 || op_id == 0 { return false }
+    let br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    let mut i: usize = 0
+    unsafe {
+        while i < br.ops_len {
+            let mut op = ptr_load[AgentOpRaw](builtin.bitcast[i64](br.ops_ptr), builtin.bitcast[i64](i))
+            if op.op_id == op_id {
+                op.state = 1
+                op.exit_code = exit_code
+                ptr_store[AgentOpRaw](builtin.bitcast[i64](br.ops_ptr), builtin.bitcast[i64](i), op)
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@export
+pub fn kova_terminal_agent_bridge_await_block_exit(
+    br_ptr: usize,
+    token_id: u32,
+    secret_cstr: usize,
+    op_id: u64,
+    now_ms: u64,
+    out_op_state: usize,
+    out_exit_code: usize,
+) -> u32 {
+    if br_ptr == 0 { return 1 }
+    let br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    if !agent_bridge_check_auth(br, token_id, secret_cstr, AGENT_CAP_SUBMIT_CMD, now_ms) { return 1 }
+    let mut i: usize = 0
+    unsafe {
+        while i < br.ops_len {
+            let op = ptr_load[AgentOpRaw](builtin.bitcast[i64](br.ops_ptr), builtin.bitcast[i64](i))
+            if op.op_id == op_id {
+                if out_op_state != 0 { ptr_store[u32](builtin.bitcast[i64](out_op_state), 0, op.state) }
+                if out_exit_code != 0 { ptr_store[i32](builtin.bitcast[i64](out_exit_code), 0, op.exit_code) }
+                return if op.state == 2 { 6 } else { 0 }
+            }
+            i = i + 1
+        }
+    }
+    return 5 // ERR_BLOCK_NOT_FOUND
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_read_block_output(
+    br_ptr: usize,
+    session: usize,
+    token_id: u32,
+    secret_cstr: usize,
+    block_id: u64,
+    now_ms: u64,
+    out_block: usize,
+) -> u32 {
+    if br_ptr == 0 { return 1 }
+    let mut br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    if !agent_bridge_check_auth(br, token_id, secret_cstr, AGENT_CAP_READ_BLOCK, now_ms) {
+        br = agent_bridge_push_audit(br, now_ms, "Agent", token_id, "read_block", 0, 0, 1)
+        unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+        return 1
+    }
+    if agent_bridge_is_sensitive(br, session) {
+        br = agent_bridge_push_audit(br, now_ms, "Agent", token_id, "read_block", 0, 0, 2)
+        unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+        return 2
+    }
+    if session == 0 || out_block == 0 { return 5 }
+    let cnt = kova_vt_session_block_count(session)
+    let mut idx: usize = 0
+    while idx < cnt {
+        if kova_vt_session_get_block(session, idx, out_block) {
+            let found_id = unsafe { ptr_load[u64](builtin.bitcast[i64](out_block), 0) }
+            if found_id == block_id { return 0 }
+        }
+        idx = idx + 1
+    }
+    return 5
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_read_viewport_cdp_json(
+    br_ptr: usize,
+    session: usize,
+    token_id: u32,
+    secret_cstr: usize,
+    now_ms: u64,
+    out_json_buf: usize,
+    buf_cap: usize,
+    out_written: usize,
+) -> u32 {
+    if out_json_buf != 0 && buf_cap > 0 { unsafe { ptr_store[u8](builtin.bitcast[i64](out_json_buf), 0, 0) } }
+    if out_written != 0 { unsafe { ptr_store[usize](builtin.bitcast[i64](out_written), 0, 0) } }
+    if br_ptr == 0 { return 1 }
+    let mut br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    if !agent_bridge_check_auth(br, token_id, secret_cstr, AGENT_CAP_READ_VIEWPORT, now_ms) {
+        br = agent_bridge_push_audit(br, now_ms, "Agent", token_id, "read_viewport_cdp", 0, 0, 1)
+        unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+        return 1
+    }
+    if agent_bridge_is_sensitive(br, session) {
+        br = agent_bridge_push_audit(br, now_ms, "Agent", token_id, "read_viewport_cdp", 0, 0, 2)
+        unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+        return 2
+    }
+    if session == 0 { return 5 }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+
+    let mut out = RawBuf.empty()
+    let _ = out.append_lit("{\"schema\":\"kova.terminal.cdp_viewport.v1\",\"cols\":")
+    out.append_u64_dec(s.cols as u64)
+    let _ = out.append_lit(",\"rows\":")
+    out.append_u64_dec(s.rows as u64)
+    let _ = out.append_lit(",\"cursor_col\":")
+    out.append_u64_dec(p.cursor_col as u64)
+    let _ = out.append_lit(",\"cursor_row\":")
+    out.append_u64_dec(p.cursor_row as u64)
+    let _ = out.append_lit(",\"alternate_screen\":")
+    if s.use_alternate { let _ = out.append_lit("true") } else { let _ = out.append_lit("false") }
+    let _ = out.append_lit(",\"sensitive_locked\":false,\"lines\":[")
+
+    let row_cap: usize = ((s.cols as usize) * 4) + 16
+    let row_tmp = unsafe { kova_pty_pal_calloc(row_cap, 1) }
+    let mut r: u32 = 0
+    while r < s.rows {
+        if r > 0 { let _ = out.push_u8(44) }
+        let _ = out.push_u8(34)
+        if row_tmp != 0 {
+            let rlen = kova_terminal_project_a11y_row(session, r, row_tmp, row_cap)
+            let copy_n = if rlen < row_cap { rlen } else { row_cap - 1 }
+            let mut k: usize = 0
+            unsafe {
+                while k < copy_n {
+                    let b = ptr_load[u8](builtin.bitcast[i64](row_tmp), builtin.bitcast[i64](k))
+                    if b == 34 { let _ = out.append_lit("\\\"") }
+                    else if b == 92 { let _ = out.append_lit("\\\\") }
+                    else if b == 10 { let _ = out.append_lit("\\n") }
+                    else if b == 13 { let _ = out.append_lit("\\r") }
+                    else if b == 9 { let _ = out.append_lit("\\t") }
+                    else if b >= 32 { let _ = out.push_u8(b) }
+                    k = k + 1
+                }
+            }
+        }
+        let _ = out.push_u8(34)
+        r = r + 1
+    }
+    if row_tmp != 0 { unsafe { kova_pty_pal_free(row_tmp) } }
+    let _ = out.append_lit("]}")
+    let full = copy_to_cbuf_ret_full(out.ptr, out.len, out_json_buf, buf_cap)
+    out.destroy()
+    if out_written != 0 { unsafe { ptr_store[usize](builtin.bitcast[i64](out_written), 0, full) } }
+    return 0
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_send_interrupt(
+    br_ptr: usize,
+    pty_actor: usize,
+    token_id: u32,
+    secret_cstr: usize,
+    now_ms: u64,
+) -> u32 {
+    if br_ptr == 0 { return 1 }
+    let mut br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    if !agent_bridge_check_auth(br, token_id, secret_cstr, AGENT_CAP_INTERRUPT, now_ms) {
+        br = agent_bridge_push_audit(br, now_ms, "Agent", token_id, "send_interrupt", 0, 0, 1)
+        unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+        return 1
+    }
+    br.interrupts_sent = br.interrupts_sent + 1
+    br = agent_bridge_push_audit(br, now_ms, "Agent", token_id, "send_interrupt", 0, 0, 0)
+    unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+    if pty_actor != 0 { let _ = kova_pty_actor_send_sigint(pty_actor) }
+    return 0
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_human_takeover(
+    br_ptr: usize,
+    pty_actor: usize,
+    now_ms: u64,
+) -> u32 {
+    if br_ptr == 0 { return 0 }
+    let mut br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    br.human_takeover_active = true
+    br.interrupts_sent = br.interrupts_sent + 1
+    let mut canceled: u32 = 0
+    let mut i: usize = 0
+    unsafe {
+        while i < br.ops_len {
+            let mut op = ptr_load[AgentOpRaw](builtin.bitcast[i64](br.ops_ptr), builtin.bitcast[i64](i))
+            if op.state == 0 {
+                op.state = 2
+                ptr_store[AgentOpRaw](builtin.bitcast[i64](br.ops_ptr), builtin.bitcast[i64](i), op)
+                canceled = canceled + 1
+            }
+            i = i + 1
+        }
+    }
+    br = agent_bridge_push_audit(br, now_ms, "Human", 0, "human_takeover_interrupt", 0, 0, 0)
+    unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+    if pty_actor != 0 { let _ = kova_pty_actor_send_sigint(pty_actor) }
+    return canceled
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_resume_agent(br_ptr: usize, now_ms: u64) -> void {
+    if br_ptr == 0 { return }
+    let mut br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    br.human_takeover_active = false
+    br = agent_bridge_push_audit(br, now_ms, "Human", 0, "resume_agent", 0, 0, 0)
+    unsafe { ptr_store[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0, br) }
+}
+
+@export
+pub fn kova_terminal_agent_bridge_audit_count(br_ptr: usize) -> usize {
+    if br_ptr == 0 { return 0 }
+    return unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }.audits_len
+}
+
+@export
+@io
+pub fn kova_terminal_agent_bridge_get_audit(
+    br_ptr: usize,
+    index: usize,
+    out_entry: usize,
+    out_actor_buf: usize,
+    actor_cap: usize,
+    out_action_buf: usize,
+    action_cap: usize,
+    out_detail_buf: usize,
+    detail_cap: usize,
+) -> bool {
+    if br_ptr == 0 { return false }
+    let br = unsafe { ptr_load[AgentBridgeObj](builtin.bitcast[i64](br_ptr), 0) }
+    if index >= br.audits_len { return false }
+    let a = unsafe { ptr_load[AgentAuditRaw](builtin.bitcast[i64](br.audits_ptr), builtin.bitcast[i64](index)) }
+    if out_entry != 0 {
+        unsafe {
+            ptr_store[AgentAuditEntryC](builtin.bitcast[i64](out_entry), 0, AgentAuditEntryC {
+                seq: a.seq,
+                timestamp_ms: a.timestamp_ms,
+                token_id: a.token_id,
+                outcome: a.outcome,
+            })
+        }
+    }
+    let _ = copy_to_cbuf_ret_full(a.actor.ptr, a.actor.len, out_actor_buf, actor_cap)
+    let _ = copy_to_cbuf_ret_full(a.action.ptr, a.action.len, out_action_buf, action_cap)
+    let _ = copy_to_cbuf_ret_full(a.detail.ptr, a.detail.len, out_detail_buf, detail_cap)
+    return true
 }
