@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
+
 #if !defined(_WIN32)
 #if !defined(_XOPEN_SOURCE) || _XOPEN_SOURCE < 700
 #undef _XOPEN_SOURCE
@@ -26,6 +30,62 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <pthread.h>
+
+static pthread_once_t g_mono_font_hygiene_once = PTHREAD_ONCE_INIT;
+
+static void apply_linux_mono_font_hygiene_once(void) {
+    typedef int (*fc_init_fn)(void);
+    typedef void* (*fc_get_current_fn)(void);
+    typedef int (*fc_parse_mem_fn)(void*, const unsigned char*, int);
+    typedef void (*pango_fm_set_def_fn)(void*);
+
+    fc_init_fn fn_fc_init = (fc_init_fn)dlsym(RTLD_DEFAULT, "FcInit");
+    fc_get_current_fn fn_fc_cur = (fc_get_current_fn)dlsym(RTLD_DEFAULT, "FcConfigGetCurrent");
+    fc_parse_mem_fn fn_fc_parse = (fc_parse_mem_fn)dlsym(RTLD_DEFAULT, "FcConfigParseAndLoadFromMemory");
+    if (!fn_fc_cur || !fn_fc_parse) return;
+    if (fn_fc_init) (void)fn_fc_init();
+    void* cfg = fn_fc_cur();
+    if (!cfg) return;
+
+    /* Strip bare ASCII Emoji-Keycap base characters ('#', '*', '0'..'9') from Color Emoji fonts
+     * so Pango never hijacks ASCII digits, timestamps, IPs, or git SHAs into double-width color
+     * bitmaps when "Noto Color Emoji" appears in the monospace fallback list. */
+    static const char kFcEmojiAsciiStripXml[] =
+        "<?xml version=\"1.0\"?>\n"
+        "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n"
+        "<fontconfig>\n"
+        "  <match target=\"font\">\n"
+        "    <test name=\"family\" compare=\"contains\"><string>Color Emoji</string></test>\n"
+        "    <edit name=\"charset\" mode=\"assign\">\n"
+        "      <minus>\n"
+        "        <name>charset</name>\n"
+        "        <charset>\n"
+        "          <int>0x23</int>\n"
+        "          <int>0x2A</int>\n"
+        "          <range><int>0x30</int><int>0x39</int></range>\n"
+        "        </charset>\n"
+        "      </minus>\n"
+        "    </edit>\n"
+        "  </match>\n"
+        "</fontconfig>\n";
+
+    if (fn_fc_parse(cfg, (const unsigned char*)kFcEmojiAsciiStripXml, 1) != 0) {
+        pango_fm_set_def_fn fn_fm_set =
+            (pango_fm_set_def_fn)dlsym(RTLD_DEFAULT, "pango_cairo_font_map_set_default");
+        if (fn_fm_set) fn_fm_set(NULL);
+    }
+}
+#endif
+
+void kova_pal_ensure_mono_font_hygiene(void) {
+#if defined(__linux__)
+    (void)pthread_once(&g_mono_font_hygiene_once, apply_linux_mono_font_hygiene_once);
+#endif
+}
 
 void kova_pal_graphics_free(void* ptr) {
     free(ptr);

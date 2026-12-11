@@ -5,7 +5,7 @@
 package x.terminal.view.sticky_header
 
 import x.terminal.core.raw_mem.{
-    MonoBgSpanC, MonoGlyphInstC,
+    ATTR_WIDE_CONT, MonoBgSpanC, MonoGlyphInstC, VtCellC,
     kova_pty_pal_calloc, realloc,
 }
 import x.terminal.core.vt_engine.{CommandBlockRaw, VtSessionObj}
@@ -92,14 +92,14 @@ fn compute_header_surface_rgb(bg_rgb: u32) -> u32 {
     let b = bg_rgb & 0xff
     let luma = (r * 299 + g * 587 + b * 114) / 1000
     if luma < 128 {
-        let nr = if r + 24 < 255 { r + 24 } else { 255 }
-        let ng = if g + 28 < 255 { g + 28 } else { 255 }
-        let nb = if b + 36 < 255 { b + 36 } else { 255 }
+        let nr: u32 = if r + 24 < 255 { r + 24 } else { 255 }
+        let ng: u32 = if g + 28 < 255 { g + 28 } else { 255 }
+        let nb: u32 = if b + 36 < 255 { b + 36 } else { 255 }
         return (nr << 16) | (ng << 8) | nb
     }
-    let nr = if r > 18 { r - 18 } else { 0 }
-    let ng = if g > 18 { g - 18 } else { 0 }
-    let nb = if b > 14 { b - 14 } else { 0 }
+    let nr: u32 = if r > 18 { r - 18 } else { 0 }
+    let ng: u32 = if g > 18 { g - 18 } else { 0 }
+    let nb: u32 = if b > 14 { b - 14 } else { 0 }
     return (nr << 16) | (ng << 8) | nb
 }
 
@@ -162,6 +162,115 @@ fn emit_ascii_u64(
     return (glyph_count, col)
 }
 
+/// Fallback command text extractor for pure OSC 133 shells (which emit 133;A/B/C/D without VS Code 633;E):
+/// recovers the executed command slice directly from `b.prompt_row` in compressed scrollback.
+@io
+fn emit_osc133_prompt_row_command(
+    mut s: VtSessionObj,
+    prompt_row: i32,
+    mut glyph_count: u32,
+    mut col: u32,
+    cmd_max_col: u32,
+    fg_rgba: u32,
+) -> (VtSessionObj, u32, u32, bool) {
+    if prompt_row >= 0 || s.sb.lines_len == 0 {
+        return (s, glyph_count, col, false)
+    }
+    let sb_i_signed: i64 = (builtin.bitcast[i64](s.sb.lines_len)) + (prompt_row as i64)
+    if sb_i_signed < 0 {
+        return (s, glyph_count, col, false)
+    }
+    let sb_idx = builtin.bitcast[usize](sb_i_signed)
+    if sb_idx >= s.sb.lines_len {
+        return (s, glyph_count, col, false)
+    }
+    let m = s.sb.get_meta(sb_idx)
+    let mut need: usize = s.cols as usize
+    if (m.cols as usize) > need { need = m.cols as usize }
+    if need < 64 { need = 64 }
+    let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+    if s.sb_row_scratch_cap < need {
+        let np = unsafe {
+            if s.sb_row_scratch_ptr == 0 {
+                kova_pty_pal_calloc(need, cell_sz)
+            } else {
+                realloc(s.sb_row_scratch_ptr, need * cell_sz)
+            }
+        }
+        if np != 0 {
+            s.sb_row_scratch_ptr = np
+            s.sb_row_scratch_cap = need
+        }
+    }
+    if s.sb_row_scratch_ptr == 0 {
+        return (s, glyph_count, col, false)
+    }
+    let got = s.sb.materialize_row(sb_idx, s.sb_row_scratch_ptr, s.sb_row_scratch_cap)
+    if got == 0 {
+        return (s, glyph_count, col, false)
+    }
+
+    let mut end_c = got
+    unsafe {
+        while end_c > 0 {
+            let cell = ptr_load[VtCellC](builtin.bitcast[i64](s.sb_row_scratch_ptr), builtin.bitcast[i64](end_c - 1))
+            if (cell.attrs & ATTR_WIDE_CONT) == 0 && cell.codepoint > 32 {
+                break
+            }
+            end_c = end_c - 1
+        }
+    }
+    if end_c == 0 {
+        return (s, glyph_count, col, false)
+    }
+
+    // Locate standard shell prompt suffix ("$ ", "% ", "# ", "❯ ") so prompt user@host:cwd prefix is stripped
+    let mut cmd_start: usize = 0
+    let mut j: usize = 0
+    unsafe {
+        while (j + 1) < end_c {
+            let c0 = ptr_load[VtCellC](builtin.bitcast[i64](s.sb_row_scratch_ptr), builtin.bitcast[i64](j)).codepoint
+            let c1 = ptr_load[VtCellC](builtin.bitcast[i64](s.sb_row_scratch_ptr), builtin.bitcast[i64](j + 1)).codepoint
+            let is_sigil = (c0 == 36) || (c0 == 37) || (c0 == 35) || (c0 == 0x276f)
+            if is_sigil && c1 <= 32 {
+                cmd_start = j + 2
+                break
+            }
+            j = j + 1
+        }
+        while cmd_start < end_c {
+            let c0 = ptr_load[VtCellC](builtin.bitcast[i64](s.sb_row_scratch_ptr), builtin.bitcast[i64](cmd_start)).codepoint
+            if c0 > 32 { break }
+            cmd_start = cmd_start + 1
+        }
+    }
+    if cmd_start >= end_c {
+        return (s, glyph_count, col, false)
+    }
+
+    let mut k = cmd_start
+    let mut emitted = false
+    unsafe {
+        while k < end_c && col < cmd_max_col {
+            let cell = ptr_load[VtCellC](builtin.bitcast[i64](s.sb_row_scratch_ptr), builtin.bitcast[i64](k))
+            if (cell.attrs & ATTR_WIDE_CONT) == 0 {
+                let cp = cell.codepoint
+                if cp >= 32 && cp < 127 {
+                    glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, cp, fg_rgba, 1)
+                    col = col + 1
+                    emitted = true
+                } else if cp >= 127 {
+                    glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, 63, fg_rgba, 1)
+                    col = col + 1
+                    emitted = true
+                }
+            }
+            k = k + 1
+        }
+    }
+    return (s, glyph_count, col, emitted)
+}
+
 @io
 pub fn emit_sticky_header_overlay(
     mut s: VtSessionObj,
@@ -200,7 +309,24 @@ pub fn emit_sticky_header_overlay(
         return (s, bg_total, glyph_count)
     }
 
-    // Filter out underlying row-0 glyphs in-place so terminal content never bleeds through the header
+    // Filter out underlying row-0 background/selection/cursor spans and row-0 glyphs in-place
+    // so terminal content never bleeds through or over the pinned Sticky Command Header.
+    let mut write_b: u32 = 0
+    let mut read_b: u32 = 0
+    unsafe {
+        while read_b < bg_total {
+            let sp = ptr_load[MonoBgSpanC](builtin.bitcast[i64](s.render_bg_ptr), read_b as i64)
+            if sp.row != 0 {
+                if write_b != read_b {
+                    ptr_store[MonoBgSpanC](builtin.bitcast[i64](s.render_bg_ptr), write_b as i64, sp)
+                }
+                write_b = write_b + 1
+            }
+            read_b = read_b + 1
+        }
+    }
+    bg_total = write_b
+
     let mut write_g: u32 = 0
     let mut read_g: u32 = 0
     unsafe {
@@ -217,14 +343,14 @@ pub fn emit_sticky_header_overlay(
     }
     glyph_count = write_g
 
-    // Opaque full-width header background bar on row 0 (layer 2)
+    // Opaque full-width header background bar on row 0 (layer 0: drawn BEFORE header glyphs!)
     let hdr_bg = compute_header_surface_rgb(theme_bg_rgb)
     unsafe {
         ptr_store[MonoBgSpanC](builtin.bitcast[i64](s.render_bg_ptr), bg_total as i64, MonoBgSpanC {
             row: 0,
             start_col: 0,
             span_cols: builtin.truncate[u16](s.cols),
-            layer: 2,
+            layer: 0,
             rgba8: (hdr_bg << 8) | 0xff,
             radius_px: 0.0,
         })
@@ -252,7 +378,7 @@ pub fn emit_sticky_header_overlay(
         col = col + 2
     }
 
-    // Command text (ASCII fast render; non-ASCII replaced safely or decoded)
+    // Command text: prefer explicit OSC 633;E `cmd_buf`, else extract from OSC 133 `prompt_row` in scrollback
     if b.cmd_buf.len > 0 && b.cmd_buf.ptr != 0 {
         let mut bi: usize = 0
         while bi < b.cmd_buf.len && col < cmd_max_col {
@@ -270,12 +396,20 @@ pub fn emit_sticky_header_overlay(
             bi = bi + 1
         }
     } else {
-        // Fallback label "#<block_id>"
-        glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, 35, fg_rgba, 1)
-        col = col + 1
-        let (g1, c1) = emit_ascii_u64(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, cmd_max_col, b.block_id, fg_rgba, 1)
-        glyph_count = g1
-        col = c1
+        let (s_rec, g_rec, c_rec, got_cmd) = emit_osc133_prompt_row_command(
+            s, b.prompt_row, glyph_count, col, cmd_max_col, fg_rgba,
+        )
+        s = s_rec
+        glyph_count = g_rec
+        col = c_rec
+        if !got_cmd {
+            // Fallback label "#<block_id>"
+            glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, 35, fg_rgba, 1)
+            col = col + 1
+            let (g1, c1) = emit_ascii_u64(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, cmd_max_col, b.block_id, fg_rgba, 1)
+            glyph_count = g1
+            col = c1
+        }
     }
 
     // Right-side status badge + duration
