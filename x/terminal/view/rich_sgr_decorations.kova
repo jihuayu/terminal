@@ -1,0 +1,234 @@
+//! Rich SGR Text Attributes & Decoration Renderer (TERMINA-8):
+//! Dim/Faint fg blending, Hidden/Conceal glyph suppression, Single/Double/Undercurl/Dotted/Dashed
+//! underlines with independent SGR 58 color, Strikethrough (SGR 9), and Overline (SGR 53).
+
+package x.terminal.view.rich_sgr_decorations
+
+import x.terminal.core.raw_mem.{
+    ATTR_DIM, ATTR_HIDDEN, ATTR_REVERSE, ATTR_STRIKETHROUGH, ATTR_UNDERLINE, ATTR_WIDE_CONT,
+    UL_STYLE_CURLY, UL_STYLE_DASHED, UL_STYLE_DOTTED, UL_STYLE_DOUBLE, UL_STYLE_NONE, UL_STYLE_SINGLE,
+    GpuTextureHandleC, HostRectC, HostRgbaC, VtCellC,
+    ext_decor_has_ul_color, ext_decor_overline, ext_decor_ul_rgb, ext_decor_ul_style,
+}
+import x.terminal.core.vt_engine.{ScreenPlaneRaw, VtSessionObj, plane_phys_row}
+
+extern "c" fn kova_render_2d_fill_rounded_rect(
+    dev: usize,
+    tex: GpuTextureHandleC,
+    rect: HostRectC,
+    radius: f32,
+    color: HostRgbaC,
+) -> bool
+
+@pure
+@no_alloc
+@no_suspend
+pub fn blend_dim_rgb(fg_rgb: u32, bg_rgb: u32) -> u32 {
+    // 55% foreground + 45% background blend (within 50-60% faint/dim specification)
+    let fr = (fg_rgb >> 16) & 0xff
+    let fg = (fg_rgb >> 8) & 0xff
+    let fb = fg_rgb & 0xff
+    let br = (bg_rgb >> 16) & 0xff
+    let bg = (bg_rgb >> 8) & 0xff
+    let bb = bg_rgb & 0xff
+    let r = (fr * 140 + br * 115) / 255
+    let g = (fg * 140 + bg * 115) / 255
+    let b = (fb * 140 + bb * 115) / 255
+    return (r << 16) | (g << 8) | b
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn resolve_cell_ul_style(attrs: u8, ext_decor: u32) -> u8 {
+    let st = ext_decor_ul_style(ext_decor)
+    if st != UL_STYLE_NONE { return st }
+    if (attrs & ATTR_UNDERLINE) != 0 { return UL_STYLE_SINGLE }
+    return UL_STYLE_NONE
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn rgb_to_rgba_opaque(rgb: u32) -> HostRgbaC {
+    return HostRgbaC {
+        r: builtin.truncate[u8]((rgb >> 16) & 0xff),
+        g: builtin.truncate[u8]((rgb >> 8) & 0xff),
+        b: builtin.truncate[u8](rgb & 0xff),
+        a: 255,
+    }
+}
+
+@io
+fn draw_undercurl_span(
+    dev: usize,
+    tex: GpuTextureHandleC,
+    x0: f32,
+    w: f32,
+    cell_bottom_y: f32,
+    rgba: HostRgbaC,
+) -> void {
+    let start_px = builtin.lossy_to[i32](x0)
+    let end_px = builtin.lossy_to[i32](x0 + w + 0.5)
+    let mut px = start_px
+    while px < end_px {
+        let ph = px & 7
+        let dy: f32 = if ph == 2 {
+            4.0
+        } else if ph == 1 || ph == 3 {
+            3.0
+        } else if ph == 5 || ph == 6 {
+            1.0
+        } else {
+            2.0
+        }
+        let rect = HostRectC {
+            x: builtin.lossy_to[f32](px),
+            y: cell_bottom_y - dy,
+            w: 1.0,
+            h: 1.0,
+        }
+        let _ = unsafe { kova_render_2d_fill_rounded_rect(dev, tex, rect, 0.0, rgba) }
+        px = px + 1
+    }
+}
+
+@io
+fn draw_dotted_underline_span(
+    dev: usize,
+    tex: GpuTextureHandleC,
+    x0: f32,
+    w: f32,
+    y: f32,
+    rgba: HostRgbaC,
+) -> void {
+    let start_px = builtin.lossy_to[i32](x0)
+    let end_px = builtin.lossy_to[i32](x0 + w + 0.5)
+    let mut px = start_px
+    while px < end_px {
+        if (px & 3) < 2 {
+            let rect = HostRectC {
+                x: builtin.lossy_to[f32](px),
+                y: y,
+                w: 1.0,
+                h: 1.5,
+            }
+            let _ = unsafe { kova_render_2d_fill_rounded_rect(dev, tex, rect, 0.0, rgba) }
+        }
+        px = px + 1
+    }
+}
+
+@io
+fn draw_dashed_underline_span(
+    dev: usize,
+    tex: GpuTextureHandleC,
+    x0: f32,
+    w: f32,
+    y: f32,
+    rgba: HostRgbaC,
+) -> void {
+    let start_px = builtin.lossy_to[i32](x0)
+    let end_px = builtin.lossy_to[i32](x0 + w + 0.5)
+    let mut px = start_px
+    while px < end_px {
+        let m = if px >= 0 { px % 7 } else { 0 }
+        if m < 4 {
+            let rect = HostRectC {
+                x: builtin.lossy_to[f32](px),
+                y: y,
+                w: 1.0,
+                h: 1.5,
+            }
+            let _ = unsafe { kova_render_2d_fill_rounded_rect(dev, tex, rect, 0.0, rgba) }
+        }
+        px = px + 1
+    }
+}
+
+@io
+pub fn draw_row_rich_sgr_decorations(
+    dev: usize,
+    tex: GpuTextureHandleC,
+    s: VtSessionObj,
+    active_plane: ScreenPlaneRaw,
+    row_ptr: usize,
+    v_row: u32,
+    hist_row: i64,
+    pad: f32,
+    cw: f32,
+    ch: f32,
+) -> void {
+    if dev == 0 || row_ptr == 0 || s.cols == 0 { return }
+    let mut ext_row_ptr: usize = 0
+    if hist_row >= 0 && hist_row < (s.rows as i64) && active_plane.ext_decor_ptr != 0 {
+        let pr = plane_phys_row(active_plane, builtin.truncate[u32](hist_row))
+        ext_row_ptr = active_plane.ext_decor_ptr.wrapping_add(((pr * s.cols) as usize) * 4)
+    }
+
+    let cy = pad + (builtin.lossy_to[f32](v_row)) * ch
+    let cell_bottom_y = cy + ch
+    let mut c: u32 = 0
+    unsafe {
+        while c < s.cols {
+            let cell = ptr_load[VtCellC](builtin.bitcast[i64](row_ptr), c as i64)
+            if (cell.attrs & ATTR_WIDE_CONT) != 0 || (cell.attrs & ATTR_HIDDEN) != 0 {
+                c = c + 1
+                continue
+            }
+            let ext_d: u32 = if ext_row_ptr != 0 {
+                ptr_load[u32](builtin.bitcast[i64](ext_row_ptr), c as i64)
+            } else {
+                0
+            }
+            let ul_style = resolve_cell_ul_style(cell.attrs, ext_d)
+            let has_strike = (cell.attrs & ATTR_STRIKETHROUGH) != 0
+            let has_over = ext_decor_overline(ext_d)
+            if ul_style == UL_STYLE_NONE && !has_strike && !has_over {
+                c = c + 1
+                continue
+            }
+
+            let rev = (cell.attrs & ATTR_REVERSE) != 0
+            let raw_fg = if rev { cell.bg_rgb } else { cell.fg_rgb }
+            let raw_bg = if rev { cell.fg_rgb } else { cell.bg_rgb }
+            let eff_fg = if (cell.attrs & ATTR_DIM) != 0 { blend_dim_rgb(raw_fg, raw_bg) } else { raw_fg }
+            let fg_rgba = rgb_to_rgba_opaque(eff_fg)
+
+            let span_cols: f32 = if cell.width == 2 { 2.0 } else { 1.0 }
+            let cx = pad + (builtin.lossy_to[f32](c)) * cw
+            let span_w = span_cols * cw
+
+            if ul_style != UL_STYLE_NONE {
+                let ul_rgb = if ext_decor_has_ul_color(ext_d) { ext_decor_ul_rgb(ext_d) } else { eff_fg }
+                let ul_rgba = rgb_to_rgba_opaque(ul_rgb)
+                if ul_style == UL_STYLE_SINGLE {
+                    let r1 = HostRectC { x: cx, y: cell_bottom_y - 2.0, w: span_w, h: 1.5 }
+                    let _ = kova_render_2d_fill_rounded_rect(dev, tex, r1, 0.0, ul_rgba)
+                } else if ul_style == UL_STYLE_DOUBLE {
+                    let top_r = HostRectC { x: cx, y: cell_bottom_y - 4.0, w: span_w, h: 1.0 }
+                    let bot_r = HostRectC { x: cx, y: cell_bottom_y - 1.5, w: span_w, h: 1.0 }
+                    let _ = kova_render_2d_fill_rounded_rect(dev, tex, top_r, 0.0, ul_rgba)
+                    let _ = kova_render_2d_fill_rounded_rect(dev, tex, bot_r, 0.0, ul_rgba)
+                } else if ul_style == UL_STYLE_CURLY {
+                    draw_undercurl_span(dev, tex, cx, span_w, cell_bottom_y, ul_rgba)
+                } else if ul_style == UL_STYLE_DOTTED {
+                    draw_dotted_underline_span(dev, tex, cx, span_w, cell_bottom_y - 2.0, ul_rgba)
+                } else if ul_style == UL_STYLE_DASHED {
+                    draw_dashed_underline_span(dev, tex, cx, span_w, cell_bottom_y - 2.0, ul_rgba)
+                }
+            }
+
+            if has_strike {
+                let sr = HostRectC { x: cx, y: cy + (ch * 0.50), w: span_w, h: 1.5 }
+                let _ = kova_render_2d_fill_rounded_rect(dev, tex, sr, 0.0, fg_rgba)
+            }
+            if has_over {
+                let ovr = HostRectC { x: cx, y: cy + 0.5, w: span_w, h: 1.5 }
+                let _ = kova_render_2d_fill_rounded_rect(dev, tex, ovr, 0.0, fg_rgba)
+            }
+
+            c = c + 1
+        }
+    }
+}

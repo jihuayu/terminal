@@ -16,14 +16,16 @@ import x.terminal.core.remote_ssh_broker.{
     ssh_auth_prompt_kind_code,
 }
 import x.terminal.core.raw_mem.{
-    ATTR_WIDE_CONT, DEFAULT_BG_RGB, DEFAULT_FG_RGB, KOVA_TERMINAL_ABI_VER,
+    ATTR_UNDERLINE, ATTR_WIDE_CONT, DEFAULT_BG_RGB, DEFAULT_FG_RGB, KOVA_TERMINAL_ABI_VER,
     SEARCH_CANCELED, SEARCH_RUNNING,
     SHELL_PHASE_COMMAND_IDLE, SHELL_PHASE_RAW_FALLBACK,
+    UL_STYLE_NONE, UL_STYLE_SINGLE,
     GpuTextureHandleC, HostRectC, KittyBudgetC, KittyImageInfoC, OscSecurityPolicyC,
     RawBuf, RawRing, ScrollbackStatsC, SshTransportSpecC, TerminalEmbedProfileC,
     VtCellC, VtSearchMatchC, VtStateSnapshotC,
     ascii_contains_ci, bytes_eq_lit, bytes_starts_with_lit,
     copy_to_cbuf_ret_full, copy_to_cbuf_ret_written, cstr_len,
+    ext_decor_has_ul_color, ext_decor_overline, ext_decor_ul_rgb, ext_decor_ul_style,
     find_byte_in_range, kova_pty_pal_calloc, kova_pty_pal_free,
     kova_pal_pty_backend_kind, kova_pal_pty_destroy, kova_pal_pty_is_echo_enabled,
     kova_pal_pty_poll_exit, kova_pal_pty_read, kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
@@ -34,7 +36,7 @@ import x.terminal.core.scrollback_arena.{
 }
 import x.terminal.core.vt_engine.{
     CommandBlockRaw, HyperlinkSlotRaw, KittyImageRaw, VtSessionObj,
-    compute_logical_anchor_for_primary, mark_all_dirty_raw, plane_phys_row,
+    compute_logical_anchor_for_primary, mark_all_dirty_raw, plane_phys_row, session_palette_rgb,
     vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, vt_session_resize_obj,
     vt_snapshot_restore_active_obj, vt_snapshot_restore_history_obj, vt_snapshot_serialize_obj,
 }
@@ -6521,4 +6523,103 @@ pub fn kova_terminal_lens_export(lens: usize, format: u32, out_buf: usize, buf_c
     let res = copy_to_cbuf_ret_full(raw.ptr, raw.len, out_buf, buf_cap)
     raw.destroy()
     return res
+}
+
+// ============================================================================
+// TERMINA-8: Dynamic Colors (OSC 4/10/11/12/104/110-112) & Rich SGR Decorations
+// ============================================================================
+
+@export
+@io
+pub fn kova_vt_session_set_theme_colors(session: usize, fg_rgb: u32, bg_rgb: u32, cursor_rgb: u32) -> bool {
+    if session == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    let nfg = fg_rgb & 0x00ffffff
+    let nbg = bg_rgb & 0x00ffffff
+    let ncur = cursor_rgb & 0x00ffffff
+    s.theme_fg_rgb = nfg
+    s.theme_bg_rgb = nbg
+    s.theme_cursor_rgb = ncur
+    if !s.dyn_fg_overridden {
+        if s.cur_fg_is_default { s.cur_fg = nfg }
+        s.dyn_fg_rgb = nfg
+    }
+    if !s.dyn_bg_overridden {
+        if s.cur_bg_is_default { s.cur_bg = nbg }
+        s.dyn_bg_rgb = nbg
+    }
+    if !s.dyn_cursor_overridden {
+        s.dyn_cursor_rgb = ncur
+    }
+    s.dyn_colors_dirty = s.dyn_fg_rgb != DEFAULT_FG_RGB || s.dyn_bg_rgb != DEFAULT_BG_RGB || s.palette_customized
+    s.dyn_color_gen = s.dyn_color_gen.wrapping_add(1)
+    mark_all_dirty_raw(s)
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
+    return true
+}
+
+@export
+pub fn kova_vt_session_get_dynamic_colors(
+    session: usize,
+    out_fg_rgb: usize,
+    out_bg_rgb: usize,
+    out_cursor_rgb: usize,
+) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    unsafe {
+        if out_fg_rgb != 0 { ptr_store[u32](builtin.bitcast[i64](out_fg_rgb), 0, s.dyn_fg_rgb) }
+        if out_bg_rgb != 0 { ptr_store[u32](builtin.bitcast[i64](out_bg_rgb), 0, s.dyn_bg_rgb) }
+        if out_cursor_rgb != 0 { ptr_store[u32](builtin.bitcast[i64](out_cursor_rgb), 0, s.dyn_cursor_rgb) }
+    }
+    return true
+}
+
+@export
+pub fn kova_vt_session_get_palette_color(session: usize, index: u32) -> u32 {
+    if session == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    return session_palette_rgb(s, index)
+}
+
+@export
+pub fn kova_vt_session_get_cell_decor(
+    session: usize,
+    col: u32,
+    row: u32,
+    out_ul_style: usize,
+    out_has_ul_color: usize,
+    out_ul_rgb: usize,
+    out_overline: usize,
+) -> bool {
+    if session == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    if col >= s.cols || row >= s.rows { return false }
+    let plane = if s.use_alternate { s.alternate } else { s.primary }
+    let pr = plane_phys_row(plane, row)
+    let idx = ((pr * s.cols) + col) as i64
+    let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](plane.cells_ptr), idx) }
+    let ext_d: u32 = if plane.ext_decor_ptr != 0 {
+        unsafe { ptr_load[u32](builtin.bitcast[i64](plane.ext_decor_ptr), idx) }
+    } else {
+        0
+    }
+    let st_raw = ext_decor_ul_style(ext_d)
+    let ul_style: u8 = if st_raw != UL_STYLE_NONE {
+        st_raw
+    } else if (cell.attrs & ATTR_UNDERLINE) != 0 {
+        UL_STYLE_SINGLE
+    } else {
+        UL_STYLE_NONE
+    }
+    let has_ul_c = ext_decor_has_ul_color(ext_d)
+    let ul_rgb = if has_ul_c { ext_decor_ul_rgb(ext_d) } else { 0 }
+    let overline = ext_decor_overline(ext_d)
+    unsafe {
+        if out_ul_style != 0 { ptr_store[u8](builtin.bitcast[i64](out_ul_style), 0, ul_style) }
+        if out_has_ul_color != 0 { ptr_store[bool](builtin.bitcast[i64](out_has_ul_color), 0, has_ul_c) }
+        if out_ul_rgb != 0 { ptr_store[u32](builtin.bitcast[i64](out_ul_rgb), 0, ul_rgb) }
+        if out_overline != 0 { ptr_store[bool](builtin.bitcast[i64](out_overline), 0, overline) }
+    }
+    return true
 }

@@ -1406,6 +1406,40 @@ size_t kova_terminal_lens_export(const kova_terminal_lens_t* lens,
                                  uint32_t format,
                                  char* out_buf,
                                  size_t buf_cap);
+
+/* TERMINA-8: Dynamic Colors (OSC 4/10/11/12/104/110-112) & Rich SGR Decorations */
+enum {
+    KOVA_VT_ATTR_STRIKETHROUGH = 64,
+    KOVA_VT_ATTR_HIDDEN = 128,
+};
+
+enum {
+    KOVA_VT_UL_NONE = 0,
+    KOVA_VT_UL_SINGLE = 1,
+    KOVA_VT_UL_DOUBLE = 2,
+    KOVA_VT_UL_CURLY = 3,
+    KOVA_VT_UL_DOTTED = 4,
+    KOVA_VT_UL_DASHED = 5,
+};
+
+bool kova_vt_session_set_theme_colors(kova_vt_session_t* session,
+                                      uint32_t fg_rgb,
+                                      uint32_t bg_rgb,
+                                      uint32_t cursor_rgb);
+bool kova_vt_session_get_dynamic_colors(const kova_vt_session_t* session,
+                                        uint32_t* out_fg_rgb,
+                                        uint32_t* out_bg_rgb,
+                                        uint32_t* out_cursor_rgb);
+uint32_t kova_vt_session_get_palette_color(const kova_vt_session_t* session,
+                                           uint32_t index);
+bool kova_vt_session_get_cell_decor(const kova_vt_session_t* session,
+                                    uint32_t col,
+                                    uint32_t row,
+                                    uint8_t* out_ul_style,
+                                    bool* out_has_ul_color,
+                                    uint32_t* out_ul_rgb,
+                                    bool* out_overline);
+
 #ifdef __cplusplus
 }
 #endif
