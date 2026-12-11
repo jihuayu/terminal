@@ -1,0 +1,132 @@
+package tests.agent_detection.test_agent_detection
+
+import std.collections.{Vec}
+import std.text.{contains}
+import x.terminal.agent.detection_manifest.{
+    AgentDetectionInputs, DetectionTier, arbitrate_agent_detection, destroy_agent_manifests,
+    explain_agent_detection_json, load_bundled_agent_manifests, should_redraw_semantic_title,
+    strip_terminal_title_spinners,
+}
+import x.terminal.agent.integrations.{
+    KOVA_HOOK_BEGIN_MARKER, plan_tier2_hook_install, uninstall_hook_block_from_config,
+}
+import x.terminal.agent.pane_scope_stack.{PaneScopeStack}
+import x.terminal.agent.program_status.{BlockedKind, ProgramState, ProgramStatusRecord}
+
+@test("TERMINA-29: 3-tier arbitration priority, Live-Bottom-Buffer conservative idle & Ctrl+Z retention")
+fn test_three_tier_arbiter_live_bottom_and_ctrl_z() {
+    let manifests = load_bundled_agent_manifests()
+    defer destroy_agent_manifests(manifests)
+    assert_eq(manifests.len(), 6)
+
+    let empty_scope = PaneScopeStack.create_empty()
+    defer empty_scope.destroy()
+
+    // Build a 16-row viewport where row 0 (scrolled above bottom 12-row scan window) has an OLD permission prompt,
+    // while rows 4..15 (the live bottom 12 rows) have neutral code output:
+    // Tier 3 MUST scan ONLY the bottom 12 rows and fall back conservatively to `Idle` (zero false-positive `Blocked`!)
+    let mut vp = Vec[String].new()
+    vp.push("Do you want to proceed? [old scrolled row 0]")
+    let mut r: i64 = 1
+    while r < 16 {
+        vp.push("  let x = 42 // neutral output line")
+        r = r + 1
+    }
+
+    let t3_idle = arbitrate_agent_detection(AgentDetectionInputs {
+        foreground_bin: "claude",
+        scope_stack: empty_scope,
+        live_viewport_lines: vp,
+        raw_window_title: "⠋ Claude Code — terminal",
+    }, manifests)
+    assert(t3_idle.detected && t3_idle.agent_id == "claude")
+    assert(t3_idle.tier == DetectionTier.Tier3TomlManifest)
+    assert(t3_idle.state == ProgramState.Idle)
+    assert(t3_idle.semantic_title == "Claude Code — terminal")
+
+    // Now place a live permission prompt in the bottom row -> Tier 3 detects Blocked(Permission)
+    vp.push("Allow once / Do you want to proceed?")
+    let t3_blocked = arbitrate_agent_detection(AgentDetectionInputs {
+        foreground_bin: "claude",
+        scope_stack: empty_scope,
+        live_viewport_lines: vp,
+        raw_window_title: "⠹ Claude Code — awaiting approval",
+    }, manifests)
+    assert(t3_blocked.state == ProgramState.Blocked && t3_blocked.blocked_kind == BlockedKind.Permission)
+
+    // Tier 1 Native OSC 7501 MUST override Tier 3 screen heuristics even when screen still displays prompt text!
+    let t1_override = arbitrate_agent_detection(AgentDetectionInputs {
+        has_osc7501: true,
+        osc7501_record: ProgramStatusRecord {
+            id: "main",
+            app: "claude",
+            state: ProgramState.Working,
+            title: "Running cargo test",
+        },
+        foreground_bin: "claude",
+        scope_stack: empty_scope,
+        live_viewport_lines: vp,
+        raw_window_title: "⠸ Claude Code",
+    }, manifests)
+    assert(t1_override.tier == DetectionTier.Tier1Protocol)
+    assert(t1_override.state == ProgramState.Working)
+    assert(t1_override.summary == "Running cargo test")
+
+    let explain_json = explain_agent_detection_json(t1_override, empty_scope)
+    assert(contains(explain_json, "\"tier\":\"tier1_protocol\""))
+    assert(contains(explain_json, "\"state\":\"working\""))
+
+    // Ctrl+Z suspended background agent retention when foreground temporarily returns to `zsh`
+    let empty_vp = Vec[String].new()
+    let t_susp = arbitrate_agent_detection(AgentDetectionInputs {
+        foreground_bin: "zsh",
+        suspended_background_agent_id: "codex",
+        scope_stack: empty_scope,
+        live_viewport_lines: empty_vp,
+    }, manifests)
+    assert(t_susp.detected && t_susp.agent_id == "codex" && t_susp.retained_suspended && t_susp.state == ProgramState.Idle)
+    empty_vp.destroy()
+    vp.destroy()
+}
+
+@test("TERMINA-29: 10Hz Braille/star title spinner suppression & Tier-2 hook install/uninstall + unset OSC7577_TOKEN")
+fn test_spinner_stripper_and_tier2_hooks() {
+    assert(strip_terminal_title_spinners("⠋ Claude Code — Refactoring") == "Claude Code — Refactoring")
+    assert(strip_terminal_title_spinners("✳ Claude Code — Refactoring") == "Claude Code — Refactoring")
+    assert(strip_terminal_title_spinners("[/] Codex CLI") == "Codex CLI")
+
+    // 10Hz spinner frame ticks MUST NOT trigger UI title redraws when semantic title is identical
+    assert(!should_redraw_semantic_title("⠋ Claude Code — Build", "⠙ Claude Code — Build"))
+    assert(!should_redraw_semantic_title("⠹ Claude Code — Build", "✳ Claude Code — Build"))
+    assert(should_redraw_semantic_title("⠋ Claude Code — Build", "⠋ Claude Code — Done"))
+
+    // Tier-2 hook install/uninstall across all 6 agents + mandatory `unset OSC7577_TOKEN` in subshell wrapper
+    let user_cfg = "[user_preferences]\nmodel = \"claude-opus\"\n"
+    let plan = plan_tier2_hook_install("claude", "/home/dev", user_cfg)
+    assert(plan.supported && plan.agent_id == "claude")
+    assert(contains(plan.hook_script_body, "unset OSC7577_TOKEN"))
+    assert(contains(plan.hook_script_body, "7501;state="))
+    assert(contains(plan.hook_script_body, "7577;"))
+    assert(contains(plan.updated_config_content, KOVA_HOOK_BEGIN_MARKER))
+
+    // Idempotent second install does not duplicate markers
+    let plan2 = plan_tier2_hook_install("claude", "/home/dev", plan.updated_config_content)
+    assert(plan2.updated_config_content == plan.updated_config_content)
+
+    // Uninstall restores user_cfg byte-for-byte!
+    let restored = uninstall_hook_block_from_config(plan2.updated_config_content)
+    assert(restored == user_cfg)
+
+    // Verify remaining 5 supported agents (`codex`, `antigravity`, `opencode`, `cursor`, `pi`)
+    assert(plan_tier2_hook_install("codex", "/home/dev", "").supported)
+    assert(plan_tier2_hook_install("antigravity", "/home/dev", "").supported)
+    assert(plan_tier2_hook_install("opencode", "/home/dev", "").supported)
+    assert(plan_tier2_hook_install("cursor", "/home/dev", "").supported)
+    assert(plan_tier2_hook_install("pi", "/home/dev", "").supported)
+    assert(!plan_tier2_hook_install("unknown-bot", "/home/dev", "").supported)
+}
+
+fn main() {
+    test_three_tier_arbiter_live_bottom_and_ctrl_z()
+    test_spinner_stripper_and_tier2_hooks()
+}
