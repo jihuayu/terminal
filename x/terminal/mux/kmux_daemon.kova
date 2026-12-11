@@ -1,0 +1,1704 @@
+//! Production Pure-Kova Multi-Pane / Multi-Client Local & Remote-Stdio Session Persistence
+//! Daemon (`kova-terminal-mux`) + Out-of-Process E2E Verification Client (TERMINA-20 / ADR-001).
+
+package x.terminal.mux.kmux_daemon
+
+import x.terminal.core.raw_mem.{
+    ATTR_WIDE_CONT, SNAPSHOT_OK, RawBuf, VtCellC, ascii_contains_ci, cstr_len,
+    kova_pal_pty_backend_kind, kova_pal_pty_destroy, kova_pal_pty_poll_exit, kova_pal_pty_read,
+    kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
+    kova_pty_pal_calloc, kova_pty_pal_free, memcmp, memcpy, memset,
+    read_u32_le_ptr, write_u32_le_ptr,
+}
+import x.terminal.core.recording_snapshot.{
+    vt_snapshot_restore_ext_state_v1_fast, vt_snapshot_restore_history_wire_chunk_fast,
+    vt_snapshot_serialize_active_only_fast, vt_snapshot_serialize_ext_state_v1_fast,
+    vt_snapshot_serialize_history_range_fast,
+}
+import x.terminal.core.vt_engine.{
+    VtSessionObj, plane_phys_row, vt_session_create_obj, vt_session_destroy_obj,
+    vt_session_feed_fast, vt_session_resize_obj, vt_snapshot_restore_active_obj,
+}
+import x.terminal.mux.kmux_protocol.{
+    KMUX_DELTA_RING_BYTES, KMUX_ERR_AUTH_FAILED, KMUX_ERR_BAD_FRAME, KMUX_ERR_PANE_NOT_FOUND,
+    KMUX_ERR_SPAWN_FAILED, KMUX_ERR_VERSION_MISMATCH, KMUX_FLAG_ACTIVE_ONLY,
+    KMUX_FLAG_BACKPRESSURE_RESYNC, KMUX_FLAG_HAS_EXT_STATE, KMUX_FLAG_HAS_MORE_HISTORY,
+    KMUX_FLAG_NONE, KMUX_MAX_CLIENTS, KMUX_MAX_PANES, KMUX_MAX_TOPOLOGY_BYTES,
+    KMUX_MSG_ACTIVE_HYDRATE, KMUX_MSG_ATTACH_REQ, KMUX_MSG_CLOSE_PANE_REQ,
+    KMUX_MSG_CREATE_PANE_ACK, KMUX_MSG_CREATE_PANE_REQ, KMUX_MSG_DETACH_REQ, KMUX_MSG_ERROR,
+    KMUX_MSG_FEED_SYNTHETIC_REQ, KMUX_MSG_GET_TOPOLOGY_REQ, KMUX_MSG_HELLO_ACK,
+    KMUX_MSG_HELLO_REQ, KMUX_MSG_HISTORY_CHUNK, KMUX_MSG_HISTORY_CREDIT, KMUX_MSG_INPUT_BYTES,
+    KMUX_MSG_LIST_PANES_ACK, KMUX_MSG_LIST_PANES_REQ, KMUX_MSG_LIVE_VT_DELTA, KMUX_MSG_PING,
+    KMUX_MSG_PONG, KMUX_MSG_RESIZE_REQ, KMUX_MSG_SET_TOPOLOGY_REQ, KMUX_MSG_SHUTDOWN_REQ,
+    KMUX_MSG_TOPOLOGY_DATA, KMUX_SLOW_CLIENT_WATERMARK_BYTES, KMUX_TOKEN_HEX_LEN, KMUX_VERSION,
+    KmuxFrameHeader,
+    kmux_build_default_endpoint_cstr, kmux_ct_memeq, kmux_generate_token_hex,
+    kmux_read_token_file, kmux_read_u16_le, kmux_read_u64_le, kmux_recv_frame,
+    kmux_send_frame, kmux_send_frame_ver, kmux_write_token_file, kmux_write_u16_le,
+    kmux_write_u64_le,
+    kova_pal_mux_client_connect, kova_pal_mux_conn_close, kova_pal_mux_conn_poll_readable,
+    kova_pal_mux_current_pid, kova_pal_mux_current_uid, kova_pal_mux_monotonic_ms,
+    kova_pal_mux_server_accept, kova_pal_mux_server_destroy, kova_pal_mux_server_listen,
+    kova_pal_mux_sleep_ms, kova_pal_mux_unlink_file,
+}
+
+const CREDIT_QUEUE_CAP: usize = 256
+
+@repr(c)
+struct MuxCreditItem {
+    pane_id: u32 = 0,
+    start_row: u32 = 0,
+    max_rows: u32 = 0,
+}
+
+@repr(c)
+struct MuxPaneSlot {
+    in_use: bool = false,
+    child_exited: bool = false,
+    cols: u16 = 80,
+    rows: u16 = 24,
+    pane_id: u32 = 0,
+    tab_id: u32 = 1,
+    exit_code: i32 = 0,
+    vt: usize = 0,
+    pty: usize = 0,
+    pty_byte_seq: u64 = 0,
+    delta_ring_ptr: usize = 0,
+}
+
+@repr(c)
+struct MuxClientSlot {
+    in_use: bool = false,
+    authed: bool = false,
+    peer_uid: u32 = 0,
+    peer_pid: u32 = 0,
+    conn: usize = 0,
+    attached_mask: u32 = 0,
+    last_sent_seq_ptr: usize = 0, // KMUX_MAX_PANES * u64
+    needs_resync_ptr: usize = 0,  // KMUX_MAX_PANES * bool
+    credits_ptr: usize = 0,       // CREDIT_QUEUE_CAP * MuxCreditItem
+    credit_head: u32 = 0,
+    credit_count: u32 = 0,
+}
+
+@repr(c)
+struct MuxDaemonState {
+    owner_uid: u32 = 0,
+    daemon_pid: u32 = 0,
+    mux_session_id: u64 = 0,
+    next_pane_id: u32 = 1,
+    token_ptr: usize = 0,      // 65 bytes
+    token_file_ptr: usize = 0, // 256 bytes
+    panes_ptr: usize = 0,      // KMUX_MAX_PANES * MuxPaneSlot
+    clients_ptr: usize = 0,    // KMUX_MAX_CLIENTS * MuxClientSlot
+    topology_ptr: usize = 0,   // KMUX_MAX_TOPOLOGY_BYTES
+    topology_len: u32 = 0,
+    shutdown_requested: bool = false,
+}
+
+fn load_pane(d: MuxDaemonState, idx: usize) -> MuxPaneSlot {
+    return unsafe { ptr_load[MuxPaneSlot](builtin.bitcast[i64](d.panes_ptr), builtin.bitcast[i64](idx)) }
+}
+
+fn store_pane(d: MuxDaemonState, idx: usize, p: MuxPaneSlot) -> void {
+    unsafe { ptr_store[MuxPaneSlot](builtin.bitcast[i64](d.panes_ptr), builtin.bitcast[i64](idx), p) }
+}
+
+fn load_client(d: MuxDaemonState, idx: usize) -> MuxClientSlot {
+    return unsafe { ptr_load[MuxClientSlot](builtin.bitcast[i64](d.clients_ptr), builtin.bitcast[i64](idx)) }
+}
+
+fn store_client(d: MuxDaemonState, idx: usize, c: MuxClientSlot) -> void {
+    unsafe { ptr_store[MuxClientSlot](builtin.bitcast[i64](d.clients_ptr), builtin.bitcast[i64](idx), c) }
+}
+
+fn find_pane_slot(d: MuxDaemonState, pane_id: u32) -> i32 {
+    if pane_id == 0 { return -1 }
+    let mut i: usize = 0
+    while i < KMUX_MAX_PANES {
+        let p = load_pane(d, i)
+        if p.in_use && p.pane_id == pane_id {
+            return builtin.truncate[i32](i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn count_active_panes(d: MuxDaemonState) -> u32 {
+    let mut n: u32 = 0
+    let mut i: usize = 0
+    while i < KMUX_MAX_PANES {
+        if load_pane(d, i).in_use { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn count_active_clients(d: MuxDaemonState) -> u32 {
+    let mut n: u32 = 0
+    let mut i: usize = 0
+    while i < KMUX_MAX_CLIENTS {
+        if load_client(d, i).in_use { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn pane_append_delta_ring(mut p: MuxPaneSlot, bytes_ptr: usize, mut len: usize) -> MuxPaneSlot {
+    if p.delta_ring_ptr == 0 || bytes_ptr == 0 || len == 0 { return p }
+    let mut src = bytes_ptr
+    if len >= KMUX_DELTA_RING_BYTES {
+        let skip = len - KMUX_DELTA_RING_BYTES
+        src = src.wrapping_add(skip)
+        p.pty_byte_seq = p.pty_byte_seq + (skip as u64)
+        len = KMUX_DELTA_RING_BYTES
+    }
+    let pos = builtin.bitcast[usize](p.pty_byte_seq % (KMUX_DELTA_RING_BYTES as u64))
+    let first = KMUX_DELTA_RING_BYTES - pos
+    unsafe {
+        if first >= len {
+            let _ = memcpy(p.delta_ring_ptr.wrapping_add(pos), src, len)
+        } else {
+            let _ = memcpy(p.delta_ring_ptr.wrapping_add(pos), src, first)
+            let _ = memcpy(p.delta_ring_ptr, src.wrapping_add(first), len - first)
+        }
+    }
+    p.pty_byte_seq = p.pty_byte_seq + (len as u64)
+    return p
+}
+
+fn pane_copy_from_delta_ring(p: MuxPaneSlot, start_seq: u64, len: usize, dst: usize) -> void {
+    let pos = builtin.bitcast[usize](start_seq % (KMUX_DELTA_RING_BYTES as u64))
+    let first = KMUX_DELTA_RING_BYTES - pos
+    unsafe {
+        if first >= len {
+            let _ = memcpy(dst, p.delta_ring_ptr.wrapping_add(pos), len)
+        } else {
+            let _ = memcpy(dst, p.delta_ring_ptr.wrapping_add(pos), first)
+            let _ = memcpy(dst.wrapping_add(first), p.delta_ring_ptr, len - first)
+        }
+    }
+}
+
+@io
+fn destroy_pane_slot(d: MuxDaemonState, slot: usize) -> void {
+    if slot >= KMUX_MAX_PANES { return }
+    let p = load_pane(d, slot)
+    if !p.in_use { return }
+    unsafe {
+        if p.pty != 0 { kova_pal_pty_destroy(p.pty) }
+        if p.vt != 0 { vt_session_destroy_obj(p.vt) }
+        if p.delta_ring_ptr != 0 { kova_pty_pal_free(p.delta_ring_ptr) }
+    }
+    store_pane(d, slot, MuxPaneSlot {})
+    let one_u32: u32 = 1
+    let mask_clear = one_u32 << builtin.truncate[u32](slot)
+    let mut ci: usize = 0
+    while ci < KMUX_MAX_CLIENTS {
+        let mut c = load_client(d, ci)
+        if c.in_use {
+            c.attached_mask = c.attached_mask & (mask_clear ^ 0xffffffff)
+            if c.needs_resync_ptr != 0 {
+                unsafe { ptr_store[bool](builtin.bitcast[i64](c.needs_resync_ptr), builtin.bitcast[i64](slot), false) }
+            }
+            store_client(d, ci, c)
+        }
+        ci = ci + 1
+    }
+}
+
+@io
+fn close_client_slot(d: MuxDaemonState, cslot: usize) -> void {
+    if cslot >= KMUX_MAX_CLIENTS { return }
+    let c = load_client(d, cslot)
+    if !c.in_use { return }
+    unsafe {
+        if c.conn != 0 { kova_pal_mux_conn_close(c.conn) }
+        if c.last_sent_seq_ptr != 0 { kova_pty_pal_free(c.last_sent_seq_ptr) }
+        if c.needs_resync_ptr != 0 { kova_pty_pal_free(c.needs_resync_ptr) }
+        if c.credits_ptr != 0 { kova_pty_pal_free(c.credits_ptr) }
+    }
+    store_client(d, cslot, MuxClientSlot {})
+}
+
+@io
+fn send_error_frame(conn: usize, code: u32, detail: u32) -> bool {
+    let buf = unsafe { kova_pty_pal_calloc(8, 1) }
+    if buf == 0 { return false }
+    write_u32_le_ptr(buf, code)
+    write_u32_le_ptr(buf.wrapping_add(4), detail)
+    let ok = kmux_send_frame(conn, KMUX_MSG_ERROR, KMUX_FLAG_NONE, buf, 8)
+    unsafe { kova_pty_pal_free(buf) }
+    return ok
+}
+
+@io
+fn pty_write_all_bytes(pty: usize, data: usize, len: usize) -> bool {
+    if pty == 0 { return false }
+    let mut off: usize = 0
+    let mut spins: u32 = 0
+    while off < len {
+        let w = unsafe { kova_pal_pty_write(pty, data.wrapping_add(off), len - off) }
+        if w < 0 { return false }
+        if w == 0 {
+            spins = spins + 1
+            if spins > 500 { return false }
+            unsafe { kova_pal_mux_sleep_ms(1) }
+            continue
+        }
+        off = off + builtin.bitcast[usize](w)
+        spins = 0
+    }
+    return true
+}
+
+@io
+fn send_active_hydrate(
+    d: MuxDaemonState,
+    cslot: usize,
+    pslot: usize,
+    is_backpressure_resync: bool,
+    mut tx_buf: RawBuf,
+) -> (RawBuf, bool) {
+    let c = load_client(d, cslot)
+    let p = load_pane(d, pslot)
+    let kvts_len = vt_snapshot_serialize_active_only_fast(p.vt, d.owner_uid, 0, 0)
+    let ext_len = vt_snapshot_serialize_ext_state_v1_fast(p.vt, 0, 0)
+    if kvts_len == 0 || ext_len == 0 { return (tx_buf, false) }
+
+    let total = 32 + kvts_len + ext_len
+    tx_buf.clear()
+    if !tx_buf.reserve(total) { return (tx_buf, false) }
+
+    let w_kvts = vt_snapshot_serialize_active_only_fast(p.vt, d.owner_uid, tx_buf.ptr.wrapping_add(32), kvts_len)
+    let w_ext = vt_snapshot_serialize_ext_state_v1_fast(p.vt, tx_buf.ptr.wrapping_add(32 + w_kvts), ext_len)
+    if w_kvts != kvts_len || w_ext != ext_len { return (tx_buf, false) }
+
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](p.vt), 0) }
+    let sb_rows = builtin.truncate[u32](s.sb.lines_len)
+
+    write_u32_le_ptr(tx_buf.ptr, p.pane_id)
+    write_u32_le_ptr(tx_buf.ptr.wrapping_add(4), sb_rows)
+    kmux_write_u64_le(tx_buf.ptr.wrapping_add(8), p.pty_byte_seq)
+    kmux_write_u64_le(tx_buf.ptr.wrapping_add(16), s.frame_generation)
+    write_u32_le_ptr(tx_buf.ptr.wrapping_add(24), builtin.truncate[u32](w_kvts))
+    write_u32_le_ptr(tx_buf.ptr.wrapping_add(28), builtin.truncate[u32](w_ext))
+    tx_buf.len = total
+
+    let mut flags: u8 = KMUX_FLAG_ACTIVE_ONLY | KMUX_FLAG_HAS_EXT_STATE
+    if sb_rows > 0 { flags = flags | KMUX_FLAG_HAS_MORE_HISTORY }
+    if is_backpressure_resync { flags = flags | KMUX_FLAG_BACKPRESSURE_RESYNC }
+
+    let ok = kmux_send_frame(c.conn, KMUX_MSG_ACTIVE_HYDRATE, flags, tx_buf.ptr, builtin.truncate[u32](total))
+    if ok {
+        unsafe {
+            ptr_store[u64](builtin.bitcast[i64](c.last_sent_seq_ptr), builtin.bitcast[i64](pslot), p.pty_byte_seq)
+            ptr_store[bool](builtin.bitcast[i64](c.needs_resync_ptr), builtin.bitcast[i64](pslot), false)
+        }
+    }
+    return (tx_buf, ok)
+}
+
+@io
+fn spawn_default_shell_pty(cols: u16, rows: u16) -> usize {
+    let argv_mem = unsafe { kova_pty_pal_calloc(3, builtin.bitcast[usize](sizeof[usize]())) }
+    if argv_mem == 0 { return 0 }
+    let mut prog_buf = RawBuf.empty()
+    let mut arg1_buf = RawBuf.empty()
+    let backend = unsafe { kova_pal_pty_backend_kind() }
+    if backend == 3 {
+        let _ = prog_buf.append_lit("cmd.exe")
+        let _ = prog_buf.push_u8(0)
+        let _ = arg1_buf.append_lit("/Q")
+        let _ = arg1_buf.push_u8(0)
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_mem), 0, prog_buf.ptr)
+            ptr_store[usize](builtin.bitcast[i64](argv_mem), 1, arg1_buf.ptr)
+            ptr_store[usize](builtin.bitcast[i64](argv_mem), 2, 0)
+        }
+    } else {
+        let _ = prog_buf.append_lit("/bin/sh")
+        let _ = prog_buf.push_u8(0)
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_mem), 0, prog_buf.ptr)
+            ptr_store[usize](builtin.bitcast[i64](argv_mem), 1, 0)
+        }
+    }
+    let pty = unsafe { kova_pal_pty_spawn(prog_buf.ptr, argv_mem, cols, rows) }
+    prog_buf.destroy()
+    arg1_buf.destroy()
+    unsafe { kova_pty_pal_free(argv_mem) }
+    return pty
+}
+
+@io
+fn handle_create_pane(
+    mut d: MuxDaemonState,
+    c: MuxClientSlot,
+    payload: usize,
+    payload_len: u32,
+) -> (MuxDaemonState, bool) {
+    if payload_len < 32 {
+        return (d, send_error_frame(c.conn, KMUX_ERR_BAD_FRAME, 0))
+    }
+    let mut free_slot: i32 = -1
+    let mut i: usize = 0
+    while i < KMUX_MAX_PANES {
+        if !load_pane(d, i).in_use {
+            free_slot = builtin.truncate[i32](i)
+            break
+        }
+        i = i + 1
+    }
+    if free_slot < 0 {
+        return (d, send_error_frame(c.conn, KMUX_ERR_SPAWN_FAILED, 1))
+    }
+
+    let req_pid = read_u32_le_ptr(payload)
+    let tab_id = read_u32_le_ptr(payload.wrapping_add(4))
+    let raw_cols = kmux_read_u16_le(payload.wrapping_add(8))
+    let raw_rows = kmux_read_u16_le(payload.wrapping_add(10))
+    let sb_max_lines = read_u32_le_ptr(payload.wrapping_add(12))
+    let sb_max_bytes = kmux_read_u64_le(payload.wrapping_add(16))
+    let spawn_real_pty = read_u32_le_ptr(payload.wrapping_add(24))
+    let argc = read_u32_le_ptr(payload.wrapping_add(28))
+
+    let mut pid = req_pid
+    if pid == 0 || find_pane_slot(d, pid) >= 0 {
+        pid = d.next_pane_id
+        d.next_pane_id = d.next_pane_id + 1
+        while find_pane_slot(d, pid) >= 0 {
+            pid = d.next_pane_id
+            d.next_pane_id = d.next_pane_id + 1
+        }
+    } else if pid >= d.next_pane_id {
+        d.next_pane_id = pid + 1
+    }
+
+    let cols: u16 = if raw_cols > 0 { raw_cols } else { 80 }
+    let rows: u16 = if raw_rows > 0 { raw_rows } else { 24 }
+    let vt = vt_session_create_obj(cols as u32, rows as u32)
+    if vt == 0 {
+        return (d, send_error_frame(c.conn, KMUX_ERR_SPAWN_FAILED, 2))
+    }
+
+    // Configure requested scrollback budget (default 100,000 lines / 32 MiB)
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt), 0) }
+    let mut sb = s.sb
+    sb.max_lines = if sb_max_lines > 0 { sb_max_lines } else { 100000 }
+    sb.max_bytes = if sb_max_bytes > 0 { sb_max_bytes } else { 33554432 }
+    sb.enforce_budget()
+    s.sb = sb
+    s.shell_integration_opt_in = true
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](vt), 0, s) }
+
+    let mut pty: usize = 0
+    if spawn_real_pty != 0 {
+        if argc > 0 && payload_len > 32 {
+            let rem = (payload_len - 32) as usize
+            let str_base = payload.wrapping_add(32)
+            let last_b = unsafe { ptr_load[u8](builtin.bitcast[i64](str_base), builtin.bitcast[i64](rem - 1)) }
+            if last_b != 0 {
+                vt_session_destroy_obj(vt)
+                return (d, send_error_frame(c.conn, KMUX_ERR_BAD_FRAME, 1))
+            }
+            let max_a: usize = if argc < 32 { argc as usize } else { 32 }
+            let argv_ptrs = unsafe { kova_pty_pal_calloc(max_a + 1, builtin.bitcast[usize](sizeof[usize]())) }
+            if argv_ptrs == 0 {
+                vt_session_destroy_obj(vt)
+                return (d, send_error_frame(c.conn, KMUX_ERR_SPAWN_FAILED, 3))
+            }
+            let mut pos: usize = 0
+            let mut got_a: usize = 0
+            while got_a < max_a && pos < rem {
+                let cur_s = str_base.wrapping_add(pos)
+                unsafe { ptr_store[usize](builtin.bitcast[i64](argv_ptrs), builtin.bitcast[i64](got_a), cur_s) }
+                got_a = got_a + 1
+                pos = pos + cstr_len(cur_s) + 1
+            }
+            if got_a > 0 {
+                let prog = unsafe { ptr_load[usize](builtin.bitcast[i64](argv_ptrs), 0) }
+                pty = unsafe { kova_pal_pty_spawn(prog, argv_ptrs, cols, rows) }
+            }
+            unsafe { kova_pty_pal_free(argv_ptrs) }
+        } else {
+            pty = spawn_default_shell_pty(cols, rows)
+        }
+        if pty == 0 {
+            vt_session_destroy_obj(vt)
+            return (d, send_error_frame(c.conn, KMUX_ERR_SPAWN_FAILED, 4))
+        }
+    }
+
+    let ring = unsafe { kova_pty_pal_calloc(KMUX_DELTA_RING_BYTES, 1) }
+    if ring == 0 {
+        if pty != 0 { unsafe { kova_pal_pty_destroy(pty) } }
+        vt_session_destroy_obj(vt)
+        return (d, send_error_frame(c.conn, KMUX_ERR_SPAWN_FAILED, 5))
+    }
+
+    store_pane(d, (builtin.bitcast[u32](free_slot)) as usize, MuxPaneSlot {
+        in_use: true,
+        child_exited: false,
+        cols: cols,
+        rows: rows,
+        pane_id: pid,
+        tab_id: if tab_id > 0 { tab_id } else { 1 },
+        exit_code: 0,
+        vt: vt,
+        pty: pty,
+        pty_byte_seq: 0,
+        delta_ring_ptr: ring,
+    })
+
+    let ack = unsafe { kova_pty_pal_calloc(16, 1) }
+    if ack == 0 { return (d, false) }
+    write_u32_le_ptr(ack, pid)
+    write_u32_le_ptr(ack.wrapping_add(4), if tab_id > 0 { tab_id } else { 1 })
+    kmux_write_u16_le(ack.wrapping_add(8), cols)
+    kmux_write_u16_le(ack.wrapping_add(10), rows)
+    write_u32_le_ptr(ack.wrapping_add(12), if pty != 0 { 1 } else { 0 })
+    let ok = kmux_send_frame(c.conn, KMUX_MSG_CREATE_PANE_ACK, KMUX_FLAG_NONE, ack, 16)
+    unsafe { kova_pty_pal_free(ack) }
+    return (d, ok)
+}
+
+@io
+fn handle_list_panes(d: MuxDaemonState, c: MuxClientSlot, mut tx_buf: RawBuf) -> (RawBuf, bool) {
+    let count = count_active_panes(d)
+    let total = 4 + (count as usize) * 96
+    tx_buf.clear()
+    if !tx_buf.reserve(total) { return (tx_buf, false) }
+    unsafe { let _ = memset(tx_buf.ptr, 0, total) }
+    write_u32_le_ptr(tx_buf.ptr, count)
+
+    let mut out_idx: usize = 0
+    let mut i: usize = 0
+    while i < KMUX_MAX_PANES {
+        let p = load_pane(d, i)
+        if p.in_use {
+            let slot_ptr = tx_buf.ptr.wrapping_add(4 + out_idx * 96)
+            let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](p.vt), 0) }
+            let mut bits: u32 = 0
+            if s.use_alternate { bits = bits | 1 }
+            if p.pty != 0 { bits = bits | 2 }
+            if p.child_exited { bits = bits | 4 }
+
+            write_u32_le_ptr(slot_ptr, p.pane_id)
+            write_u32_le_ptr(slot_ptr.wrapping_add(4), p.tab_id)
+            kmux_write_u16_le(slot_ptr.wrapping_add(8), p.cols)
+            kmux_write_u16_le(slot_ptr.wrapping_add(10), p.rows)
+            write_u32_le_ptr(slot_ptr.wrapping_add(12), builtin.truncate[u32](s.sb.lines_len))
+            kmux_write_u64_le(slot_ptr.wrapping_add(16), p.pty_byte_seq)
+            write_u32_le_ptr(slot_ptr.wrapping_add(24), bits)
+            write_u32_le_ptr(slot_ptr.wrapping_add(28), builtin.bitcast[u32](p.exit_code))
+            if s.window_title.len > 0 && s.window_title.ptr != 0 {
+                let take = if s.window_title.len < 63 { s.window_title.len } else { 63 }
+                unsafe { let _ = memcpy(slot_ptr.wrapping_add(32), s.window_title.ptr, take) }
+            }
+            out_idx = out_idx + 1
+        }
+        i = i + 1
+    }
+    tx_buf.len = total
+    let ok = kmux_send_frame(c.conn, KMUX_MSG_LIST_PANES_ACK, KMUX_FLAG_NONE, tx_buf.ptr, builtin.truncate[u32](total))
+    return (tx_buf, ok)
+}
+
+@io
+fn handle_client_frame(
+    mut d: MuxDaemonState,
+    cslot: usize,
+    hdr: KmuxFrameHeader,
+    payload: usize,
+    mut tx_buf: RawBuf,
+) -> (MuxDaemonState, RawBuf, bool) {
+    let mut c = load_client(d, cslot)
+    if hdr.version != KMUX_VERSION {
+        let _ = send_error_frame(c.conn, KMUX_ERR_VERSION_MISMATCH, hdr.version as u32)
+        return (d, tx_buf, false)
+    }
+
+    if !c.authed {
+        if hdr.msg_type != KMUX_MSG_HELLO_REQ || hdr.payload_len != 80 {
+            let _ = send_error_frame(c.conn, KMUX_ERR_AUTH_FAILED, 1)
+            return (d, tx_buf, false)
+        }
+        let client_uid = read_u32_le_ptr(payload)
+        let caps = read_u32_le_ptr(payload.wrapping_add(8))
+        let tok_ptr = payload.wrapping_add(16)
+        if client_uid != d.owner_uid || !kmux_ct_memeq(tok_ptr, d.token_ptr, KMUX_TOKEN_HEX_LEN) {
+            let _ = send_error_frame(c.conn, KMUX_ERR_AUTH_FAILED, 2)
+            return (d, tx_buf, false)
+        }
+        c.authed = true
+        store_client(d, cslot, c)
+
+        let ack = unsafe { kova_pty_pal_calloc(24, 1) }
+        if ack == 0 { return (d, tx_buf, false) }
+        write_u32_le_ptr(ack, d.daemon_pid)
+        write_u32_le_ptr(ack.wrapping_add(4), count_active_panes(d))
+        kmux_write_u64_le(ack.wrapping_add(8), d.mux_session_id)
+        write_u32_le_ptr(ack.wrapping_add(16), d.topology_len)
+        write_u32_le_ptr(ack.wrapping_add(20), caps)
+        let ok = kmux_send_frame(c.conn, KMUX_MSG_HELLO_ACK, KMUX_FLAG_NONE, ack, 24)
+        unsafe { kova_pty_pal_free(ack) }
+        return (d, tx_buf, ok)
+    }
+
+    if hdr.msg_type == KMUX_MSG_PING {
+        if hdr.payload_len != 16 { return (d, tx_buf, false) }
+        return (d, tx_buf, kmux_send_frame(c.conn, KMUX_MSG_PONG, KMUX_FLAG_NONE, payload, 16))
+    }
+
+    if hdr.msg_type == KMUX_MSG_CREATE_PANE_REQ {
+        let (nd, ok) = handle_create_pane(d, c, payload, hdr.payload_len)
+        return (nd, tx_buf, ok)
+    }
+
+    if hdr.msg_type == KMUX_MSG_LIST_PANES_REQ {
+        let (ntx, ok) = handle_list_panes(d, c, tx_buf)
+        return (d, ntx, ok)
+    }
+
+    if hdr.msg_type == KMUX_MSG_SET_TOPOLOGY_REQ {
+        if (hdr.payload_len as usize) > KMUX_MAX_TOPOLOGY_BYTES {
+            return (d, tx_buf, send_error_frame(c.conn, KMUX_ERR_BAD_FRAME, hdr.payload_len))
+        }
+        if hdr.payload_len > 0 && payload != 0 {
+            unsafe { let _ = memcpy(d.topology_ptr, payload, hdr.payload_len as usize) }
+        }
+        d.topology_len = hdr.payload_len
+        return (d, tx_buf, kmux_send_frame(c.conn, KMUX_MSG_TOPOLOGY_DATA, KMUX_FLAG_NONE, d.topology_ptr, d.topology_len))
+    }
+
+    if hdr.msg_type == KMUX_MSG_GET_TOPOLOGY_REQ {
+        return (d, tx_buf, kmux_send_frame(c.conn, KMUX_MSG_TOPOLOGY_DATA, KMUX_FLAG_NONE, d.topology_ptr, d.topology_len))
+    }
+
+    if hdr.msg_type == KMUX_MSG_ATTACH_REQ {
+        if hdr.payload_len != 16 { return (d, tx_buf, false) }
+        let pid = read_u32_le_ptr(payload)
+        let vcols = kmux_read_u16_le(payload.wrapping_add(4))
+        let vrows = kmux_read_u16_le(payload.wrapping_add(6))
+        let last_seq = kmux_read_u64_le(payload.wrapping_add(8))
+
+        let pslot_i = find_pane_slot(d, pid)
+        if pslot_i < 0 {
+            return (d, tx_buf, send_error_frame(c.conn, KMUX_ERR_PANE_NOT_FOUND, pid))
+        }
+        let pslot = (builtin.bitcast[u32](pslot_i)) as usize
+        let mut p = load_pane(d, pslot)
+        if vcols > 0 && vrows > 0 && (vcols != p.cols || vrows != p.rows) {
+            p.cols = vcols
+            p.rows = vrows
+            if p.pty != 0 { let _ = unsafe { kova_pal_pty_resize(p.pty, p.cols, p.rows) } }
+            let _ = vt_session_resize_obj(p.vt, p.cols as u32, p.rows as u32)
+            store_pane(d, pslot, p)
+        }
+
+        let one_u32: u32 = 1
+        c.attached_mask = c.attached_mask | (one_u32 << builtin.truncate[u32](pslot))
+        store_client(d, cslot, c)
+
+        let ring_min: u64 = if p.pty_byte_seq > (KMUX_DELTA_RING_BYTES as u64) {
+            p.pty_byte_seq - (KMUX_DELTA_RING_BYTES as u64)
+        } else {
+            0
+        }
+        if last_seq > 0 && last_seq >= ring_min && last_seq <= p.pty_byte_seq {
+            unsafe {
+                ptr_store[u64](builtin.bitcast[i64](c.last_sent_seq_ptr), builtin.bitcast[i64](pslot), last_seq)
+                ptr_store[bool](builtin.bitcast[i64](c.needs_resync_ptr), builtin.bitcast[i64](pslot), false)
+            }
+            if last_seq == p.pty_byte_seq {
+                let dh = unsafe { kova_pty_pal_calloc(24, 1) }
+                if dh == 0 { return (d, tx_buf, false) }
+                write_u32_le_ptr(dh, p.pane_id)
+                write_u32_le_ptr(dh.wrapping_add(4), 0)
+                kmux_write_u64_le(dh.wrapping_add(8), p.pty_byte_seq)
+                kmux_write_u64_le(dh.wrapping_add(16), p.pty_byte_seq)
+                let ok = kmux_send_frame(c.conn, KMUX_MSG_LIVE_VT_DELTA, KMUX_FLAG_NONE, dh, 24)
+                unsafe { kova_pty_pal_free(dh) }
+                return (d, tx_buf, ok)
+            }
+            return (d, tx_buf, true)
+        }
+
+        let overflowed = last_seq > 0 && last_seq < ring_min
+        let (ntx, ok) = send_active_hydrate(d, cslot, pslot, overflowed, tx_buf)
+        return (d, ntx, ok)
+    }
+
+    if hdr.msg_type == KMUX_MSG_HISTORY_CREDIT {
+        if hdr.payload_len != 16 { return (d, tx_buf, false) }
+        if (c.credit_count as usize) < CREDIT_QUEUE_CAP {
+            let tail = ((c.credit_head + c.credit_count) as usize) % CREDIT_QUEUE_CAP
+            let item = MuxCreditItem {
+                pane_id: read_u32_le_ptr(payload),
+                start_row: read_u32_le_ptr(payload.wrapping_add(4)),
+                max_rows: read_u32_le_ptr(payload.wrapping_add(8)),
+            }
+            unsafe { ptr_store[MuxCreditItem](builtin.bitcast[i64](c.credits_ptr), builtin.bitcast[i64](tail), item) }
+            c.credit_count = c.credit_count + 1
+            store_client(d, cslot, c)
+        }
+        return (d, tx_buf, true)
+    }
+
+    if hdr.msg_type == KMUX_MSG_INPUT_BYTES || hdr.msg_type == KMUX_MSG_FEED_SYNTHETIC_REQ {
+        if hdr.payload_len < 8 { return (d, tx_buf, false) }
+        let pid = read_u32_le_ptr(payload)
+        let pslot_i = find_pane_slot(d, pid)
+        if pslot_i < 0 {
+            return (d, tx_buf, send_error_frame(c.conn, KMUX_ERR_PANE_NOT_FOUND, pid))
+        }
+        let pslot = (builtin.bitcast[u32](pslot_i)) as usize
+        let mut p = load_pane(d, pslot)
+        let dlen = (hdr.payload_len - 8) as usize
+        if dlen == 0 { return (d, tx_buf, true) }
+        let dptr = payload.wrapping_add(8)
+        if hdr.msg_type == KMUX_MSG_INPUT_BYTES && p.pty != 0 {
+            return (d, tx_buf, pty_write_all_bytes(p.pty, dptr, dlen))
+        }
+        let _ = vt_session_feed_fast(p.vt, dptr, dlen)
+        p = pane_append_delta_ring(p, dptr, dlen)
+        store_pane(d, pslot, p)
+        return (d, tx_buf, true)
+    }
+
+    if hdr.msg_type == KMUX_MSG_RESIZE_REQ {
+        if hdr.payload_len != 8 { return (d, tx_buf, false) }
+        let pid = read_u32_le_ptr(payload)
+        let ncols = kmux_read_u16_le(payload.wrapping_add(4))
+        let nrows = kmux_read_u16_le(payload.wrapping_add(6))
+        let pslot_i = find_pane_slot(d, pid)
+        if pslot_i < 0 {
+            return (d, tx_buf, send_error_frame(c.conn, KMUX_ERR_PANE_NOT_FOUND, pid))
+        }
+        if ncols > 0 && nrows > 0 {
+            let pslot = (builtin.bitcast[u32](pslot_i)) as usize
+            let mut p = load_pane(d, pslot)
+            p.cols = ncols
+            p.rows = nrows
+            if p.pty != 0 { let _ = unsafe { kova_pal_pty_resize(p.pty, ncols, nrows) } }
+            let _ = vt_session_resize_obj(p.vt, ncols as u32, nrows as u32)
+            store_pane(d, pslot, p)
+        }
+        return (d, tx_buf, true)
+    }
+
+    if hdr.msg_type == KMUX_MSG_CLOSE_PANE_REQ {
+        if hdr.payload_len < 4 { return (d, tx_buf, false) }
+        let pid = read_u32_le_ptr(payload)
+        let pslot_i = find_pane_slot(d, pid)
+        if pslot_i >= 0 {
+            destroy_pane_slot(d, (builtin.bitcast[u32](pslot_i)) as usize)
+        }
+        return (d, tx_buf, true)
+    }
+
+    if hdr.msg_type == KMUX_MSG_DETACH_REQ {
+        return (d, tx_buf, false)
+    }
+
+    if hdr.msg_type == KMUX_MSG_SHUTDOWN_REQ {
+        d.shutdown_requested = true
+        return (d, tx_buf, false)
+    }
+
+    let _ = send_error_frame(c.conn, KMUX_ERR_BAD_FRAME, hdr.msg_type as u32)
+    return (d, tx_buf, false)
+}
+
+@io
+fn pump_all_live_ptys(d: MuxDaemonState, pty_scratch: usize) -> bool {
+    let mut any_io = false
+    let exit_box = unsafe { kova_pty_pal_calloc(4, 1) }
+    let mut i: usize = 0
+    while i < KMUX_MAX_PANES {
+        let mut p = load_pane(d, i)
+        if p.in_use && p.pty != 0 {
+            let mut budget: usize = 262144
+            while budget > 0 {
+                let n = unsafe { kova_pal_pty_read(p.pty, pty_scratch, 32768) }
+                if n <= 0 { break }
+                let got = builtin.bitcast[usize](n)
+                any_io = true
+                let _ = vt_session_feed_fast(p.vt, pty_scratch, got)
+
+                // Drain automatic VT DSR/DA/OSC replies straight back to PTY master
+                let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](p.vt), 0) }
+                if s.pty_reply_queue.len > 0 && s.pty_reply_queue.ptr != 0 {
+                    let _ = pty_write_all_bytes(p.pty, s.pty_reply_queue.ptr, s.pty_reply_queue.len)
+                    s.pty_reply_queue.len = 0
+                    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](p.vt), 0, s) }
+                }
+
+                p = pane_append_delta_ring(p, pty_scratch, got)
+                budget = if budget > got { budget - got } else { 0 }
+            }
+            if !p.child_exited && exit_box != 0 {
+                if unsafe { kova_pal_pty_poll_exit(p.pty, exit_box) } {
+                    p.child_exited = true
+                    p.exit_code = unsafe { ptr_load[i32](builtin.bitcast[i64](exit_box), 0) }
+                }
+            }
+            store_pane(d, i, p)
+        }
+        i = i + 1
+    }
+    if exit_box != 0 { unsafe { kova_pty_pal_free(exit_box) } }
+    return any_io
+}
+
+@io
+fn dispatch_lane_p1_deltas(
+    d: MuxDaemonState,
+    cslot: usize,
+    mut tx_buf: RawBuf,
+) -> (RawBuf, bool) {
+    let c = load_client(d, cslot)
+    if !c.in_use || !c.authed || c.attached_mask == 0 { return (tx_buf, false) }
+    let mut sent_any = false
+    let one_u32: u32 = 1
+    let mut s: usize = 0
+    while s < KMUX_MAX_PANES {
+        let bit = one_u32 << builtin.truncate[u32](s)
+        if (c.attached_mask & bit) != 0 {
+            let p = load_pane(d, s)
+            if p.in_use {
+                let cur = unsafe { ptr_load[u64](builtin.bitcast[i64](c.last_sent_seq_ptr), builtin.bitcast[i64](s)) }
+                let resync = unsafe { ptr_load[bool](builtin.bitcast[i64](c.needs_resync_ptr), builtin.bitcast[i64](s)) }
+                if resync || cur < p.pty_byte_seq {
+                    let ring_min: u64 = if p.pty_byte_seq > (KMUX_DELTA_RING_BYTES as u64) {
+                        p.pty_byte_seq - (KMUX_DELTA_RING_BYTES as u64)
+                    } else {
+                        0
+                    }
+                    let lag: u64 = if p.pty_byte_seq > cur { p.pty_byte_seq - cur } else { 0 }
+                    if resync || cur < ring_min || lag > KMUX_SLOW_CLIENT_WATERMARK_BYTES {
+                        let (ntx, ok) = send_active_hydrate(d, cslot, s, true, tx_buf)
+                        tx_buf = ntx
+                        if !ok {
+                            close_client_slot(d, cslot)
+                            return (tx_buf, true)
+                        }
+                        sent_any = true
+                    } else {
+                        let chunk: usize = if lag > 65536 { 65536 } else { builtin.bitcast[usize](lag) }
+                        let total = 24 + chunk
+                        tx_buf.clear()
+                        if tx_buf.reserve(total) {
+                            let end_seq = cur + (chunk as u64)
+                            write_u32_le_ptr(tx_buf.ptr, p.pane_id)
+                            write_u32_le_ptr(tx_buf.ptr.wrapping_add(4), builtin.truncate[u32](chunk))
+                            kmux_write_u64_le(tx_buf.ptr.wrapping_add(8), cur)
+                            kmux_write_u64_le(tx_buf.ptr.wrapping_add(16), end_seq)
+                            pane_copy_from_delta_ring(p, cur, chunk, tx_buf.ptr.wrapping_add(24))
+                            tx_buf.len = total
+                            if !kmux_send_frame(c.conn, KMUX_MSG_LIVE_VT_DELTA, KMUX_FLAG_NONE, tx_buf.ptr, builtin.truncate[u32](total)) {
+                                close_client_slot(d, cslot)
+                                return (tx_buf, true)
+                            }
+                            unsafe { ptr_store[u64](builtin.bitcast[i64](c.last_sent_seq_ptr), builtin.bitcast[i64](s), end_seq) }
+                            sent_any = true
+                        }
+                    }
+                }
+            }
+        }
+        s = s + 1
+    }
+    return (tx_buf, sent_any)
+}
+
+@io
+fn dispatch_lane_p2_history_credits(
+    d: MuxDaemonState,
+    cslot: usize,
+    mut tx_buf: RawBuf,
+) -> (RawBuf, bool) {
+    let mut c = load_client(d, cslot)
+    if !c.in_use || !c.authed || c.credit_count == 0 { return (tx_buf, false) }
+    let budget: u32 = if c.credit_count < 2 { c.credit_count } else { 2 }
+    let total_box = unsafe { kova_pty_pal_calloc(8, 1) }
+    if total_box == 0 { return (tx_buf, false) }
+    let chunk_rows_box = total_box.wrapping_add(4)
+
+    let mut k: u32 = 0
+    while k < budget && c.credit_count > 0 {
+        let cr = unsafe { ptr_load[MuxCreditItem](builtin.bitcast[i64](c.credits_ptr), c.credit_head as i64) }
+        c.credit_head = builtin.truncate[u32](((c.credit_head + 1) as usize) % CREDIT_QUEUE_CAP)
+        c.credit_count = c.credit_count - 1
+        store_client(d, cslot, c)
+
+        let pslot_i = find_pane_slot(d, cr.pane_id)
+        if pslot_i >= 0 {
+            let p = load_pane(d, (builtin.bitcast[u32](pslot_i)) as usize)
+            let wire_len = vt_snapshot_serialize_history_range_fast(
+                p.vt, cr.start_row, cr.max_rows, 0, 0, total_box, chunk_rows_box
+            )
+            if wire_len > 0 {
+                let total_frame = 16 + wire_len
+                tx_buf.clear()
+                if tx_buf.reserve(total_frame) {
+                    let written = vt_snapshot_serialize_history_range_fast(
+                        p.vt, cr.start_row, cr.max_rows, tx_buf.ptr.wrapping_add(16), wire_len, total_box, chunk_rows_box
+                    )
+                    if written == wire_len {
+                        let total_sb = read_u32_le_ptr(total_box)
+                        let row_cnt = read_u32_le_ptr(chunk_rows_box)
+                        write_u32_le_ptr(tx_buf.ptr, p.pane_id)
+                        write_u32_le_ptr(tx_buf.ptr.wrapping_add(4), total_sb)
+                        write_u32_le_ptr(tx_buf.ptr.wrapping_add(8), cr.start_row)
+                        write_u32_le_ptr(tx_buf.ptr.wrapping_add(12), row_cnt)
+                        tx_buf.len = total_frame
+                        let flags: u8 = if (cr.start_row + row_cnt) < total_sb { KMUX_FLAG_HAS_MORE_HISTORY } else { KMUX_FLAG_NONE }
+                        if !kmux_send_frame(c.conn, KMUX_MSG_HISTORY_CHUNK, flags, tx_buf.ptr, builtin.truncate[u32](total_frame)) {
+                            unsafe { kova_pty_pal_free(total_box) }
+                            close_client_slot(d, cslot)
+                            return (tx_buf, true)
+                        }
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    unsafe { kova_pty_pal_free(total_box) }
+    return (tx_buf, true)
+}
+
+// ============================================================================
+// Production Pure-Kova Daemon Event Loop (`kova-terminal-mux --daemon`)
+// ============================================================================
+
+@io
+pub fn run_kmux_daemon_loop(
+    endpoint_cstr: usize,
+    explicit_token_cstr: usize,
+    token_file_cstr: usize,
+    idle_ms: u64,
+    ephemeral: bool,
+) -> i32 {
+    let mut default_ep = RawBuf.empty()
+    let ep: usize = if endpoint_cstr != 0 && cstr_len(endpoint_cstr) > 0 {
+        endpoint_cstr
+    } else {
+        default_ep = kmux_build_default_endpoint_cstr()
+        default_ep.ptr
+    }
+
+    let token_ptr = unsafe { kova_pty_pal_calloc(65, 1) }
+    let token_file_ptr = unsafe { kova_pty_pal_calloc(256, 1) }
+    let panes_ptr = unsafe { kova_pty_pal_calloc(KMUX_MAX_PANES, builtin.bitcast[usize](sizeof[MuxPaneSlot]())) }
+    let clients_ptr = unsafe { kova_pty_pal_calloc(KMUX_MAX_CLIENTS, builtin.bitcast[usize](sizeof[MuxClientSlot]())) }
+    let topology_ptr = unsafe { kova_pty_pal_calloc(KMUX_MAX_TOPOLOGY_BYTES, 1) }
+    let pty_scratch = unsafe { kova_pty_pal_calloc(32768, 1) }
+    let peer_box = unsafe { kova_pty_pal_calloc(8, 1) }
+
+    if token_ptr == 0 || token_file_ptr == 0 || panes_ptr == 0 || clients_ptr == 0 ||
+        topology_ptr == 0 || pty_scratch == 0 || peer_box == 0 {
+        default_ep.destroy()
+        return 1
+    }
+
+    let mut tok_ready = false
+    if explicit_token_cstr != 0 && cstr_len(explicit_token_cstr) == KMUX_TOKEN_HEX_LEN {
+        unsafe { let _ = memcpy(token_ptr, explicit_token_cstr, KMUX_TOKEN_HEX_LEN + 1) }
+        tok_ready = true
+    } else if token_file_cstr != 0 && cstr_len(token_file_cstr) > 0 && cstr_len(token_file_cstr) < 250 {
+        let tflen = cstr_len(token_file_cstr)
+        unsafe { let _ = memcpy(token_file_ptr, token_file_cstr, tflen + 1) }
+        if kmux_read_token_file(token_file_cstr, token_ptr) {
+            tok_ready = true
+        } else if kmux_generate_token_hex(token_ptr) && kmux_write_token_file(token_file_cstr, token_ptr) {
+            tok_ready = true
+        }
+    } else if kmux_generate_token_hex(token_ptr) {
+        tok_ready = true
+    }
+
+    if !tok_ready {
+        default_ep.destroy()
+        return 1
+    }
+
+    let srv = unsafe { kova_pal_mux_server_listen(ep) }
+    default_ep.destroy()
+    if srv == 0 { return 2 }
+
+    let uid = unsafe { kova_pal_mux_current_uid() }
+    let pid = unsafe { kova_pal_mux_current_pid() }
+    let now0 = unsafe { kova_pal_mux_monotonic_ms() }
+    let mut d = MuxDaemonState {
+        owner_uid: uid,
+        daemon_pid: pid,
+        mux_session_id: ((pid as u64) << 32) ^ (now0 | 1),
+        next_pane_id: 1,
+        token_ptr: token_ptr,
+        token_file_ptr: token_file_ptr,
+        panes_ptr: panes_ptr,
+        clients_ptr: clients_ptr,
+        topology_ptr: topology_ptr,
+        topology_len: 0,
+        shutdown_requested: false,
+    }
+
+    let mut rx_buf = RawBuf.empty()
+    let mut tx_buf = RawBuf.empty()
+    let mut ever_had_client = false
+    let mut idle_since_ms = now0
+
+    while !d.shutdown_requested {
+        let mut did_work = false
+
+        // 1. Accept any incoming authenticated single-user IPC client
+        let incoming = unsafe { kova_pal_mux_server_accept(srv, 0, peer_box, peer_box.wrapping_add(4)) }
+        if incoming != 0 {
+            let mut cslot: i32 = -1
+            let mut ci: usize = 0
+            while ci < KMUX_MAX_CLIENTS {
+                if !load_client(d, ci).in_use {
+                    cslot = builtin.truncate[i32](ci)
+                    break
+                }
+                ci = ci + 1
+            }
+            if cslot < 0 {
+                unsafe { kova_pal_mux_conn_close(incoming) }
+            } else {
+                let seq_arr = unsafe { kova_pty_pal_calloc(KMUX_MAX_PANES, 8) }
+                let resync_arr = unsafe { kova_pty_pal_calloc(KMUX_MAX_PANES, 1) }
+                let cred_arr = unsafe { kova_pty_pal_calloc(CREDIT_QUEUE_CAP, builtin.bitcast[usize](sizeof[MuxCreditItem]())) }
+                if seq_arr == 0 || resync_arr == 0 || cred_arr == 0 {
+                    unsafe {
+                        if seq_arr != 0 { kova_pty_pal_free(seq_arr) }
+                        if resync_arr != 0 { kova_pty_pal_free(resync_arr) }
+                        if cred_arr != 0 { kova_pty_pal_free(cred_arr) }
+                        kova_pal_mux_conn_close(incoming)
+                    }
+                } else {
+                    store_client(d, (builtin.bitcast[u32](cslot)) as usize, MuxClientSlot {
+                        in_use: true,
+                        authed: false,
+                        peer_uid: read_u32_le_ptr(peer_box),
+                        peer_pid: read_u32_le_ptr(peer_box.wrapping_add(4)),
+                        conn: incoming,
+                        attached_mask: 0,
+                        last_sent_seq_ptr: seq_arr,
+                        needs_resync_ptr: resync_arr,
+                        credits_ptr: cred_arr,
+                        credit_head: 0,
+                        credit_count: 0,
+                    })
+                    ever_had_client = true
+                    did_work = true
+                }
+            }
+        }
+
+        // 2. Drain all live OS PTYs into VtSessionObj + 256 KiB delta ring
+        if pump_all_live_ptys(d, pty_scratch) {
+            did_work = true
+        }
+
+        // 3. Lane P0: Process client control / input / credit requests
+        let mut ci: usize = 0
+        while ci < KMUX_MAX_CLIENTS {
+            if load_client(d, ci).in_use {
+                let mut burst: u32 = 0
+                while burst < 8 && load_client(d, ci).in_use {
+                    let c_cur = load_client(d, ci)
+                    let (nrx, rc, hdr) = kmux_recv_frame(c_cur.conn, rx_buf, 0)
+                    rx_buf = nrx
+                    if rc == 0 { break }
+                    did_work = true
+                    if rc < 0 {
+                        close_client_slot(d, ci)
+                        break
+                    }
+                    let (nd, ntx, ok) = handle_client_frame(d, ci, hdr, rx_buf.ptr, tx_buf)
+                    d = nd
+                    tx_buf = ntx
+                    if !ok {
+                        close_client_slot(d, ci)
+                        break
+                    }
+                    burst = burst + 1
+                }
+            }
+            ci = ci + 1
+        }
+        if d.shutdown_requested { break }
+
+        // 4. Lane P1: Live VT Deltas & Slow-Client Snapshot Resync
+        ci = 0
+        while ci < KMUX_MAX_CLIENTS {
+            if load_client(d, ci).in_use {
+                let (ntx, sent) = dispatch_lane_p1_deltas(d, ci, tx_buf)
+                tx_buf = ntx
+                if sent { did_work = true }
+            }
+            ci = ci + 1
+        }
+
+        // 5. Lane P2: Credit-Paced Background Scrollback Streaming
+        ci = 0
+        while ci < KMUX_MAX_CLIENTS {
+            if load_client(d, ci).in_use {
+                let (ntx, sent) = dispatch_lane_p2_history_credits(d, ci, tx_buf)
+                tx_buf = ntx
+                if sent { did_work = true }
+            }
+            ci = ci + 1
+        }
+
+        // 6. Idle Auto-Reap Check
+        let live_clients = count_active_clients(d)
+        let live_panes = count_active_panes(d)
+        let eligible = if ephemeral {
+            ever_had_client && live_clients == 0
+        } else {
+            live_clients == 0 && live_panes == 0
+        }
+        let now_ms = unsafe { kova_pal_mux_monotonic_ms() }
+        if !eligible {
+            idle_since_ms = now_ms
+        } else if now_ms >= idle_since_ms + idle_ms {
+            break
+        }
+
+        if !did_work {
+            unsafe { kova_pal_mux_sleep_ms(1) }
+        }
+    }
+
+    let mut ci_clean: usize = 0
+    while ci_clean < KMUX_MAX_CLIENTS {
+        close_client_slot(d, ci_clean)
+        ci_clean = ci_clean + 1
+    }
+    let mut pi_clean: usize = 0
+    while pi_clean < KMUX_MAX_PANES {
+        destroy_pane_slot(d, pi_clean)
+        pi_clean = pi_clean + 1
+    }
+    unsafe {
+        kova_pal_mux_server_destroy(srv)
+        if cstr_len(token_file_ptr) > 0 { kova_pal_mux_unlink_file(token_file_ptr) }
+        let _ = memset(token_ptr, 0, 65)
+        kova_pty_pal_free(token_ptr)
+        kova_pty_pal_free(token_file_ptr)
+        kova_pty_pal_free(panes_ptr)
+        kova_pty_pal_free(clients_ptr)
+        kova_pty_pal_free(topology_ptr)
+        kova_pty_pal_free(pty_scratch)
+        kova_pty_pal_free(peer_box)
+    }
+    rx_buf.destroy()
+    tx_buf.destroy()
+    return 0
+}
+
+// ============================================================================
+// Pure-Kova Out-of-Process Client Verification Engine (Used by CTest Runner)
+// ============================================================================
+
+@io
+fn client_do_hello(conn: usize, token_hex64: usize, out_session_id: usize, out_panes: usize, out_topo_len: usize) -> bool {
+    let req = unsafe { kova_pty_pal_calloc(80, 1) }
+    if req == 0 { return false }
+    write_u32_le_ptr(req, unsafe { kova_pal_mux_current_uid() })
+    write_u32_le_ptr(req.wrapping_add(4), unsafe { kova_pal_mux_current_pid() })
+    write_u32_le_ptr(req.wrapping_add(8), 7)
+    unsafe { let _ = memcpy(req.wrapping_add(16), token_hex64, KMUX_TOKEN_HEX_LEN) }
+    let sent = kmux_send_frame(conn, KMUX_MSG_HELLO_REQ, KMUX_FLAG_NONE, req, 80)
+    unsafe { kova_pty_pal_free(req) }
+    if !sent { return false }
+
+    let mut rx = RawBuf.empty()
+    let (nrx, rc, hdr) = kmux_recv_frame(conn, rx, 5000)
+    rx = nrx
+    let ok = rc == 1 && hdr.msg_type == KMUX_MSG_HELLO_ACK && hdr.payload_len == 24
+    if ok {
+        let panes = read_u32_le_ptr(rx.ptr.wrapping_add(4))
+        let sid = kmux_read_u64_le(rx.ptr.wrapping_add(8))
+        let tlen = read_u32_le_ptr(rx.ptr.wrapping_add(16))
+        unsafe {
+            if out_panes != 0 { ptr_store[u32](builtin.bitcast[i64](out_panes), 0, panes) }
+            if out_session_id != 0 { ptr_store[u64](builtin.bitcast[i64](out_session_id), 0, sid) }
+            if out_topo_len != 0 { ptr_store[u32](builtin.bitcast[i64](out_topo_len), 0, tlen) }
+        }
+    }
+    rx.destroy()
+    return ok
+}
+
+fn plane_row_contains_ascii(session_ptr: usize, use_alt: bool, row: u32, needle: String) -> bool {
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    let p = if use_alt { s.alternate } else { s.primary }
+    if p.cells_ptr == 0 || row >= s.rows { return false }
+    let phys = plane_phys_row(p, row)
+    let base = (phys * s.cols) as usize
+    let mut line = RawBuf.empty()
+    let mut c: usize = 0
+    while c < (s.cols as usize) {
+        let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](base + c)) }
+        if (cell.attrs & ATTR_WIDE_CONT) == 0 {
+            let ch: u8 = if cell.codepoint >= 32 && cell.codepoint < 127 {
+                builtin.truncate[u8](cell.codepoint)
+            } else {
+                32
+            }
+            let _ = line.push_u8(ch)
+        }
+        c = c + 1
+    }
+    let hit = ascii_contains_ci(line.ptr, line.len, needle)
+    line.destroy()
+    return hit
+}
+
+// Verifies version mismatch rejection, wrong-token rejection, and clean authenticated shutdown.
+@io
+pub fn kmux_e2e_verify_negative_auth(endpoint_cstr: usize, valid_token_cstr: usize) -> bool {
+    // 1. Bad protocol version (v99) -> KMUX_ERR_VERSION_MISMATCH
+    let c1 = unsafe { kova_pal_mux_client_connect(endpoint_cstr, 4000) }
+    if c1 == 0 { return false }
+    let req = unsafe { kova_pty_pal_calloc(80, 1) }
+    if req == 0 { unsafe { kova_pal_mux_conn_close(c1) }; return false }
+    write_u32_le_ptr(req, unsafe { kova_pal_mux_current_uid() })
+    write_u32_le_ptr(req.wrapping_add(4), unsafe { kova_pal_mux_current_pid() })
+    unsafe { let _ = memcpy(req.wrapping_add(16), valid_token_cstr, KMUX_TOKEN_HEX_LEN) }
+    let _ = kmux_send_frame_ver(c1, 99, KMUX_MSG_HELLO_REQ, KMUX_FLAG_NONE, req, 80)
+
+    let mut rx = RawBuf.empty()
+    let (rx1, rc1, h1) = kmux_recv_frame(c1, rx, 3000)
+    rx = rx1
+    unsafe { kova_pal_mux_conn_close(c1) }
+    if rc1 != 1 || h1.msg_type != KMUX_MSG_ERROR || h1.payload_len != 8 ||
+        read_u32_le_ptr(rx.ptr) != KMUX_ERR_VERSION_MISMATCH {
+        unsafe { kova_pty_pal_free(req) }
+        rx.destroy()
+        return false
+    }
+
+    // 2. Wrong capability token -> KMUX_ERR_AUTH_FAILED
+    let c2 = unsafe { kova_pal_mux_client_connect(endpoint_cstr, 3000) }
+    if c2 == 0 { unsafe { kova_pty_pal_free(req) }; rx.destroy(); return false }
+    let first_b = unsafe { ptr_load[u8](builtin.bitcast[i64](valid_token_cstr), 0) }
+    unsafe {
+        let _ = memset(req.wrapping_add(16), if first_b == 97 { 98 } else { 97 }, KMUX_TOKEN_HEX_LEN)
+    }
+    let _ = kmux_send_frame(c2, KMUX_MSG_HELLO_REQ, KMUX_FLAG_NONE, req, 80)
+    let (rx2, rc2, h2) = kmux_recv_frame(c2, rx, 3000)
+    rx = rx2
+    unsafe {
+        kova_pal_mux_conn_close(c2)
+        kova_pty_pal_free(req)
+    }
+    if rc2 != 1 || h2.msg_type != KMUX_MSG_ERROR || h2.payload_len != 8 ||
+        read_u32_le_ptr(rx.ptr) != KMUX_ERR_AUTH_FAILED {
+        rx.destroy()
+        return false
+    }
+
+    // 3. Valid token -> clean SHUTDOWN_REQ
+    let c3 = unsafe { kova_pal_mux_client_connect(endpoint_cstr, 3000) }
+    if c3 == 0 { rx.destroy(); return false }
+    let ok_hello = client_do_hello(c3, valid_token_cstr, 0, 0, 0)
+    if ok_hello {
+        let _ = kmux_send_frame(c3, KMUX_MSG_SHUTDOWN_REQ, KMUX_FLAG_NONE, 0, 0)
+    }
+    unsafe { kova_pal_mux_conn_close(c3) }
+    rx.destroy()
+    return ok_hello
+}
+
+const TOPO_SAMPLE_JSON: String = "{\"version\":1,\"active_tab\":1,\"active_pane\":2,\"split\":{\"dir\":\"H\",\"ratio_x1000\":625,\"left\":1,\"right\":2}}"
+
+// Client #1 Phase: connects to out-of-process `kova-terminal-mux --daemon`, persists split topology,
+// spawns real live OS PTY in Pane #1 + feeds 100,050 lines of TrueColor/CJK scrollback, configures
+// `?1049h` Alt-Screen TUI + DEC modes + dynamic OSC 10/11/12 colors in Pane #2, and ABRUPTLY HARD-KILLS
+// Client #1's socket without sending DETACH_REQ!
+@io
+pub fn kmux_e2e_client1_populate_and_hardkill(
+    endpoint_cstr: usize,
+    token_cstr: usize,
+    pty_child_bin_cstr: usize,
+    out_session_id: usize,
+) -> bool {
+    let c1 = unsafe { kova_pal_mux_client_connect(endpoint_cstr, 4000) }
+    if c1 == 0 { return false }
+    if !client_do_hello(c1, token_cstr, out_session_id, 0, 0) {
+        unsafe { kova_pal_mux_conn_close(c1) }
+        return false
+    }
+
+    let mut rx = RawBuf.empty()
+
+    // 1. Save Workbench Split/Tab Topology
+    let mut topo = RawBuf.empty()
+    let _ = topo.append_lit(TOPO_SAMPLE_JSON)
+    if !kmux_send_frame(c1, KMUX_MSG_SET_TOPOLOGY_REQ, KMUX_FLAG_NONE, topo.ptr, builtin.truncate[u32](topo.len)) {
+        topo.destroy(); rx.destroy(); unsafe { kova_pal_mux_conn_close(c1) }; return false
+    }
+    let (rx_t, rc_t, h_t) = kmux_recv_frame(c1, rx, 3000)
+    rx = rx_t
+    if rc_t != 1 || h_t.msg_type != KMUX_MSG_TOPOLOGY_DATA || (h_t.payload_len as usize) != topo.len {
+        topo.destroy(); rx.destroy(); unsafe { kova_pal_mux_conn_close(c1) }; return false
+    }
+    topo.destroy()
+
+    // 2. Create Pane #1 (120x36) running a REAL live OS PTY (`pty_test_child hello` on Win32, `/bin/sh -c ...` on POSIX)
+    let mut cp1 = RawBuf.empty()
+    let _ = cp1.reserve(512)
+    unsafe { let _ = memset(cp1.ptr, 0, 32) }
+    cp1.len = 32
+    write_u32_le_ptr(cp1.ptr, 1) // pane_id = 1
+    write_u32_le_ptr(cp1.ptr.wrapping_add(4), 1) // tab_id = 1
+    kmux_write_u16_le(cp1.ptr.wrapping_add(8), 120)
+    kmux_write_u16_le(cp1.ptr.wrapping_add(10), 36)
+    write_u32_le_ptr(cp1.ptr.wrapping_add(12), 110000) // scrollback_max_lines
+    kmux_write_u64_le(cp1.ptr.wrapping_add(16), 33554432) // 32 MiB
+    write_u32_le_ptr(cp1.ptr.wrapping_add(24), 1) // spawn_real_pty = 1
+
+    let backend = unsafe { kova_pal_pty_backend_kind() }
+    if backend == 3 && pty_child_bin_cstr != 0 && cstr_len(pty_child_bin_cstr) > 0 {
+        write_u32_le_ptr(cp1.ptr.wrapping_add(28), 2) // argc = 2
+        let _ = cp1.append_bytes(pty_child_bin_cstr, cstr_len(pty_child_bin_cstr))
+        let _ = cp1.push_u8(0)
+        let _ = cp1.append_lit("hello")
+        let _ = cp1.push_u8(0)
+    } else {
+        write_u32_le_ptr(cp1.ptr.wrapping_add(28), 3) // argc = 3
+        let _ = cp1.append_lit("/bin/sh")
+        let _ = cp1.push_u8(0)
+        let _ = cp1.append_lit("-c")
+        let _ = cp1.push_u8(0)
+        let _ = cp1.append_lit("printf '\\033[32mPTY_HELLO\\033[0m\\r\\n'; IFS= read -r line; printf 'GOT:%s\\r\\n' \"$line\"")
+        let _ = cp1.push_u8(0)
+    }
+
+    if !kmux_send_frame(c1, KMUX_MSG_CREATE_PANE_REQ, KMUX_FLAG_NONE, cp1.ptr, builtin.truncate[u32](cp1.len)) {
+        cp1.destroy(); rx.destroy(); unsafe { kova_pal_mux_conn_close(c1) }; return false
+    }
+    cp1.destroy()
+
+    let (rx_c1, rc_c1, h_c1) = kmux_recv_frame(c1, rx, 5000)
+    rx = rx_c1
+    if rc_c1 != 1 || h_c1.msg_type != KMUX_MSG_CREATE_PANE_ACK || read_u32_le_ptr(rx.ptr.wrapping_add(12)) != 1 {
+        rx.destroy(); unsafe { kova_pal_mux_conn_close(c1) }; return false
+    }
+
+    // Attach Client #1 to Pane #1 and verify real OS PTY emits "PTY_HELLO"
+    let att_req = unsafe { kova_pty_pal_calloc(16, 1) }
+    if att_req == 0 { rx.destroy(); unsafe { kova_pal_mux_conn_close(c1) }; return false }
+    write_u32_le_ptr(att_req, 1)
+    kmux_write_u16_le(att_req.wrapping_add(4), 120)
+    kmux_write_u16_le(att_req.wrapping_add(6), 36)
+    kmux_write_u64_le(att_req.wrapping_add(8), 0)
+    let _ = kmux_send_frame(c1, KMUX_MSG_ATTACH_REQ, KMUX_FLAG_NONE, att_req, 16)
+    unsafe { kova_pty_pal_free(att_req) }
+
+    let mut saw_pty_hello = false
+    let mut delta_acc = RawBuf.empty()
+    let t0 = unsafe { kova_pal_mux_monotonic_ms() }
+    while !saw_pty_hello && (unsafe { kova_pal_mux_monotonic_ms() } - t0) < 5000 {
+        let (rx_p, rc_p, h_p) = kmux_recv_frame(c1, rx, 200)
+        rx = rx_p
+        if rc_p == 1 {
+            if h_p.msg_type == KMUX_MSG_ACTIVE_HYDRATE && h_p.payload_len > 32 {
+                let kvts_len = read_u32_le_ptr(rx.ptr.wrapping_add(24)) as usize
+                let tmp_vt = vt_session_create_obj(120, 36)
+                if vt_snapshot_restore_active_obj(rx.ptr.wrapping_add(32), kvts_len, unsafe { kova_pal_mux_current_uid() }, true, tmp_vt, 0) == SNAPSHOT_OK {
+                    if plane_row_contains_ascii(tmp_vt, false, 0, "PTY_HELLO") {
+                        saw_pty_hello = true
+                    }
+                }
+                vt_session_destroy_obj(tmp_vt)
+            } else if h_p.msg_type == KMUX_MSG_LIVE_VT_DELTA && h_p.payload_len > 24 {
+                let dlen = (h_p.payload_len - 24) as usize
+                let _ = delta_acc.append_bytes(rx.ptr.wrapping_add(24), dlen)
+                if ascii_contains_ci(delta_acc.ptr, delta_acc.len, "PTY_HELLO") {
+                    saw_pty_hello = true
+                }
+            }
+        }
+    }
+    delta_acc.destroy()
+    if !saw_pty_hello {
+        rx.destroy(); unsafe { kova_pal_mux_conn_close(c1) }; return false
+    }
+
+    // Populate 100,050 lines of TrueColor + CJK scrollback into Pane #1 while live OS PTY stays open
+    let mut batch_buf = RawBuf.empty()
+    let mut line_idx: u32 = 0
+    while line_idx < 100050 {
+        let rem = 100050 - line_idx
+        let batch: u32 = if rem < 2500 { rem } else { 2500 }
+        batch_buf.clear()
+        let _ = batch_buf.reserve(8 + (batch as usize) * 60)
+        let _ = batch_buf.push_u8(1); let _ = batch_buf.push_u8(0)
+        let _ = batch_buf.push_u8(0); let _ = batch_buf.push_u8(0)
+        let _ = batch_buf.push_u8(0); let _ = batch_buf.push_u8(0)
+        let _ = batch_buf.push_u8(0); let _ = batch_buf.push_u8(0)
+        let mut k: u32 = 0
+        while k < batch {
+            let cur = line_idx + k
+            let _ = batch_buf.append_lit("\x1b[38;2;90;200;240mSB100K_")
+            batch_buf.append_u64_dec(cur as u64)
+            let _ = batch_buf.append_lit("\x1b[0m 持久化十万行\r\n")
+            k = k + 1
+        }
+        if !kmux_send_frame(c1, KMUX_MSG_FEED_SYNTHETIC_REQ, KMUX_FLAG_NONE, batch_buf.ptr, builtin.truncate[u32](batch_buf.len)) {
+            batch_buf.destroy(); rx.destroy(); unsafe { kova_pal_mux_conn_close(c1) }; return false
+        }
+        while unsafe { kova_pal_mux_conn_poll_readable(c1, 0) } == 1 {
+            let (nrx, rcd, _hd) = kmux_recv_frame(c1, rx, 50)
+            rx = nrx
+            if rcd <= 0 { break }
+        }
+        line_idx = line_idx + batch
+    }
+    batch_buf.destroy()
+
+    // 3. Create Pane #2 (100x30) in `?1049h` Alt-Screen TUI state + DEC modes + OSC 10/11/12 + OSC 2/7
+    let cp2 = unsafe { kova_pty_pal_calloc(32, 1) }
+    if cp2 == 0 { rx.destroy(); unsafe { kova_pal_mux_conn_close(c1) }; return false }
+    write_u32_le_ptr(cp2, 2) // pane_id = 2
+    write_u32_le_ptr(cp2.wrapping_add(4), 1)
+    kmux_write_u16_le(cp2.wrapping_add(8), 100)
+    kmux_write_u16_le(cp2.wrapping_add(10), 30)
+    write_u32_le_ptr(cp2.wrapping_add(12), 10000)
+    kmux_write_u64_le(cp2.wrapping_add(16), 8388608)
+    let _ = kmux_send_frame(c1, KMUX_MSG_CREATE_PANE_REQ, KMUX_FLAG_NONE, cp2, 32)
+    unsafe { kova_pty_pal_free(cp2) }
+
+    let mut got_cp2 = false
+    while !got_cp2 {
+        let (nrx, rc2, h2) = kmux_recv_frame(c1, rx, 3000)
+        rx = nrx
+        if rc2 != 1 { break }
+        if h2.msg_type == KMUX_MSG_CREATE_PANE_ACK { got_cp2 = true }
+    }
+    if !got_cp2 { rx.destroy(); unsafe { kova_pal_mux_conn_close(c1) }; return false }
+
+    let mut tui = RawBuf.empty()
+    let _ = tui.push_u8(2); let _ = tui.push_u8(0); let _ = tui.push_u8(0); let _ = tui.push_u8(0)
+    let _ = tui.push_u8(0); let _ = tui.push_u8(0); let _ = tui.push_u8(0); let _ = tui.push_u8(0)
+    let _ = tui.append_lit("PrimaryPrompt$ nvim mux_daemon.kova\r\n")
+    let _ = tui.append_lit("\x1b]2;nvim - mux_daemon.kova\x07")
+    let _ = tui.append_lit("\x1b]7;file://localhost/workspace/kova-terminal\x07")
+    let _ = tui.append_lit("\x1b]10;#d0e0ff\x07\x1b]11;#101828\x07\x1b]12;#ffaa00\x07")
+    let _ = tui.append_lit("\x1b[?1049h\x1b[?1h\x1b[?2004h\x1b[?1004h\x1b[?1006h\x1b[6 q")
+    let _ = tui.append_lit("\x1b[2J\x1b[1;1H\x1b[38;2;80;250;123;48;2;24;32;48m NORMAL | mux_daemon.kova | 备用屏 \x1b[0m")
+    let _ = tui.append_lit("\x1b[5;4Hfn reattach_alt_screen_ok() -> bool { return true }")
+    let _ = tui.append_lit("\x1b[12;19H")
+    let ok_tui = kmux_send_frame(c1, KMUX_MSG_FEED_SYNTHETIC_REQ, KMUX_FLAG_NONE, tui.ptr, builtin.truncate[u32](tui.len))
+    tui.destroy()
+    rx.destroy()
+
+    // ABRUPT HARD-KILL of Client #1 without sending DETACH_REQ!
+    unsafe { kova_pal_mux_conn_close(c1) }
+    return ok_tui
+}
+
+// Client #2 Phase: reconnects after Client #1 hard-kill, measures `< 200 ms` active-screen hydration
+// across 100k-line Pane #1 & `?1049h` Alt-Screen Pane #2, verifies split topology + TUI state,
+// and streams all 100,000+ scrollback rows concurrently with real live OS PTY echo!
+@io
+pub fn kmux_e2e_client2_reattach_verify(
+    endpoint_cstr: usize,
+    token_cstr: usize,
+    expected_session_id: u64,
+    out_active_hydrate_ms: usize,
+    out_history_stream_ms: usize,
+    out_hydrated_rows: usize,
+) -> bool {
+    let t_start = unsafe { kova_pal_mux_monotonic_ms() }
+    let c2 = unsafe { kova_pal_mux_client_connect(endpoint_cstr, 4000) }
+    if c2 == 0 { return false }
+
+    let meta_box = unsafe { kova_pty_pal_calloc(16, 1) }
+    if meta_box == 0 { unsafe { kova_pal_mux_conn_close(c2) }; return false }
+    let ok_h = client_do_hello(c2, token_cstr, meta_box, meta_box.wrapping_add(8), meta_box.wrapping_add(12))
+    let sid = kmux_read_u64_le(meta_box)
+    let pane_cnt = read_u32_le_ptr(meta_box.wrapping_add(8))
+    let topo_bytes = read_u32_le_ptr(meta_box.wrapping_add(12))
+    unsafe { kova_pty_pal_free(meta_box) }
+    if !ok_h || sid != expected_session_id || pane_cnt != 2 || topo_bytes == 0 {
+        unsafe { kova_pal_mux_conn_close(c2) }
+        return false
+    }
+
+    let mut rx = RawBuf.empty()
+    let uid = unsafe { kova_pal_mux_current_uid() }
+
+    // 1. Hydrate Active Screen of 100,000-line Pane #1 FIRST (< 200 ms hard gate!)
+    let att = unsafe { kova_pty_pal_calloc(16, 1) }
+    if att == 0 { rx.destroy(); unsafe { kova_pal_mux_conn_close(c2) }; return false }
+    write_u32_le_ptr(att, 1)
+    kmux_write_u16_le(att.wrapping_add(4), 120)
+    kmux_write_u16_le(att.wrapping_add(6), 36)
+    let _ = kmux_send_frame(c2, KMUX_MSG_ATTACH_REQ, KMUX_FLAG_NONE, att, 16)
+
+    let (rx1, rc1, h1) = kmux_recv_frame(c2, rx, 3000)
+    rx = rx1
+    if rc1 != 1 || h1.msg_type != KMUX_MSG_ACTIVE_HYDRATE || h1.payload_len <= 32 {
+        unsafe { kova_pty_pal_free(att); kova_pal_mux_conn_close(c2) }
+        rx.destroy(); return false
+    }
+    let total_sb1 = read_u32_le_ptr(rx.ptr.wrapping_add(4))
+    let kvts_len1 = read_u32_le_ptr(rx.ptr.wrapping_add(24)) as usize
+    let ext_len1 = read_u32_le_ptr(rx.ptr.wrapping_add(28)) as usize
+    if total_sb1 < 100000 {
+        unsafe { kova_pty_pal_free(att); kova_pal_mux_conn_close(c2) }
+        rx.destroy(); return false
+    }
+
+    let client_vt1 = vt_session_create_obj(120, 36)
+    let mut s1_init = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](client_vt1), 0) }
+    let mut sb1_init = s1_init.sb
+    sb1_init.max_lines = 110000
+    sb1_init.max_bytes = 33554432
+    s1_init.sb = sb1_init
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](client_vt1), 0, s1_init) }
+
+    if vt_snapshot_restore_active_obj(rx.ptr.wrapping_add(32), kvts_len1, uid, true, client_vt1, 0) != SNAPSHOT_OK ||
+        !vt_snapshot_restore_ext_state_v1_fast(rx.ptr.wrapping_add(32 + kvts_len1), ext_len1, client_vt1) {
+        vt_session_destroy_obj(client_vt1)
+        unsafe { kova_pty_pal_free(att); kova_pal_mux_conn_close(c2) }
+        rx.destroy(); return false
+    }
+    let hydrate_elapsed_ms = unsafe { kova_pal_mux_monotonic_ms() } - t_start
+    if out_active_hydrate_ms != 0 {
+        unsafe { ptr_store[u64](builtin.bitcast[i64](out_active_hydrate_ms), 0, hydrate_elapsed_ms) }
+    }
+    if hydrate_elapsed_ms >= 200 {
+        vt_session_destroy_obj(client_vt1)
+        unsafe { kova_pty_pal_free(att); kova_pal_mux_conn_close(c2) }
+        rx.destroy(); return false
+    }
+
+    // 2. Hydrate `?1049h` Alt-Screen TUI Pane #2 & verify 100% TUI modes/colors/title/cursor/cells
+    write_u32_le_ptr(att, 2)
+    kmux_write_u16_le(att.wrapping_add(4), 100)
+    kmux_write_u16_le(att.wrapping_add(6), 30)
+    let _ = kmux_send_frame(c2, KMUX_MSG_ATTACH_REQ, KMUX_FLAG_NONE, att, 16)
+    unsafe { kova_pty_pal_free(att) }
+
+    let (rx2, rc2, h2) = kmux_recv_frame(c2, rx, 3000)
+    rx = rx2
+    if rc2 != 1 || h2.msg_type != KMUX_MSG_ACTIVE_HYDRATE || h2.payload_len <= 32 {
+        vt_session_destroy_obj(client_vt1); rx.destroy(); unsafe { kova_pal_mux_conn_close(c2) }; return false
+    }
+    let kvts_len2 = read_u32_le_ptr(rx.ptr.wrapping_add(24)) as usize
+    let ext_len2 = read_u32_le_ptr(rx.ptr.wrapping_add(28)) as usize
+    let client_vt2 = vt_session_create_obj(100, 30)
+    if vt_snapshot_restore_active_obj(rx.ptr.wrapping_add(32), kvts_len2, uid, true, client_vt2, 0) != SNAPSHOT_OK ||
+        !vt_snapshot_restore_ext_state_v1_fast(rx.ptr.wrapping_add(32 + kvts_len2), ext_len2, client_vt2) {
+        vt_session_destroy_obj(client_vt1); vt_session_destroy_obj(client_vt2)
+        rx.destroy(); unsafe { kova_pal_mux_conn_close(c2) }; return false
+    }
+
+    let s2 = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](client_vt2), 0) }
+    let alt_ok = s2.use_alternate && s2.app_cursor_keys && s2.bracketed_paste &&
+                 s2.focus_reporting && s2.mouse_sgr_1006 && s2.cursor_style == 6 &&
+                 s2.alternate.cursor_row == 11 && s2.alternate.cursor_col == 18 &&
+                 s2.dyn_fg_rgb == 0xd0e0ff && s2.dyn_bg_rgb == 0x101828 && s2.dyn_cursor_rgb == 0xffaa00 &&
+                 ascii_contains_ci(s2.window_title.ptr, s2.window_title.len, "nvim - mux_daemon.kova") &&
+                 ascii_contains_ci(s2.current_cwd.ptr, s2.current_cwd.len, "/workspace/kova-terminal") &&
+                 plane_row_contains_ascii(client_vt2, true, 0, "NORMAL | mux_daemon.kova") &&
+                 plane_row_contains_ascii(client_vt2, true, 4, "fn reattach_alt_screen_ok()")
+    vt_session_destroy_obj(client_vt2)
+    if !alt_ok {
+        vt_session_destroy_obj(client_vt1); rx.destroy(); unsafe { kova_pal_mux_conn_close(c2) }; return false
+    }
+
+    // 3. Verify persisted Split/Tab Topology round-trip byte-for-byte
+    let _ = kmux_send_frame(c2, KMUX_MSG_GET_TOPOLOGY_REQ, KMUX_FLAG_NONE, 0, 0)
+    let (rx_tp, rc_tp, h_tp) = kmux_recv_frame(c2, rx, 3000)
+    rx = rx_tp
+    let mut exp_topo = RawBuf.empty()
+    let _ = exp_topo.append_lit(TOPO_SAMPLE_JSON)
+    let topo_ok = rc_tp == 1 && h_tp.msg_type == KMUX_MSG_TOPOLOGY_DATA &&
+                  (h_tp.payload_len as usize) == exp_topo.len &&
+                  unsafe { memcmp(rx.ptr, exp_topo.ptr, exp_topo.len) } == 0
+    exp_topo.destroy()
+    if !topo_ok {
+        vt_session_destroy_obj(client_vt1); rx.destroy(); unsafe { kova_pal_mux_conn_close(c2) }; return false
+    }
+
+    // 4. Credit-paced 100,000+ row background scrollback hydration CONCURRENT with real live OS PTY echo!
+    let t_hist0 = unsafe { kova_pal_mux_monotonic_ms() }
+    let cred_mem = unsafe { kova_pty_pal_calloc(16, 1) }
+    let loaded_box = unsafe { kova_pty_pal_calloc(4, 1) }
+    if cred_mem == 0 || loaded_box == 0 {
+        vt_session_destroy_obj(client_vt1); rx.destroy(); unsafe { kova_pal_mux_conn_close(c2) }; return false
+    }
+
+    let mut next_req_row: u32 = 0
+    let mut hydrated_sb: u32 = 0
+    let mut in_flight: u32 = 0
+    let mut sent_live_input = false
+    let mut got_live_pty_echo = false
+    let mut live_echo_acc = RawBuf.empty()
+
+    while in_flight < 4 && next_req_row < total_sb1 {
+        let rem = total_sb1 - next_req_row
+        let take: u32 = if rem < 1024 { rem } else { 1024 }
+        write_u32_le_ptr(cred_mem, 1)
+        write_u32_le_ptr(cred_mem.wrapping_add(4), next_req_row)
+        write_u32_le_ptr(cred_mem.wrapping_add(8), take)
+        let _ = kmux_send_frame(c2, KMUX_MSG_HISTORY_CREDIT, KMUX_FLAG_NONE, cred_mem, 16)
+        next_req_row = next_req_row + take
+        in_flight = in_flight + 1
+    }
+
+    let mut stream_ok = true
+    while hydrated_sb < total_sb1 || !got_live_pty_echo {
+        if !sent_live_input && hydrated_sb >= 16384 {
+            sent_live_input = true
+            let mut inp = RawBuf.empty()
+            let _ = inp.push_u8(1); let _ = inp.push_u8(0); let _ = inp.push_u8(0); let _ = inp.push_u8(0)
+            let _ = inp.push_u8(0); let _ = inp.push_u8(0); let _ = inp.push_u8(0); let _ = inp.push_u8(0)
+            if (unsafe { kova_pal_pty_backend_kind() }) == 3 {
+                let _ = inp.append_lit("REATTACHED_LIVE_PTY_OK\r")
+            } else {
+                let _ = inp.append_lit("REATTACHED_LIVE_PTY_OK\n")
+            }
+            let _ = kmux_send_frame(c2, KMUX_MSG_INPUT_BYTES, KMUX_FLAG_NONE, inp.ptr, builtin.truncate[u32](inp.len))
+            inp.destroy()
+        }
+
+        let (nrx, rcf, hf) = kmux_recv_frame(c2, rx, 5000)
+        rx = nrx
+        if rcf != 1 { stream_ok = false; break }
+
+        if hf.msg_type == KMUX_MSG_HISTORY_CHUNK && hf.payload_len > 16 {
+            let row_cnt = read_u32_le_ptr(rx.ptr.wrapping_add(12))
+            if vt_snapshot_restore_history_wire_chunk_fast(rx.ptr.wrapping_add(16), (hf.payload_len - 16) as usize, client_vt1, loaded_box) != SNAPSHOT_OK {
+                stream_ok = false; break
+            }
+            let loaded = read_u32_le_ptr(loaded_box)
+            if loaded != row_cnt { stream_ok = false; break }
+            hydrated_sb = hydrated_sb + loaded
+            if in_flight > 0 { in_flight = in_flight - 1 }
+            while in_flight < 4 && next_req_row < total_sb1 {
+                let rem = total_sb1 - next_req_row
+                let take: u32 = if rem < 1024 { rem } else { 1024 }
+                write_u32_le_ptr(cred_mem, 1)
+                write_u32_le_ptr(cred_mem.wrapping_add(4), next_req_row)
+                write_u32_le_ptr(cred_mem.wrapping_add(8), take)
+                let _ = kmux_send_frame(c2, KMUX_MSG_HISTORY_CREDIT, KMUX_FLAG_NONE, cred_mem, 16)
+                next_req_row = next_req_row + take
+                in_flight = in_flight + 1
+            }
+        } else if hf.msg_type == KMUX_MSG_LIVE_VT_DELTA && hf.payload_len > 24 {
+            let dlen = (hf.payload_len - 24) as usize
+            let _ = vt_session_feed_fast(client_vt1, rx.ptr.wrapping_add(24), dlen)
+            let _ = live_echo_acc.append_bytes(rx.ptr.wrapping_add(24), dlen)
+            if ascii_contains_ci(live_echo_acc.ptr, live_echo_acc.len, "GOT:REATTACHED_LIVE_PTY_OK") {
+                got_live_pty_echo = true
+            }
+        }
+    }
+
+    let hist_ms = unsafe { kova_pal_mux_monotonic_ms() } - t_hist0
+    if out_history_stream_ms != 0 {
+        unsafe { ptr_store[u64](builtin.bitcast[i64](out_history_stream_ms), 0, hist_ms) }
+    }
+    if out_hydrated_rows != 0 {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](out_hydrated_rows), 0, hydrated_sb) }
+    }
+
+    let s1_final = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](client_vt1), 0) }
+    let sb_count_ok = s1_final.sb.lines_len >= 100000
+
+    let _ = kmux_send_frame(c2, KMUX_MSG_DETACH_REQ, KMUX_FLAG_NONE, 0, 0)
+    live_echo_acc.destroy()
+    vt_session_destroy_obj(client_vt1)
+    rx.destroy()
+    unsafe {
+        kova_pty_pal_free(cred_mem)
+        kova_pty_pal_free(loaded_box)
+        kova_pal_mux_conn_close(c2)
+    }
+    return stream_ok && got_live_pty_echo && sb_count_ok
+}
+
+// Verifies 8-bit binary PING/PONG (containing 0x0D, 0x0A, 0x00, 0xFF) & SHUTDOWN over a live `--attach-stdio` connection.
+@io
+pub fn kmux_e2e_verify_stdio_conn_and_shutdown(
+    stdio_conn: usize,
+    token_cstr: usize,
+    expected_session_id: u64,
+) -> bool {
+    if stdio_conn == 0 { return false }
+    let sid_box = unsafe { kova_pty_pal_calloc(8, 1) }
+    if sid_box == 0 { return false }
+    let ok_h = client_do_hello(stdio_conn, token_cstr, sid_box, 0, 0)
+    let sid = kmux_read_u64_le(sid_box)
+    unsafe { kova_pty_pal_free(sid_box) }
+    if !ok_h || sid != expected_session_id { return false }
+
+    let ping = unsafe { kova_pty_pal_calloc(16, 1) }
+    if ping == 0 { return false }
+    let test_ts: u64 = 0x0d0a00ff11223344
+    kmux_write_u64_le(ping, test_ts)
+    kmux_write_u64_le(ping.wrapping_add(8), 77)
+    let sent = kmux_send_frame(stdio_conn, KMUX_MSG_PING, KMUX_FLAG_NONE, ping, 16)
+    unsafe { kova_pty_pal_free(ping) }
+    if !sent { return false }
+
+    let mut rx = RawBuf.empty()
+    let (nrx, rc, hdr) = kmux_recv_frame(stdio_conn, rx, 3000)
+    rx = nrx
+    let pong_ok = rc == 1 && hdr.msg_type == KMUX_MSG_PONG && hdr.payload_len == 16 &&
+                  kmux_read_u64_le(rx.ptr) == test_ts &&
+                  kmux_read_u64_le(rx.ptr.wrapping_add(8)) == 77
+    rx.destroy()
+    if !pong_ok { return false }
+
+    return kmux_send_frame(stdio_conn, KMUX_MSG_SHUTDOWN_REQ, KMUX_FLAG_NONE, 0, 0)
+}
+
+// Opens and closes a temporary pane on a standard non-ephemeral daemon, then disconnects so
+// active_panes == 0 && attached_clients == 0 triggers deterministic empty-daemon idle auto-reap!
+@io
+pub fn kmux_e2e_trigger_empty_daemon_autoreap(endpoint_cstr: usize, token_cstr: usize) -> bool {
+    let c = unsafe { kova_pal_mux_client_connect(endpoint_cstr, 4000) }
+    if c == 0 { return false }
+    if !client_do_hello(c, token_cstr, 0, 0, 0) {
+        unsafe { kova_pal_mux_conn_close(c) }
+        return false
+    }
+    let cp = unsafe { kova_pty_pal_calloc(32, 1) }
+    if cp == 0 { unsafe { kova_pal_mux_conn_close(c) }; return false }
+    write_u32_le_ptr(cp, 9)
+    write_u32_le_ptr(cp.wrapping_add(4), 1)
+    kmux_write_u16_le(cp.wrapping_add(8), 80)
+    kmux_write_u16_le(cp.wrapping_add(10), 24)
+    let _ = kmux_send_frame(c, KMUX_MSG_CREATE_PANE_REQ, KMUX_FLAG_NONE, cp, 32)
+
+    let mut rx = RawBuf.empty()
+    let (nrx, rc, hdr) = kmux_recv_frame(c, rx, 3000)
+    rx = nrx
+    rx.destroy()
+    if rc != 1 || hdr.msg_type != KMUX_MSG_CREATE_PANE_ACK {
+        unsafe { kova_pty_pal_free(cp); kova_pal_mux_conn_close(c) }
+        return false
+    }
+    write_u32_le_ptr(cp, 9)
+    write_u32_le_ptr(cp.wrapping_add(4), 0)
+    let ok_close = kmux_send_frame(c, KMUX_MSG_CLOSE_PANE_REQ, KMUX_FLAG_NONE, cp, 8)
+    unsafe {
+        kova_pty_pal_free(cp)
+        kova_pal_mux_conn_close(c)
+    }
+    return ok_close
+}

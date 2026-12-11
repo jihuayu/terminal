@@ -5,9 +5,28 @@ package x.terminal.core.recording_snapshot
 
 import std.collections.{Vec}
 import std.text.{byte_len}
+import x.terminal.core.raw_mem.{
+    SNAPSHOT_ERR_BAD_MAGIC, SNAPSHOT_ERR_INVALID_ARG, SNAPSHOT_ERR_TRUNCATED, SNAPSHOT_OK,
+    VtCellC, crc32_bytes_raw, memcpy, memset, read_u32_le_ptr, write_u32_le_ptr,
+}
+import x.terminal.core.scrollback_arena.{SparseStyleSpan}
+import x.terminal.core.vt_engine.{VtSessionObj, mark_all_dirty_raw, plane_phys_row}
 
 pub const KVTS_SNAPSHOT_MAGIC: u32 = 0x4b565453
 pub const KVTS_SNAPSHOT_VERSION: u32 = 3
+
+// TERMINA-20 (ADR-001): KMUX v1 Wire Chunk & KMUX_EXT_STATE_V1 TLV Constants
+pub const KMUX_HIST_CHUNK_MAGIC: u32 = 0x4b4d4843 // "KMHC"
+pub const KMUX_HIST_CHUNK_HDR_BYTES: usize = 20
+pub const KMUX_EXT_STATE_MAGIC: u32 = 0x58545631  // "XTV1"
+pub const KMUX_EXT_HDR_BYTES: usize = 8
+pub const KMUX_TLV_HDR_BYTES: usize = 8
+
+pub const KMUX_TLV_TERM_MODES: u16 = 1
+pub const KMUX_TLV_WINDOW_TITLE: u16 = 2
+pub const KMUX_TLV_CURRENT_CWD: u16 = 3
+pub const KMUX_TLV_DYNAMIC_COLORS: u16 = 4
+pub const KMUX_TLV_ALT_PLANE: u16 = 5
 
 pub enum RecordedEventKind {
     PtyOutputBytes,
@@ -167,4 +186,485 @@ pub fn validate_and_begin_active_first_restore(
         pending_history_chunks: pending,
         ownership: ownership,
     })
+}
+
+// ============================================================================
+// TERMINA-20 (ADR-001): O(Grid) Active-Only KVTS v3, O(Chunk) Compact History
+// Wire Range, and KMUX_EXT_STATE_V1 TLV Dual-Plane / Mode / Title State Sync
+// ============================================================================
+
+const KMUX_KVTS_HDR_BYTES: usize = 40
+const KMUX_KVTS_CELL_BYTES: usize = 16
+const KMUX_KVTS_ROW_HDR_BYTES: usize = 8
+
+fn kmux_pack_cell_16(dst: usize, c: VtCellC) -> void {
+    write_u32_le_ptr(dst, c.codepoint)
+    write_u32_le_ptr(dst.wrapping_add(4), c.fg_rgb)
+    write_u32_le_ptr(dst.wrapping_add(8), c.bg_rgb)
+    let meta = (c.width as u32) | ((c.attrs as u32) << 8) | ((c.reserved as u32) << 16)
+    write_u32_le_ptr(dst.wrapping_add(12), meta)
+}
+
+fn kmux_unpack_cell_16(src: usize) -> VtCellC {
+    let cp = read_u32_le_ptr(src)
+    let fg = read_u32_le_ptr(src.wrapping_add(4))
+    let bg = read_u32_le_ptr(src.wrapping_add(8))
+    let meta = read_u32_le_ptr(src.wrapping_add(12))
+    return VtCellC {
+        codepoint: cp,
+        fg_rgb: fg,
+        bg_rgb: bg,
+        width: builtin.truncate[u8](meta & 0xff),
+        attrs: builtin.truncate[u8]((meta >> 8) & 0xff),
+        reserved: builtin.truncate[u16]((meta >> 16) & 0xffff),
+    }
+}
+
+fn kmux_write_tlv_hdr(dst: usize, tag: u16, val_len: u32) -> void {
+    let tag_u32 = tag as u32
+    write_u32_le_ptr(dst, tag_u32)
+    write_u32_le_ptr(dst.wrapping_add(4), val_len)
+}
+
+fn kmux_read_tlv_hdr(src: usize) -> (u16, u32) {
+    let tag_u32 = read_u32_le_ptr(src)
+    let val_len = read_u32_le_ptr(src.wrapping_add(4))
+    return (builtin.truncate[u16](tag_u32 & 0xffff), val_len)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_credit_history_window(
+    total_rows: u32,
+    hydrated_rows: u32,
+    chunk_rows: u32,
+    newest_first: bool,
+) -> (u32, u32) {
+    if hydrated_rows >= total_rows || chunk_rows == 0 {
+        return (0, 0)
+    }
+    let rem = total_rows - hydrated_rows
+    let count = if rem < chunk_rows { rem } else { chunk_rows }
+    if newest_first {
+        let end_row = total_rows - hydrated_rows
+        return (end_row - count, count)
+    }
+    return (hydrated_rows, count)
+}
+
+// Serializes ONLY the 40-byte KVTS v3 header (sb_rows = 0) + cols*rows*16B primary cells
+// in O(cols * rows), never scanning multi-megabyte scrollback history on first paint.
+@io
+pub fn vt_snapshot_serialize_active_only_fast(
+    session_ptr: usize,
+    owner_uid: u32,
+    out_blob: usize,
+    buf_cap: usize,
+) -> usize {
+    if session_ptr == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    if s.cols == 0 || s.rows == 0 || s.primary.cells_ptr == 0 { return 0 }
+    let active_bytes = (s.cols as usize) * (s.rows as usize) * KMUX_KVTS_CELL_BYTES
+    let needed = KMUX_KVTS_HDR_BYTES + active_bytes
+    if out_blob == 0 { return needed }
+    if buf_cap < needed { return 0 }
+
+    write_u32_le_ptr(out_blob, KVTS_SNAPSHOT_MAGIC)
+    write_u32_le_ptr(out_blob.wrapping_add(4), KVTS_SNAPSHOT_VERSION)
+    write_u32_le_ptr(out_blob.wrapping_add(8), owner_uid)
+    write_u32_le_ptr(out_blob.wrapping_add(12), s.cols)
+    write_u32_le_ptr(out_blob.wrapping_add(16), s.rows)
+    write_u32_le_ptr(out_blob.wrapping_add(20), s.primary.cursor_col)
+    write_u32_le_ptr(out_blob.wrapping_add(24), s.primary.cursor_row)
+    write_u32_le_ptr(out_blob.wrapping_add(28), 0) // sb_rows = 0 for immediate active validation
+    write_u32_le_ptr(out_blob.wrapping_add(32), 0)
+    write_u32_le_ptr(out_blob.wrapping_add(36), builtin.truncate[u32](needed))
+
+    let mut off = KMUX_KVTS_HDR_BYTES
+    let mut pr: u32 = 0
+    unsafe {
+        while pr < s.rows {
+            let phys_r = plane_phys_row(s.primary, pr)
+            let row_base = (phys_r * s.cols) as usize
+            let mut c: usize = 0
+            while c < (s.cols as usize) {
+                let cell = ptr_load[VtCellC](builtin.bitcast[i64](s.primary.cells_ptr), builtin.bitcast[i64](row_base + c))
+                kmux_pack_cell_16(out_blob.wrapping_add(off), cell)
+                off = off + KMUX_KVTS_CELL_BYTES
+                c = c + 1
+            }
+            pr = pr + 1
+        }
+    }
+
+    let crc = crc32_bytes_raw(out_blob, 32) ^ crc32_bytes_raw(out_blob.wrapping_add(36), needed - 36)
+    write_u32_le_ptr(out_blob.wrapping_add(32), crc)
+    return needed
+}
+
+// Serializes ONLY scrollback rows `[start_row .. min(sb_rows, start_row + max_rows))` in O(max_rows)
+// directly from compact ScrollbackStore Arena slabs with zero active-screen redundancy.
+@io
+pub fn vt_snapshot_serialize_history_range_fast(
+    session_ptr: usize,
+    start_row: u32,
+    max_rows: u32,
+    out_chunk: usize,
+    buf_cap: usize,
+    out_total_sb_rows: usize,
+    out_chunk_rows: usize,
+) -> usize {
+    if session_ptr == 0 { return 0 }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    if s.sb.hot_uncompressed_count > 0 {
+        let mut sb = s.sb
+        let _ = sb.idle_compress_all()
+        s.sb = sb
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
+    }
+    let total_sb = builtin.truncate[u32](s.sb.lines_len)
+    if out_total_sb_rows != 0 {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](out_total_sb_rows), 0, total_sb) }
+    }
+    let count: u32 = if start_row >= total_sb || max_rows == 0 {
+        0
+    } else {
+        let rem = total_sb - start_row
+        if rem < max_rows { rem } else { max_rows }
+    }
+    if out_chunk_rows != 0 {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](out_chunk_rows), 0, count) }
+    }
+
+    let style_sz = builtin.bitcast[usize](sizeof[SparseStyleSpan]())
+    let mut data_bytes: usize = 0
+    let mut i: u32 = 0
+    while i < count {
+        let m = s.sb.get_meta((start_row + i) as usize)
+        let ulen = m.utf8_len as usize
+        let u_aligned = (ulen + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+        data_bytes = data_bytes + KMUX_KVTS_ROW_HDR_BYTES + u_aligned + (m.style_count as usize) * style_sz
+        i = i + 1
+    }
+
+    let offsets_bytes = (count as usize) * 4
+    let needed = KMUX_HIST_CHUNK_HDR_BYTES + offsets_bytes + data_bytes
+    if out_chunk == 0 { return needed }
+    if buf_cap < needed { return 0 }
+
+    write_u32_le_ptr(out_chunk, KMUX_HIST_CHUNK_MAGIC)
+    write_u32_le_ptr(out_chunk.wrapping_add(4), start_row)
+    write_u32_le_ptr(out_chunk.wrapping_add(8), count)
+    write_u32_le_ptr(out_chunk.wrapping_add(12), s.cols)
+    write_u32_le_ptr(out_chunk.wrapping_add(16), s.rows)
+
+    let off_table_base = out_chunk.wrapping_add(KMUX_HIST_CHUNK_HDR_BYTES)
+    let data_base = off_table_base.wrapping_add(offsets_bytes)
+    let mut rel_off: usize = 0
+    i = 0
+    unsafe {
+        while i < count {
+            write_u32_le_ptr(off_table_base.wrapping_add((i as usize) * 4), builtin.truncate[u32](rel_off))
+            let m = s.sb.get_meta((start_row + i) as usize)
+            let rec = data_base.wrapping_add(rel_off)
+            let hdr0 = (m.cols as u32) | ((m.wrapped_prev as u32) << 16)
+            let hdr1 = (m.utf8_len as u32) | ((m.style_count as u32) << 16)
+            write_u32_le_ptr(rec, hdr0)
+            write_u32_le_ptr(rec.wrapping_add(4), hdr1)
+            let ulen = m.utf8_len as usize
+            let u_aligned = (ulen + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+            let sbytes = (m.style_count as usize) * style_sz
+            let (uptr, sptr) = s.sb.get_slab_row_ptrs(m)
+            if ulen > 0 && uptr != 0 {
+                let _ = memcpy(rec.wrapping_add(KMUX_KVTS_ROW_HDR_BYTES), uptr, ulen)
+            }
+            if u_aligned > ulen {
+                let _ = memset(rec.wrapping_add(KMUX_KVTS_ROW_HDR_BYTES + ulen), 0, u_aligned - ulen)
+            }
+            if sbytes > 0 && sptr != 0 {
+                let _ = memcpy(rec.wrapping_add(KMUX_KVTS_ROW_HDR_BYTES + u_aligned), sptr, sbytes)
+            }
+            rel_off = rel_off + KMUX_KVTS_ROW_HDR_BYTES + u_aligned + sbytes
+            i = i + 1
+        }
+    }
+    return needed
+}
+
+// Restores a compact KMUX_MSG_HISTORY_CHUNK payload directly into target_session.sb.
+@io
+pub fn vt_snapshot_restore_history_wire_chunk_fast(
+    chunk_ptr: usize,
+    chunk_len: usize,
+    target_session_ptr: usize,
+    out_rows_loaded: usize,
+) -> u32 {
+    if chunk_ptr == 0 || target_session_ptr == 0 { return SNAPSHOT_ERR_INVALID_ARG }
+    if chunk_len < KMUX_HIST_CHUNK_HDR_BYTES { return SNAPSHOT_ERR_TRUNCATED }
+    if read_u32_le_ptr(chunk_ptr) != KMUX_HIST_CHUNK_MAGIC { return SNAPSHOT_ERR_BAD_MAGIC }
+
+    let count = read_u32_le_ptr(chunk_ptr.wrapping_add(8))
+    let chunk_cols = read_u32_le_ptr(chunk_ptr.wrapping_add(12))
+    let offsets_bytes = (count as usize) * 4
+    if chunk_len < KMUX_HIST_CHUNK_HDR_BYTES + offsets_bytes { return SNAPSHOT_ERR_TRUNCATED }
+
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](target_session_ptr), 0) }
+    let off_table_base = chunk_ptr.wrapping_add(KMUX_HIST_CHUNK_HDR_BYTES)
+    let data_base = off_table_base.wrapping_add(offsets_bytes)
+    let chunk_end = chunk_ptr.wrapping_add(chunk_len)
+    let style_sz = builtin.bitcast[usize](sizeof[SparseStyleSpan]())
+    let def_cols = if chunk_cols > 0 { chunk_cols } else { s.cols }
+
+    let mut sb = s.sb
+    let mut loaded: u32 = 0
+    let mut i: u32 = 0
+    while i < count {
+        let rel = read_u32_le_ptr(off_table_base.wrapping_add((i as usize) * 4)) as usize
+        let rec = data_base.wrapping_add(rel)
+        if rec.wrapping_add(KMUX_KVTS_ROW_HDR_BYTES) > chunk_end { return SNAPSHOT_ERR_TRUNCATED }
+        let hdr0 = read_u32_le_ptr(rec)
+        let hdr1 = read_u32_le_ptr(rec.wrapping_add(4))
+        let rcols = hdr0 & 0xffff
+        let wrapped = ((hdr0 >> 16) & 0xff) != 0
+        let ulen = (hdr1 & 0xffff) as usize
+        let scount = ((hdr1 >> 16) & 0xffff) as usize
+        let u_aligned = (ulen + 3) & ((builtin.bitcast[usize](0)).wrapping_sub(4))
+        let rec_end = rec.wrapping_add(KMUX_KVTS_ROW_HDR_BYTES + u_aligned + scount * style_sz)
+        if rec_end > chunk_end { return SNAPSHOT_ERR_TRUNCATED }
+        let uptr = if ulen > 0 { rec.wrapping_add(KMUX_KVTS_ROW_HDR_BYTES) } else { 0 }
+        let sptr = if scount > 0 { rec.wrapping_add(KMUX_KVTS_ROW_HDR_BYTES + u_aligned) } else { 0 }
+        sb.push_row_compact(s.next_logical_line_id, if rcols > 0 { rcols } else { def_cols }, wrapped, uptr, ulen, sptr, scount)
+        s.next_logical_line_id = s.next_logical_line_id + 1
+        loaded = loaded + 1
+        i = i + 1
+    }
+    s.sb = sb
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](target_session_ptr), 0, s) }
+    if out_rows_loaded != 0 {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](out_rows_loaded), 0, loaded) }
+    }
+    return SNAPSHOT_OK
+}
+
+// Serializes KMUX_EXT_STATE_V1 TLV records preserving alternate screen (?1049h) cells/cursor,
+// full DEC modes, dynamic OSC 10/11/12 colors, OSC 2 title, and OSC 7 CWD.
+@io
+pub fn vt_snapshot_serialize_ext_state_v1_fast(
+    session_ptr: usize,
+    out_tlv: usize,
+    buf_cap: usize,
+) -> usize {
+    if session_ptr == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    let modes_val_len: usize = 40
+    let dyn_val_len: usize = 12
+    let title_len = s.window_title.len
+    let cwd_len = s.current_cwd.len
+    let include_alt = s.use_alternate && s.alternate.cells_ptr != 0 && s.cols > 0 && s.rows > 0
+    let alt_val_len: usize = if include_alt { (s.cols as usize) * (s.rows as usize) * KMUX_KVTS_CELL_BYTES } else { 0 }
+
+    let mut needed = KMUX_EXT_HDR_BYTES +
+                     (KMUX_TLV_HDR_BYTES + modes_val_len) +
+                     (KMUX_TLV_HDR_BYTES + dyn_val_len)
+    if title_len > 0 { needed = needed + KMUX_TLV_HDR_BYTES + title_len }
+    if cwd_len > 0 { needed = needed + KMUX_TLV_HDR_BYTES + cwd_len }
+    if include_alt { needed = needed + KMUX_TLV_HDR_BYTES + alt_val_len }
+
+    if out_tlv == 0 { return needed }
+    if buf_cap < needed { return 0 }
+
+    write_u32_le_ptr(out_tlv, KMUX_EXT_STATE_MAGIC)
+    write_u32_le_ptr(out_tlv.wrapping_add(4), builtin.truncate[u32](needed))
+    let mut off = KMUX_EXT_HDR_BYTES
+
+    // 1. KMUX_TLV_TERM_MODES (40 bytes)
+    kmux_write_tlv_hdr(out_tlv.wrapping_add(off), KMUX_TLV_TERM_MODES, 40)
+    off = off + KMUX_TLV_HDR_BYTES
+    let mut bits: u32 = 0
+    if s.use_alternate { bits = bits | (1 << 0) }
+    if s.cursor_visible { bits = bits | (1 << 1) }
+    if s.decawm { bits = bits | (1 << 2) }
+    if s.decom { bits = bits | (1 << 3) }
+    if s.irm { bits = bits | (1 << 4) }
+    if s.app_cursor_keys { bits = bits | (1 << 5) }
+    if s.bracketed_paste { bits = bits | (1 << 6) }
+    if s.focus_reporting { bits = bits | (1 << 7) }
+    if s.mouse_sgr_1006 { bits = bits | (1 << 8) }
+    if s.sync_output_2026 { bits = bits | (1 << 9) }
+    if s.dyn_fg_overridden { bits = bits | (1 << 10) }
+    if s.dyn_bg_overridden { bits = bits | (1 << 11) }
+    if s.dyn_cursor_overridden { bits = bits | (1 << 12) }
+    if s.primary.pending_wrap { bits = bits | (1 << 13) }
+    if s.alternate.pending_wrap { bits = bits | (1 << 14) }
+    if s.mouse_sgr_pixels_1016 { bits = bits | (1 << 15) }
+    bits = bits | (((s.mouse_track_mode as u32) & 0x0f) << 16)
+    bits = bits | (((s.modify_other_keys_primary as u32) & 0x0f) << 20)
+    bits = bits | (((s.modify_other_keys_alt as u32) & 0x0f) << 24)
+    if s.shell_integration_opt_in { bits = bits | (1 << 28) }
+
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 0), bits)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 4), s.cursor_style as u32)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 8), s.alternate.cursor_col)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 12), s.alternate.cursor_row)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 16), s.primary.scroll_top)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 20), s.primary.scroll_bottom)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 24), s.alternate.scroll_top)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 28), s.alternate.scroll_bottom)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 32), s.primary.saved_col)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 36), s.primary.saved_row)
+    off = off + modes_val_len
+
+    // 2. KMUX_TLV_DYNAMIC_COLORS (12 bytes)
+    kmux_write_tlv_hdr(out_tlv.wrapping_add(off), KMUX_TLV_DYNAMIC_COLORS, 12)
+    off = off + KMUX_TLV_HDR_BYTES
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 0), s.dyn_fg_rgb)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 4), s.dyn_bg_rgb)
+    write_u32_le_ptr(out_tlv.wrapping_add(off + 8), s.dyn_cursor_rgb)
+    off = off + dyn_val_len
+
+    // 3. KMUX_TLV_WINDOW_TITLE
+    if title_len > 0 && s.window_title.ptr != 0 {
+        kmux_write_tlv_hdr(out_tlv.wrapping_add(off), KMUX_TLV_WINDOW_TITLE, builtin.truncate[u32](title_len))
+        off = off + KMUX_TLV_HDR_BYTES
+        unsafe { let _ = memcpy(out_tlv.wrapping_add(off), s.window_title.ptr, title_len) }
+        off = off + title_len
+    }
+
+    // 4. KMUX_TLV_CURRENT_CWD
+    if cwd_len > 0 && s.current_cwd.ptr != 0 {
+        kmux_write_tlv_hdr(out_tlv.wrapping_add(off), KMUX_TLV_CURRENT_CWD, builtin.truncate[u32](cwd_len))
+        off = off + KMUX_TLV_HDR_BYTES
+        unsafe { let _ = memcpy(out_tlv.wrapping_add(off), s.current_cwd.ptr, cwd_len) }
+        off = off + cwd_len
+    }
+
+    // 5. KMUX_TLV_ALT_PLANE (logical row order)
+    if include_alt {
+        kmux_write_tlv_hdr(out_tlv.wrapping_add(off), KMUX_TLV_ALT_PLANE, builtin.truncate[u32](alt_val_len))
+        off = off + KMUX_TLV_HDR_BYTES
+        let mut pr: u32 = 0
+        unsafe {
+            while pr < s.rows {
+                let phys_r = plane_phys_row(s.alternate, pr)
+                let row_base = (phys_r * s.cols) as usize
+                let mut c: usize = 0
+                while c < (s.cols as usize) {
+                    let cell = ptr_load[VtCellC](builtin.bitcast[i64](s.alternate.cells_ptr), builtin.bitcast[i64](row_base + c))
+                    kmux_pack_cell_16(out_tlv.wrapping_add(off), cell)
+                    off = off + KMUX_KVTS_CELL_BYTES
+                    c = c + 1
+                }
+                pr = pr + 1
+            }
+        }
+    }
+    return needed
+}
+
+@io
+pub fn vt_snapshot_restore_ext_state_v1_fast(
+    tlv_ptr: usize,
+    tlv_len: usize,
+    target_session_ptr: usize,
+) -> bool {
+    if tlv_ptr == 0 || target_session_ptr == 0 || tlv_len < KMUX_EXT_HDR_BYTES { return false }
+    if read_u32_le_ptr(tlv_ptr) != KMUX_EXT_STATE_MAGIC { return false }
+    let expected = read_u32_le_ptr(tlv_ptr.wrapping_add(4)) as usize
+    if expected < KMUX_EXT_HDR_BYTES || tlv_len < expected { return false }
+
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](target_session_ptr), 0) }
+    let mut off = KMUX_EXT_HDR_BYTES
+    while off + KMUX_TLV_HDR_BYTES <= expected {
+        let (tag, vlen_u32) = kmux_read_tlv_hdr(tlv_ptr.wrapping_add(off))
+        let vlen = vlen_u32 as usize
+        off = off + KMUX_TLV_HDR_BYTES
+        if off + vlen > expected { return false }
+        let val_ptr = tlv_ptr.wrapping_add(off)
+
+        if tag == KMUX_TLV_TERM_MODES && vlen >= 40 {
+            let bits = read_u32_le_ptr(val_ptr)
+            s.use_alternate = (bits & (1 << 0)) != 0
+            s.cursor_visible = (bits & (1 << 1)) != 0
+            s.decawm = (bits & (1 << 2)) != 0
+            s.decom = (bits & (1 << 3)) != 0
+            s.irm = (bits & (1 << 4)) != 0
+            s.app_cursor_keys = (bits & (1 << 5)) != 0
+            s.bracketed_paste = (bits & (1 << 6)) != 0
+            s.focus_reporting = (bits & (1 << 7)) != 0
+            s.mouse_sgr_1006 = (bits & (1 << 8)) != 0
+            s.sync_output_2026 = (bits & (1 << 9)) != 0
+            s.dyn_fg_overridden = (bits & (1 << 10)) != 0
+            s.dyn_bg_overridden = (bits & (1 << 11)) != 0
+            s.dyn_cursor_overridden = (bits & (1 << 12)) != 0
+            s.primary.pending_wrap = (bits & (1 << 13)) != 0
+            s.alternate.pending_wrap = (bits & (1 << 14)) != 0
+            s.mouse_sgr_pixels_1016 = (bits & (1 << 15)) != 0
+            s.mouse_track_mode = builtin.truncate[u8]((bits >> 16) & 0x0f)
+            s.modify_other_keys_primary = builtin.truncate[u8]((bits >> 20) & 0x0f)
+            s.modify_other_keys_alt = builtin.truncate[u8]((bits >> 24) & 0x0f)
+            s.shell_integration_opt_in = (bits & (1 << 28)) != 0
+
+            s.cursor_style = builtin.truncate[u8](read_u32_le_ptr(val_ptr.wrapping_add(4)) & 0xff)
+            let acol = read_u32_le_ptr(val_ptr.wrapping_add(8))
+            let arow = read_u32_le_ptr(val_ptr.wrapping_add(12))
+            s.alternate.cursor_col = if s.cols > 0 && acol < s.cols { acol } else { 0 }
+            s.alternate.cursor_row = if s.rows > 0 && arow < s.rows { arow } else { 0 }
+
+            let pst = read_u32_le_ptr(val_ptr.wrapping_add(16))
+            let psb = read_u32_le_ptr(val_ptr.wrapping_add(20))
+            if s.rows > 0 && pst < psb && psb < s.rows {
+                s.primary.scroll_top = pst
+                s.primary.scroll_bottom = psb
+            }
+            let ast = read_u32_le_ptr(val_ptr.wrapping_add(24))
+            let asb = read_u32_le_ptr(val_ptr.wrapping_add(28))
+            if s.rows > 0 && ast < asb && asb < s.rows {
+                s.alternate.scroll_top = ast
+                s.alternate.scroll_bottom = asb
+            }
+            s.primary.saved_col = read_u32_le_ptr(val_ptr.wrapping_add(32))
+            s.primary.saved_row = read_u32_le_ptr(val_ptr.wrapping_add(36))
+        } else if tag == KMUX_TLV_DYNAMIC_COLORS && vlen >= 12 {
+            s.dyn_fg_rgb = read_u32_le_ptr(val_ptr) & 0x00ffffff
+            s.dyn_bg_rgb = read_u32_le_ptr(val_ptr.wrapping_add(4)) & 0x00ffffff
+            s.dyn_cursor_rgb = read_u32_le_ptr(val_ptr.wrapping_add(8)) & 0x00ffffff
+            s.dyn_colors_dirty = s.dyn_fg_overridden || s.dyn_bg_overridden || s.dyn_cursor_overridden || s.palette_customized
+            s.dyn_color_gen = s.dyn_color_gen.wrapping_add(1)
+        } else if tag == KMUX_TLV_WINDOW_TITLE {
+            let mut wt = s.window_title
+            let _ = wt.set_bytes(val_ptr, vlen)
+            s.window_title = wt
+        } else if tag == KMUX_TLV_CURRENT_CWD {
+            let mut cwd = s.current_cwd
+            let _ = cwd.set_bytes(val_ptr, vlen)
+            s.current_cwd = cwd
+        } else if tag == KMUX_TLV_ALT_PLANE {
+            let cells_total = (s.cols as usize) * (s.rows as usize)
+            if s.alternate.cells_ptr != 0 && vlen == cells_total * KMUX_KVTS_CELL_BYTES {
+                s.alternate.ring_top = 0
+                let mut idx: usize = 0
+                unsafe {
+                    while idx < cells_total {
+                        let cell = kmux_unpack_cell_16(val_ptr.wrapping_add(idx * KMUX_KVTS_CELL_BYTES))
+                        ptr_store[VtCellC](builtin.bitcast[i64](s.alternate.cells_ptr), builtin.bitcast[i64](idx), cell)
+                        idx = idx + 1
+                    }
+                    if s.alternate.row_used_cols_ptr != 0 {
+                        let mut r: u32 = 0
+                        while r < s.rows {
+                            ptr_store[u16](builtin.bitcast[i64](s.alternate.row_used_cols_ptr), r as i64, builtin.truncate[u16](s.cols))
+                            r = r + 1
+                        }
+                    }
+                }
+            }
+        }
+        off = off + vlen
+    }
+
+    mark_all_dirty_raw(s)
+    s.frame_generation = s.frame_generation + 1
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](target_session_ptr), 0, s) }
+    return true
 }

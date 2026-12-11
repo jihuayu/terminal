@@ -1,0 +1,297 @@
+//! TERMINA-20 (Term E03): Pure-Kova `@test` verification suite for KMUX v1 wire framing,
+//! IEEE 802.3 CRC-32 & 256-bit CSPRNG token security, O(grid) Active-Only KVTS v3 + O(chunk)
+//! History Range + `KMUX_EXT_STATE_V1` `?1049h` Alt-Screen TUI fidelity, injection-safe remote
+//! `kova-terminal-mux --attach-stdio` OpenSSH argv generation, and strict Disconnected-Raw-Residue
+//! vs Live-Mux-Reconnect state machine semantics.
+
+package tests.mux_daemon.test_mux_daemon
+
+import std.text.{byte_len}
+import x.terminal.core.raw_mem.{
+    SNAPSHOT_OK, RawBuf, VtCellC, ascii_contains_ci, crc32_bytes_raw,
+    kova_pty_pal_calloc, kova_pty_pal_free, read_u32_le_ptr,
+}
+import x.terminal.core.recording_snapshot.{
+    compute_credit_history_window, vt_snapshot_restore_ext_state_v1_fast,
+    vt_snapshot_restore_history_wire_chunk_fast, vt_snapshot_serialize_active_only_fast,
+    vt_snapshot_serialize_ext_state_v1_fast, vt_snapshot_serialize_history_range_fast,
+}
+import x.terminal.core.remote_ssh_broker.{
+    REMOTE_STATE_CONNECTED_MUX_LIVE, REMOTE_STATE_CONNECTED_RAW_SSH,
+    REMOTE_STATE_DISCONNECTED_RAW_RESIDUE, REMOTE_STATE_MUX_REATTACHED,
+    REMOTE_STATE_MUX_RECONNECTING, REMOTE_STATE_RECONNECT_CANCELED,
+    RemoteMuxReconnectController, SshLaunchSpec, SshStrictHostKeyMode,
+    build_remote_mux_stdio_ssh_argv, compute_mux_reconnect_backoff_ms,
+}
+import x.terminal.core.vt_engine.{
+    VtSessionObj, plane_phys_row, vt_session_create_obj, vt_session_destroy_obj,
+    vt_session_feed_fast, vt_snapshot_restore_active_obj,
+}
+import x.terminal.mux.kmux_protocol.{
+    KMUX_FLAG_ACTIVE_ONLY, KMUX_FLAG_HAS_EXT_STATE, KMUX_MAGIC, KMUX_MSG_ACTIVE_HYDRATE,
+    KMUX_TOKEN_HEX_LEN, KMUX_VERSION, kmux_ct_memeq, kmux_decode_frame_header,
+    kmux_encode_frame_header, kmux_generate_token_hex,
+}
+
+@test
+fn test_kmux_wire_header_crc32_and_256bit_token_security() {
+    let tok1 = unsafe { kova_pty_pal_calloc(65, 1) }
+    let tok2 = unsafe { kova_pty_pal_calloc(65, 1) }
+    assert(tok1 != 0 && tok2 != 0)
+    assert(kmux_generate_token_hex(tok1))
+    assert(kmux_generate_token_hex(tok2))
+    assert(kmux_ct_memeq(tok1, tok1, KMUX_TOKEN_HEX_LEN))
+    assert(!kmux_ct_memeq(tok1, tok2, KMUX_TOKEN_HEX_LEN))
+
+    let hdr_mem = unsafe { kova_pty_pal_calloc(16, 1) }
+    assert(hdr_mem != 0)
+    kmux_encode_frame_header(
+        hdr_mem,
+        KMUX_VERSION,
+        KMUX_MSG_ACTIVE_HYDRATE,
+        KMUX_FLAG_ACTIVE_ONLY | KMUX_FLAG_HAS_EXT_STATE,
+        tok1,
+        64,
+    )
+    let decoded = kmux_decode_frame_header(hdr_mem)
+    assert(decoded.magic == KMUX_MAGIC)
+    assert(decoded.version == KMUX_VERSION)
+    assert(decoded.msg_type == KMUX_MSG_ACTIVE_HYDRATE)
+    assert(decoded.payload_len == 64)
+    assert(decoded.payload_crc32 == crc32_bytes_raw(tok1, 64))
+
+    unsafe {
+        kova_pty_pal_free(hdr_mem)
+        kova_pty_pal_free(tok1)
+        kova_pty_pal_free(tok2)
+    }
+}
+
+@test
+fn test_active_only_chunked_history_and_ext_state_v1_altscreen_roundtrip() {
+    let src = vt_session_create_obj(80, 24)
+    assert(src != 0)
+    let mut src_s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](src), 0) }
+    src_s.shell_integration_opt_in = true
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](src), 0, src_s) }
+
+    // Feed 120 primary lines (producing >95 scrollback rows) + switch into ?1049h Alt-Screen TUI
+    // with DEC modes, fine mouse 1002 + 1016 SGR-Pixels, dynamic OSC 10/11/12 colors, OSC 2 & OSC 7!
+    let mut stream = RawBuf.empty()
+    let mut i: u32 = 0
+    while i < 120 {
+        let _ = stream.append_lit("\x1b[38;2;40;180;250mPRI_HIST_")
+        stream.append_u64_dec(i as u64)
+        let _ = stream.append_lit("\x1b[0m 中文历史行\r\n")
+        i = i + 1
+    }
+    let _ = stream.append_lit("\x1b]2;hx - kmux_daemon.kova\x07")
+    let _ = stream.append_lit("\x1b]7;file://localhost/repo/terminal\x07")
+    let _ = stream.append_lit("\x1b]10;#e0f0ff\x07\x1b]11;#111927\x07\x1b]12;#ff9933\x07")
+    let _ = stream.append_lit("\x1b[?1049h\x1b[?1h\x1b[?2004h\x1b[?1004h\x1b[?1002h\x1b[?1016h\x1b[6 q")
+    let _ = stream.append_lit("\x1b[2J\x1b[1;1H\x1b[38;2;80;250;123m ALT_TUI_BAR_OK \x1b[0m\x1b[9;14H")
+    assert(vt_session_feed_fast(src, stream.ptr, stream.len))
+    stream.destroy()
+
+    let act_len = vt_snapshot_serialize_active_only_fast(src, 1000, 0, 0)
+    let ext_len = vt_snapshot_serialize_ext_state_v1_fast(src, 0, 0)
+    assert(act_len == 40 + 80 * 24 * 16)
+    assert(ext_len > 80 * 24 * 16)
+
+    let act_buf = unsafe { kova_pty_pal_calloc(act_len, 1) }
+    let ext_buf = unsafe { kova_pty_pal_calloc(ext_len, 1) }
+    assert(vt_snapshot_serialize_active_only_fast(src, 1000, act_buf, act_len) == act_len)
+    assert(vt_snapshot_serialize_ext_state_v1_fast(src, ext_buf, ext_len) == ext_len)
+
+    let dst = vt_session_create_obj(80, 24)
+    assert(vt_snapshot_restore_active_obj(act_buf, act_len, 1000, true, dst, 0) == SNAPSHOT_OK)
+    assert(vt_snapshot_restore_ext_state_v1_fast(ext_buf, ext_len, dst))
+
+    let ds = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](dst), 0) }
+    assert(ds.use_alternate)
+    assert(ds.app_cursor_keys && ds.bracketed_paste && ds.focus_reporting)
+    assert(ds.mouse_track_mode == 2 && ds.mouse_sgr_pixels_1016)
+    assert(ds.cursor_style == 6)
+    assert(ds.alternate.cursor_row == 8 && ds.alternate.cursor_col == 13)
+    assert(ds.dyn_fg_rgb == 0xe0f0ff && ds.dyn_bg_rgb == 0x111927 && ds.dyn_cursor_rgb == 0xff9933)
+    assert(ascii_contains_ci(ds.window_title.ptr, ds.window_title.len, "hx - kmux_daemon.kova"))
+    assert(ascii_contains_ci(ds.current_cwd.ptr, ds.current_cwd.len, "/repo/terminal"))
+
+    let pr0 = plane_phys_row(ds.alternate, 0)
+    let c1 = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](ds.alternate.cells_ptr), ((pr0 * 80) + 1) as i64) }
+    assert(c1.codepoint == 65 && c1.fg_rgb == 0x50fa7b) // 'A' in ALT_TUI_BAR_OK
+
+    // Stream all scrollback history in 32-row chunks via O(chunk) wire range API
+    let meta_buf = unsafe { kova_pty_pal_calloc(12, 1) }
+    let _ = vt_snapshot_serialize_history_range_fast(src, 0, 1, 0, 0, meta_buf, meta_buf.wrapping_add(4))
+    let total_sb = read_u32_le_ptr(meta_buf)
+    assert(total_sb >= 95)
+
+    let mut cur: u32 = 0
+    while cur < total_sb {
+        let clen = vt_snapshot_serialize_history_range_fast(src, cur, 32, 0, 0, meta_buf, meta_buf.wrapping_add(4))
+        let cbuf = unsafe { kova_pty_pal_calloc(clen, 1) }
+        assert(vt_snapshot_serialize_history_range_fast(src, cur, 32, cbuf, clen, meta_buf, meta_buf.wrapping_add(4)) == clen)
+        assert(vt_snapshot_restore_history_wire_chunk_fast(cbuf, clen, dst, meta_buf.wrapping_add(8)) == SNAPSHOT_OK)
+        let loaded = read_u32_le_ptr(meta_buf.wrapping_add(8))
+        assert(loaded > 0)
+        cur = cur + loaded
+        unsafe { kova_pty_pal_free(cbuf) }
+    }
+    let ds_after = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](dst), 0) }
+    assert(ds_after.sb.lines_len == (total_sb as usize))
+
+    unsafe {
+        kova_pty_pal_free(meta_buf)
+        kova_pty_pal_free(act_buf)
+        kova_pty_pal_free(ext_buf)
+    }
+    vt_session_destroy_obj(src)
+    vt_session_destroy_obj(dst)
+}
+
+@test
+fn test_credit_history_window_newest_and_oldest_first() {
+    let (s0, c0) = compute_credit_history_window(100000, 0, 512, true)
+    assert(s0 == 99488 && c0 == 512)
+    let (s1, c1) = compute_credit_history_window(100000, 512, 512, true)
+    assert(s1 == 98976 && c1 == 512)
+    let (stail, ctail) = compute_credit_history_window(100000, 99840, 512, true)
+    assert(stail == 0 && ctail == 160)
+    let (sdone, cdone) = compute_credit_history_window(100000, 100000, 512, true)
+    assert(sdone == 0 && cdone == 0)
+    let (o0, oc0) = compute_credit_history_window(100000, 1024, 512, false)
+    assert(o0 == 1024 && oc0 == 512)
+}
+
+@test
+fn test_remote_mux_stdio_ssh_argv_and_injection_guards() {
+    let spec = SshLaunchSpec {
+        host: "prod-gpu-01.internal",
+        user: "devops",
+        port: 2222,
+        identity_file: "/home/devops/.ssh/id_ed25519",
+        proxy_jump: "bastion@jump.internal",
+        strict_host_key_mode: SshStrictHostKeyMode.StrictYes,
+        interactive_auth: true,
+        forward_agent: false,
+        server_alive_interval_sec: 15,
+        connect_timeout_sec: 10,
+    }
+    let argv = build_remote_mux_stdio_ssh_argv(spec, "~/.cache/kova/kova-terminal-mux", "ml-train") catch {
+        assert(false)
+        return
+    }
+    assert(argv.len() >= 16)
+    assert((argv.get(0) ?? { "" }) == "ssh")
+    assert((argv.get(1) ?? { "" }) == "-T")
+    assert((argv.get(2) ?? { "" }) == "-o")
+    assert((argv.get(3) ?? { "" }) == "EscapeChar=none")
+    let n = argv.len()
+    assert((argv.get(n - 5) ?? { "" }) == "devops@prod-gpu-01.internal")
+    assert((argv.get(n - 4) ?? { "" }) == "~/.cache/kova/kova-terminal-mux")
+    assert((argv.get(n - 3) ?? { "" }) == "--attach-stdio")
+    assert((argv.get(n - 2) ?? { "" }) == "--workspace")
+    assert((argv.get(n - 1) ?? { "" }) == "ml-train")
+    argv.destroy()
+
+    let mut bad_bin_rejected = false
+    let bad_v1 = build_remote_mux_stdio_ssh_argv(spec, "-oProxyCommand=evil", "default") catch {
+        bad_bin_rejected = true
+        Vec[String].new()
+    }
+    bad_v1.destroy()
+    assert(bad_bin_rejected)
+
+    let mut meta_bin_rejected = false
+    let bad_v2 = build_remote_mux_stdio_ssh_argv(spec, "kova-terminal-mux;rm", "default") catch {
+        meta_bin_rejected = true
+        Vec[String].new()
+    }
+    bad_v2.destroy()
+    assert(meta_bin_rejected)
+
+    let mut bad_ws_rejected = false
+    let bad_v3 = build_remote_mux_stdio_ssh_argv(spec, "kova-terminal-mux", "ws$(whoami)") catch {
+        bad_ws_rejected = true
+        Vec[String].new()
+    }
+    bad_v3.destroy()
+    assert(bad_ws_rejected)
+}
+
+@test
+fn test_raw_residue_vs_live_mux_reconnect_backoff_and_cancel() {
+    assert(compute_mux_reconnect_backoff_ms(1) == 1000)
+    assert(compute_mux_reconnect_backoff_ms(2) == 2000)
+    assert(compute_mux_reconnect_backoff_ms(3) == 4000)
+    assert(compute_mux_reconnect_backoff_ms(4) == 8000)
+    assert(compute_mux_reconnect_backoff_ms(9) == 8000)
+
+    // Plain Raw SSH disconnect MUST enter DISCONNECTED_RAW_RESIDUE and NEVER pretend survival
+    let mut raw_ctrl = RemoteMuxReconnectController.create(false)
+    raw_ctrl.begin_connect()
+    raw_ctrl.complete_raw_ssh_connect()
+    assert(raw_ctrl.state_code == REMOTE_STATE_CONNECTED_RAW_SSH)
+    assert(raw_ctrl.remote_process_alive && !raw_ctrl.requires_residue_banner)
+
+    raw_ctrl.on_transport_drop()
+    assert(raw_ctrl.state_code == REMOTE_STATE_DISCONNECTED_RAW_RESIDUE)
+    assert(!raw_ctrl.remote_process_alive && raw_ctrl.requires_residue_banner)
+    assert(byte_len(raw_ctrl.banner_label()) > 10)
+
+    let mut fake_reattach_blocked = false
+    let _ = raw_ctrl.complete_mux_reattach(999, 1024) catch {
+        fake_reattach_blocked = true
+        0
+    }
+    assert(fake_reattach_blocked)
+
+    // Daemon-backed session: PING/PONG RTT -> dead-tunnel timeout -> 1s/2s/4s/8s backoff -> REATTACHED
+    let mut mux_ctrl = RemoteMuxReconnectController.create(true)
+    mux_ctrl.begin_connect()
+    mux_ctrl.complete_mux_connect(0xABCD1234, 4096)
+    assert(mux_ctrl.state_code == REMOTE_STATE_CONNECTED_MUX_LIVE)
+
+    assert(mux_ctrl.send_ping(1000))
+    assert(!mux_ctrl.check_ping_timeout(2500, 3000))
+    mux_ctrl.on_pong(1042)
+    assert(mux_ctrl.last_pong_rtt_ms == 42 && !mux_ctrl.ping_inflight)
+
+    assert(mux_ctrl.send_ping(5000))
+    assert(mux_ctrl.check_ping_timeout(8005, 3000))
+    assert(mux_ctrl.dead_tunnel_timeouts == 1)
+    assert(mux_ctrl.state_code == REMOTE_STATE_MUX_RECONNECTING)
+    assert(mux_ctrl.remote_process_alive && !mux_ctrl.requires_residue_banner)
+    assert(mux_ctrl.reconnect_attempt == 1 && mux_ctrl.next_backoff_ms == 1000)
+
+    assert(!mux_ctrl.tick_backoff(600))
+    assert(mux_ctrl.backoff_remaining_ms == 400)
+    assert(mux_ctrl.tick_backoff(400))
+
+    mux_ctrl.on_reconnect_attempt_failed()
+    assert(mux_ctrl.reconnect_attempt == 2 && mux_ctrl.next_backoff_ms == 2000)
+    mux_ctrl.on_reconnect_attempt_failed()
+    assert(mux_ctrl.reconnect_attempt == 3 && mux_ctrl.next_backoff_ms == 4000)
+    mux_ctrl.on_reconnect_attempt_failed()
+    assert(mux_ctrl.reconnect_attempt == 4 && mux_ctrl.next_backoff_ms == 8000)
+    mux_ctrl.on_reconnect_attempt_failed()
+    assert(mux_ctrl.reconnect_attempt == 5 && mux_ctrl.next_backoff_ms == 8000)
+
+    let mut wrong_id_rejected = false
+    let _ = mux_ctrl.complete_mux_reattach(0x11111111, 9000) catch {
+        wrong_id_rejected = true
+        0
+    }
+    assert(wrong_id_rejected)
+
+    let st_ok = mux_ctrl.complete_mux_reattach(0xABCD1234, 16384) catch { 0 }
+    assert(st_ok == REMOTE_STATE_MUX_REATTACHED && mux_ctrl.reattach_count == 1)
+    assert(mux_ctrl.last_seen_byte_seq == 16384 && mux_ctrl.reconnect_attempt == 0)
+
+    mux_ctrl.on_transport_drop()
+    assert(mux_ctrl.state_code == REMOTE_STATE_MUX_RECONNECTING)
+    mux_ctrl.cancel_reconnect()
+    assert(mux_ctrl.state_code == REMOTE_STATE_RECONNECT_CANCELED)
+    assert(mux_ctrl.backoff_remaining_ms == 0 && !mux_ctrl.tick_backoff(5000))
+}

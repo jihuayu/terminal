@@ -1009,3 +1009,323 @@ pub fn ssh_vec_contains_path(visited: Vec[String], canon: String) -> bool {
     }
     return false
 }
+
+// ============================================================================
+// TERMINA-20 (ADR-001): Remote `kova-terminal-mux --attach-stdio` Bootstrap,
+// PING/PONG Dead-Tunnel Detector, Bounded Exponential Backoff (1s->2s->4s->8s),
+// and Strict Disconnected-Raw-Residue vs Live-Mux-Reconnect Semantic Contract
+// ============================================================================
+
+pub const REMOTE_STATE_DISCONNECTED: u32 = 0
+pub const REMOTE_STATE_CONNECTING: u32 = 1
+pub const REMOTE_STATE_CONNECTED_RAW_SSH: u32 = 2
+pub const REMOTE_STATE_CONNECTED_MUX_LIVE: u32 = 3
+pub const REMOTE_STATE_DISCONNECTED_RAW_RESIDUE: u32 = 4
+pub const REMOTE_STATE_MUX_RECONNECTING: u32 = 5
+pub const REMOTE_STATE_MUX_REATTACHED: u32 = 6
+pub const REMOTE_STATE_RECONNECT_CANCELED: u32 = 7
+
+pub fn validate_remote_mux_bin_safe(bin_path: String) -> bool {
+    let n = byte_len(bin_path)
+    if n <= 0 || n > 240 { return false }
+    // Reject leading '-' option injection and all shell metacharacters / whitespace / quotes.
+    if byte_at(bin_path, 0) == 45 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(bin_path, i)
+        if b <= 32 || b == 127 || b == 34 || b == 39 || ssh_is_shell_meta_byte(b) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Builds an 8-bit clean (`-T -o EscapeChar=none`, no outer PTY translation) OpenSSH argv
+// bootstrapping `kova-terminal-mux --attach-stdio --workspace <name>` on the remote host.
+pub fn build_remote_mux_stdio_ssh_argv(
+    spec: SshLaunchSpec,
+    remote_mux_bin: String,
+    workspace_name: String,
+) -> Result[Vec[String], TransportError] {
+    if !validate_ssh_token_safe(spec.host, false) {
+        return Err(TransportError.InvalidHostOrUser)
+    }
+    if byte_len(spec.user) > 0 && !validate_ssh_token_safe(spec.user, false) {
+        return Err(TransportError.InvalidHostOrUser)
+    }
+    if byte_len(spec.proxy_jump) > 0 && !validate_ssh_token_safe(spec.proxy_jump, true) {
+        return Err(TransportError.UnsafeArgumentRejected)
+    }
+    if byte_len(spec.identity_file) > 0 && !validate_ssh_path_safe(spec.identity_file) {
+        return Err(TransportError.UnsafeArgumentRejected)
+    }
+    let mux_bin = if byte_len(remote_mux_bin) > 0 { remote_mux_bin } else { "kova-terminal-mux" }
+    if !validate_remote_mux_bin_safe(mux_bin) {
+        return Err(TransportError.UnsafeArgumentRejected)
+    }
+    let ws = if byte_len(workspace_name) > 0 { workspace_name } else { "default" }
+    if !validate_ssh_token_safe(ws, false) {
+        return Err(TransportError.UnsafeArgumentRejected)
+    }
+
+    let args = Vec[String].with_capacity(24)
+    args.push("ssh")
+    args.push("-T")
+    args.push("-o")
+    args.push("EscapeChar=none")
+    if !spec.interactive_auth {
+        args.push("-o")
+        args.push("BatchMode=yes")
+    }
+    args.push("-o")
+    if spec.strict_host_key_mode == SshStrictHostKeyMode.StrictYes {
+        args.push("StrictHostKeyChecking=yes")
+    } else if spec.strict_host_key_mode == SshStrictHostKeyMode.Ask {
+        args.push("StrictHostKeyChecking=ask")
+    } else {
+        args.push("StrictHostKeyChecking=accept-new")
+    }
+    if spec.server_alive_interval_sec > 0 {
+        args.push("-o")
+        args.push("ServerAliveInterval=" + fmt_i64(spec.server_alive_interval_sec as i64))
+    }
+    if spec.connect_timeout_sec > 0 {
+        args.push("-o")
+        args.push("ConnectTimeout=" + fmt_i64(spec.connect_timeout_sec as i64))
+    }
+    if spec.forward_agent {
+        args.push("-o")
+        args.push("ForwardAgent=yes")
+    }
+    if spec.port > 0 {
+        args.push("-p")
+        args.push(fmt_i64(spec.port as i64))
+    }
+    if byte_len(spec.identity_file) > 0 {
+        args.push("-i")
+        args.push(spec.identity_file)
+    }
+    if byte_len(spec.proxy_jump) > 0 {
+        args.push("-J")
+        args.push(spec.proxy_jump)
+    }
+    args.push("--")
+    if byte_len(spec.user) > 0 {
+        args.push(spec.user + "@" + spec.host)
+    } else {
+        args.push(spec.host)
+    }
+    args.push(mux_bin)
+    args.push("--attach-stdio")
+    args.push("--workspace")
+    args.push(ws)
+    return Ok(args)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_mux_reconnect_backoff_ms(attempt_one_based: u32) -> u64 {
+    if attempt_one_based <= 1 { return 1000 }
+    if attempt_one_based == 2 { return 2000 }
+    if attempt_one_based == 3 { return 4000 }
+    return 8000
+}
+
+@repr(c)
+pub struct RemoteMuxReconnectController {
+    pub has_remote_mux_daemon: bool = false,
+    pub state_code: u32 = REMOTE_STATE_DISCONNECTED,
+    pub remote_process_alive: bool = false,
+    pub requires_residue_banner: bool = false,
+    pub mux_session_id: u64 = 0,
+    pub last_seen_byte_seq: u64 = 0,
+    pub ping_inflight: bool = false,
+    pub last_ping_sent_ms: u64 = 0,
+    pub last_pong_rtt_ms: u64 = 0,
+    pub dead_tunnel_timeouts: u32 = 0,
+    pub reconnect_attempt: u32 = 0,
+    pub next_backoff_ms: u64 = 0,
+    pub backoff_remaining_ms: u64 = 0,
+    pub reattach_count: u32 = 0,
+}
+
+impl RemoteMuxReconnectController {
+    pub fn create(has_remote_mux_daemon: bool) -> RemoteMuxReconnectController {
+        return RemoteMuxReconnectController {
+            has_remote_mux_daemon: has_remote_mux_daemon,
+        }
+    }
+
+    pub fn begin_connect(mut self) {
+        self.state_code = REMOTE_STATE_CONNECTING
+        self.ping_inflight = false
+    }
+
+    // Plain Raw SSH connection (no remote kova-terminal-mux daemon):
+    // Live while TCP holds, but MUST drop to DISCONNECTED_RAW_RESIDUE on disconnect.
+    pub fn complete_raw_ssh_connect(mut self) {
+        self.has_remote_mux_daemon = false
+        self.state_code = REMOTE_STATE_CONNECTED_RAW_SSH
+        self.remote_process_alive = true
+        self.requires_residue_banner = false
+        self.mux_session_id = 0
+        self.ping_inflight = false
+        self.reconnect_attempt = 0
+        self.next_backoff_ms = 0
+        self.backoff_remaining_ms = 0
+    }
+
+    // Daemon-backed remote connection (`kova-terminal-mux --attach-stdio`).
+    pub fn complete_mux_connect(mut self, mux_session_id: u64, initial_byte_seq: u64) {
+        self.has_remote_mux_daemon = true
+        self.state_code = REMOTE_STATE_CONNECTED_MUX_LIVE
+        self.remote_process_alive = true
+        self.requires_residue_banner = false
+        self.mux_session_id = mux_session_id
+        self.last_seen_byte_seq = initial_byte_seq
+        self.ping_inflight = false
+        self.reconnect_attempt = 0
+        self.next_backoff_ms = 0
+        self.backoff_remaining_ms = 0
+    }
+
+    // Strict Semantic Contract:
+    // - No remote mux daemon -> REMOTE_STATE_DISCONNECTED_RAW_RESIDUE (remote_process_alive = false,
+    //   requires_residue_banner = true; NEVER pretends the remote process survived!).
+    // - Daemon-backed session -> REMOTE_STATE_MUX_RECONNECTING with 1s initial backoff.
+    pub fn on_transport_drop(mut self) {
+        self.ping_inflight = false
+        if !self.has_remote_mux_daemon || self.mux_session_id == 0 {
+            self.state_code = REMOTE_STATE_DISCONNECTED_RAW_RESIDUE
+            self.remote_process_alive = false
+            self.requires_residue_banner = true
+            self.mux_session_id = 0
+            self.reconnect_attempt = 0
+            self.next_backoff_ms = 0
+            self.backoff_remaining_ms = 0
+            return
+        }
+        self.state_code = REMOTE_STATE_MUX_RECONNECTING
+        self.remote_process_alive = true
+        self.requires_residue_banner = false
+        self.reconnect_attempt = 1
+        let delay = compute_mux_reconnect_backoff_ms(1)
+        self.next_backoff_ms = delay
+        self.backoff_remaining_ms = delay
+    }
+
+    pub fn send_ping(mut self, now_ms: u64) -> bool {
+        if self.state_code != REMOTE_STATE_CONNECTED_MUX_LIVE &&
+            self.state_code != REMOTE_STATE_MUX_REATTACHED &&
+            self.state_code != REMOTE_STATE_CONNECTED_RAW_SSH {
+            return false
+        }
+        if self.ping_inflight { return false }
+        self.ping_inflight = true
+        self.last_ping_sent_ms = now_ms
+        return true
+    }
+
+    pub fn on_pong(mut self, now_ms: u64) {
+        if !self.ping_inflight { return }
+        self.last_pong_rtt_ms = if now_ms >= self.last_ping_sent_ms {
+            now_ms - self.last_ping_sent_ms
+        } else {
+            0
+        }
+        self.ping_inflight = false
+    }
+
+    pub fn check_ping_timeout(mut self, now_ms: u64, timeout_ms: u64) -> bool {
+        if !self.ping_inflight { return false }
+        if now_ms < self.last_ping_sent_ms + timeout_ms {
+            return false
+        }
+        self.dead_tunnel_timeouts = self.dead_tunnel_timeouts + 1
+        self.on_transport_drop()
+        return true
+    }
+
+    pub fn tick_backoff(mut self, elapsed_ms: u64) -> bool {
+        if self.state_code != REMOTE_STATE_MUX_RECONNECTING {
+            return false
+        }
+        if elapsed_ms >= self.backoff_remaining_ms {
+            self.backoff_remaining_ms = 0
+            return true
+        }
+        self.backoff_remaining_ms = self.backoff_remaining_ms - elapsed_ms
+        return false
+    }
+
+    pub fn on_reconnect_attempt_failed(mut self) {
+        if self.state_code != REMOTE_STATE_MUX_RECONNECTING {
+            return
+        }
+        self.reconnect_attempt = self.reconnect_attempt + 1
+        let delay = compute_mux_reconnect_backoff_ms(self.reconnect_attempt)
+        self.next_backoff_ms = delay
+        self.backoff_remaining_ms = delay
+    }
+
+    pub fn complete_mux_reattach(
+        mut self,
+        resumed_mux_session_id: u64,
+        hydrated_byte_seq: u64,
+    ) -> Result[u32, TransportError] {
+        if !self.has_remote_mux_daemon ||
+            self.mux_session_id == 0 ||
+            self.mux_session_id != resumed_mux_session_id {
+            return Err(TransportError.BrokerResumeTokenMissingOrExpired)
+        }
+        if self.state_code == REMOTE_STATE_RECONNECT_CANCELED {
+            return Err(TransportError.NotConnected)
+        }
+        self.state_code = REMOTE_STATE_MUX_REATTACHED
+        self.remote_process_alive = true
+        self.requires_residue_banner = false
+        self.last_seen_byte_seq = hydrated_byte_seq
+        self.ping_inflight = false
+        self.reconnect_attempt = 0
+        self.next_backoff_ms = 0
+        self.backoff_remaining_ms = 0
+        self.reattach_count = self.reattach_count + 1
+        return Ok(self.state_code)
+    }
+
+    pub fn cancel_reconnect(mut self) {
+        if self.state_code == REMOTE_STATE_MUX_RECONNECTING ||
+            self.state_code == REMOTE_STATE_CONNECTING {
+            self.state_code = REMOTE_STATE_RECONNECT_CANCELED
+            self.ping_inflight = false
+            self.backoff_remaining_ms = 0
+        }
+    }
+
+    pub fn banner_label(self) -> String {
+        if self.state_code == REMOTE_STATE_DISCONNECTED_RAW_RESIDUE {
+            return "[Disconnected — Local History Only | Reconnect | Close]"
+        }
+        if self.state_code == REMOTE_STATE_MUX_RECONNECTING {
+            return "[Mux Reconnecting — Remote Session Alive | Cancel]"
+        }
+        if self.state_code == REMOTE_STATE_MUX_REATTACHED {
+            return "[Mux Reattached — Live Session Resumed]"
+        }
+        if self.state_code == REMOTE_STATE_RECONNECT_CANCELED {
+            return "[Reconnect Canceled — Remote Mux Detached]"
+        }
+        if self.state_code == REMOTE_STATE_CONNECTED_MUX_LIVE {
+            return "[Connected — Remote Mux Live]"
+        }
+        if self.state_code == REMOTE_STATE_CONNECTED_RAW_SSH {
+            return "[Connected — Raw SSH (No Remote Mux)]"
+        }
+        if self.state_code == REMOTE_STATE_CONNECTING {
+            return "[Connecting...]"
+        }
+        return "[Disconnected]"
+    }
+}

@@ -1647,6 +1647,111 @@ size_t kova_vt_session_read_cell_utf8(const kova_vt_session_t* session,
                                       size_t buf_cap);
 uint32_t kova_vt_session_grapheme_count(const kova_vt_session_t* session);
 
+/* TERMINA-20 (ADR-001): Pure-Kova KMUX v1 Snapshot, Token, E2E Client & Remote Mux ABI */
+typedef struct kova_remote_mux_ctrl kova_remote_mux_ctrl_t;
+
+typedef enum {
+    KOVA_REMOTE_STATE_DISCONNECTED = 0,
+    KOVA_REMOTE_STATE_CONNECTING = 1,
+    KOVA_REMOTE_STATE_CONNECTED_RAW_SSH = 2,
+    KOVA_REMOTE_STATE_CONNECTED_MUX_LIVE = 3,
+    KOVA_REMOTE_STATE_DISCONNECTED_RAW_RESIDUE = 4,
+    KOVA_REMOTE_STATE_MUX_RECONNECTING = 5,
+    KOVA_REMOTE_STATE_MUX_REATTACHED = 6,
+    KOVA_REMOTE_STATE_RECONNECT_CANCELED = 7,
+} kova_remote_mux_state_code_c_t;
+
+typedef struct {
+    uint32_t state_code;
+    uint32_t dead_tunnel_timeouts;
+    uint32_t reconnect_attempt;
+    uint32_t reattach_count;
+    uint64_t mux_session_id;
+    uint64_t last_seen_byte_seq;
+    uint64_t last_pong_rtt_ms;
+    uint64_t next_backoff_ms;
+    uint64_t backoff_remaining_ms;
+    bool has_remote_mux_daemon;
+    bool remote_process_alive;
+    bool requires_residue_banner;
+    bool ping_inflight;
+} kova_remote_mux_state_c_t;
+
+size_t kova_vt_snapshot_serialize_active_only(const kova_vt_session_t* session,
+                                              uint32_t owner_uid,
+                                              uint8_t* out_blob,
+                                              size_t buf_cap);
+size_t kova_vt_snapshot_serialize_history_range(const kova_vt_session_t* session,
+                                                uint32_t start_row,
+                                                uint32_t max_rows,
+                                                uint8_t* out_chunk,
+                                                size_t buf_cap,
+                                                uint32_t* out_total_sb_rows,
+                                                uint32_t* out_chunk_rows);
+uint32_t kova_vt_snapshot_restore_history_wire_chunk(const uint8_t* chunk_blob,
+                                                     size_t chunk_len,
+                                                     kova_vt_session_t* target_session,
+                                                     uint32_t* out_rows_loaded);
+size_t kova_vt_snapshot_serialize_ext_state_v1(const kova_vt_session_t* session,
+                                               uint8_t* out_tlv,
+                                               size_t buf_cap);
+bool kova_vt_snapshot_restore_ext_state_v1(const uint8_t* tlv_blob,
+                                           size_t tlv_len,
+                                           kova_vt_session_t* target_session);
+
+bool kova_kmux_generate_token_hex(char out_hex[65]);
+bool kova_kmux_write_token_file(const char* path, const char* token_hex64);
+bool kova_kmux_read_token_file(const char* path, char out_hex[65]);
+bool kova_kmux_ct_memeq(const void* a, const void* b, size_t len);
+
+bool kova_kmux_e2e_verify_negative_auth(const char* endpoint, const char* valid_token);
+bool kova_kmux_e2e_client1_populate_and_hardkill(const char* endpoint,
+                                                 const char* token,
+                                                 const char* pty_child_bin,
+                                                 uint64_t* out_session_id);
+bool kova_kmux_e2e_client2_reattach_verify(const char* endpoint,
+                                           const char* token,
+                                           uint64_t expected_session_id,
+                                           uint64_t* out_active_hydrate_ms,
+                                           uint64_t* out_history_stream_ms,
+                                           uint32_t* out_hydrated_rows);
+bool kova_kmux_e2e_verify_stdio_conn_and_shutdown(void* stdio_conn,
+                                                  const char* token,
+                                                  uint64_t expected_session_id);
+bool kova_kmux_e2e_trigger_empty_daemon_autoreap(const char* endpoint, const char* token);
+
+size_t kova_ssh_format_remote_mux_command(const kova_ssh_launch_spec_c_t* spec,
+                                          const char* remote_mux_bin,
+                                          const char* workspace_name,
+                                          char* out_buf,
+                                          size_t buf_cap);
+uint64_t kova_remote_mux_compute_backoff_ms(uint32_t attempt_one_based);
+
+kova_remote_mux_ctrl_t* kova_remote_mux_ctrl_create(bool has_remote_mux_daemon);
+void kova_remote_mux_ctrl_destroy(kova_remote_mux_ctrl_t* ctrl);
+void kova_remote_mux_ctrl_begin_connect(kova_remote_mux_ctrl_t* ctrl);
+void kova_remote_mux_ctrl_complete_raw_ssh(kova_remote_mux_ctrl_t* ctrl);
+void kova_remote_mux_ctrl_complete_mux_connect(kova_remote_mux_ctrl_t* ctrl,
+                                               uint64_t mux_session_id,
+                                               uint64_t initial_byte_seq);
+void kova_remote_mux_ctrl_on_transport_drop(kova_remote_mux_ctrl_t* ctrl);
+bool kova_remote_mux_ctrl_send_ping(kova_remote_mux_ctrl_t* ctrl, uint64_t now_ms);
+void kova_remote_mux_ctrl_on_pong(kova_remote_mux_ctrl_t* ctrl, uint64_t now_ms);
+bool kova_remote_mux_ctrl_check_ping_timeout(kova_remote_mux_ctrl_t* ctrl,
+                                             uint64_t now_ms,
+                                             uint64_t timeout_ms);
+bool kova_remote_mux_ctrl_tick_backoff(kova_remote_mux_ctrl_t* ctrl, uint64_t elapsed_ms);
+void kova_remote_mux_ctrl_on_reconnect_failed(kova_remote_mux_ctrl_t* ctrl);
+bool kova_remote_mux_ctrl_complete_reattach(kova_remote_mux_ctrl_t* ctrl,
+                                            uint64_t resumed_mux_session_id,
+                                            uint64_t hydrated_byte_seq);
+void kova_remote_mux_ctrl_cancel_reconnect(kova_remote_mux_ctrl_t* ctrl);
+bool kova_remote_mux_ctrl_snapshot(const kova_remote_mux_ctrl_t* ctrl,
+                                   kova_remote_mux_state_c_t* out_state);
+size_t kova_remote_mux_ctrl_banner_label(const kova_remote_mux_ctrl_t* ctrl,
+                                         char* out_buf,
+                                         size_t buf_cap);
+
 #ifdef __cplusplus
 }
 #endif
