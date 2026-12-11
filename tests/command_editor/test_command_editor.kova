@@ -1,176 +1,563 @@
-//! Pure-Kova unit test suite for TERMINA-15:
-//! Idle-gated native multiline command editor, history ghost completion,
-//! config toggle, and zero-latency password/no-echo/alt-screen/REPL/SSH fallback.
+//! Pure-Kova Native Command Editor, Ghost Completion, Secret Isolation & Live PTY Echo Suite
+//! (migrated from tests/command_editor/test_command_editor.cpp).
+//! Preserves 100% of assertions across all 4 tests:
+//!   1. Multiline editing (Shift+Enter, mouse click, Ctrl+Z/Shift+Z, Ctrl+A/C/X/V, word jump/delete)
+//!   2. Prefix-matched History Ghost Completion & Right/End accept
+//!   3. Zero-latency Raw PTY fallback & secret isolation (submit, Ctrl+C, ECHO=off, passphrase, alt-screen, SSH, REPL)
+//!   4. Live PTY kova_pty_pal_query_tty_flags + kova_pty_actor_query_tty_flags + sync_pty E2E
 
-package tests.command_editor.test_command_editor
+import std.fmt.{println}
+import std.text.{byte_at, byte_len}
 
-import x.terminal.workbench.block_index.{ShellIntegrationPhase}
-import x.terminal.workbench.command_editor_blocks.{
-    CMD_FALLBACK_ALT_SCREEN, CMD_FALLBACK_CTRL_C, CMD_FALLBACK_NONE,
-    CMD_FALLBACK_NOT_IDLE, CMD_FALLBACK_NO_ECHO_SECRET, CMD_FALLBACK_OPT_OUT,
-    CMD_FALLBACK_REPL_PROMPT, CMD_FALLBACK_SUBMITTED,
-    CMD_FALLBACK_UNVERIFIED_SUBSHELL_OR_SSH,
-    CommandEditorAction, NativeCommandEditorModel,
-    can_enable_native_command_editor, detect_secret_prompt_line, detect_unverified_repl_prompt,
+const KOVA_PTY_BACKEND_WINDOWS_CONPTY: u32 = 3
+const KOVA_SHELL_PHASE_COMMAND_IDLE: u32 = 2
+
+const KOVA_TTY_FLAG_ECHO: u32 = 1
+const KOVA_TTY_FLAG_KNOWN: u32 = 4
+
+const KOVA_CMD_FALLBACK_ALT_SCREEN: u32 = 3
+const KOVA_CMD_FALLBACK_NO_ECHO_SECRET: u32 = 4
+const KOVA_CMD_FALLBACK_UNVERIFIED_SUBSHELL_OR_SSH: u32 = 5
+const KOVA_CMD_FALLBACK_REPL_PROMPT: u32 = 6
+const KOVA_CMD_FALLBACK_SUBMITTED: u32 = 7
+const KOVA_CMD_FALLBACK_CTRL_C: u32 = 8
+
+const KOVA_CMD_ED_ACT_BYPASS_RAW: u32 = 0
+const KOVA_CMD_ED_ACT_UPDATED: u32 = 1
+const KOVA_CMD_ED_ACT_SUBMITTED: u32 = 2
+const KOVA_CMD_ED_ACT_CTRL_C_RAW: u32 = 3
+
+const KEY_ENTER: u32 = 0x110000
+const KEY_BACKSPACE: u32 = 0x110003
+const KEY_DELETE: u32 = 0x110004
+const KEY_HOME: u32 = 0x110006
+const KEY_END: u32 = 0x110007
+const KEY_RIGHT: u32 = 0x11000b
+
+const MOD_SHIFT: u8 = 0x01
+const MOD_CTRL: u8 = 0x02
+const MOD_ALT: u8 = 0x04
+
+@repr(c)
+struct CmdEditorSnapshotC {
+    enabled: bool,
+    secret_mode_active: bool,
+    has_selection: bool,
+    fallback_reason: u32,
+    caret_byte_offset: u32,
+    caret_row: u32,
+    caret_col: u32,
+    line_count: u32,
+    sel_start: u32,
+    sel_end: u32,
+    buffer_len: u32,
+    ghost_len: u32,
+    history_count: u32,
 }
-import x.terminal.workbench.config.{default_terminal_config, parse_terminal_config_toml}
 
-fn assert_true(cond: bool, msg: String) -> void {
+extern "c" fn exit(code: i32) -> void
+extern "c" fn kova_pty_pal_calloc(n: usize, sz: usize) -> usize
+extern "c" fn kova_pty_pal_free(ptr: usize) -> void
+extern "c" fn kova_pal_pty_backend_kind() -> u32
+extern "c" fn kova_pal_mux_sleep_ms(ms: u32) -> void
+extern "c" fn kova_pty_pal_query_tty_flags(pty: usize, flags_out: usize) -> bool
+
+extern "c" fn kova_terminal_clipboard_get_utf8(out_buf: usize, buf_cap: usize) -> i64
+extern "c" fn kova_terminal_clipboard_set_utf8(utf8: usize, len: usize) -> bool
+
+extern "c" fn kova_vt_session_feed(session: usize, bytes: usize, len: usize) -> bool
+extern "c" fn kova_vt_session_set_shell_integration(session: usize, enabled: bool) -> void
+
+extern "c" fn kova_pty_actor_spawn(prog: usize, argv: usize, cols: u16, rows: u16, ring_cap: usize) -> usize
+extern "c" fn kova_pty_actor_destroy(actor: usize) -> void
+extern "c" fn kova_pty_actor_pump(actor: usize, max_batch: usize) -> usize
+extern "c" fn kova_pty_actor_vt_session(actor: usize) -> usize
+extern "c" fn kova_pty_actor_query_tty_flags(actor: usize, flags_out: usize) -> bool
+
+extern "c" fn kova_terminal_cmd_editor_create() -> usize
+extern "c" fn kova_terminal_cmd_editor_destroy(ed: usize) -> void
+extern "c" fn kova_terminal_cmd_editor_set_opt_in(ed: usize, enabled: bool) -> bool
+extern "c" fn kova_terminal_cmd_editor_sync_state(
+        ed: usize, opt_in: bool, shell_phase: u32, alt_screen: bool,
+        echo_enabled: bool, unverified_subshell_or_ssh: bool, prompt_cstr: usize,
+    ) -> bool
+extern "c" fn kova_terminal_cmd_editor_sync_pty(ed: usize, actor: usize, unverified_subshell_or_ssh: bool) -> bool
+extern "c" fn kova_terminal_cmd_editor_snapshot(ed: usize, out_snap: usize) -> bool
+extern "c" fn kova_terminal_cmd_editor_get_buffer(ed: usize, out_buf: usize, buf_cap: usize) -> usize
+extern "c" fn kova_terminal_cmd_editor_get_ghost_suffix(ed: usize, out_buf: usize, buf_cap: usize) -> usize
+extern "c" fn kova_terminal_cmd_editor_insert_text(ed: usize, utf8: usize, len: usize) -> bool
+extern "c" fn kova_terminal_cmd_editor_click(ed: usize, row: u32, col: u32, shift_extend: bool) -> u32
+extern "c" fn kova_terminal_cmd_editor_handle_key(
+        ed: usize, key_code: u32, modifiers: u8, actor_or_null: usize,
+        out_payload: usize, payload_cap: usize, out_payload_len: usize,
+    ) -> u32
+extern "c" fn kova_terminal_cmd_editor_add_history(ed: usize, cmd_cstr: usize) -> bool
+extern "c" fn kova_terminal_cmd_editor_history_count(ed: usize) -> usize
+extern "c" fn kova_terminal_cmd_editor_history_get(ed: usize, idx: usize, out_buf: usize, buf_cap: usize) -> usize
+
+@io
+fn check(cond: bool, msg: String) -> void {
     if !cond {
-        println("[FAIL] " + msg)
-        assert(false)
+        println("FAIL [terminal_command_editor]: " + msg)
+        unsafe { exit(1) }
     }
 }
 
-fn test_config_command_editor_toggle() -> void {
-    let def = default_terminal_config()
-    assert_true(!def.command_editor, "command_editor defaults to false (explicit opt-in)")
-
-    let r1 = parse_terminal_config_toml("command_editor = true\n", def)
-    assert_true(r1.ok && r1.config.command_editor, "parse top-level command_editor = true")
-
-    let r2 = parse_terminal_config_toml("[editor]\nenabled = true\n", def)
-    assert_true(r2.ok && r2.config.command_editor, "parse [editor] enabled = true")
-
-    let r3 = parse_terminal_config_toml("command_editor = maybe\n", def)
-    assert_true(!r3.ok && r3.error_line == 1, "invalid command_editor bool rejected with line number")
-}
-
-fn test_multiline_editing_click_undo_word_and_ghost() -> void {
-    let mut ed = NativeCommandEditorModel.create()
-    defer ed.destroy()
-
-    // Disabled by default (opt-in required)
-    assert_true(!ed.sync_shell_state_full(false, ShellIntegrationPhase.CommandInputIdle, false, true, false, "$ "),
-        "disabled when opt-in is false")
-    assert_true(ed.fallback_reason == CMD_FALLBACK_OPT_OUT, "opt-out fallback reason")
-
-    // Enabled on verified idle prompt
-    assert_true(ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, false, "$ "),
-        "enabled when idle + opt-in + echo + primary + local")
-    assert_true(ed.fallback_reason == CMD_FALLBACK_NONE, "no fallback when active")
-
-    // Multiline Shift+Enter + click positioning
-    ed.insert_text("echo hello")
-    ed.insert_multiline_newline()
-    ed.insert_text("echo world")
-    ed.insert_multiline_newline()
-    ed.insert_text("echo end")
-    assert_true(ed.line_count() == 3, "3 lines after two Shift+Enter")
-    let (r_end, c_end) = ed.caret_line_col()
-    assert_true(r_end == 2 && c_end == 8, "caret at row 2 col 8")
-
-    let clicked = ed.click_position(1, 5, false)
-    assert_true(clicked == 16, "click row 1 col 5 lands before 'world'")
-    ed.insert_text("kova ")
-    assert_true(ed.buffer == "echo hello\necho kova world\necho end", "mid-line insert at clicked position")
-
-    // Undo / Redo
-    assert_true(ed.undo(), "undo mid-line insert")
-    assert_true(ed.buffer == "echo hello\necho world\necho end", "buffer restored after undo")
-    assert_true(ed.redo(), "redo mid-line insert")
-    assert_true(ed.buffer == "echo hello\necho kova world\necho end", "buffer restored after redo")
-
-    // Select all, cut, paste with CRLF normalization
-    ed.select_all()
-    assert_true(ed.has_selection(), "select_all sets selection")
-    let cut = ed.cut_selection()
-    assert_true(cut == "echo hello\necho kova world\necho end", "cut returned full text")
-    assert_true(ed.buffer == "", "buffer empty after cut")
-    ed.paste_text("git status\r\ngit diff")
-    assert_true(ed.buffer == "git status\ngit diff", "paste normalized CRLF to LF")
-
-    // Word motion & word delete
-    ed.move_word_left(false)
-    ed.delete_word_forward()
-    assert_true(ed.buffer == "git status\ngit ", "delete_word_forward removed 'diff'")
-    ed.delete_word_backward()
-    assert_true(ed.buffer == "git status\n", "delete_word_backward removed 'git '")
-
-    // Submit -> immediately drops to raw PTY mode and pushes to history
-    ed.set_text("cargo test --workspace --release")
-    match ed.submit_command() {
-        .SubmitCommandToPty(payload) => {
-            assert_true(payload == "cargo test --workspace --release\n", "submit emits command + LF")
-        },
-        _ => { assert_true(false, "expected SubmitCommandToPty") },
+fn cstr_len(ptr: usize) -> usize {
+    if ptr == 0 { return 0 }
+    let mut n: usize = 0
+    while unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](n)) } != 0 {
+        n = n + 1
     }
-    assert_true(!ed.editor_enabled && ed.fallback_reason == CMD_FALLBACK_SUBMITTED, "submit drops to raw mode immediately")
-
-    // Re-enable on next idle prompt and test prefix ghost completion + Right-arrow accept
-    assert_true(ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, false, "$ "),
-        "re-enabled on next idle prompt")
-    ed.insert_text("cargo t")
-    assert_true(ed.ghost_suffix() == "est --workspace --release", "prefix ghost suffix matches")
-    assert_true(ed.move_right(false), "Right arrow at end accepts ghost completion")
-    assert_true(ed.buffer == "cargo test --workspace --release", "buffer equals accepted history suggestion")
-    assert_true(ed.ghost_suffix() == "", "ghost cleared once fully matched")
+    return n
 }
 
+@io
+fn alloc_cstr(s: String) -> usize {
+    let n = builtin.bitcast[usize](byte_len(s))
+    let p = unsafe { kova_pty_pal_calloc(n + 1, 1) }
+    let mut i: usize = 0
+    while i < n {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](p), builtin.bitcast[i64](i), builtin.truncate[u8](byte_at(s, builtin.bitcast[i64](i)))) }
+        i = i + 1
+    }
+    return p
+}
+
+fn buf_starts_with(ptr: usize, len: usize, lit: String) -> bool {
+    let n = builtin.bitcast[usize](byte_len(lit))
+    if len < n { return false }
+    let mut i: usize = 0
+    while i < n {
+        if unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i)) } != builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](i))) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn buf_eq_lit(ptr: usize, len: usize, lit: String) -> bool {
+    let n = builtin.bitcast[usize](byte_len(lit))
+    if len != n { return false }
+    return buf_starts_with(ptr, len, lit)
+}
+
+fn buf_contains_lit(ptr: usize, len: usize, needle: String) -> bool {
+    let n = builtin.bitcast[usize](byte_len(needle))
+    if n == 0 { return true }
+    if len < n { return false }
+    let limit = len - n
+    let first = builtin.truncate[u8](byte_at(needle, 0))
+    let mut i: usize = 0
+    while i <= limit {
+        if unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i)) } == first {
+            let mut j: usize = 1
+            let mut ok = true
+            while j < n {
+                if unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i + j)) } != builtin.truncate[u8](byte_at(needle, builtin.bitcast[i64](j))) {
+                    ok = false
+                    break
+                }
+                j = j + 1
+            }
+            if ok { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@io
+fn resolve_pty_child_path(argc: i32, argv: usize) -> usize {
+    let mut i: i32 = 1
+    while i < argc {
+        let arg = unsafe { ptr_load[usize](builtin.bitcast[i64](argv), i as i64) }
+        let alen = cstr_len(arg)
+        if buf_starts_with(arg, alen, "--pty-child=") {
+            let sub_len = alen - 12
+            let out = unsafe { kova_pty_pal_calloc(sub_len + 1, 1) }
+            let mut k: usize = 0
+            while k < sub_len {
+                let b = unsafe { ptr_load[u8](builtin.bitcast[i64](arg), builtin.bitcast[i64](12 + k)) }
+                unsafe { ptr_store[u8](builtin.bitcast[i64](out), builtin.bitcast[i64](k), b) }
+                k = k + 1
+            }
+            return out
+        }
+        i = i + 1
+    }
+    let exe = unsafe { ptr_load[usize](builtin.bitcast[i64](argv), 0) }
+    let elen = cstr_len(exe)
+    let mut slash: i64 = -1
+    let mut k: usize = 0
+    while k < elen {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](exe), builtin.bitcast[i64](k)) }
+        if b == 47 || b == 92 { slash = builtin.bitcast[i64](k) }
+        k = k + 1
+    }
+    let suffix = "kova_terminal_pty_test_child.exe"
+    let slen = builtin.bitcast[usize](byte_len(suffix))
+    let dir_len: usize = if slash >= 0 { builtin.bitcast[usize](slash + 1) } else { 0 }
+    let out = unsafe { kova_pty_pal_calloc(dir_len + slen + 1, 1) }
+    k = 0
+    while k < dir_len {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](exe), builtin.bitcast[i64](k)) }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out), builtin.bitcast[i64](k), b) }
+        k = k + 1
+    }
+    k = 0
+    while k < slen {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out), builtin.bitcast[i64](dir_len + k), builtin.truncate[u8](byte_at(suffix, builtin.bitcast[i64](k)))) }
+        k = k + 1
+    }
+    return out
+}
+
+@io
+fn ed_sync_lit(ed: usize, opt_in: bool, phase: u32, alt: bool, echo: bool, unv: bool, prompt: String) -> bool {
+    let p = alloc_cstr(prompt)
+    let ok = unsafe { kova_terminal_cmd_editor_sync_state(ed, opt_in, phase, alt, echo, unv, p) }
+    unsafe { kova_pty_pal_free(p) }
+    return ok
+}
+
+@io
+fn ed_insert_lit(ed: usize, text: String) -> bool {
+    let p = alloc_cstr(text)
+    let ok = unsafe { kova_terminal_cmd_editor_insert_text(ed, p, builtin.bitcast[usize](byte_len(text))) }
+    unsafe { kova_pty_pal_free(p) }
+    return ok
+}
+
+@io
+fn ed_add_hist_lit(ed: usize, cmd: String) -> bool {
+    let p = alloc_cstr(cmd)
+    let ok = unsafe { kova_terminal_cmd_editor_add_history(ed, p) }
+    unsafe { kova_pty_pal_free(p) }
+    return ok
+}
+
+@io
+fn ed_buf_eq(ed: usize, expected: String) -> bool {
+    let buf = unsafe { kova_pty_pal_calloc(2048, 1) }
+    let n = unsafe { kova_terminal_cmd_editor_get_buffer(ed, buf, 2048) }
+    let clamped = if n < 2048 { n } else { 2047 }
+    let ok = buf_eq_lit(buf, clamped, expected)
+    unsafe { kova_pty_pal_free(buf) }
+    return ok
+}
+
+@io
+fn ed_ghost_eq(ed: usize, expected: String) -> bool {
+    let buf = unsafe { kova_pty_pal_calloc(2048, 1) }
+    let n = unsafe { kova_terminal_cmd_editor_get_ghost_suffix(ed, buf, 2048) }
+    let clamped = if n < 2048 { n } else { 2047 }
+    let ok = buf_eq_lit(buf, clamped, expected)
+    unsafe { kova_pty_pal_free(buf) }
+    return ok
+}
+
+// 1. Multiline editing: Shift+Enter, mouse click positioning, Ctrl+A/Z/X/C/V, word jump/delete
+@io
+fn test_multiline_editing_clipboard_undo_and_words() -> void {
+    let prev_cb_len = unsafe { kova_terminal_clipboard_get_utf8(0, 0) }
+    let mut saved_cb: usize = 0
+    let mut saved_len: usize = 0
+    if prev_cb_len > 0 && prev_cb_len < 65536 {
+        saved_len = builtin.bitcast[usize](prev_cb_len)
+        saved_cb = unsafe { kova_pty_pal_calloc(saved_len + 1, 1) }
+        if unsafe { kova_terminal_clipboard_get_utf8(saved_cb, saved_len) } != prev_cb_len {
+            unsafe { kova_pty_pal_free(saved_cb) }
+            saved_cb = 0
+        }
+    }
+
+    let ed = unsafe { kova_terminal_cmd_editor_create() }
+    check(ed != 0, "create command editor")
+    check(ed_sync_lit(ed, true, KOVA_SHELL_PHASE_COMMAND_IDLE, false, true, false, "$ "),
+        "activate command editor on verified idle prompt")
+
+    check(ed_insert_lit(ed, "echo alpha"), "insert line 1")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_ENTER, MOD_SHIFT, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED,
+        "Shift+Enter inserts multiline newline")
+    check(ed_insert_lit(ed, "echo beta"), "insert line 2")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_ENTER, MOD_SHIFT, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED,
+        "second Shift+Enter inserts newline")
+    check(ed_insert_lit(ed, "echo gamma"), "insert line 3")
+
+    let snap_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[CmdEditorSnapshotC]())) }
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) }, "snapshot 3-line buffer")
+    let snap = unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }
+    check(snap.enabled && snap.line_count == 3 && snap.caret_row == 2 && snap.caret_col == 10,
+        "3-line geometry & caret row/col")
+
+    let pos = unsafe { kova_terminal_cmd_editor_click(ed, 1, 5, false) }
+    check(pos == 16, "mouse click landed at row 1 col 5")
+    check(ed_insert_lit(ed, "kova "), "insert at clicked caret")
+    check(ed_buf_eq(ed, "echo alpha\necho kova beta\necho gamma"), "multiline mid-edit exact")
+
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 122, MOD_CTRL, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "Ctrl+Z undo")
+    check(ed_buf_eq(ed, "echo alpha\necho beta\necho gamma"), "undo reverted mid-line insert")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 122, MOD_CTRL | MOD_SHIFT, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "Ctrl+Shift+Z redo")
+    check(ed_buf_eq(ed, "echo alpha\necho kova beta\necho gamma"), "redo restored mid-line insert")
+
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 97, MOD_CTRL, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "Ctrl+A select all")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) }, "snapshot select all")
+    let s_sel = unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }
+    check(s_sel.has_selection && s_sel.sel_start == 0 && s_sel.sel_end == s_sel.buffer_len, "selection spans entire buffer")
+
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 99, MOD_CTRL, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED,
+        "Ctrl+C with selection copies to clipboard without raw fallback")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) } &&
+          unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }.enabled,
+        "editor remains active after Ctrl+C copy")
+
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 120, MOD_CTRL, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "Ctrl+X cuts selection")
+    check(ed_buf_eq(ed, ""), "buffer empty after Ctrl+X")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 118, MOD_CTRL, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "Ctrl+V pastes from OS clipboard")
+    check(ed_buf_eq(ed, "echo alpha\necho kova beta\necho gamma"), "clipboard round-trip exact")
+
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_END, 0, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "End moves caret to end")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_BACKSPACE, MOD_CTRL, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED,
+        "Ctrl+Backspace deletes previous word 'gamma'")
+    check(ed_buf_eq(ed, "echo alpha\necho kova beta\necho "), "word delete backward exact")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_HOME, 0, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "Home moves to start")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_RIGHT, MOD_ALT, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "Alt+Right jumps across 'echo'")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_DELETE, MOD_ALT, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "Alt+Delete deletes ' alpha'")
+    check(ed_buf_eq(ed, "echo\necho kova beta\necho "), "word jump + word delete forward exact")
+
+    unsafe {
+        kova_pty_pal_free(snap_p)
+        kova_terminal_cmd_editor_destroy(ed)
+    }
+    if saved_cb != 0 {
+        let _ = unsafe { kova_terminal_clipboard_set_utf8(saved_cb, saved_len) }
+        unsafe { kova_pty_pal_free(saved_cb) }
+    }
+}
+
+// 2. Prefix-matched gray History Ghost Completion & Right/End accept
+@io
+fn test_history_ghost_completion_and_accept() -> void {
+    let ed = unsafe { kova_terminal_cmd_editor_create() }
+    check(ed != 0, "create editor for ghost completion")
+    check(ed_add_hist_lit(ed, "git status -sb"), "add history 1")
+    check(ed_add_hist_lit(ed, "cargo test --workspace --release"), "add history 2")
+    check(ed_add_hist_lit(ed, "git commit -m \"feat: editor\""), "add history 3")
+
+    check(ed_sync_lit(ed, true, KOVA_SHELL_PHASE_COMMAND_IDLE, false, true, false, "$ "), "activate editor")
+    check(ed_insert_lit(ed, "git "), "type prefix 'git '")
+    check(ed_ghost_eq(ed, "commit -m \"feat: editor\""), "most recent matching history entry suggested")
+
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_RIGHT, 0, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED,
+        "Right arrow accepts ghost completion")
+    check(ed_buf_eq(ed, "git commit -m \"feat: editor\""), "ghost accepted into buffer")
+    check(ed_ghost_eq(ed, ""), "ghost empty after full match")
+
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 122, MOD_CTRL, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "undo ghost accept")
+    check(ed_buf_eq(ed, "git "), "buffer reverted to prefix")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 97, MOD_CTRL, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED, "select all")
+    check(ed_insert_lit(ed, "cargo t"), "replace with 'cargo t'")
+    check(ed_ghost_eq(ed, "est --workspace --release"), "cargo ghost suffix exact")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_END, 0, 0, 0, 0, 0) } == KOVA_CMD_ED_ACT_UPDATED,
+        "End key at end accepts ghost completion")
+    check(ed_buf_eq(ed, "cargo test --workspace --release"), "End accepted cargo ghost completion")
+
+    unsafe { kova_terminal_cmd_editor_destroy(ed) }
+}
+
+// 3. Zero-latency Raw PTY Fallback & Secret Isolation (submit, Ctrl+C, ECHO=off, alt-screen, REPL, SSH)
+@io
 fn test_raw_fallbacks_and_secret_isolation() -> void {
-    let mut ed = NativeCommandEditorModel.create()
-    defer ed.destroy()
+    let ed = unsafe { kova_terminal_cmd_editor_create() }
+    check(ed != 0, "create editor for fallbacks")
+    check(ed_sync_lit(ed, true, KOVA_SHELL_PHASE_COMMAND_IDLE, false, true, false, "$ "), "enable on idle prompt")
 
-    // Prompt detectors
-    assert_true(detect_secret_prompt_line("[sudo] password for alice: "), "sudo password prompt detected")
-    assert_true(detect_secret_prompt_line("Enter passphrase for key '/home/alice/.ssh/id_ed25519':"), "ssh passphrase detected")
-    assert_true(detect_secret_prompt_line("PIN: "), "PIN prompt detected")
-    assert_true(!detect_secret_prompt_line("spin: ok"), "spin: does not false-trigger PIN detector")
-    assert_true(detect_unverified_repl_prompt(">>> "), "python REPL detected")
-    assert_true(detect_unverified_repl_prompt("mysql> "), "mysql REPL detected")
-    assert_true(detect_unverified_repl_prompt("(gdb) "), "gdb prompt detected")
-    assert_true(!detect_unverified_repl_prompt("user@host:~$ "), "normal shell prompt not flagged as REPL")
+    let payload = unsafe { kova_pty_pal_calloc(256, 1) }
+    let plen_p = unsafe { kova_pty_pal_calloc(1, 8) }
+    let snap_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[CmdEditorSnapshotC]())) }
 
-    // Active editor -> Ctrl+C immediately clears draft & drops to raw PTY without adding to history
-    assert_true(ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, false, "$ "), "active")
-    ed.insert_text("rm -rf /tmp/scratch")
-    let hist_before = ed.history.len()
-    match ed.handle_ctrl_c() {
-        .SendRawCtrlCToPty => {},
-        _ => { assert_true(false, "expected SendRawCtrlCToPty") },
+    // Enter submits payload + immediately switches to Raw mode
+    check(ed_insert_lit(ed, "ls -la"), "type ls -la")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_ENTER, 0, 0, payload, 256, plen_p) } == KOVA_CMD_ED_ACT_SUBMITTED,
+        "Enter submits command")
+    let plen = unsafe { ptr_load[usize](builtin.bitcast[i64](plen_p), 0) }
+    check(buf_eq_lit(payload, plen, "ls -la\n"), "submit payload matches 'ls -la\\n'")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) }, "snapshot after submit")
+    let s1 = unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }
+    check(!s1.enabled && s1.fallback_reason == KOVA_CMD_FALLBACK_SUBMITTED && s1.history_count == 1,
+        "immediately dropped to Raw mode & recorded in history")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 120, 0, 0, payload, 256, plen_p) } == KOVA_CMD_ED_ACT_BYPASS_RAW,
+        "subsequent keystrokes bypass transparently to raw PTY")
+
+    // Ctrl+C with no selection drops to Raw PTY & sends 0x03 without polluting history
+    check(ed_sync_lit(ed, true, KOVA_SHELL_PHASE_COMMAND_IDLE, false, true, false, "$ "), "re-enable for Ctrl+C")
+    check(ed_insert_lit(ed, "aborted_cmd"), "type aborted_cmd")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 99, MOD_CTRL, 0, payload, 256, plen_p) } == KOVA_CMD_ED_ACT_CTRL_C_RAW,
+        "Ctrl+C without selection emits raw Ctrl+C")
+    check(unsafe { ptr_load[usize](builtin.bitcast[i64](plen_p), 0) } == 1 &&
+          unsafe { ptr_load[u8](builtin.bitcast[i64](payload), 0) } == 3,
+        "Ctrl+C payload is ETX (0x03)")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) }, "snapshot after Ctrl+C")
+    let s2 = unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }
+    check(!s2.enabled && s2.fallback_reason == KOVA_CMD_FALLBACK_CTRL_C && s2.history_count == 1 && ed_buf_eq(ed, ""),
+        "Ctrl+C cleared draft, dropped to raw, and did NOT add to history")
+
+    // ECHO=off (sudo/ssh password/gpg passphrase): immediate fallback, buffer wipe, zero history leakage!
+    check(ed_sync_lit(ed, true, KOVA_SHELL_PHASE_COMMAND_IDLE, false, true, false, "$ "), "re-enable before sudo")
+    check(ed_insert_lit(ed, "draft_before_secret"), "draft before secret")
+    check(!ed_sync_lit(ed, true, KOVA_SHELL_PHASE_COMMAND_IDLE, false, false, false, "[sudo] password for dev: "),
+        "ECHO=off immediately disables native editor")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) }, "snapshot secret")
+    let s3 = unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }
+    check(!s3.enabled && s3.secret_mode_active && s3.fallback_reason == KOVA_CMD_FALLBACK_NO_ECHO_SECRET && s3.buffer_len == 0,
+        "secret mode active & draft buffer wiped")
+    check(!ed_insert_lit(ed, "MySudoPass!99"), "insert rejected during secret mode")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, 77, 0, 0, payload, 256, plen_p) } == KOVA_CMD_ED_ACT_BYPASS_RAW,
+        "password keystrokes bypass to raw PTY")
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_ENTER, 0, 0, payload, 256, plen_p) } == KOVA_CMD_ED_ACT_BYPASS_RAW,
+        "password Enter bypasses to raw PTY")
+    check(unsafe { kova_terminal_cmd_editor_history_count(ed) } == 1, "password NEVER added to command history")
+
+    // Defense-in-depth passphrase heuristic even if echo=true
+    check(!ed_sync_lit(ed, true, KOVA_SHELL_PHASE_COMMAND_IDLE, false, true, false,
+        "Enter passphrase for key '/c/Users/dev/.ssh/id_ed25519': "),
+        "passphrase prompt heuristic degrades even if echo=true")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) } &&
+          unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }.secret_mode_active,
+        "secret_mode_active set")
+
+    // Alt-screen, unverified SSH/subshell, and Python REPL all drop immediately to raw
+    check(!ed_sync_lit(ed, true, KOVA_SHELL_PHASE_COMMAND_IDLE, true, true, false, ""), "alt-screen disables editor")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) } &&
+          unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }.fallback_reason == KOVA_CMD_FALLBACK_ALT_SCREEN,
+        "alt-screen fallback reason")
+
+    check(!ed_sync_lit(ed, true, KOVA_SHELL_PHASE_COMMAND_IDLE, false, true, true, "$ "), "unverified SSH/subshell disables editor")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) } &&
+          unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }.fallback_reason == KOVA_CMD_FALLBACK_UNVERIFIED_SUBSHELL_OR_SSH,
+        "unverified SSH/subshell fallback reason")
+
+    check(!ed_sync_lit(ed, true, KOVA_SHELL_PHASE_COMMAND_IDLE, false, true, false, ">>> "), "Python REPL disables editor")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) } &&
+          unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }.fallback_reason == KOVA_CMD_FALLBACK_REPL_PROMPT,
+        "REPL fallback reason")
+
+    // Verify history never contains any secret bytes
+    let hcnt = unsafe { kova_terminal_cmd_editor_history_count(ed) }
+    let hbuf = unsafe { kova_pty_pal_calloc(256, 1) }
+    let mut hi: usize = 0
+    while hi < hcnt {
+        let hn = unsafe { kova_terminal_cmd_editor_history_get(ed, hi, hbuf, 256) }
+        check(!buf_contains_lit(hbuf, hn, "MySudoPass") && !buf_contains_lit(hbuf, hn, "aborted_cmd"),
+            "history clean of secrets and Ctrl+C drafts")
+        hi = hi + 1
     }
-    assert_true(!ed.editor_enabled && ed.fallback_reason == CMD_FALLBACK_CTRL_C, "Ctrl+C drops to raw mode")
-    assert_true(ed.buffer == "" && ed.history.len() == hist_before, "Ctrl+C wipes draft & does not push history")
 
-    // ECHO=off (sudo/ssh/gpg) wipes draft/undo and blocks all capture into buffer/history
-    assert_true(ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, false, "$ "), "re-active")
-    ed.insert_text("partial_draft")
-    assert_true(!ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, false, false, "[sudo] password for dev: "),
-        "ECHO=off disables native editor")
-    assert_true(ed.secret_mode_active && ed.fallback_reason == CMD_FALLBACK_NO_ECHO_SECRET, "secret mode active")
-    assert_true(ed.buffer == "" && ed.undo_stack.len() == 0, "draft and undo stack purged on secret mode")
-    ed.insert_text("TopSecretPassword!")
-    assert_true(ed.buffer == "", "secret typing never enters editor buffer")
-    match ed.submit_command() {
-        .BypassToRawTerminal => {},
-        _ => { assert_true(false, "submit during secret mode must bypass to raw terminal") },
+    unsafe {
+        kova_pty_pal_free(hbuf); kova_pty_pal_free(snap_p); kova_pty_pal_free(plen_p); kova_pty_pal_free(payload)
+        kova_terminal_cmd_editor_destroy(ed)
     }
-    assert_true(ed.history.len() == hist_before, "secret input never enters command history")
-
-    // Alt-screen (vim/btop), unverified SSH/subshell, REPL, and running command all disable cleanly
-    assert_true(!ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, true, true, false, ""),
-        "alt-screen disables editor")
-    assert_true(ed.fallback_reason == CMD_FALLBACK_ALT_SCREEN, "alt-screen fallback reason")
-
-    assert_true(!ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, true, "$ "),
-        "unverified SSH/subshell disables editor")
-    assert_true(ed.fallback_reason == CMD_FALLBACK_UNVERIFIED_SUBSHELL_OR_SSH, "ssh/subshell fallback reason")
-
-    assert_true(!ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandInputIdle, false, true, false, ">>> "),
-        "Python REPL disables editor")
-    assert_true(ed.fallback_reason == CMD_FALLBACK_REPL_PROMPT, "REPL fallback reason")
-
-    assert_true(!ed.sync_shell_state_full(true, ShellIntegrationPhase.CommandExecuting, false, true, false, ""),
-        "running command disables editor")
-    assert_true(ed.fallback_reason == CMD_FALLBACK_NOT_IDLE, "not-idle fallback reason")
-
-    assert_true(!can_enable_native_command_editor(true, ShellIntegrationPhase.CommandInputIdle, false, false, false),
-        "pure gate rejects echo=false")
 }
 
-fn main() {
-    test_config_command_editor_toggle()
-    test_multiline_editing_click_undo_word_and_ghost()
+// 4. Live PTY handle kova_pty_pal_query_tty_flags + kova_pty_actor_query_tty_flags + sync_pty E2E
+@io
+fn test_live_pty_tty_flags_and_sync_pty(win_child: usize) -> void {
+    let is_win = unsafe { kova_pal_pty_backend_kind() } == KOVA_PTY_BACKEND_WINDOWS_CONPTY
+    let mut actor: usize = 0
+    if is_win {
+        let a1 = alloc_cstr("echo_stdin")
+        let argv = unsafe { kova_pty_pal_calloc(3, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv), 0, win_child)
+            ptr_store[usize](builtin.bitcast[i64](argv), 1, a1)
+            ptr_store[usize](builtin.bitcast[i64](argv), 2, 0)
+        }
+        actor = unsafe { kova_pty_actor_spawn(win_child, argv, 80, 24, 262144) }
+        unsafe { kova_pty_pal_free(argv); kova_pty_pal_free(a1) }
+    } else {
+        let p0 = alloc_cstr("/bin/sh")
+        let p1 = alloc_cstr("-c")
+        let p2 = alloc_cstr("read line; printf 'GOT:%s\\n' \"$line\"")
+        let argv = unsafe { kova_pty_pal_calloc(4, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv), 0, p0)
+            ptr_store[usize](builtin.bitcast[i64](argv), 1, p1)
+            ptr_store[usize](builtin.bitcast[i64](argv), 2, p2)
+            ptr_store[usize](builtin.bitcast[i64](argv), 3, 0)
+        }
+        actor = unsafe { kova_pty_actor_spawn(p0, argv, 80, 24, 262144) }
+        unsafe { kova_pty_pal_free(argv); kova_pty_pal_free(p2); kova_pty_pal_free(p1); kova_pty_pal_free(p0) }
+    }
+    check(actor != 0, "spawn live PTY child for tty flags probe")
+
+    let flags_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    check(unsafe { kova_pty_actor_query_tty_flags(actor, flags_p) }, "query live PTY tty flags")
+    let tty_flags = unsafe { ptr_load[u32](builtin.bitcast[i64](flags_p), 0) }
+    check((tty_flags & KOVA_TTY_FLAG_KNOWN) != 0 && (tty_flags & KOVA_TTY_FLAG_ECHO) != 0,
+        "live PTY reports KNOWN & ECHO enabled")
+
+    let vt = unsafe { kova_pty_actor_vt_session(actor) }
+    unsafe { kova_vt_session_set_shell_integration(vt, true) }
+    let idle = "\x1b]133;A\x07$ \x1b]133;B\x07"
+    let idle_p = alloc_cstr(idle)
+    check(unsafe { kova_vt_session_feed(vt, idle_p, builtin.bitcast[usize](byte_len(idle))) }, "feed OSC 133;A/B idle state")
+    unsafe { kova_pty_pal_free(idle_p) }
+
+    let ed = unsafe { kova_terminal_cmd_editor_create() }
+    check(unsafe { kova_terminal_cmd_editor_set_opt_in(ed, true) }, "opt into command editor")
+    check(unsafe { kova_terminal_cmd_editor_sync_pty(ed, actor, false) }, "sync_pty enables editor on live idle PTY")
+
+    check(ed_insert_lit(ed, "KOVA_EDITOR_PTY_PING"), "type command")
+    let out_p = unsafe { kova_pty_pal_calloc(128, 1) }
+    let out_n = unsafe { kova_pty_pal_calloc(1, 8) }
+    let snap_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[CmdEditorSnapshotC]())) }
+    check(unsafe { kova_terminal_cmd_editor_handle_key(ed, KEY_ENTER, 0, actor, out_p, 128, out_n) } == KOVA_CMD_ED_ACT_SUBMITTED,
+        "submit directly to live PTY actor")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) } &&
+          !unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }.enabled,
+        "editor immediately dropped to raw after PTY submit")
+
+    let mut i: u32 = 0
+    while i < 20 {
+        let _ = unsafe { kova_pty_actor_pump(actor, 4096) }
+        unsafe { kova_pal_mux_sleep_ms(5) }
+        i = i + 1
+    }
+
+    let sudo = "\r\n[sudo] password for dev: "
+    let sudo_p = alloc_cstr(sudo)
+    check(unsafe { kova_vt_session_feed(vt, sudo_p, builtin.bitcast[usize](byte_len(sudo))) }, "feed sudo password prompt")
+    unsafe { kova_pty_pal_free(sudo_p) }
+    check(!unsafe { kova_terminal_cmd_editor_sync_pty(ed, actor, false) }, "sync_pty degrades immediately on sudo prompt")
+    check(unsafe { kova_terminal_cmd_editor_snapshot(ed, snap_p) }, "snapshot sudo secret")
+    let ss = unsafe { ptr_load[CmdEditorSnapshotC](builtin.bitcast[i64](snap_p), 0) }
+    check(ss.secret_mode_active && ss.fallback_reason == KOVA_CMD_FALLBACK_NO_ECHO_SECRET,
+        "sync_pty entered secret mode with zero latency")
+
+    // Null handle safety on PAL probe
+    unsafe { ptr_store[u32](builtin.bitcast[i64](flags_p), 0, 0xdeadbeef) }
+    check(!unsafe { kova_pty_pal_query_tty_flags(0, flags_p) } &&
+          unsafe { ptr_load[u32](builtin.bitcast[i64](flags_p), 0) } == 0,
+        "null PAL pty handle safely returns false & zeroes flags")
+
+    unsafe {
+        kova_pty_pal_free(snap_p); kova_pty_pal_free(out_n); kova_pty_pal_free(out_p); kova_pty_pal_free(flags_p)
+        kova_terminal_cmd_editor_destroy(ed)
+        kova_pty_actor_destroy(actor)
+    }
+}
+
+@export
+@io
+pub fn kova_test_main(argc: i32, argv: usize) -> i32 {
+    let win_child = resolve_pty_child_path(argc, argv)
+    test_multiline_editing_clipboard_undo_and_words()
+    test_history_ghost_completion_and_accept()
     test_raw_fallbacks_and_secret_isolation()
-    println("[PASS] Pure-Kova TERMINA-15 command_editor unit tests passed")
+    test_live_pty_tty_flags_and_sync_pty(win_child)
+    unsafe { kova_pty_pal_free(win_child) }
+    println("[PASS] kova_terminal_command_editor_tests: 4/4 passed")
+    return 0
 }

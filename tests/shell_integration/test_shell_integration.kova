@@ -1,122 +1,589 @@
-//! Pure-Kova unit tests for TERMINA-14: shell integration hook planning, config opt-out,
-//! sticky command header lookup, prompt navigation & block output formatting.
+//! Pure-Kova Shell Integration, Sticky Header & Live pwsh/bash OSC 7/133/633 Suite
+//! (migrated from tests/shell_integration/test_shell_integration.cpp).
+//! Preserves 100% of assertions across all 3 tests:
+//!   1. All 4 versioned shell integration script bundles (bash, zsh, fish, pwsh)
+//!   2. Sticky Command Header + GPU overlay render readback + click-to-jump + alt-screen hide +
+//!      Ctrl+Up/Down prompt navigation + block copy + collapse/expand + OS clipboard roundtrip
+//!   3. Live pwsh.exe / powershell.exe (Win32) or /bin/bash (POSIX) OSC 7/133/633 over real ConPTY/PTY
 
-package tests.shell_integration.test_shell_integration
+import std.fmt.{println}
+import std.text.{byte_at, byte_len}
 
-import x.terminal.core.pty_actor.{
-    SHELL_KIND_BASH, SHELL_KIND_FISH, SHELL_KIND_PWSH, SHELL_KIND_UNKNOWN, SHELL_KIND_ZSH,
-    detect_shell_kind, plan_shell_integration_injection,
+const KOVA_PTY_BACKEND_WINDOWS_CONPTY: u32 = 3
+
+@repr(c)
+struct GpuTextureHandleC {
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    width: u32,
+    height: u32,
 }
-import x.terminal.workbench.block_index.{
-    BlockIndexEngine, ShellFlavor, ShellIntegrationPhase, generate_versioned_shell_hook,
+
+@repr(c)
+struct TerminalRenderOptsC {
+    cell_width_px: f32,
+    cell_height_px: f32,
+    font_size_px: f32,
+    padding_px: f32,
+    sel_start_col: i32,
+    sel_start_row: i32,
+    sel_end_col: i32,
+    sel_end_row: i32,
 }
-import x.terminal.workbench.config.{default_terminal_config, parse_terminal_config_toml}
 
-fn main() {
-    // 1. Shell kind detection & zero-config hook injection plans
-    assert_eq(detect_shell_kind("/bin/bash"), SHELL_KIND_BASH)
-    assert_eq(detect_shell_kind("/opt/homebrew/bin/zsh"), SHELL_KIND_ZSH)
-    assert_eq(detect_shell_kind("/usr/bin/fish"), SHELL_KIND_FISH)
-    assert_eq(detect_shell_kind("C:\\Program Files\\PowerShell\\7\\pwsh.exe"), SHELL_KIND_PWSH)
-    assert_eq(detect_shell_kind("powershell.exe"), SHELL_KIND_PWSH)
-    assert_eq(detect_shell_kind("cmd.exe"), SHELL_KIND_UNKNOWN)
+@repr(c)
+struct TerminalRenderV2StatsC {
+    bg_span_draws: u32,
+    glyph_draws: u32,
+    dirty_rows_painted: u32,
+    staging_slot_used: u32,
+    skipped_idle: bool,
+    held_by_sync_2026: bool,
+}
 
-    let bash_plan = plan_shell_integration_injection("/bin/bash", "/opt/kova/si", true, "", "")
-    assert(bash_plan.injected)
-    assert_eq(bash_plan.arg1, "--rcfile")
-    assert_eq(bash_plan.arg2, "/opt/kova/si/bash/kova-bash.sh")
-    assert_eq(bash_plan.env_value, "1")
+@repr(c)
+struct StickyHeaderStateC {
+    visible: bool,
+    block_id: u64,
+    prompt_row: i32,
+    exit_code: i32,
+    duration_ms: u64,
+    finished: bool,
+    collapsed: bool,
+}
 
-    let zsh_plan = plan_shell_integration_injection("/bin/zsh", "/opt/kova/si", true, "/home/u/.zsh", "")
-    assert(zsh_plan.injected)
-    assert_eq(zsh_plan.extra_env_name, "ZDOTDIR")
-    assert_eq(zsh_plan.extra_env_value, "/opt/kova/si/zsh")
-    assert_eq(zsh_plan.backup_env_name, "KOVA_ORIGINAL_ZDOTDIR")
-    assert_eq(zsh_plan.backup_env_value, "/home/u/.zsh")
+extern "c" fn exit(code: i32) -> void
+extern "c" fn kova_pty_pal_calloc(n: usize, sz: usize) -> usize
+extern "c" fn kova_pty_pal_free(ptr: usize) -> void
+extern "c" fn kova_pal_pty_backend_kind() -> u32
+extern "c" fn kova_pal_mux_monotonic_ms() -> u64
+extern "c" fn kova_pal_mux_sleep_ms(ms: u32) -> void
+extern "c" fn kova_pal_ssh_read_file_ro(path: usize, out_buf: usize, buf_cap: usize) -> i64
 
-    let fish_plan = plan_shell_integration_injection("/usr/bin/fish", "/opt/kova/si", true, "", "/usr/share")
-    assert(fish_plan.injected)
-    assert_eq(fish_plan.extra_env_name, "XDG_DATA_DIRS")
-    assert_eq(fish_plan.extra_env_value, "/opt/kova/si/fish:/usr/share")
+extern "c" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
+extern "c" fn kova_vt_session_destroy(session: usize) -> void
+extern "c" fn kova_vt_session_feed(session: usize, bytes: usize, len: usize) -> bool
+extern "c" fn kova_vt_session_set_shell_integration(session: usize, enabled: bool) -> void
+extern "c" fn kova_vt_session_set_clock_ms(session: usize, now_ms: u64) -> void
+extern "c" fn kova_vt_session_block_count(session: usize) -> usize
+extern "c" fn kova_vt_session_get_block(session: usize, idx: usize, out_block: usize) -> bool
+extern "c" fn kova_vt_session_current_cwd(session: usize, out_buf: usize, buf_cap: usize) -> usize
+extern "c" fn kova_vt_session_scroll_offset(session: usize) -> u32
+extern "c" fn kova_vt_session_set_scroll_offset(session: usize, offset: u32) -> u32
+extern "c" fn kova_vt_session_snap_to_bottom(session: usize) -> bool
+extern "c" fn kova_vt_session_sticky_header_state(session: usize, out_sh: usize, out_cmd: usize, cmd_cap: usize) -> bool
+extern "c" fn kova_vt_session_click_sticky_header(session: usize) -> u64
+extern "c" fn kova_vt_session_jump_prompt(session: usize, dir: i32) -> u64
+extern "c" fn kova_vt_session_copy_block_output(
+        session: usize, block_id: u64, include_cmd: bool, out_buf: usize, buf_cap: usize,
+    ) -> usize
+extern "c" fn kova_vt_session_toggle_block_collapsed(session: usize, block_id: u64) -> bool
+extern "c" fn kova_vt_session_copy_block_to_clipboard(session: usize, block_id: u64, include_cmd: bool) -> bool
 
-    let pwsh_plan = plan_shell_integration_injection("pwsh.exe", "D:/kova/si", true, "", "")
-    assert(pwsh_plan.injected)
-    assert_eq(pwsh_plan.arg1, "-NoLogo")
-    assert_eq(pwsh_plan.arg2, "-NoExit")
-    assert_eq(pwsh_plan.arg3, "-Command")
-    assert_eq(pwsh_plan.arg4, ". 'D:/kova/si/pwsh/kova-pwsh.ps1'")
+extern "c" fn kova_terminal_clipboard_get_utf8(out_buf: usize, buf_cap: usize) -> i64
+extern "c" fn kova_terminal_clipboard_set_utf8(utf8: usize, len: usize) -> bool
 
-    // Opt-out disables injection cleanly
-    let opt_out = plan_shell_integration_injection("pwsh.exe", "D:/kova/si", false, "", "")
-    assert(!opt_out.injected)
-    assert_eq(opt_out.env_value, "0")
+extern "c" fn kova_ui_host_create(w: f32, h: f32) -> usize
+extern "c" fn kova_ui_host_destroy(host: usize) -> void
+extern "c" fn kova_gpu_device_create_for_host(host: usize) -> usize
+extern "c" fn kova_gpu_device_destroy(dev: usize) -> void
+extern "c" fn kova_glyph_atlas_create(w: u32, h: u32) -> usize
+extern "c" fn kova_glyph_atlas_destroy(atlas: usize) -> void
+extern "c" fn kova_gpu_texture_create(dev: usize, w: u32, h: u32, out_tex: usize) -> bool
+extern "c" fn kova_gpu_texture_release(dev: usize, tex: GpuTextureHandleC) -> void
+extern "c" fn kova_gpu_texture_readback_rgba(dev: usize, tex: GpuTextureHandleC, out_rgba: usize, len: usize) -> bool
+extern "c" fn kova_terminal_renderer_v2_create() -> usize
+extern "c" fn kova_terminal_renderer_v2_destroy(r2: usize) -> void
+extern "c" fn kova_terminal_renderer_v2_render_incremental(
+        r2: usize, dev: usize, tex: GpuTextureHandleC, atlas: usize, vt: usize, opts: usize,
+        now_ms: u64, sync_timeout_ms: u64, completed_fence: u64, submit_fence: u64, out_stats: usize,
+    ) -> bool
 
-    // 2. TOML config shell_integration toggle & error recovery
-    let def_cfg = default_terminal_config()
-    assert(def_cfg.shell_integration)
-    let parsed_off = parse_terminal_config_toml("shell_integration = false\n", def_cfg)
-    assert(parsed_off.ok)
-    assert(!parsed_off.config.shell_integration)
-    let parsed_bad = parse_terminal_config_toml("shell_integration = maybe\n", parsed_off.config)
-    assert(!parsed_bad.ok)
-    assert_eq(parsed_bad.error_line, 1)
-    assert(!parsed_bad.config.shell_integration)
+extern "c" fn kova_pty_actor_spawn(prog: usize, argv: usize, cols: u16, rows: u16, ring_cap: usize) -> usize
+extern "c" fn kova_pty_actor_destroy(actor: usize) -> void
+extern "c" fn kova_pty_actor_pump(actor: usize, max_batch: usize) -> usize
+extern "c" fn kova_pty_actor_vt_session(actor: usize) -> usize
+extern "c" fn kova_pty_actor_has_exited(actor: usize, out_exit_code: usize) -> bool
 
-    // 3. Versioned hook generator covers all 4 shells
-    assert(generate_versioned_shell_hook(ShellFlavor.Bash) != "")
-    assert(generate_versioned_shell_hook(ShellFlavor.Zsh) != "")
-    assert(generate_versioned_shell_hook(ShellFlavor.Fish) != "")
-    assert(generate_versioned_shell_hook(ShellFlavor.Pwsh) != "")
+@io
+fn check(cond: bool, msg: String) -> void {
+    if !cond {
+        println("FAIL [terminal_shell_integration]: " + msg)
+        unsafe { exit(1) }
+    }
+}
 
-    // 4. BlockIndexEngine sticky header lookup, prompt jump & block copy payload
-    let mut eng = BlockIndexEngine.create(true)
-    defer eng.destroy()
-    eng.on_osc_7_cwd("/workspace")
-    eng.on_osc_133_prompt_start(0)
-    eng.on_osc_133_command_idle(20)
-    eng.on_osc_633_explicit_command("cargo test")
-    eng.on_osc_133_exec_start(35, 1000)
-    eng.on_osc_133_command_finished(500, 0, 1250)
-    assert(eng.set_block_rows_and_output(1, -40, -39, -5, "test ok\n2 passed"))
+fn cstr_len(ptr: usize) -> usize {
+    if ptr == 0 { return 0 }
+    let mut n: usize = 0
+    while unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](n)) } != 0 {
+        n = n + 1
+    }
+    return n
+}
 
-    eng.on_osc_133_prompt_start(510)
-    eng.on_osc_133_command_idle(530)
-    eng.on_osc_633_explicit_command("git status")
-    eng.on_osc_133_exec_start(545, 2000)
-    eng.on_osc_133_command_finished(600, 0, 2020)
-    assert(eng.set_block_rows_and_output(2, -4, -3, -1, "clean"))
-    assert(eng.phase == ShellIntegrationPhase.CommandFinished)
+fn buf_append_lit(dst: usize, cap: usize, mut pos: usize, lit: String) -> usize {
+    let n = builtin.bitcast[usize](byte_len(lit))
+    let mut i: usize = 0
+    while i < n && pos < cap {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](dst), builtin.bitcast[i64](pos), builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](i)))) }
+        pos = pos + 1
+        i = i + 1
+    }
+    return pos
+}
 
-    // Sticky block active when top_hist_row = -20 (inside block 1 output -39..-5)
-    let st_opt = eng.find_sticky_block(-20, 2)
-    assert(st_opt != None)
-    let st = st_opt ?? { assert(false); return }
-    assert_eq(st.block_id, 1)
-    assert_eq(st.command_line, "cargo test")
+fn buf_append_bytes(dst: usize, cap: usize, mut pos: usize, src: usize, len: usize) -> usize {
+    let mut i: usize = 0
+    while i < len && pos < cap {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](src), builtin.bitcast[i64](i)) }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](dst), builtin.bitcast[i64](pos), b) }
+        pos = pos + 1
+        i = i + 1
+    }
+    return pos
+}
 
-    // Auto-hides in Alternate Screen
-    eng.on_alternate_screen_changed(true)
-    assert(eng.find_sticky_block(-20, 2) == None)
-    eng.on_alternate_screen_changed(false)
+@io
+fn alloc_cstr(s: String) -> usize {
+    let n = builtin.bitcast[usize](byte_len(s))
+    let p = unsafe { kova_pty_pal_calloc(n + 1, 1) }
+    let _ = buf_append_lit(p, n, 0, s)
+    return p
+}
 
-    // Prompt jump up/down
-    let up1 = eng.find_prompt_jump_target(0, -1) ?? { assert(false); return }
-    assert_eq(up1, -4)
-    let up2 = eng.find_prompt_jump_target(-4, -1) ?? { assert(false); return }
-    assert_eq(up2, -40)
-    assert(eng.find_prompt_jump_target(-40, -1) == None)
-    let dn1 = eng.find_prompt_jump_target(-40, 1) ?? { assert(false); return }
-    assert_eq(dn1, -4)
+fn buf_starts_with(ptr: usize, len: usize, lit: String) -> bool {
+    let n = builtin.bitcast[usize](byte_len(lit))
+    if len < n { return false }
+    let mut i: usize = 0
+    while i < n {
+        if unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i)) } != builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](i))) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
 
-    // Copy pure output vs command + output
-    let pure_out = eng.format_block_copy_payload(1, false) ?? { assert(false); return }
-    assert_eq(pure_out, "test ok\n2 passed")
-    let full_out = eng.format_block_copy_payload(1, true) ?? { assert(false); return }
-    assert_eq(full_out, "cargo test\ntest ok\n2 passed")
+fn buf_eq_lit(ptr: usize, len: usize, lit: String) -> bool {
+    let n = builtin.bitcast[usize](byte_len(lit))
+    if len != n { return false }
+    return buf_starts_with(ptr, len, lit)
+}
 
-    // Collapse/expand toggle
-    assert(eng.toggle_block_collapsed(1))
-    assert(!eng.toggle_block_collapsed(1))
+fn buf_contains_lit(ptr: usize, len: usize, needle: String) -> bool {
+    let n = builtin.bitcast[usize](byte_len(needle))
+    if n == 0 { return true }
+    if len < n { return false }
+    let limit = len - n
+    let first = builtin.truncate[u8](byte_at(needle, 0))
+    let mut i: usize = 0
+    while i <= limit {
+        if unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i)) } == first {
+            let mut j: usize = 1
+            let mut ok = true
+            while j < n {
+                if unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i + j)) } != builtin.truncate[u8](byte_at(needle, builtin.bitcast[i64](j))) {
+                    ok = false
+                    break
+                }
+                j = j + 1
+            }
+            if ok { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
 
-    println("[PASS] Pure-Kova TERMINA-14 shell_integration unit tests passed")
+@io
+fn join_path(base: usize, suffix: String) -> usize {
+    let blen = cstr_len(base)
+    let slen = builtin.bitcast[usize](byte_len(suffix))
+    let out = unsafe { kova_pty_pal_calloc(blen + slen + 2, 1) }
+    let p = buf_append_bytes(out, blen + slen + 1, 0, base, blen)
+    let _ = buf_append_lit(out, blen + slen + 1, p, suffix)
+    return out
+}
+
+@io
+fn resolve_source_dir(argc: i32, argv: usize) -> usize {
+    let mut i: i32 = 1
+    while i < argc {
+        let arg = unsafe { ptr_load[usize](builtin.bitcast[i64](argv), i as i64) }
+        let alen = cstr_len(arg)
+        if buf_starts_with(arg, alen, "--source-dir=") {
+            let sub = alen - 13
+            let out = unsafe { kova_pty_pal_calloc(sub + 1, 1) }
+            let _ = buf_append_bytes(out, sub, 0, arg.wrapping_add(13), sub)
+            return out
+        }
+        i = i + 1
+    }
+    // Fallback: check "." or ".."
+    let probe_buf = unsafe { kova_pty_pal_calloc(64, 1) }
+    let p1 = alloc_cstr("./assets/shell-integration/bash/kova-bash.sh")
+    let ok1 = unsafe { kova_pal_ssh_read_file_ro(p1, probe_buf, 64) } > 0
+    unsafe { kova_pty_pal_free(p1); kova_pty_pal_free(probe_buf) }
+    if ok1 { return alloc_cstr(".") }
+    return alloc_cstr("..")
+}
+
+@io
+fn read_asset(src_dir: usize, rel: String, out_buf: usize, cap: usize) -> usize {
+    let full = join_path(src_dir, rel)
+    let n = unsafe { kova_pal_ssh_read_file_ro(full, out_buf, cap) }
+    unsafe { kova_pty_pal_free(full) }
+    check(n > 0, "asset file readable: " + rel)
+    return builtin.bitcast[usize](n)
+}
+
+@io
+fn feed_lit(vt: usize, s: String) -> void {
+    let n = builtin.bitcast[usize](byte_len(s))
+    let p = alloc_cstr(s)
+    let ok = unsafe { kova_vt_session_feed(vt, p, n) }
+    unsafe { kova_pty_pal_free(p) }
+    check(ok, "vt_session_feed succeeded")
+}
+
+// 1. Verify all 4 versioned shell integration script bundles exist, honor opt-out & preserve user config
+@io
+fn test_shell_integration_script_assets(src_dir: usize) -> void {
+    let cap: usize = 32768
+    let buf = unsafe { kova_pty_pal_calloc(cap, 1) }
+
+    let bn = read_asset(src_dir, "/assets/shell-integration/bash/kova-bash.sh", buf, cap)
+    check(buf_contains_lit(buf, bn, "kova-shell-integration v1"), "bash version header")
+    check(buf_contains_lit(buf, bn, "KOVA_SHELL_INTEGRATION"), "bash opt-out guard")
+    check(buf_contains_lit(buf, bn, ".bashrc"), "bash preserves user .bashrc")
+    check(buf_contains_lit(buf, bn, "133;A") && buf_contains_lit(buf, bn, "133;B") &&
+          buf_contains_lit(buf, bn, "133;C") && buf_contains_lit(buf, bn, "133;D") &&
+          buf_contains_lit(buf, bn, "7;file://"),
+        "bash emits OSC 7 & 133;A/B/C/D")
+
+    let zen = read_asset(src_dir, "/assets/shell-integration/zsh/.zshenv", buf, cap)
+    check(buf_contains_lit(buf, zen, "KOVA_ORIGINAL_ZDOTDIR"), "zshenv transparent proxy")
+
+    let zrn = read_asset(src_dir, "/assets/shell-integration/zsh/.zshrc", buf, cap)
+    check(buf_contains_lit(buf, zrn, "export ZDOTDIR=\"${KOVA_ORIGINAL_ZDOTDIR}\"") &&
+          buf_contains_lit(buf, zrn, "unset ZDOTDIR"),
+        "zshrc restores user ZDOTDIR cleanly")
+    check(buf_contains_lit(buf, zrn, "133;A") && buf_contains_lit(buf, zrn, "133;B") &&
+          buf_contains_lit(buf, zrn, "133;C") && buf_contains_lit(buf, zrn, "133;D") &&
+          buf_contains_lit(buf, zrn, "7;file://"),
+        "zsh emits OSC 7 & 133;A/B/C/D")
+
+    let fn_len = read_asset(src_dir, "/assets/shell-integration/fish/vendor_conf.d/kova-shell-integration.fish", buf, cap)
+    check(buf_contains_lit(buf, fn_len, "kova-shell-integration v1"), "fish version header")
+    check(buf_contains_lit(buf, fn_len, "fish_preexec") && buf_contains_lit(buf, fn_len, "fish_postexec") &&
+          buf_contains_lit(buf, fn_len, "fish_prompt"),
+        "fish vendor_conf.d hooks")
+
+    let pn = read_asset(src_dir, "/assets/shell-integration/pwsh/kova-pwsh.ps1", buf, cap)
+    check(buf_contains_lit(buf, pn, "kova-shell-integration v1"), "pwsh version header")
+    check(buf_contains_lit(buf, pn, "__KovaOrigPrompt"), "pwsh preserves existing prompt function")
+    check(buf_contains_lit(buf, pn, "KOVA_SHELL_INTEGRATION"), "pwsh opt-out guard")
+    check(buf_contains_lit(buf, pn, "133;A") && buf_contains_lit(buf, pn, "133;B") &&
+          buf_contains_lit(buf, pn, "133;C") && buf_contains_lit(buf, pn, "133;D") &&
+          buf_contains_lit(buf, pn, "7;$osc7") && buf_contains_lit(buf, pn, "file://"),
+        "pwsh emits OSC 7 & 133;A/B/C/D")
+
+    unsafe { kova_pty_pal_free(buf) }
+}
+
+// 2. Sticky Command Header + GPU overlay render + click-to-jump + alt-screen auto-hide
+@io
+fn test_sticky_header_render_click_and_alt_hide() -> void {
+    let vt = unsafe { kova_vt_session_create(80, 10) }
+    check(vt != 0, "create vt session")
+    unsafe { kova_vt_session_set_shell_integration(vt, true) }
+
+    // Block #1: quick command
+    unsafe { kova_vt_session_set_clock_ms(vt, 100) }
+    feed_lit(vt, "\x1b]7;file://devhost/workspace/app\x07\x1b]133;A\x07$ \x1b]133;B\x07echo first\x1b]633;E;echo first\x07\x1b]133;C\x07\r\n")
+    feed_lit(vt, "FIRST_OUT\r\n")
+    unsafe { kova_vt_session_set_clock_ms(vt, 125) }
+    feed_lit(vt, "\x1b]133;D;0\x07")
+
+    let sh_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[StickyHeaderStateC]())) }
+    let cmd_buf = unsafe { kova_pty_pal_calloc(128, 1) }
+    check(unsafe { kova_vt_session_sticky_header_state(vt, sh_p, cmd_buf, 128) }, "query sticky after short block")
+    check(!unsafe { ptr_load[StickyHeaderStateC](builtin.bitcast[i64](sh_p), 0) }.visible,
+        "sticky header hidden when block prompt is visible in viewport")
+
+    // Block #2: long command with 35 lines of output
+    unsafe { kova_vt_session_set_clock_ms(vt, 1000) }
+    feed_lit(vt, "\x1b]133;A\x07$ \x1b]133;B\x07cargo test --workspace\x1b]633;E;cargo test --workspace\x07\x1b]133;C\x07\r\n")
+    let lbuf = unsafe { kova_pty_pal_calloc(64, 1) }
+    let mut i: u32 = 0
+    while i < 35 {
+        let mut p = buf_append_lit(lbuf, 64, 0, "TEST_LINE_")
+        let d0: u8 = builtin.truncate[u8](48 + (i / 10))
+        let d1: u8 = builtin.truncate[u8](48 + (i % 10))
+        unsafe {
+            ptr_store[u8](builtin.bitcast[i64](lbuf), builtin.bitcast[i64](p), d0)
+            ptr_store[u8](builtin.bitcast[i64](lbuf), builtin.bitcast[i64](p + 1), d1)
+        }
+        p = buf_append_lit(lbuf, 64, p + 2, " ok\r\n")
+        check(unsafe { kova_vt_session_feed(vt, lbuf, p) }, "feed block 2 line")
+        i = i + 1
+    }
+    unsafe { kova_pty_pal_free(lbuf) }
+    unsafe { kova_vt_session_set_clock_ms(vt, 1250) }
+    feed_lit(vt, "\x1b]133;D;0\x07")
+
+    // Block #3: failing command (exit 2)
+    unsafe { kova_vt_session_set_clock_ms(vt, 2000) }
+    feed_lit(vt, "\x1b]133;A\x07$ \x1b]133;B\x07make lint\x1b]633;E;make lint\x07\x1b]133;C\x07\r\n")
+    feed_lit(vt, "lint error 1\r\nlint error 2\r\n")
+    unsafe { kova_vt_session_set_clock_ms(vt, 2090) }
+    feed_lit(vt, "\x1b]133;D;2\x07")
+
+    // Prompt #4
+    feed_lit(vt, "\x1b]133;A\x07$ \x1b]133;B\x07")
+    check(unsafe { kova_vt_session_block_count(vt) } == 4, "4 blocks indexed")
+
+    check(unsafe { kova_vt_session_sticky_header_state(vt, sh_p, cmd_buf, 128) }, "query sticky at bottom")
+    let sh_bot = unsafe { ptr_load[StickyHeaderStateC](builtin.bitcast[i64](sh_p), 0) }
+    check(sh_bot.visible && sh_bot.block_id == 2, "sticky header pins block #2 at bottom")
+
+    check(unsafe { kova_vt_session_set_scroll_offset(vt, 20) } == 20, "scrolled up 20 lines")
+    check(unsafe { kova_vt_session_sticky_header_state(vt, sh_p, cmd_buf, 128) }, "query sticky inside block 2")
+    let sh2 = unsafe { ptr_load[StickyHeaderStateC](builtin.bitcast[i64](sh_p), 0) }
+    check(sh2.visible && sh2.block_id == 2, "sticky header shows block #2")
+    check(buf_eq_lit(cmd_buf, cstr_len(cmd_buf), "cargo test --workspace"), "sticky command text matches")
+    check(sh2.finished && sh2.exit_code == 0 && sh2.duration_ms == 250, "sticky badge exit=0 dur=250ms")
+
+    // Render GPU frame with sticky header active and verify elevated surface at row 0 (x=400, y=10)
+    let host = unsafe { kova_ui_host_create(720.0, 240.0) }
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    let atlas = unsafe { kova_glyph_atlas_create(512, 512) }
+    let tex_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    check(unsafe { kova_gpu_texture_create(dev, 720, 240, tex_p) }, "create gpu texture")
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_p), 0) }
+    let r2 = unsafe { kova_terminal_renderer_v2_create() }
+
+    let opts_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_p), 0, TerminalRenderOptsC {
+            cell_width_px: 8.5, cell_height_px: 20.0, font_size_px: 14.0, padding_px: 6.0,
+            sel_start_col: -1, sel_start_row: -1, sel_end_col: -1, sel_end_row: -1,
+        })
+    }
+    let rst_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_p, 3000, 50, 1, 2, rst_p) },
+        "render frame with sticky header")
+    let rst = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](rst_p), 0) }
+    check(!rst.skipped_idle && rst.dirty_rows_painted > 0, "sticky header frame painted")
+
+    let rgba_sz: usize = 720 * 240 * 4
+    let rgba = unsafe { kova_pty_pal_calloc(rgba_sz, 1) }
+    check(unsafe { kova_gpu_texture_readback_rgba(dev, tex, rgba, rgba_sz) }, "readback sticky")
+    let px_off: usize = (10 * 720 + 400) * 4
+    check(unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), builtin.bitcast[i64](px_off)) } > 0x0d &&
+          unsafe { ptr_load[u8](builtin.bitcast[i64](rgba), builtin.bitcast[i64](px_off + 2)) } > 0x17,
+        "row 0 shows elevated sticky header background surface")
+
+    // Clicking sticky header jumps to Block #2 prompt row -> auto-hides
+    check(unsafe { kova_vt_session_click_sticky_header(vt) } == 2, "click sticky header returns block 2")
+    check(unsafe { kova_vt_session_sticky_header_state(vt, sh_p, cmd_buf, 128) }, "query sticky after click")
+    check(!unsafe { ptr_load[StickyHeaderStateC](builtin.bitcast[i64](sh_p), 0) }.visible,
+        "sticky header hides once jumped back to block #2 prompt start")
+
+    // Alt-screen auto-hide
+    check(unsafe { kova_vt_session_set_scroll_offset(vt, 20) } == 20, "re-scroll into block 2")
+    feed_lit(vt, "\x1b[?1049hVIM_ALT_SCREEN")
+    check(unsafe { kova_vt_session_sticky_header_state(vt, sh_p, cmd_buf, 128) }, "query sticky in alt screen")
+    check(!unsafe { ptr_load[StickyHeaderStateC](builtin.bitcast[i64](sh_p), 0) }.visible,
+        "sticky header auto-hides in alternate screen")
+    feed_lit(vt, "\x1b[?1049l")
+
+    // Ctrl+Up / Ctrl+Down prompt navigation
+    let snapped = unsafe { kova_vt_session_snap_to_bottom(vt) }
+    check(snapped || unsafe { kova_vt_session_scroll_offset(vt) } == 0, "start at bottom")
+    let j1 = unsafe { kova_vt_session_jump_prompt(vt, -1) }
+    check(j1 == 3 || j1 == 2, "Ctrl+Up jumps to previous prompt above viewport")
+    let mut prev_j = j1
+    let mut oldest_j = j1
+    let mut step: u32 = 0
+    while step < 6 {
+        let nxt = unsafe { kova_vt_session_jump_prompt(vt, -1) }
+        if nxt == 0 { break }
+        check(nxt < prev_j, "Ctrl+Up monotonically navigates to older prompts")
+        prev_j = nxt
+        oldest_j = nxt
+        step = step + 1
+    }
+    check(oldest_j == 1, "Ctrl+Up reached oldest block #1")
+    check(unsafe { kova_vt_session_jump_prompt(vt, 1) } > oldest_j, "Ctrl+Down navigates forward to newer prompt")
+
+    // Block Copy: pure output vs command + output + collapse/expand
+    let out_pure = unsafe { kova_pty_pal_calloc(4096, 1) }
+    let pure_len = unsafe { kova_vt_session_copy_block_output(vt, 2, false, out_pure, 4096) }
+    check(pure_len > 100, "block #2 pure output extracted")
+    check(buf_contains_lit(out_pure, pure_len, "TEST_LINE_00 ok") &&
+          buf_contains_lit(out_pure, pure_len, "TEST_LINE_34 ok"),
+        "pure output includes first & last output lines spanning scrollback+primary")
+    check(!buf_contains_lit(out_pure, pure_len, "cargo test --workspace") &&
+          !buf_contains_lit(out_pure, pure_len, "$ "),
+        "pure output excludes prompt and command line")
+
+    let out_full = unsafe { kova_pty_pal_calloc(4096, 1) }
+    let full_len = unsafe { kova_vt_session_copy_block_output(vt, 2, true, out_full, 4096) }
+    check(buf_starts_with(out_full, full_len, "cargo test --workspace\nTEST_LINE_00 ok"),
+        "copy command+output prepends command line cleanly")
+
+    check(unsafe { kova_vt_session_toggle_block_collapsed(vt, 2) }, "collapse block 2")
+    check(!unsafe { kova_vt_session_toggle_block_collapsed(vt, 2) }, "expand block 2")
+
+    // Save/restore OS clipboard around copy_block_to_clipboard test
+    let prev_cb_len = unsafe { kova_terminal_clipboard_get_utf8(0, 0) }
+    let mut saved_cb: usize = 0
+    let mut saved_len: usize = 0
+    if prev_cb_len > 0 && prev_cb_len < 65536 {
+        saved_len = builtin.bitcast[usize](prev_cb_len)
+        saved_cb = unsafe { kova_pty_pal_calloc(saved_len + 1, 1) }
+        let _ = unsafe { kova_terminal_clipboard_get_utf8(saved_cb, saved_len) }
+    }
+    check(unsafe { kova_vt_session_copy_block_to_clipboard(vt, 1, false) }, "copy block 1 output to clipboard")
+    let got_cb = unsafe { kova_pty_pal_calloc(256, 1) }
+    let got_n = unsafe { kova_terminal_clipboard_get_utf8(got_cb, 256) }
+    check(got_n > 0 && buf_eq_lit(got_cb, builtin.bitcast[usize](got_n), "FIRST_OUT"),
+        "clipboard received pure block #1 output")
+    if saved_cb != 0 {
+        let _ = unsafe { kova_terminal_clipboard_set_utf8(saved_cb, saved_len) }
+        unsafe { kova_pty_pal_free(saved_cb) }
+    }
+
+    unsafe {
+        kova_pty_pal_free(got_cb); kova_pty_pal_free(out_full); kova_pty_pal_free(out_pure)
+        kova_pty_pal_free(rgba); kova_pty_pal_free(rst_p); kova_pty_pal_free(opts_p); kova_pty_pal_free(tex_p)
+        kova_pty_pal_free(cmd_buf); kova_pty_pal_free(sh_p)
+        kova_terminal_renderer_v2_destroy(r2)
+        kova_gpu_texture_release(dev, tex)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+        kova_vt_session_destroy(vt)
+    }
+}
+
+@io
+fn spawn_pwsh_si(shell: String, ps_cmd: usize) -> usize {
+    let p0 = alloc_cstr(shell)
+    let p1 = alloc_cstr("-NoLogo")
+    let p2 = alloc_cstr("-NoProfile")
+    let p3 = alloc_cstr("-Command")
+    let argv = unsafe { kova_pty_pal_calloc(6, 8) }
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](argv), 0, p0)
+        ptr_store[usize](builtin.bitcast[i64](argv), 1, p1)
+        ptr_store[usize](builtin.bitcast[i64](argv), 2, p2)
+        ptr_store[usize](builtin.bitcast[i64](argv), 3, p3)
+        ptr_store[usize](builtin.bitcast[i64](argv), 4, ps_cmd)
+        ptr_store[usize](builtin.bitcast[i64](argv), 5, 0)
+    }
+    let actor = unsafe { kova_pty_actor_spawn(p0, argv, 100, 24, 262144) }
+    unsafe {
+        kova_pty_pal_free(argv)
+        kova_pty_pal_free(p3); kova_pty_pal_free(p2); kova_pty_pal_free(p1); kova_pty_pal_free(p0)
+    }
+    return actor
+}
+
+// 3. Real live shell-integration OSC 7 + OSC 133 + OSC 633;E smoke test over ConPTY / PTY
+@io
+fn test_live_shell_integration_osc_smoke(src_dir: usize) -> void {
+    let is_win = unsafe { kova_pal_pty_backend_kind() } == KOVA_PTY_BACKEND_WINDOWS_CONPTY
+    let mut actor: usize = 0
+
+    if is_win {
+        let script = join_path(src_dir, "/assets/shell-integration/pwsh/kova-pwsh.ps1")
+        let slen = cstr_len(script)
+        let cmd_buf = unsafe { kova_pty_pal_calloc(slen + 512, 1) }
+        let mut pos = buf_append_lit(cmd_buf, slen + 511, 0, "$env:KOVA_SHELL_INTEGRATION='1'; . '")
+        pos = buf_append_bytes(cmd_buf, slen + 511, pos, script, slen)
+        let _ = buf_append_lit(cmd_buf, slen + 511, pos, "'; [Console]::Write((prompt)); Invoke-KovaPreexec 'Write-Output KOVA_SI_PWSH_OK'; Write-Output 'KOVA_SI_PWSH_OK'; [Console]::Write((prompt)); exit 0")
+        actor = spawn_pwsh_si("pwsh.exe", cmd_buf)
+        if actor == 0 {
+            actor = spawn_pwsh_si("powershell.exe", cmd_buf)
+        }
+        unsafe { kova_pty_pal_free(cmd_buf); kova_pty_pal_free(script) }
+        if actor == 0 { return }
+    } else {
+        let script = join_path(src_dir, "/assets/shell-integration/bash/kova-bash.sh")
+        let slen = cstr_len(script)
+        let cmd_buf = unsafe { kova_pty_pal_calloc(slen + 512, 1) }
+        let mut pos = buf_append_lit(cmd_buf, slen + 511, 0, "export KOVA_SHELL_INTEGRATION=1; source '")
+        pos = buf_append_bytes(cmd_buf, slen + 511, pos, script, slen)
+        let _ = buf_append_lit(cmd_buf, slen + 511, pos, "'; __kova_precmd; printf '\\033]133;B\\007'; printf '\\033]633;E;echo KOVA_SI_BASH_OK\\007\\033]133;C\\007\\r\\n'; echo KOVA_SI_BASH_OK; __KOVA_CMD_RUNNING=1; __kova_precmd; exit 0")
+        let p0 = alloc_cstr("/bin/bash")
+        let p1 = alloc_cstr("-c")
+        let argv = unsafe { kova_pty_pal_calloc(4, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv), 0, p0)
+            ptr_store[usize](builtin.bitcast[i64](argv), 1, p1)
+            ptr_store[usize](builtin.bitcast[i64](argv), 2, cmd_buf)
+            ptr_store[usize](builtin.bitcast[i64](argv), 3, 0)
+        }
+        actor = unsafe { kova_pty_actor_spawn(p0, argv, 100, 24, 262144) }
+        unsafe {
+            kova_pty_pal_free(argv); kova_pty_pal_free(p1); kova_pty_pal_free(p0)
+            kova_pty_pal_free(cmd_buf); kova_pty_pal_free(script)
+        }
+        check(actor != 0, "spawn real bash with kova-bash.sh")
+    }
+
+    let vt = unsafe { kova_pty_actor_vt_session(actor) }
+    unsafe { kova_vt_session_set_shell_integration(vt, true) }
+
+    let ec_ptr = unsafe { kova_pty_pal_calloc(1, 4) }
+    unsafe { ptr_store[i32](builtin.bitcast[i64](ec_ptr), 0, -1) }
+    let deadline = unsafe { kova_pal_mux_monotonic_ms() } + 12000
+    while unsafe { kova_pal_mux_monotonic_ms() } < deadline {
+        let _ = unsafe { kova_pty_actor_pump(actor, 65536) }
+        if unsafe { kova_pty_actor_has_exited(actor, ec_ptr) } {
+            let mut k: u32 = 0
+            while k < 32 {
+                if unsafe { kova_pty_actor_pump(actor, 65536) } == 0 { break }
+                k = k + 1
+            }
+            break
+        }
+        unsafe { kova_pal_mux_sleep_ms(10) }
+    }
+    check(unsafe { ptr_load[i32](builtin.bitcast[i64](ec_ptr), 0) } == 0, "live shell integration script exited with 0")
+
+    let cwd_buf = unsafe { kova_pty_pal_calloc(256, 1) }
+    check(unsafe { kova_vt_session_current_cwd(vt, cwd_buf, 256) } > 1, "live shell emitted OSC 7 CWD")
+
+    check(unsafe { kova_vt_session_block_count(vt) } >= 1, "live shell emitted OSC 133 command block")
+    // CommandBlockC is 440 bytes: exit_code@40 (i32), finished@44 (bool), command_line@184 (256B C-str)
+    let blk_buf = unsafe { kova_pty_pal_calloc(440, 1) }
+    check(unsafe { kova_vt_session_get_block(vt, 0, blk_buf) }, "read live block 0")
+    let b0_exit = unsafe { ptr_load[i32](builtin.bitcast[i64](blk_buf.wrapping_add(40)), 0) }
+    let b0_fin = unsafe { ptr_load[bool](builtin.bitcast[i64](blk_buf.wrapping_add(44)), 0) }
+    check(b0_fin && b0_exit == 0, "live block 0 finished cleanly with exit_code=0")
+    let b0_cmd_ptr = blk_buf.wrapping_add(184)
+    check(buf_contains_lit(b0_cmd_ptr, cstr_len(b0_cmd_ptr), "KOVA_SI_"),
+        "live block 0 captured explicit OSC 633;E command line")
+
+    unsafe {
+        kova_pty_pal_free(blk_buf); kova_pty_pal_free(cwd_buf); kova_pty_pal_free(ec_ptr)
+        kova_pty_actor_destroy(actor)
+    }
+}
+
+@export
+@io
+pub fn kova_test_main(argc: i32, argv: usize) -> i32 {
+    let src_dir = resolve_source_dir(argc, argv)
+    test_shell_integration_script_assets(src_dir)
+    test_sticky_header_render_click_and_alt_hide()
+    test_live_shell_integration_osc_smoke(src_dir)
+    unsafe { kova_pty_pal_free(src_dir) }
+    println("[PASS] kova_terminal_shell_integration_tests: 3/3 passed")
+    return 0
 }

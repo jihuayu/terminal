@@ -26,6 +26,7 @@ bool kova_pal_mux_random_bytes(uint8_t* out_buf, size_t len);
 
 /* Copies env var UTF-8 value into out_buf (NUL-terminated); returns byte length (0 if unset). */
 size_t kova_pal_mux_getenv(const char* name, char* out_buf, size_t buf_cap);
+bool kova_pal_mux_setenv(const char* name, const char* value);
 
 /* Single-user 0600 file helpers for capability token persistence. */
 bool kova_pal_mux_write_secret_file(const char* path, const uint8_t* data, size_t len);
