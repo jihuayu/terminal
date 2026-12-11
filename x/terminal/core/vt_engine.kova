@@ -20,9 +20,12 @@ import x.terminal.core.raw_mem.{
     crc32_bytes_raw, cstr_len, encode_utf8_to_ptr, ext_decor_has_ul_color, ext_decor_overline,
     ext_decor_ul_rgb, ext_decor_ul_style, find_byte_in_range, is_default_blank,
     kova_pty_pal_calloc, kova_pty_pal_free, kova_pal_mono_font_destroy,
-    kova_pal_zlib_inflate, kova_pal_decode_png_rgba, kova_pal_read_sandboxed_transfer, kova_pal_graphics_free,
+    kova_pal_read_sandboxed_transfer, kova_pal_graphics_free,
     make_blank_cell, memcpy, memset, pack_ext_decor, parse_signed_i32_bytes,
     read_u32_le_ptr, realloc, unicode_cell_width, write_u32_le_ptr,
+}
+import x.terminal.core.png_zlib_codec.{
+    decode_png_rgba_raw, is_safe_transfer_path_raw, zlib_inflate_raw,
 }
 import x.terminal.core.scrollback_arena.{ScrollbackStore, SparseStyleSpan}
 
@@ -2890,41 +2893,27 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
                         if !dec_ok || s.kitty_decode_scratch.len == 0 {
                             s.blocked_effects_count = s.blocked_effects_count + 1
                         } else {
-                            let scratch_out = unsafe { kova_pty_pal_calloc(4, 8) }
-                            if scratch_out != 0 {
-                                let ok_png = unsafe {
-                                    kova_pal_decode_png_rgba(
-                                        s.kitty_decode_scratch.ptr,
-                                        s.kitty_decode_scratch.len,
-                                        s.kitty_budget.max_dim_px,
-                                        builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
-                                        scratch_out,
-                                        scratch_out.wrapping_add(8),
-                                        scratch_out.wrapping_add(16),
-                                        scratch_out.wrapping_add(24),
-                                    )
-                                }
-                                let dec_w = unsafe { ptr_load[u32](builtin.bitcast[i64](scratch_out), 0) }
-                                let dec_h = unsafe { ptr_load[u32](builtin.bitcast[i64](scratch_out.wrapping_add(8)), 0) }
-                                let dec_rgba = unsafe { ptr_load[usize](builtin.bitcast[i64](scratch_out.wrapping_add(16)), 0) }
-                                let dec_rgba_len = unsafe { ptr_load[usize](builtin.bitcast[i64](scratch_out.wrapping_add(24)), 0) }
-                                unsafe { kova_pty_pal_free(scratch_out) }
-                                if ok_png && dec_rgba != 0 && dec_w > 0 && dec_h > 0 {
-                                    let auto_id = s.next_kitty_auto_id
-                                    s.next_kitty_auto_id = s.next_kitty_auto_id + 1
-                                    let (s_com, ok_com) = commit_decoded_image_rgba(
-                                        s, auto_id, dec_w, dec_h, dec_rgba, dec_rgba_len,
-                                        req_cols, req_rows, 0, true, false,
-                                    )
-                                    s = s_com
-                                    if !ok_com {
-                                        s.blocked_effects_count = s.blocked_effects_count + 1
-                                    }
-                                    unsafe { kova_pal_graphics_free(dec_rgba) }
-                                } else {
-                                    if dec_rgba != 0 { unsafe { kova_pal_graphics_free(dec_rgba) } }
+                            let mut png_res = decode_png_rgba_raw(
+                                s.kitty_decode_scratch.ptr,
+                                s.kitty_decode_scratch.len,
+                                s.kitty_budget.max_dim_px,
+                                builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
+                            )
+                            if png_res.ok && png_res.rgba.ptr != 0 && png_res.width > 0 && png_res.height > 0 {
+                                let auto_id = s.next_kitty_auto_id
+                                s.next_kitty_auto_id = s.next_kitty_auto_id + 1
+                                let (s_com, ok_com) = commit_decoded_image_rgba(
+                                    s, auto_id, png_res.width, png_res.height, png_res.rgba.ptr, png_res.rgba.len,
+                                    req_cols, req_rows, 0, true, false,
+                                )
+                                s = s_com
+                                if !ok_com {
                                     s.blocked_effects_count = s.blocked_effects_count + 1
                                 }
+                                png_res.rgba.destroy()
+                            } else {
+                                png_res.rgba.destroy()
+                                s.blocked_effects_count = s.blocked_effects_count + 1
                             }
                         }
                     }
@@ -3577,9 +3566,15 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
     let mut payload_ptr = s.kitty_decode_scratch.ptr
     let mut payload_len = s.kitty_decode_scratch.len
     let mut owned_pal_buf: usize = 0
+    let mut owned_inf_buf = RawBuf.empty()
     if done_med != 100 { // not 'd'
         if done_med != 102 && done_med != 116 && done_med != 115 {
             s.blocked_effects_count = s.blocked_effects_count + 1
+            return s
+        }
+        if !is_safe_transfer_path_raw(payload_ptr, payload_len) {
+            s.blocked_effects_count = s.blocked_effects_count + 1
+            s = append_kitty_reply(s, done_id, done_quiet, false, "EACCES")
             return s
         }
         let slots = unsafe { kova_pty_pal_calloc(2, 8) }
@@ -3608,84 +3603,57 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
         owned_pal_buf = tr_buf
     }
 
-    // Step 2: Optional zlib decompression (o=z)
+    // Step 2: Optional Pure-Kova zlib decompression (o=z)
     if done_comp != 0 {
         if done_comp != 122 {
             if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
-        let slots = unsafe { kova_pty_pal_calloc(2, 8) }
-        if slots == 0 {
-            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
-            return s
-        }
-        let ok_inf = unsafe {
-            kova_pal_zlib_inflate(
-                payload_ptr,
-                payload_len,
-                builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
-                slots,
-                slots.wrapping_add(8),
-            )
-        }
-        let inf_buf = unsafe { ptr_load[usize](builtin.bitcast[i64](slots), 0) }
-        let inf_len = unsafe { ptr_load[usize](builtin.bitcast[i64](slots.wrapping_add(8)), 0) }
-        unsafe { kova_pty_pal_free(slots) }
+        let inf = zlib_inflate_raw(
+            payload_ptr,
+            payload_len,
+            builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
+        )
         if owned_pal_buf != 0 {
             unsafe { kova_pal_graphics_free(owned_pal_buf) }
             owned_pal_buf = 0
         }
-        if !ok_inf || inf_buf == 0 {
-            if inf_buf != 0 { unsafe { kova_pal_graphics_free(inf_buf) } }
+        owned_inf_buf = inf.buf
+        if !inf.ok || owned_inf_buf.ptr == 0 {
+            owned_inf_buf.destroy()
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
-        payload_ptr = inf_buf
-        payload_len = inf_len
-        owned_pal_buf = inf_buf
+        payload_ptr = owned_inf_buf.ptr
+        payload_len = owned_inf_buf.len
     }
 
-    // Step 3: Decode format (f=100 PNG, f=32 RGBA, f=24 RGB) & commit with LRU eviction
+    // Step 3: Decode format (f=100 Pure-Kova PNG, f=32 RGBA, f=24 RGB) & commit with LRU eviction
     let should_place = (done_act == 84) && !done_ph
     if done_fmt == 100 {
-        let slots = unsafe { kova_pty_pal_calloc(4, 8) }
-        if slots == 0 {
-            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
-            return s
-        }
-        let ok_png = unsafe {
-            kova_pal_decode_png_rgba(
-                payload_ptr,
-                payload_len,
-                s.kitty_budget.max_dim_px,
-                builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
-                slots,
-                slots.wrapping_add(8),
-                slots.wrapping_add(16),
-                slots.wrapping_add(24),
-            )
-        }
-        let png_w = unsafe { ptr_load[u32](builtin.bitcast[i64](slots), 0) }
-        let png_h = unsafe { ptr_load[u32](builtin.bitcast[i64](slots.wrapping_add(8)), 0) }
-        let png_rgba = unsafe { ptr_load[usize](builtin.bitcast[i64](slots.wrapping_add(16)), 0) }
-        let png_rgba_len = unsafe { ptr_load[usize](builtin.bitcast[i64](slots.wrapping_add(24)), 0) }
-        unsafe { kova_pty_pal_free(slots) }
+        let mut png_res = decode_png_rgba_raw(
+            payload_ptr,
+            payload_len,
+            s.kitty_budget.max_dim_px,
+            builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
+        )
         if owned_pal_buf != 0 {
             unsafe { kova_pal_graphics_free(owned_pal_buf) }
             owned_pal_buf = 0
         }
-        if !ok_png || png_rgba == 0 {
-            if png_rgba != 0 { unsafe { kova_pal_graphics_free(png_rgba) } }
+        owned_inf_buf.destroy()
+        if !png_res.ok || png_res.rgba.ptr == 0 {
+            png_res.rgba.destroy()
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
         let (s_com, ok_com) = commit_decoded_image_rgba(
-            s, done_id, png_w, png_h, png_rgba, png_rgba_len,
+            s, done_id, png_res.width, png_res.height, png_res.rgba.ptr, png_res.rgba.len,
             done_cs, done_rs, done_z, should_place, done_ph,
         )
         s = s_com
-        unsafe { kova_pal_graphics_free(png_rgba) }
+        png_res.rgba.destroy()
         if !ok_com {
             s.blocked_effects_count = s.blocked_effects_count + 1
         }
@@ -3697,6 +3665,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
     if done_fmt == 32 {
         if payload_len != rgba_bytes {
             if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            owned_inf_buf.destroy()
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
@@ -3706,6 +3675,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
         )
         s = s_com
         if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+        owned_inf_buf.destroy()
         if !ok_com {
             s.blocked_effects_count = s.blocked_effects_count + 1
         }
@@ -3713,12 +3683,14 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
     } else if done_fmt == 24 {
         if payload_len != px_count * 3 {
             if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            owned_inf_buf.destroy()
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
         let tmp_rgba = unsafe { kova_pty_pal_calloc(1, rgba_bytes) }
         if tmp_rgba == 0 {
             if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            owned_inf_buf.destroy()
             return s
         }
         unsafe {
@@ -3735,6 +3707,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
             }
         }
         if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+        owned_inf_buf.destroy()
         let (s_com, ok_com) = commit_decoded_image_rgba(
             s, done_id, done_w, done_h, tmp_rgba, rgba_bytes,
             done_cs, done_rs, done_z, should_place, done_ph,
@@ -3747,6 +3720,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
         return s
     }
     if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+    owned_inf_buf.destroy()
     s.blocked_effects_count = s.blocked_effects_count + 1
     return s
 }
