@@ -206,7 +206,7 @@ static NSColor *frame_background(uint32_t rgb) {
             operation:NSCompositingOperationCopy fraction:1.0 respectFlipped:YES hints:nil];
 }
 
-- (void)forwardKey:(uint32_t)key modifiers:(uint32_t)mods event:(NSEvent *)event {
+- (void)forwardKey:(uint32_t)key shifted:(uint32_t)shifted modifiers:(uint32_t)mods event:(NSEvent *)event {
     NSNumber *code = @(event.keyCode);
     if (event.isARepeat && !_heldKeys[code]) return;
 
@@ -214,12 +214,27 @@ static NSColor *frame_background(uint32_t rgb) {
     // the desktop loop can pair PTY releases after routing local shortcuts.
     uint32_t keyID = (uint32_t)event.keyCode + 1;
     kova_term_event_t keyEvent = {KEYDOWN, (int32_t)key, event.isARepeat ? KEY_REPEAT : KEY_PRESS,
-                                  mods | (keyID << 8), 0};
+                                  mods | (keyID << 8), shifted};
     if (!event.isARepeat) {
         if (!_heldKeys) _heldKeys = [NSMutableDictionary dictionary];
         _heldKeys[code] = [NSValue valueWithBytes:&keyEvent objCType:@encode(kova_term_event_t)];
     }
     [self enqueue:keyEvent];
+}
+
+- (void)forwardPrintableKey:(uint32_t)scalar modifiers:(uint32_t)mods event:(NSEvent *)event {
+    uint32_t key = scalar;
+    uint32_t shifted = 0;
+    if (mods & MOD_SHIFT) {
+        // charactersIgnoringModifiers still includes Shift. Ask AppKit to
+        // translate the same key using the current layout with no modifiers.
+        uint32_t base = single_scalar([event charactersByApplyingModifiers:0]);
+        if (base >= 32 && base != 127 && base != scalar) {
+            key = base;
+            shifted = scalar;
+        }
+    }
+    [self forwardKey:key shifted:shifted modifiers:mods event:event];
 }
 
 - (void)keyDown:(NSEvent *)event {
@@ -230,12 +245,12 @@ static NSColor *frame_background(uint32_t rgb) {
 
     if (!self.hasMarkedText) {
         if (special) {
-            [self forwardKey:special modifiers:mods event:event];
+            [self forwardKey:special shifted:0 modifiers:mods event:event];
             return;
         }
         if ((mods & (MOD_CTRL | MOD_SUPER)) && ch >= 32 && ch < 127) {
-            if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-            [self forwardKey:ch modifiers:mods event:event];
+            if (!(mods & MOD_SHIFT) && ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+            [self forwardPrintableKey:ch modifiers:mods event:event];
             return;
         }
     }
@@ -268,7 +283,7 @@ static NSColor *frame_background(uint32_t rgb) {
     if (!_interpretedKey || _interpretedComposition) return;
     uint32_t key = special_key(single_scalar(_interpretedKey.charactersIgnoringModifiers));
     if (key) {
-        [self forwardKey:key modifiers:modifiers(_interpretedKey.modifierFlags) event:_interpretedKey];
+        [self forwardKey:key shifted:0 modifiers:modifiers(_interpretedKey.modifierFlags) event:_interpretedKey];
     }
 }
 
@@ -288,9 +303,9 @@ static NSColor *frame_background(uint32_t rgb) {
         uint32_t mods = modifiers(_interpretedKey.modifierFlags);
         // Option can produce composed characters. Pass those as the typed
         // scalar, preserving Alt for keys whose text is unchanged.
-        uint32_t base = single_scalar(_interpretedKey.charactersIgnoringModifiers);
-        if (base != scalar) mods &= ~MOD_ALT;
-        [self forwardKey:scalar modifiers:mods event:_interpretedKey];
+        uint32_t withoutOption = single_scalar(_interpretedKey.charactersIgnoringModifiers);
+        if (withoutOption != scalar) mods &= ~MOD_ALT;
+        [self forwardPrintableKey:scalar modifiers:mods event:_interpretedKey];
         return;
     }
     NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];

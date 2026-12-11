@@ -160,6 +160,8 @@ void test_kitty_csi_u_encoding_cabi() {
     check(encode_kitty(s, 0x110002u, 0) == "\x1b[27u", "Escape disambiguated");
     check(encode_kitty(s, 'c', KOVA_KITTY_MOD_SUPER) == "\x1b[99;9u", "Super+c");
     check(encode_kitty(s, 'a', 0, KOVA_KEY_EVENT_RELEASE).empty(), "release silent without flag 2");
+    check(encode_kitty(s, '1', KOVA_KITTY_MOD_SHIFT, KOVA_KEY_EVENT_PRESS, '!') == "!",
+          "legacy Shift+1 emits the typed punctuation");
 
     // Enable flags 7 (disambiguate + events + alternates)
     feed(s, "\x1b[=7u");
@@ -171,6 +173,10 @@ void test_kitty_csi_u_encoding_cabi() {
           "\x1b[1089:1057:99;6u",
           "Ctrl+Shift+Cyrillic with shifted and Latin base layout key under flags=7");
     feed(s, "\x1b[=15u");
+    check(encode_kitty(s, '1', KOVA_KITTY_MOD_SHIFT, KOVA_KEY_EVENT_PRESS, '!') == "\x1b[49:33;2u",
+          "report-all with alternates identifies Shift+1 and its shifted scalar");
+    check(encode_kitty(s, '1', 0, KOVA_KEY_EVENT_RELEASE, '!') == "\x1b[49;1:3u",
+          "releasing Shift first preserves the primary key of the digit");
     check(encode_kitty(s, 0x0441u, KOVA_KITTY_MOD_SHIFT, KOVA_KEY_EVENT_PRESS, 0x0421u, 'c') ==
           "\x1b[1089:1057:99;2u",
           "Shift+Cyrillic with shifted and Latin base layout key under flags=15");

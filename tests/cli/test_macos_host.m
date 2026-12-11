@@ -16,6 +16,23 @@
 @property(nonatomic) BOOL consumeKey;
 @end
 
+// Supply a fixed layout translation so Shift+1 is independent of the input
+// source selected on the machine running CTest.
+@interface ShiftedDigitEvent : NSObject
+@end
+
+@implementation ShiftedDigitEvent
+- (NSString *)characters { return @"!"; }
+- (NSString *)charactersIgnoringModifiers { return @"!"; }
+- (NSString *)charactersByApplyingModifiers:(NSEventModifierFlags)flags {
+    CHECK(flags == 0);
+    return @"1";
+}
+- (NSEventModifierFlags)modifierFlags { return NSEventModifierFlagShift; }
+- (BOOL)isARepeat { return NO; }
+- (unsigned short)keyCode { return 18; }
+@end
+
 @implementation TestTerminalView
 - (void)interpretKeyEvents:(NSArray<NSEvent *> *)keyEvents {
     if (!self.consumeKey) {
@@ -76,9 +93,22 @@ static void test_key_releases(void) {
     CHECK(view->eventHead == view->eventTail);
 }
 
+static void test_shifted_punctuation(void) {
+    TestTerminalView *view = [[TestTerminalView alloc] initWithFrame:NSMakeRect(0, 0, 160, 100)];
+    [view keyDown:(NSEvent *)[[ShiftedDigitEvent alloc] init]];
+    kova_term_event_t press = next_event(view);
+    CHECK(press.kind == KEYDOWN && press.a == '1' && press.b == 1 && press.d == '!');
+    CHECK((press.c & 0xff) == MOD_SHIFT);
+    [view keyUp:key_event(NSEventTypeKeyUp, 18, @"1", 0, NO)];
+    kova_term_event_t release = next_event(view);
+    CHECK(release.a == '1' && release.b == 3 && release.d == '!');
+    CHECK(view->eventHead == view->eventTail);
+}
+
 int main(void) {
     @autoreleasepool {
         test_key_releases();
+        test_shifted_punctuation();
     }
     return EXIT_SUCCESS;
 }
