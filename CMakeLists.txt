@@ -206,6 +206,11 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_vt_editing_scroll_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_vt_editing_scroll_tests COMMAND kova_terminal_vt_editing_scroll_tests)
 
+    add_executable(kova_terminal_custom_glyphs_tests tests/custom_glyphs/test_custom_glyphs_ligatures.cpp)
+    target_include_directories(kova_terminal_custom_glyphs_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_custom_glyphs_tests PRIVATE kova_terminal)
+    add_test(NAME kova_terminal_custom_glyphs_tests COMMAND kova_terminal_custom_glyphs_tests)
+
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
         # console child over ConPTY instead of `/bin/sh -c` scripts.
