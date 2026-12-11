@@ -415,7 +415,12 @@ if(BUILD_TESTING)
     if(WIN32)
         target_link_libraries(kova_terminal_soak_tests PRIVATE psapi user32)
     endif()
-    add_test(NAME kova_terminal_soak_smoke COMMAND kova_terminal_soak_tests --duration-sec=2)
+    if(APPLE)
+        # Allow initial RSS growth to settle before the steady-state samples.
+        add_test(NAME kova_terminal_soak_smoke COMMAND kova_terminal_soak_tests --duration-sec=10 --sample-interval-sec=1)
+    else()
+        add_test(NAME kova_terminal_soak_smoke COMMAND kova_terminal_soak_tests --duration-sec=2)
+    endif()
     set_tests_properties(kova_terminal_soak_smoke PROPERTIES LABELS "soak")
 
     if(WIN32)

@@ -25,7 +25,11 @@
 #include <psapi.h>
 #else
 #include <dirent.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#else
 #include <sys/resource.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -92,6 +96,16 @@ bool kova_soak_sample_os_metrics(kova_soak_os_metrics_c_t* out) {
     out->user_objects = (uint32_t)GetGuiResources(proc, GR_USEROBJECTS);
     return true;
 #else
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) {
+        return false;
+    }
+    // The slope gate samples current residency. getrusage reports a lifetime peak.
+    out->rss_bytes = (uint64_t)info.resident_size;
+    out->private_bytes = out->rss_bytes;
+#else
     FILE* f = fopen("/proc/self/statm", "r");
     if (f) {
         unsigned long size_pg = 0, rss_pg = 0;
@@ -105,14 +119,11 @@ bool kova_soak_sample_os_metrics(kova_soak_os_metrics_c_t* out) {
     } else {
         struct rusage ru;
         if (getrusage(RUSAGE_SELF, &ru) == 0) {
-#if defined(__APPLE__)
-            out->rss_bytes = (uint64_t)ru.ru_maxrss;
-#else
             out->rss_bytes = (uint64_t)ru.ru_maxrss * 1024ULL;
-#endif
             out->private_bytes = out->rss_bytes;
         }
     }
+#endif
     DIR* d = opendir("/proc/self/fd");
     if (!d) d = opendir("/dev/fd");
     if (d) {
