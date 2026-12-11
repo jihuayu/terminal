@@ -84,18 +84,22 @@ Invoke-Checked cmake $configure
 Invoke-Checked cmake @('--build', (Join-Path $RootDir 'build'), '--parallel', '--config', 'Release')
 Invoke-Checked ctest @('--test-dir', (Join-Path $RootDir 'build'), '--output-on-failure', '-C', 'Release')
 
-Write-Host '=== 2. Pure-Kova x/terminal/** & cmd/kova_terminal/** Type & Semantic Check ==='
+Write-Host '=== 2. Pure-Kova x/terminal/** (incl. workbench) & cmd/kova_terminal/** Type & Semantic Check ==='
 $kovaFiles = @(Get-ChildItem -Path (Join-Path $RootDir 'x\terminal'), (Join-Path $RootDir 'cmd\kova_terminal') -Recurse -Filter '*.kova') |
     ForEach-Object { [IO.Path]::GetRelativePath($RootDir, $_.FullName).Replace('\', '/') } |
     Sort-Object -CaseSensitive
+$workbenchFiles = @($kovaFiles | Where-Object { $_ -like 'x/terminal/workbench/*' })
+if ($workbenchFiles.Count -eq 0) {
+    throw 'Expected x/terminal/workbench/*.kova modules to be discovered for kova check.'
+}
 Invoke-Checked $KovaBin (@('check') + $kovaFiles)
 
-Write-Host '=== 3. Pure-Kova Conformance Suites (Stage 1 / Stage 2 / Stage 3) ==='
+Write-Host '=== 3. Pure-Kova Conformance Test Suites (Stage 1 / Stage 2 / Stage 3 via kova test) ==='
 foreach ($suite in 'tests/conformance/ui_terminal_stage1.kova',
                    'tests/conformance/ui_terminal_stage2.kova',
                    'tests/conformance/ui_terminal_stage3.kova') {
-    Write-Host "running $suite"
-    Invoke-Checked $KovaBin @('run', $suite)
+    Write-Host "testing $suite"
+    Invoke-Checked $KovaBin @('test', $suite)
 }
 
 Write-Host '=== All Kova Terminal checks passed ==='
