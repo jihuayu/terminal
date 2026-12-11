@@ -81,16 +81,21 @@ else()
     set(BUILD_TESTING ON CACHE BOOL "" FORCE)
 endif()
 
-# 1. Ultra-thin Pure C11 OS PTY / ConPTY PAL (<= 400 LOC total in include/ + src/, 0 C++ lines).
+# 1. Ultra-thin Pure C11 OS PTY / ConPTY PAL (<= 400 LOC total in pty_pal_*, 0 C++ lines).
 add_library(kova_terminal_pal STATIC
     src/pal/pty_pal_posix.c
     src/pal/pty_pal_win32.c
     src/pal/clipboard_pal.c
+    src/pal/ssh_askpass_pal.c
 )
 target_include_directories(kova_terminal_pal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set_target_properties(kova_terminal_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
-if(UNIX AND NOT APPLE)
-    target_link_libraries(kova_terminal_pal PUBLIC util)
+if(UNIX)
+    find_package(Threads REQUIRED)
+    target_link_libraries(kova_terminal_pal PUBLIC Threads::Threads)
+    if(NOT APPLE)
+        target_link_libraries(kova_terminal_pal PUBLIC util)
+    endif()
 elseif(WIN32)
     # kova_terminal_pal is linked into the standalone Pure-Kova CLI (`kova build`, static CRT).
     set_target_properties(kova_terminal_pal PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
@@ -123,6 +128,7 @@ add_library(kova_terminal STATIC
     src/pal/pty_pal_posix.c
     src/pal/pty_pal_win32.c
     src/pal/clipboard_pal.c
+    src/pal/ssh_askpass_pal.c
 )
 target_include_directories(kova_terminal
     PUBLIC
@@ -131,8 +137,11 @@ target_include_directories(kova_terminal
 )
 target_link_libraries(kova_terminal PUBLIC kova_ui kova_kview_rt kova_ui_runtime)
 set_target_properties(kova_terminal PROPERTIES POSITION_INDEPENDENT_CODE ON)
-if(UNIX AND NOT APPLE)
-    target_link_libraries(kova_terminal PUBLIC util)
+if(UNIX)
+    target_link_libraries(kova_terminal PUBLIC Threads::Threads)
+    if(NOT APPLE)
+        target_link_libraries(kova_terminal PUBLIC util)
+    endif()
 elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
     target_compile_options(kova_terminal PRIVATE /experimental:c11atomics)
 endif()
@@ -162,6 +171,14 @@ set_target_properties(kova_terminal_cli PROPERTIES OUTPUT_NAME "kova-terminal")
 target_link_libraries(kova_terminal_cli PRIVATE kova_terminal)
 if(WIN32)
     target_link_libraries(kova_terminal_cli PRIVATE user32 gdi32 dwmapi imm32)
+endif()
+
+# 3b. Standalone OpenSSH SSH_ASKPASS IPC helper binary (TERMINA-18).
+add_executable(kova_ssh_askpass_helper src/pal/ssh_askpass_helper_main.c)
+set_target_properties(kova_ssh_askpass_helper PROPERTIES OUTPUT_NAME "kova-ssh-askpass")
+target_link_libraries(kova_ssh_askpass_helper PRIVATE kova_terminal_pal)
+if(WIN32)
+    set_target_properties(kova_ssh_askpass_helper PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
 
 include(CTest)
@@ -252,6 +269,18 @@ if(BUILD_TESTING)
     target_include_directories(kova_terminal_inspector_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
     target_link_libraries(kova_terminal_inspector_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_inspector_tests COMMAND kova_terminal_inspector_tests)
+
+    add_executable(kova_terminal_ssh_e01_tests tests/ssh/test_ssh_e01_cabi.cpp)
+    target_include_directories(kova_terminal_ssh_e01_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_ssh_e01_tests PRIVATE kova_terminal)
+    add_dependencies(kova_terminal_ssh_e01_tests kova_ssh_askpass_helper)
+    target_compile_definitions(kova_terminal_ssh_e01_tests PRIVATE
+        "KOVA_SSH_ASKPASS_HELPER=\"$<TARGET_FILE:kova_ssh_askpass_helper>\"")
+    add_executable(kova_ssh_mock_child tests/ssh/ssh_askpass_mock_child.c)
+    add_dependencies(kova_terminal_ssh_e01_tests kova_ssh_mock_child)
+    target_compile_definitions(kova_terminal_ssh_e01_tests PRIVATE
+        "KOVA_SSH_MOCK_CHILD=\"$<TARGET_FILE:kova_ssh_mock_child>\"")
+    add_test(NAME kova_terminal_ssh_e01_tests COMMAND kova_terminal_ssh_e01_tests)
 
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32

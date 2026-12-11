@@ -1276,6 +1276,64 @@ bool kova_terminal_agent_bridge_get_audit(const kova_terminal_agent_bridge_t* br
                                           size_t action_cap,
                                           char* out_detail_buf,
                                           size_t detail_cap);
+
+/* TERMINA-18: Real System OpenSSH Transport, SSH_ASKPASS IPC & ~/.ssh/config Discovery */
+typedef enum {
+    KOVA_SSH_ASKPASS_PROMPT_UNKNOWN = 0,
+    KOVA_SSH_ASKPASS_PROMPT_HOST_KEY_FIRST_TIME = 1,
+    KOVA_SSH_ASKPASS_PROMPT_HOST_KEY_TAMPERING = 2,
+    KOVA_SSH_ASKPASS_PROMPT_PASSWORD = 3,
+    KOVA_SSH_ASKPASS_PROMPT_PASSPHRASE = 4,
+    KOVA_SSH_ASKPASS_PROMPT_OTP_2FA = 5,
+} kova_ssh_askpass_prompt_kind_c_t;
+
+typedef struct {
+    const char* host;
+    const char* user;
+    const char* identity_file;
+    const char* proxy_jump;
+    uint16_t port;
+    uint16_t server_alive_interval_sec;
+    uint16_t connect_timeout_sec;
+    uint8_t strict_host_key_mode; /* 0 = accept-new, 1 = yes, 2 = ask */
+    bool interactive_auth;
+    bool forward_agent;
+} kova_ssh_launch_spec_c_t;
+
+typedef struct {
+    uint16_t port;
+    bool forward_agent;
+    uint8_t reserved;
+    char alias[128];
+    char hostname[256];
+    char user[128];
+    char identity_file[256];
+    char proxy_jump[256];
+} kova_ssh_config_host_c_t;
+
+uint32_t kova_ssh_classify_askpass_prompt(const char* prompt_utf8, size_t prompt_len);
+bool kova_ssh_is_host_key_tampering_blocked(uint32_t prompt_kind);
+void kova_ssh_secure_zero(void* ptr, size_t len);
+bool kova_ssh_probe_system_version(const char* ssh_bin_or_null, char* out_buf, size_t buf_cap);
+size_t kova_ssh_format_interactive_command(const kova_ssh_launch_spec_c_t* spec,
+                                           char* out_buf,
+                                           size_t buf_cap);
+size_t kova_ssh_config_parse_hosts(const char* config_utf8,
+                                   size_t config_len,
+                                   kova_ssh_config_host_c_t* out_hosts,
+                                   size_t max_hosts);
+size_t kova_ssh_config_discover_file(const char* config_path_or_null,
+                                     kova_ssh_config_host_c_t* out_hosts,
+                                     size_t max_hosts);
+kova_pty_actor_t* kova_ssh_pty_actor_spawn_interactive(const char* prog,
+                                                       const char* const* argv,
+                                                       uint16_t cols,
+                                                       uint16_t rows,
+                                                       size_t ring_capacity_bytes,
+                                                       const char* askpass_bin,
+                                                       const char* askpass_endpoint,
+                                                       const char* askpass_token);
+
 #ifdef __cplusplus
 }
 #endif

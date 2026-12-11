@@ -10,6 +10,11 @@ import x.infra.render.{RectF}
 import x.terminal.core.input_encoder.{
     encode_owner_key_sequence, osc52_base64_decode,
 }
+import x.terminal.core.remote_ssh_broker.{
+    SSH_PROMPT_KIND_HOST_KEY_TAMPERING, SshConfigHostEntry, SshLaunchSpec, SshStrictHostKeyMode,
+    build_interactive_ssh_argv, classify_ssh_askpass_prompt, parse_ssh_config_text,
+    ssh_auth_prompt_kind_code,
+}
 import x.terminal.core.raw_mem.{
     ATTR_WIDE_CONT, DEFAULT_BG_RGB, DEFAULT_FG_RGB, KOVA_TERMINAL_ABI_VER,
     SEARCH_CANCELED, SEARCH_RUNNING,
@@ -6151,4 +6156,227 @@ pub fn kova_terminal_agent_bridge_get_audit(
     let _ = copy_to_cbuf_ret_full(a.action.ptr, a.action.len, out_action_buf, action_cap)
     let _ = copy_to_cbuf_ret_full(a.detail.ptr, a.detail.len, out_detail_buf, detail_cap)
     return true
+}
+
+// ============================================================================
+// TERMINA-18: Real System OpenSSH Transport, SSH_ASKPASS IPC & ~/.ssh/config
+// ============================================================================
+
+extern "c" fn kova_pal_secure_zero(ptr: usize, len: usize) -> void
+extern "c" fn kova_pal_ssh_probe_version(ssh_bin_or_null: usize, out_buf: usize, buf_cap: usize) -> bool
+extern "c" fn kova_pal_ssh_pty_spawn(
+    prog: usize,
+    argv: usize,
+    cols: u16,
+    rows: u16,
+    askpass_bin: usize,
+    askpass_endpoint: usize,
+    askpass_token: usize,
+) -> usize
+extern "c" fn kova_pal_read_ssh_config_expanded(config_path_or_null: usize, out_buf: usize, buf_cap: usize) -> i64
+
+@repr(c)
+struct SshLaunchSpecC {
+    host: usize,
+    user: usize,
+    identity_file: usize,
+    proxy_jump: usize,
+    port: u16,
+    server_alive_interval_sec: u16,
+    connect_timeout_sec: u16,
+    strict_host_key_mode: u8,
+    interactive_auth: bool,
+    forward_agent: bool,
+}
+
+fn cbytes_to_string(ptr: usize, len: usize) -> String {
+    if ptr == 0 || len == 0 { return "" }
+    let buf = unsafe { keel_buf_new() }
+    let mut i: usize = 0
+    while i < len {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr.wrapping_add(i)), 0) }
+        if b != 0 {
+            unsafe { keel_buf_push_byte(buf, b as i64) }
+        }
+        i = i + 1
+    }
+    let s = unsafe { keel_buf_as_str(buf) } + ""
+    unsafe { keel_buf_free(buf) }
+    return s
+}
+
+fn cstr_to_string(ptr: usize) -> String {
+    if ptr == 0 { return "" }
+    let n = cstr_len(ptr)
+    return cbytes_to_string(ptr, n)
+}
+
+fn write_ssh_config_hosts_to_cbuf(config_text: String, out_hosts: usize, max_hosts: usize) -> usize {
+    let entries = parse_ssh_config_text(config_text)
+    let total = builtin.bitcast[usize](entries.len())
+    if out_hosts != 0 && max_hosts > 0 {
+        let count = if total < max_hosts { total } else { max_hosts }
+        let mut i: usize = 0
+        while i < count {
+            let entry = entries.get(builtin.bitcast[i64](i)) ?? { break }
+            let slot = out_hosts.wrapping_add(i.wrapping_mul(1028))
+            unsafe {
+                let _ = memset(slot, 0, 1028)
+                ptr_store[u16](builtin.bitcast[i64](slot), 0, entry.port)
+                ptr_store[bool](builtin.bitcast[i64](slot.wrapping_add(2)), 0, entry.forward_agent)
+            }
+            let _ = copy_string_to_cbuf(entry.alias, slot.wrapping_add(4), 128)
+            let _ = copy_string_to_cbuf(entry.hostname, slot.wrapping_add(132), 256)
+            let _ = copy_string_to_cbuf(entry.user, slot.wrapping_add(388), 128)
+            let _ = copy_string_to_cbuf(entry.identity_file, slot.wrapping_add(516), 256)
+            let _ = copy_string_to_cbuf(entry.proxy_jump, slot.wrapping_add(772), 256)
+            i = i + 1
+        }
+    }
+    entries.destroy()
+    return total
+}
+
+@export
+@io
+pub fn kova_ssh_classify_askpass_prompt(prompt_utf8: usize, prompt_len: usize) -> u32 {
+    if prompt_utf8 == 0 || prompt_len == 0 { return 0 }
+    let text = cbytes_to_string(prompt_utf8, prompt_len)
+    return ssh_auth_prompt_kind_code(classify_ssh_askpass_prompt(text))
+}
+
+@export
+pub fn kova_ssh_is_host_key_tampering_blocked(prompt_kind: u32) -> bool {
+    return prompt_kind == SSH_PROMPT_KIND_HOST_KEY_TAMPERING
+}
+
+@export
+@io
+pub fn kova_ssh_secure_zero(ptr: usize, len: usize) -> void {
+    unsafe { kova_pal_secure_zero(ptr, len) }
+}
+
+@export
+@io
+pub fn kova_ssh_probe_system_version(ssh_bin_or_null: usize, out_buf: usize, buf_cap: usize) -> bool {
+    return unsafe { kova_pal_ssh_probe_version(ssh_bin_or_null, out_buf, buf_cap) }
+}
+
+@export
+@io
+pub fn kova_ssh_format_interactive_command(spec_ptr: usize, out_buf: usize, buf_cap: usize) -> usize {
+    if spec_ptr == 0 { return 0 }
+    let raw = unsafe { ptr_load[SshLaunchSpecC](builtin.bitcast[i64](spec_ptr), 0) }
+    let mode = if raw.strict_host_key_mode == 1 {
+        SshStrictHostKeyMode.StrictYes
+    } else if raw.strict_host_key_mode == 2 {
+        SshStrictHostKeyMode.Ask
+    } else {
+        SshStrictHostKeyMode.AcceptNew
+    }
+    let spec = SshLaunchSpec {
+        host: cstr_to_string(raw.host),
+        user: cstr_to_string(raw.user),
+        port: raw.port,
+        identity_file: cstr_to_string(raw.identity_file),
+        proxy_jump: cstr_to_string(raw.proxy_jump),
+        strict_host_key_mode: mode,
+        interactive_auth: raw.interactive_auth,
+        forward_agent: raw.forward_agent,
+        server_alive_interval_sec: raw.server_alive_interval_sec,
+        connect_timeout_sec: raw.connect_timeout_sec,
+    }
+    let argv = build_interactive_ssh_argv(spec) catch { return 0 }
+    let mut joined: String = ""
+    let mut i: i64 = 0
+    while i < argv.len() {
+        let tok = argv.get(i) ?? { break }
+        if i > 0 { joined = joined + " " }
+        joined = joined + tok
+        i = i + 1
+    }
+    argv.destroy()
+    return copy_string_to_cbuf(joined, out_buf, buf_cap)
+}
+
+@export
+@io
+pub fn kova_ssh_config_parse_hosts(
+    config_utf8: usize,
+    config_len: usize,
+    out_hosts: usize,
+    max_hosts: usize,
+) -> usize {
+    if config_utf8 == 0 || config_len == 0 { return 0 }
+    let text = cbytes_to_string(config_utf8, config_len)
+    return write_ssh_config_hosts_to_cbuf(text, out_hosts, max_hosts)
+}
+
+@export
+@io
+pub fn kova_ssh_config_discover_file(
+    config_path_or_null: usize,
+    out_hosts: usize,
+    max_hosts: usize,
+) -> usize {
+    let need = unsafe { kova_pal_read_ssh_config_expanded(config_path_or_null, 0, 0) }
+    if need <= 0 { return 0 }
+    let raw_len = builtin.bitcast[usize](need)
+    let raw_ptr = unsafe { kova_pty_pal_calloc(raw_len + 2, 1) }
+    if raw_ptr == 0 { return 0 }
+    let got = unsafe { kova_pal_read_ssh_config_expanded(config_path_or_null, raw_ptr, raw_len + 1) }
+    let mut count: usize = 0
+    if got > 0 {
+        let actual_len = builtin.bitcast[usize](got)
+        let take = if actual_len < raw_len { actual_len } else { raw_len }
+        let text = cbytes_to_string(raw_ptr, take)
+        count = write_ssh_config_hosts_to_cbuf(text, out_hosts, max_hosts)
+    }
+    unsafe { kova_pty_pal_free(raw_ptr) }
+    return count
+}
+
+@export
+@io
+pub fn kova_ssh_pty_actor_spawn_interactive(
+    prog: usize,
+    argv: usize,
+    cols: u16,
+    rows: u16,
+    ring_capacity_bytes: usize,
+    askpass_bin: usize,
+    askpass_endpoint: usize,
+    askpass_token: usize,
+) -> usize {
+    if prog == 0 || cols == 0 || rows == 0 || ring_capacity_bytes < 64 { return 0 }
+    let pal = unsafe {
+        kova_pal_ssh_pty_spawn(prog, argv, cols, rows, askpass_bin, askpass_endpoint, askpass_token)
+    }
+    if pal == 0 { return 0 }
+    let vt = vt_session_create_obj(cols as u32, rows as u32)
+    if vt == 0 {
+        unsafe { kova_pal_pty_destroy(pal) }
+        return 0
+    }
+    let ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[PtyActorObj]())) }
+    if ptr == 0 {
+        vt_session_destroy_obj(vt)
+        unsafe { kova_pal_pty_destroy(pal) }
+        return 0
+    }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](ptr), 0) }
+    a.pal_pty = pal
+    a.ring_capacity = ring_capacity_bytes
+    let mut rx = RawRing {}
+    let _ = rx.init(ring_capacity_bytes)
+    a.rx_ring = rx
+    let mut tx = RawRing {}
+    let _ = tx.init(16384)
+    a.tx_ring = tx
+    let scratch_cap: usize = if ring_capacity_bytes > 65536 { ring_capacity_bytes } else { 65536 }
+    a.io_scratch_ptr = unsafe { kova_pty_pal_calloc(1, scratch_cap) }
+    a.io_scratch_cap = scratch_cap
+    a.vt = vt
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](ptr), 0, a) }
+    return ptr
 }
