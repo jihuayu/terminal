@@ -1,0 +1,1134 @@
+//! Keyboard-Only Vi Copy Mode & Full-Screen Quick Hints Dual-Letter Badge Engine (TERMINA-17).
+//! - Vi Copy Mode: h/j/k/l, w/b/e, 0/^/$, gg/G across 100k scrollback, Ctrl+U/Ctrl+D,
+//!   incremental '/' & '?' search + n/N, v/V/Ctrl+V selection + 'y' yank to OS clipboard, clean Esc/q exit.
+//! - Quick Hints: scans visible viewport for URLs, file paths (:line:col), Git SHAs, IPv4/IPv6,
+//!   and tokens; assigns prefix-free 1-2 letter home-row badges; copies or opens/pastes on Shift, zero residue.
+
+package x.terminal.workbench.vi_hints_mode
+
+import x.terminal.core.raw_mem.{
+    ATTR_WIDE_CONT, RawBuf, VtCellC,
+    encode_utf8_to_ptr, kova_pty_pal_calloc, kova_pty_pal_free, make_blank_cell,
+}
+import x.terminal.core.vt_engine.{VtSessionObj, plane_phys_row}
+
+extern "c" fn kova_pal_clipboard_set_utf8(utf8: usize, len: usize) -> bool
+
+pub const VI_SEL_NONE: u32 = 0
+pub const VI_SEL_CHAR: u32 = 1
+pub const VI_SEL_LINE: u32 = 2
+pub const VI_SEL_BLOCK: u32 = 3
+
+pub const VI_ACT_NONE: u32 = 0
+pub const VI_ACT_MOVED: u32 = 1
+pub const VI_ACT_YANKED: u32 = 2
+pub const VI_ACT_EXITED: u32 = 3
+pub const VI_ACT_SEARCH_UPDATED: u32 = 4
+pub const VI_ACT_SEARCH_FOUND: u32 = 5
+pub const VI_ACT_SEARCH_NOT_FOUND: u32 = 6
+
+pub const HINT_KIND_URL: u32 = 1
+pub const HINT_KIND_PATH: u32 = 2
+pub const HINT_KIND_GIT_SHA: u32 = 3
+pub const HINT_KIND_IP: u32 = 4
+pub const HINT_KIND_TOKEN: u32 = 5
+
+pub const HINT_ACT_NONE: u32 = 0
+pub const HINT_ACT_PREFIX: u32 = 1
+pub const HINT_ACT_COPIED: u32 = 2
+pub const HINT_ACT_OPEN_OR_PASTE: u32 = 3
+pub const HINT_ACT_CANCELED: u32 = 4
+
+const KEY_ENTER: u32 = 0x110000
+const KEY_ESCAPE: u32 = 0x110002
+const KEY_BACKSPACE: u32 = 0x110003
+const KEY_LEFT: u32 = 0x11000a
+const KEY_RIGHT: u32 = 0x11000b
+const KEY_UP: u32 = 0x11000c
+const KEY_DOWN: u32 = 0x11000d
+
+const MAX_QUICK_HINTS: usize = 256
+
+@repr(c)
+pub struct ViCopyStateObj {
+    pub active: bool,
+    pub cursor_row: i64,
+    pub cursor_col: u32,
+    pub select_mode: u32,
+    pub anchor_row: i64,
+    pub anchor_col: u32,
+    pub pending_g: bool,
+    pub search_input_active: bool,
+    pub search_forward: bool,
+    pub search_query: RawBuf,
+    pub last_yanked: RawBuf,
+    pub scratch_cells_ptr: usize,
+    pub scratch_cells_cap: usize,
+}
+
+@repr(c)
+pub struct QuickHintEntryC {
+    pub kind: u32,
+    pub viewport_row: u32,
+    pub start_col: u32,
+    pub end_col: u32,
+    pub label0: u8,
+    pub label1: u8,
+    pub label_len: u8,
+    pub reserved: u8,
+    pub text_off: u32,
+    pub text_len: u32,
+}
+
+@repr(c)
+pub struct QuickHintsStateObj {
+    pub active: bool,
+    pub prefix_char: u8,
+    pub hint_count: u32,
+    pub hints_ptr: usize,
+    pub text_pool: RawBuf,
+    pub last_matched: RawBuf,
+    pub scratch_cells_ptr: usize,
+    pub scratch_cells_cap: usize,
+    pub generation: u64,
+}
+
+// ============================================================================
+// Shared Row Materialization Helper (History Row in [-sb_len, rows - 1])
+// ============================================================================
+
+@io
+fn ensure_scratch_cells(ptr: usize, cap: usize, need: usize) -> (usize, usize) {
+    if cap >= need && ptr != 0 {
+        return (ptr, cap)
+    }
+    if ptr != 0 {
+        unsafe { kova_pty_pal_free(ptr) }
+    }
+    let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+    let np = unsafe { kova_pty_pal_calloc(need, cell_sz) }
+    if np == 0 { return (0, 0) }
+    return (np, need)
+}
+
+@io
+fn materialize_history_row(
+    s: VtSessionObj,
+    hist_row: i64,
+    out_cells_ptr: usize,
+) -> bool {
+    if out_cells_ptr == 0 || s.cols == 0 { return false }
+    let sb_len = builtin.bitcast[i64](s.sb.lines_len)
+    let rows_i = s.rows as i64
+    if hist_row < -sb_len || hist_row >= rows_i {
+        return false
+    }
+    let cols_u = s.cols as usize
+    if hist_row < 0 {
+        let sb_idx = builtin.bitcast[usize](sb_len + hist_row)
+        let mut sb = s.sb
+        let _ = sb.materialize_row(sb_idx, out_cells_ptr, s.cols as usize)
+        return true
+    }
+    let plane = if s.use_alternate { s.alternate } else { s.primary }
+    let phys_r = plane_phys_row(plane, builtin.truncate[u32](hist_row))
+    let row_base = (phys_r * s.cols) as usize
+    let mut c: usize = 0
+    unsafe {
+        while c < cols_u {
+            let cell = ptr_load[VtCellC](builtin.bitcast[i64](plane.cells_ptr), builtin.bitcast[i64](row_base + c))
+            ptr_store[VtCellC](builtin.bitcast[i64](out_cells_ptr), builtin.bitcast[i64](c), cell)
+            c = c + 1
+        }
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_blank_cp(cp: u32) -> bool {
+    return cp == 0 || cp == 32 || cp == 9
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn char_word_class(cp: u32) -> u32 {
+    if is_blank_cp(cp) { return 0 }
+    if (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95 || cp >= 128 {
+        return 1
+    }
+    return 2
+}
+
+@no_alloc
+@no_suspend
+fn row_first_nonblank(cells_ptr: usize, cols: u32) -> u32 {
+    let mut c: u32 = 0
+    unsafe {
+        while c < cols {
+            let cell = ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), c as i64)
+            if (cell.attrs & ATTR_WIDE_CONT) == 0 && !is_blank_cp(cell.codepoint) {
+                return c
+            }
+            c = c + 1
+        }
+    }
+    return 0
+}
+
+@no_alloc
+@no_suspend
+fn row_last_nonblank(cells_ptr: usize, cols: u32) -> u32 {
+    if cols == 0 { return 0 }
+    let mut c: i64 = (cols as i64) - 1
+    unsafe {
+        while c >= 0 {
+            let cell = ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), c)
+            if (cell.attrs & ATTR_WIDE_CONT) == 0 && !is_blank_cp(cell.codepoint) {
+                return builtin.truncate[u32](c)
+            }
+            c = c - 1
+        }
+    }
+    return 0
+}
+
+@io
+fn extract_row_utf8_trimmed(cells_ptr: usize, start_col: u32, end_col_incl: u32, cols: u32, mut out: RawBuf) -> RawBuf {
+    if cells_ptr == 0 || cols == 0 || start_col >= cols { return out }
+    let mut end_c = if end_col_incl >= cols { cols - 1 } else { end_col_incl }
+    if end_c < start_col { return out }
+    // Trim trailing blanks inside [start_col, end_c]
+    unsafe {
+        while end_c > start_col {
+            let cell = ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), end_c as i64)
+            if (cell.attrs & ATTR_WIDE_CONT) == 0 && !is_blank_cp(cell.codepoint) {
+                break
+            }
+            end_c = end_c - 1
+        }
+        let c0 = ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), end_c as i64)
+        if end_c == start_col && is_blank_cp(c0.codepoint) {
+            return out
+        }
+    }
+    let tmp4 = unsafe { kova_pty_pal_calloc(8, 1) }
+    if tmp4 == 0 { return out }
+    let mut c = start_col
+    unsafe {
+        while c <= end_c {
+            let cell = ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), c as i64)
+            if (cell.attrs & ATTR_WIDE_CONT) == 0 {
+                let cp: u32 = if cell.codepoint == 0 { 32 } else { cell.codepoint }
+                let n = encode_utf8_to_ptr(tmp4, cp)
+                if n > 0 {
+                    let _ = out.append_bytes(tmp4, n)
+                }
+            }
+            c = c + 1
+        }
+        kova_pty_pal_free(tmp4)
+    }
+    return out
+}
+
+// ============================================================================
+// Part A: Keyboard-Only Vi Copy Mode
+// ============================================================================
+
+@io
+pub fn vi_copy_create_obj() -> usize {
+    return unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[ViCopyStateObj]())) }
+}
+
+@io
+pub fn vi_copy_destroy_obj(p: usize) -> void {
+    if p == 0 { return }
+    let st = unsafe { ptr_load[ViCopyStateObj](builtin.bitcast[i64](p), 0) }
+    let mut sq = st.search_query
+    let mut ly = st.last_yanked
+    let sc = st.scratch_cells_ptr
+    sq.destroy()
+    ly.destroy()
+    unsafe {
+        if sc != 0 { kova_pty_pal_free(sc) }
+        kova_pty_pal_free(p)
+    }
+}
+
+fn sync_viewport_to_vi_cursor(mut s: VtSessionObj, cursor_row: i64) -> VtSessionObj {
+    if s.use_alternate { return s }
+    let sb_len = builtin.bitcast[i64](s.sb.lines_len)
+    let rows_i = s.rows as i64
+    let mut off = s.viewport_scroll_offset as i64
+    let top_vis = -off
+    let bot_vis = rows_i - 1 - off
+    if cursor_row < top_vis {
+        off = -cursor_row
+    } else if cursor_row > bot_vis {
+        off = (rows_i - 1) - cursor_row
+    }
+    if off < 0 { off = 0 }
+    if off > sb_len { off = sb_len }
+    s.viewport_scroll_offset = builtin.truncate[u32](off)
+    return s
+}
+
+@io
+pub fn vi_copy_enter_obj(state_ptr: usize, session_ptr: usize) -> bool {
+    if state_ptr == 0 || session_ptr == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    let mut st = unsafe { ptr_load[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0) }
+    let plane = if s.use_alternate { s.alternate } else { s.primary }
+    st.active = true
+    st.cursor_row = (plane.cursor_row as i64) - (if s.use_alternate { 0 } else { s.viewport_scroll_offset as i64 })
+    st.cursor_col = if plane.cursor_col < s.cols { plane.cursor_col } else if s.cols > 0 { s.cols - 1 } else { 0 }
+    st.select_mode = VI_SEL_NONE
+    st.anchor_row = st.cursor_row
+    st.anchor_col = st.cursor_col
+    st.pending_g = false
+    st.search_input_active = false
+    unsafe { ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st) }
+    return true
+}
+
+@io
+pub fn vi_copy_exit_obj(state_ptr: usize, session_ptr: usize) -> void {
+    if state_ptr == 0 { return }
+    let mut st = unsafe { ptr_load[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0) }
+    st.active = false
+    st.select_mode = VI_SEL_NONE
+    st.pending_g = false
+    st.search_input_active = false
+    st.search_query.clear()
+    unsafe { ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st) }
+    let _ = session_ptr
+}
+
+@no_alloc
+@no_suspend
+fn ascii_lower_u8(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+@io
+fn find_query_in_row(cells_ptr: usize, cols: u32, q_ptr: usize, q_len: usize, start_col: u32, forward: bool) -> i32 {
+    if cells_ptr == 0 || q_ptr == 0 || q_len == 0 || cols == 0 { return -1 }
+    let ql = builtin.truncate[u32](q_len)
+    if ql > cols { return -1 }
+    let max_start = cols - ql
+    if forward {
+        let mut c = start_col
+        while c <= max_start {
+            let mut matched = true
+            let mut k: u32 = 0
+            unsafe {
+                while k < ql {
+                    let cell = ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), (c + k) as i64)
+                    let qb = ptr_load[u8](builtin.bitcast[i64](q_ptr), k as i64)
+                    let cb = if cell.codepoint < 128 { builtin.truncate[u8](cell.codepoint) } else { 0 }
+                    if ascii_lower_u8(cb) != ascii_lower_u8(qb) {
+                        matched = false
+                        break
+                    }
+                    k = k + 1
+                }
+            }
+            if matched { return builtin.bitcast[i32](c) }
+            c = c + 1
+        }
+    } else {
+        let mut c: i64 = if start_col <= max_start { start_col as i64 } else { max_start as i64 }
+        while c >= 0 {
+            let mut matched = true
+            let mut k: u32 = 0
+            unsafe {
+                while k < ql {
+                    let cell = ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), c + (k as i64))
+                    let qb = ptr_load[u8](builtin.bitcast[i64](q_ptr), k as i64)
+                    let cb = if cell.codepoint < 128 { builtin.truncate[u8](cell.codepoint) } else { 0 }
+                    if ascii_lower_u8(cb) != ascii_lower_u8(qb) {
+                        matched = false
+                        break
+                    }
+                    k = k + 1
+                }
+            }
+            if matched { return builtin.truncate[i32](c) }
+            c = c - 1
+        }
+    }
+    return -1
+}
+
+@io
+fn vi_run_search(mut st: ViCopyStateObj, s: VtSessionObj, forward: bool, step_from_cur: bool) -> (ViCopyStateObj, bool) {
+    if st.search_query.len == 0 || s.cols == 0 {
+        return (st, false)
+    }
+    let (sc_ptr, sc_cap) = ensure_scratch_cells(st.scratch_cells_ptr, st.scratch_cells_cap, s.cols as usize)
+    st.scratch_cells_ptr = sc_ptr
+    st.scratch_cells_cap = sc_cap
+    if sc_ptr == 0 { return (st, false) }
+
+    let sb_len = builtin.bitcast[i64](s.sb.lines_len)
+    let min_row: i64 = if s.use_alternate { 0 } else { -sb_len }
+    let max_row: i64 = (s.rows as i64) - 1
+
+    if forward {
+        let mut r = st.cursor_row
+        let mut first = true
+        while r <= max_row {
+            if materialize_history_row(s, r, sc_ptr) {
+                let start_c: u32 = if first && step_from_cur { st.cursor_col + 1 } else if first { st.cursor_col } else { 0 }
+                if start_c < s.cols {
+                    let hit = find_query_in_row(sc_ptr, s.cols, st.search_query.ptr, st.search_query.len, start_c, true)
+                    if hit >= 0 {
+                        st.cursor_row = r
+                        st.cursor_col = builtin.bitcast[u32](hit)
+                        return (st, true)
+                    }
+                }
+            }
+            first = false
+            r = r + 1
+        }
+    } else {
+        let mut r = st.cursor_row
+        let mut first = true
+        while r >= min_row {
+            if materialize_history_row(s, r, sc_ptr) {
+                let can_scan = !(first && step_from_cur && st.cursor_col == 0)
+                if can_scan {
+                    let start_c: u32 = if first && step_from_cur {
+                        st.cursor_col - 1
+                    } else if first {
+                        st.cursor_col
+                    } else {
+                        s.cols - 1
+                    }
+                    let hit = find_query_in_row(sc_ptr, s.cols, st.search_query.ptr, st.search_query.len, start_c, false)
+                    if hit >= 0 {
+                        st.cursor_row = r
+                        st.cursor_col = builtin.bitcast[u32](hit)
+                        return (st, true)
+                    }
+                }
+            }
+            first = false
+            r = r - 1
+        }
+    }
+    return (st, false)
+}
+
+@io
+fn vi_yank_selection(mut st: ViCopyStateObj, s: VtSessionObj) -> ViCopyStateObj {
+    let (sc_ptr, sc_cap) = ensure_scratch_cells(st.scratch_cells_ptr, st.scratch_cells_cap, s.cols as usize)
+    st.scratch_cells_ptr = sc_ptr
+    st.scratch_cells_cap = sc_cap
+    if sc_ptr == 0 || s.cols == 0 { return st }
+
+    let mut r0 = st.anchor_row
+    let mut c0 = st.anchor_col
+    let mut r1 = st.cursor_row
+    let mut c1 = st.cursor_col
+    if st.select_mode == VI_SEL_NONE {
+        r0 = st.cursor_row
+        c0 = st.cursor_col
+        r1 = st.cursor_row
+        c1 = st.cursor_col
+    } else if r0 > r1 || (r0 == r1 && c0 > c1) {
+        let tr = r0; r0 = r1; r1 = tr
+        let tc = c0; c0 = c1; c1 = tc
+    }
+
+    let mut out = RawBuf.empty()
+    let mut r = r0
+    while r <= r1 {
+        if r > r0 {
+            let _ = out.push_u8(10) // '\n'
+        }
+        if materialize_history_row(s, r, sc_ptr) {
+            if st.select_mode == VI_SEL_LINE {
+                out = extract_row_utf8_trimmed(sc_ptr, 0, s.cols - 1, s.cols, out)
+            } else if st.select_mode == VI_SEL_BLOCK {
+                let left_c = if st.anchor_col <= st.cursor_col { st.anchor_col } else { st.cursor_col }
+                let right_c = if st.anchor_col <= st.cursor_col { st.cursor_col } else { st.anchor_col }
+                out = extract_row_utf8_trimmed(sc_ptr, left_c, right_c, s.cols, out)
+            } else {
+                let sc: u32 = if r == r0 { c0 } else { 0 }
+                let ec: u32 = if r == r1 { c1 } else { s.cols - 1 }
+                out = extract_row_utf8_trimmed(sc_ptr, sc, ec, s.cols, out)
+            }
+        }
+        r = r + 1
+    }
+
+    st.last_yanked.clear()
+    if out.len > 0 {
+        let _ = st.last_yanked.set_bytes(out.ptr, out.len)
+        let _ = unsafe { kova_pal_clipboard_set_utf8(out.ptr, out.len) }
+    }
+    out.destroy()
+    return st
+}
+
+@io
+pub fn vi_copy_handle_key_obj(
+    state_ptr: usize,
+    session_ptr: usize,
+    key_code: u32,
+    modifiers: u8,
+) -> u32 {
+    if state_ptr == 0 || session_ptr == 0 { return VI_ACT_NONE }
+    let mut st = unsafe { ptr_load[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0) }
+    if !st.active { return VI_ACT_NONE }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    if s.cols == 0 || s.rows == 0 { return VI_ACT_NONE }
+
+    let ctrl = (modifiers & 0x02) != 0
+    let sb_len = builtin.bitcast[i64](s.sb.lines_len)
+    let min_row: i64 = if s.use_alternate { 0 } else { -sb_len }
+    let max_row: i64 = (s.rows as i64) - 1
+
+    // 1. Incremental search input mode ('/' or '?')
+    if st.search_input_active {
+        if key_code == KEY_ESCAPE || key_code == 27 {
+            st.search_input_active = false
+            unsafe { ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st) }
+            return VI_ACT_SEARCH_UPDATED
+        }
+        if key_code == KEY_ENTER || key_code == 13 {
+            st.search_input_active = false
+            let (st1, found) = vi_run_search(st, s, st.search_forward, false)
+            st = st1
+            s = sync_viewport_to_vi_cursor(s, st.cursor_row)
+            unsafe {
+                ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st)
+                ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+            }
+            return if found { VI_ACT_SEARCH_FOUND } else { VI_ACT_SEARCH_NOT_FOUND }
+        }
+        if key_code == KEY_BACKSPACE || key_code == 8 || key_code == 127 {
+            if st.search_query.len > 0 {
+                st.search_query.len = st.search_query.len - 1
+            }
+            unsafe { ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st) }
+            return VI_ACT_SEARCH_UPDATED
+        }
+        if key_code >= 32 && key_code < 127 {
+            let _ = st.search_query.push_u8(builtin.truncate[u8](key_code))
+            let (st1, _) = vi_run_search(st, s, st.search_forward, false)
+            st = st1
+            s = sync_viewport_to_vi_cursor(s, st.cursor_row)
+            unsafe {
+                ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st)
+                ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+            }
+            return VI_ACT_SEARCH_UPDATED
+        }
+        return VI_ACT_NONE
+    }
+
+    // 2. Pending 'g' for 'gg' (jump to top of scrollback)
+    if st.pending_g {
+        st.pending_g = false
+        if key_code == 103 { // 'g'
+            st.cursor_row = min_row
+            st.cursor_col = 0
+            s = sync_viewport_to_vi_cursor(s, st.cursor_row)
+            unsafe {
+                ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st)
+                ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+            }
+            return VI_ACT_MOVED
+        }
+    }
+
+    // 3. Exit / Cancel
+    if key_code == KEY_ESCAPE || key_code == 27 {
+        if st.select_mode != VI_SEL_NONE {
+            st.select_mode = VI_SEL_NONE
+            unsafe {
+                ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st)
+            }
+            return VI_ACT_MOVED
+        }
+        vi_copy_exit_obj(state_ptr, session_ptr)
+        return VI_ACT_EXITED
+    }
+    if !ctrl && key_code == 113 { // 'q'
+        vi_copy_exit_obj(state_ptr, session_ptr)
+        return VI_ACT_EXITED
+    }
+
+    // 4. Ctrl motions & block selection
+    if ctrl && (key_code == 117 || key_code == 85) { // Ctrl+U half-page up
+        let half = if s.rows >= 2 { (s.rows / 2) as i64 } else { 1 }
+        st.cursor_row = if (st.cursor_row - half) < min_row { min_row } else { st.cursor_row - half }
+        s = sync_viewport_to_vi_cursor(s, st.cursor_row)
+        unsafe {
+            ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st)
+            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+        }
+        return VI_ACT_MOVED
+    }
+    if ctrl && (key_code == 100 || key_code == 68) { // Ctrl+D half-page down
+        let half = if s.rows >= 2 { (s.rows / 2) as i64 } else { 1 }
+        st.cursor_row = if (st.cursor_row + half) > max_row { max_row } else { st.cursor_row + half }
+        s = sync_viewport_to_vi_cursor(s, st.cursor_row)
+        unsafe {
+            ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st)
+            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+        }
+        return VI_ACT_MOVED
+    }
+    if ctrl && (key_code == 118 || key_code == 86) { // Ctrl+V rectangular block selection
+        if st.select_mode == VI_SEL_BLOCK {
+            st.select_mode = VI_SEL_NONE
+        } else {
+            st.select_mode = VI_SEL_BLOCK
+            st.anchor_row = st.cursor_row
+            st.anchor_col = st.cursor_col
+        }
+        unsafe { ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st) }
+        return VI_ACT_MOVED
+    }
+
+    // 5. Visual selection toggles & Yank
+    if key_code == 118 { // 'v' char selection
+        if st.select_mode == VI_SEL_CHAR { st.select_mode = VI_SEL_NONE }
+        else { st.select_mode = VI_SEL_CHAR; st.anchor_row = st.cursor_row; st.anchor_col = st.cursor_col }
+        unsafe { ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st) }
+        return VI_ACT_MOVED
+    }
+    if key_code == 86 { // 'V' line selection
+        if st.select_mode == VI_SEL_LINE { st.select_mode = VI_SEL_NONE }
+        else { st.select_mode = VI_SEL_LINE; st.anchor_row = st.cursor_row; st.anchor_col = st.cursor_col }
+        unsafe { ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st) }
+        return VI_ACT_MOVED
+    }
+    if key_code == 121 { // 'y' yank to clipboard & exit with zero leftover state
+        st = vi_yank_selection(st, s)
+        st.active = false
+        st.select_mode = VI_SEL_NONE
+        st.pending_g = false
+        st.search_input_active = false
+        unsafe {
+            ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st)
+        }
+        return VI_ACT_YANKED
+    }
+
+    // 6. Search commands ('/', '?', 'n', 'N')
+    if key_code == 47 || key_code == 63 { // '/' or '?'
+        st.search_input_active = true
+        st.search_forward = (key_code == 47)
+        st.search_query.clear()
+        unsafe { ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st) }
+        return VI_ACT_SEARCH_UPDATED
+    }
+    if key_code == 110 || key_code == 78 { // 'n' or 'N'
+        let dir = if key_code == 110 { st.search_forward } else { !st.search_forward }
+        let (st1, found) = vi_run_search(st, s, dir, true)
+        st = st1
+        s = sync_viewport_to_vi_cursor(s, st.cursor_row)
+        unsafe {
+            ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st)
+            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+        }
+        return if found { VI_ACT_SEARCH_FOUND } else { VI_ACT_SEARCH_NOT_FOUND }
+    }
+
+    // 7. Basic & line motions (h/j/k/l, 0/^/$, g, G)
+    if key_code == 104 || key_code == KEY_LEFT { // 'h'
+        if st.cursor_col > 0 { st.cursor_col = st.cursor_col - 1 }
+    } else if key_code == 108 || key_code == KEY_RIGHT { // 'l'
+        if (st.cursor_col + 1) < s.cols { st.cursor_col = st.cursor_col + 1 }
+    } else if key_code == 107 || key_code == KEY_UP { // 'k'
+        if st.cursor_row > min_row { st.cursor_row = st.cursor_row - 1 }
+    } else if key_code == 106 || key_code == KEY_DOWN { // 'j'
+        if st.cursor_row < max_row { st.cursor_row = st.cursor_row + 1 }
+    } else if key_code == 48 { // '0'
+        st.cursor_col = 0
+    } else if key_code == 103 { // 'g' (wait for second 'g')
+        st.pending_g = true
+        unsafe { ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st) }
+        return VI_ACT_NONE
+    } else if key_code == 71 { // 'G' bottom of screen
+        st.cursor_row = max_row
+        st.cursor_col = 0
+    } else if key_code == 94 || key_code == 36 || key_code == 119 || key_code == 98 || key_code == 101 {
+        // '^', '$', 'w', 'b', 'e' require reading the current row
+        let (sc_ptr, sc_cap) = ensure_scratch_cells(st.scratch_cells_ptr, st.scratch_cells_cap, s.cols as usize)
+        st.scratch_cells_ptr = sc_ptr
+        st.scratch_cells_cap = sc_cap
+        if sc_ptr != 0 && materialize_history_row(s, st.cursor_row, sc_ptr) {
+            if key_code == 94 { // '^'
+                st.cursor_col = row_first_nonblank(sc_ptr, s.cols)
+            } else if key_code == 36 { // '$'
+                st.cursor_col = row_last_nonblank(sc_ptr, s.cols)
+            } else if key_code == 119 { // 'w' next word start
+                let mut c = st.cursor_col
+                let start_cls = char_word_class(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sc_ptr), c as i64) }.codepoint)
+                if start_cls != 0 {
+                    while c < s.cols && char_word_class(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sc_ptr), c as i64) }.codepoint) == start_cls {
+                        c = c + 1
+                    }
+                }
+                while c < s.cols && char_word_class(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sc_ptr), c as i64) }.codepoint) == 0 {
+                    c = c + 1
+                }
+                if c < s.cols {
+                    st.cursor_col = c
+                } else if st.cursor_row < max_row {
+                    st.cursor_row = st.cursor_row + 1
+                    if materialize_history_row(s, st.cursor_row, sc_ptr) {
+                        st.cursor_col = row_first_nonblank(sc_ptr, s.cols)
+                    } else {
+                        st.cursor_col = 0
+                    }
+                } else {
+                    st.cursor_col = s.cols - 1
+                }
+            } else if key_code == 98 { // 'b' previous word start
+                let mut c: i64 = (st.cursor_col as i64) - 1
+                while c >= 0 && char_word_class(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sc_ptr), c) }.codepoint) == 0 {
+                    c = c - 1
+                }
+                if c >= 0 {
+                    let cls = char_word_class(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sc_ptr), c) }.codepoint)
+                    while c > 0 && char_word_class(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sc_ptr), c - 1) }.codepoint) == cls {
+                        c = c - 1
+                    }
+                    st.cursor_col = builtin.truncate[u32](c)
+                } else if st.cursor_row > min_row {
+                    st.cursor_row = st.cursor_row - 1
+                    if materialize_history_row(s, st.cursor_row, sc_ptr) {
+                        st.cursor_col = row_last_nonblank(sc_ptr, s.cols)
+                    } else {
+                        st.cursor_col = 0
+                    }
+                } else {
+                    st.cursor_col = 0
+                }
+            } else { // 'e' end of current/next word
+                let mut c = st.cursor_col + 1
+                while c < s.cols && char_word_class(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sc_ptr), c as i64) }.codepoint) == 0 {
+                    c = c + 1
+                }
+                if c < s.cols {
+                    let cls = char_word_class(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sc_ptr), c as i64) }.codepoint)
+                    while (c + 1) < s.cols && char_word_class(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sc_ptr), (c + 1) as i64) }.codepoint) == cls {
+                        c = c + 1
+                    }
+                    st.cursor_col = c
+                } else {
+                    st.cursor_col = row_last_nonblank(sc_ptr, s.cols)
+                }
+            }
+        }
+    } else {
+        return VI_ACT_NONE
+    }
+
+    s = sync_viewport_to_vi_cursor(s, st.cursor_row)
+    unsafe {
+        ptr_store[ViCopyStateObj](builtin.bitcast[i64](state_ptr), 0, st)
+        ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+    }
+    return VI_ACT_MOVED
+}
+
+// ============================================================================
+// Part B: Full-Screen Quick Hints Dual-Letter Badge Engine
+// ============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn hint_alphabet_byte(idx: u32) -> u8 {
+    // Home-row prioritized 26-letter alphabet: asdfghjklqwertyuiopzxcvbnm
+    if idx == 0 { return 97 }   // a
+    if idx == 1 { return 115 }  // s
+    if idx == 2 { return 100 }  // d
+    if idx == 3 { return 102 }  // f
+    if idx == 4 { return 103 }  // g
+    if idx == 5 { return 104 }  // h
+    if idx == 6 { return 106 }  // j
+    if idx == 7 { return 107 }  // k
+    if idx == 8 { return 108 }  // l
+    if idx == 9 { return 113 }  // q
+    if idx == 10 { return 119 } // w
+    if idx == 11 { return 101 } // e
+    if idx == 12 { return 114 } // r
+    if idx == 13 { return 116 } // t
+    if idx == 14 { return 121 } // y
+    if idx == 15 { return 117 } // u
+    if idx == 16 { return 105 } // i
+    if idx == 17 { return 111 } // o
+    if idx == 18 { return 112 } // p
+    if idx == 19 { return 122 } // z
+    if idx == 20 { return 120 } // x
+    if idx == 21 { return 99 }  // c
+    if idx == 22 { return 118 } // v
+    if idx == 23 { return 98 }  // b
+    if idx == 24 { return 110 } // n
+    return 109                  // m
+}
+
+@io
+pub fn quick_hints_create_obj() -> usize {
+    let p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[QuickHintsStateObj]())) }
+    if p == 0 { return 0 }
+    let mut st = unsafe { ptr_load[QuickHintsStateObj](builtin.bitcast[i64](p), 0) }
+    st.hints_ptr = unsafe { kova_pty_pal_calloc(MAX_QUICK_HINTS, builtin.bitcast[usize](sizeof[QuickHintEntryC]())) }
+    unsafe { ptr_store[QuickHintsStateObj](builtin.bitcast[i64](p), 0, st) }
+    return p
+}
+
+@io
+pub fn quick_hints_destroy_obj(p: usize) -> void {
+    if p == 0 { return }
+    let st = unsafe { ptr_load[QuickHintsStateObj](builtin.bitcast[i64](p), 0) }
+    let mut tp = st.text_pool
+    let mut lm = st.last_matched
+    let hp = st.hints_ptr
+    let sc = st.scratch_cells_ptr
+    tp.destroy()
+    lm.destroy()
+    unsafe {
+        if hp != 0 { kova_pty_pal_free(hp) }
+        if sc != 0 { kova_pty_pal_free(sc) }
+        kova_pty_pal_free(p)
+    }
+}
+
+@io
+pub fn quick_hints_exit_obj(p: usize) -> void {
+    if p == 0 { return }
+    let mut st = unsafe { ptr_load[QuickHintsStateObj](builtin.bitcast[i64](p), 0) }
+    st.active = false
+    st.prefix_char = 0
+    st.hint_count = 0
+    st.text_pool.clear()
+    st.generation = st.generation + 1
+    unsafe { ptr_store[QuickHintsStateObj](builtin.bitcast[i64](p), 0, st) }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_hex_lower_or_digit(cp: u32) -> bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 97 && cp <= 102)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_hex_any(cp: u32) -> bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 97 && cp <= 102) || (cp >= 65 && cp <= 70)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_token_delim(cp: u32) -> bool {
+    return cp <= 32 || cp == 34 || cp == 39 || cp == 60 || cp == 62 ||
+        cp == 40 || cp == 41 || cp == 91 || cp == 93 || cp == 123 || cp == 125 || cp == 44 || cp == 59
+}
+
+@no_alloc
+@no_suspend
+fn cell_cp(cells_ptr: usize, idx: u32) -> u32 {
+    return unsafe { ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), idx as i64) }.codepoint
+}
+
+@no_alloc
+@no_suspend
+fn classify_token_span(cells_ptr: usize, start: u32, end: u32) -> u32 {
+    if end <= start { return 0 }
+    let len = end - start
+
+    // 1. URL: http:// or https://
+    if len >= 10 && cell_cp(cells_ptr, start) == 104 && cell_cp(cells_ptr, start + 1) == 116 &&
+        cell_cp(cells_ptr, start + 2) == 116 && cell_cp(cells_ptr, start + 3) == 112 {
+        if cell_cp(cells_ptr, start + 4) == 58 && cell_cp(cells_ptr, start + 5) == 47 && cell_cp(cells_ptr, start + 6) == 47 {
+            return HINT_KIND_URL
+        }
+        if len >= 11 && cell_cp(cells_ptr, start + 4) == 115 && cell_cp(cells_ptr, start + 5) == 58 &&
+            cell_cp(cells_ptr, start + 6) == 47 && cell_cp(cells_ptr, start + 7) == 47 {
+            return HINT_KIND_URL
+        }
+    }
+
+    // 2. IPv4 (a.b.c.d with optional :port)
+    let mut dots: u32 = 0
+    let mut oct_val: u32 = 0
+    let mut oct_digits: u32 = 0
+    let mut ipv4_ok = true
+    let mut i = start
+    while i < end {
+        let cp = cell_cp(cells_ptr, i)
+        if cp == 58 && dots == 3 && oct_digits > 0 && oct_val <= 255 {
+            break // optional :port
+        }
+        if cp == 46 {
+            if oct_digits == 0 || oct_val > 255 || dots >= 3 { ipv4_ok = false; break }
+            dots = dots + 1
+            oct_val = 0
+            oct_digits = 0
+        } else if cp >= 48 && cp <= 57 {
+            oct_val = (oct_val * 10) + (cp - 48)
+            oct_digits = oct_digits + 1
+            if oct_digits > 3 || oct_val > 255 { ipv4_ok = false; break }
+        } else {
+            ipv4_ok = false
+            break
+        }
+        i = i + 1
+    }
+    if ipv4_ok && dots == 3 && oct_digits > 0 && oct_val <= 255 {
+        return HINT_KIND_IP
+    }
+
+    // 3. IPv6 (contains at least 2 colons, only hex + ':')
+    let mut colons: u32 = 0
+    let mut ipv6_ok = (len >= 3)
+    i = start
+    while i < end && ipv6_ok {
+        let cp = cell_cp(cells_ptr, i)
+        if cp == 58 { colons = colons + 1 }
+        else if !is_hex_any(cp) { ipv6_ok = false }
+        i = i + 1
+    }
+    if ipv6_ok && colons >= 2 {
+        return HINT_KIND_IP
+    }
+
+    // 4. Git Commit SHA (7..40 lowercase hex chars, at least 1 digit & 1 a-f letter, or >= 12 hex)
+    if len >= 7 && len <= 40 {
+        let mut all_hex = true
+        let mut has_digit = false
+        let mut has_alpha = false
+        i = start
+        while i < end {
+            let cp = cell_cp(cells_ptr, i)
+            if !is_hex_lower_or_digit(cp) { all_hex = false; break }
+            if cp >= 48 && cp <= 57 { has_digit = true } else { has_alpha = true }
+            i = i + 1
+        }
+        if all_hex && ((has_digit && has_alpha) || len >= 12) {
+            return HINT_KIND_GIT_SHA
+        }
+    }
+
+    // 5. File path (contains '/' or '\', e.g., src/main.kova:42:10, ./foo, /etc/hosts, C:\foo\bar)
+    let mut has_slash = false
+    let mut has_alnum = false
+    i = start
+    while i < end {
+        let cp = cell_cp(cells_ptr, i)
+        if cp == 47 || cp == 92 { has_slash = true }
+        if (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) { has_alnum = true }
+        i = i + 1
+    }
+    if has_slash && has_alnum && len >= 3 {
+        return HINT_KIND_PATH
+    }
+
+    return 0
+}
+
+@io
+fn assign_prefix_free_labels(hints_ptr: usize, count: u32) -> void {
+    if hints_ptr == 0 || count == 0 { return }
+    let mut n_prefix: u32 = 0
+    if count > 26 {
+        n_prefix = (count - 26 + 24) / 25
+        if n_prefix > 26 { n_prefix = 26 }
+    }
+    let n_single: u32 = 26 - n_prefix
+
+    let mut i: u32 = 0
+    unsafe {
+        while i < count {
+            let mut e = ptr_load[QuickHintEntryC](builtin.bitcast[i64](hints_ptr), i as i64)
+            if i < n_single {
+                e.label0 = hint_alphabet_byte(i)
+                e.label1 = 0
+                e.label_len = 1
+            } else {
+                let rem = i - n_single
+                let p_idx = n_single + (rem / 26)
+                let s_idx = rem % 26
+                e.label0 = hint_alphabet_byte(if p_idx < 26 { p_idx } else { 25 })
+                e.label1 = hint_alphabet_byte(s_idx)
+                e.label_len = 2
+            }
+            ptr_store[QuickHintEntryC](builtin.bitcast[i64](hints_ptr), i as i64, e)
+            i = i + 1
+        }
+    }
+}
+
+@io
+pub fn quick_hints_scan_viewport_obj(hints_ptr: usize, session_ptr: usize) -> u32 {
+    if hints_ptr == 0 || session_ptr == 0 { return 0 }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    let mut st = unsafe { ptr_load[QuickHintsStateObj](builtin.bitcast[i64](hints_ptr), 0) }
+    if st.hints_ptr == 0 || s.cols == 0 || s.rows == 0 { return 0 }
+
+    let (sc_ptr, sc_cap) = ensure_scratch_cells(st.scratch_cells_ptr, st.scratch_cells_cap, s.cols as usize)
+    st.scratch_cells_ptr = sc_ptr
+    st.scratch_cells_cap = sc_cap
+    if sc_ptr == 0 { return 0 }
+
+    st.hint_count = 0
+    st.prefix_char = 0
+    st.text_pool.clear()
+
+    let off: i64 = if s.use_alternate { 0 } else { s.viewport_scroll_offset as i64 }
+    let mut r: u32 = 0
+    while r < s.rows && (st.hint_count as usize) < MAX_QUICK_HINTS {
+        let hist_r: i64 = (r as i64) - off
+        if materialize_history_row(s, hist_r, sc_ptr) {
+            let mut c: u32 = 0
+            while c < s.cols && (st.hint_count as usize) < MAX_QUICK_HINTS {
+                while c < s.cols && is_token_delim(cell_cp(sc_ptr, c)) {
+                    c = c + 1
+                }
+                if c >= s.cols { break }
+                let start = c
+                while c < s.cols && !is_token_delim(cell_cp(sc_ptr, c)) {
+                    c = c + 1
+                }
+                let mut end = c
+                // Strip trailing sentence punctuation '.' or ':'
+                while end > start && (cell_cp(sc_ptr, end - 1) == 46 || cell_cp(sc_ptr, end - 1) == 58) {
+                    end = end - 1
+                }
+                let kind = classify_token_span(sc_ptr, start, end)
+                if kind != 0 {
+                    let text_off = builtin.truncate[u32](st.text_pool.len)
+                    st.text_pool = extract_row_utf8_trimmed(sc_ptr, start, end - 1, s.cols, st.text_pool)
+                    let text_len = builtin.truncate[u32](st.text_pool.len) - text_off
+                    let _ = st.text_pool.push_u8(0)
+                    unsafe {
+                        ptr_store[QuickHintEntryC](builtin.bitcast[i64](st.hints_ptr), st.hint_count as i64, QuickHintEntryC {
+                            kind: kind,
+                            viewport_row: r,
+                            start_col: start,
+                            end_col: end,
+                            label0: 0,
+                            label1: 0,
+                            label_len: 0,
+                            reserved: 0,
+                            text_off: text_off,
+                            text_len: text_len,
+                        })
+                    }
+                    st.hint_count = st.hint_count + 1
+                }
+            }
+        }
+        r = r + 1
+    }
+
+    assign_prefix_free_labels(st.hints_ptr, st.hint_count)
+    st.active = (st.hint_count > 0)
+    st.generation = st.generation + 1
+    let cnt = st.hint_count
+    unsafe { ptr_store[QuickHintsStateObj](builtin.bitcast[i64](hints_ptr), 0, st) }
+    return cnt
+}
+
+@io
+pub fn quick_hints_handle_key_obj(
+    hints_ptr: usize,
+    key_code: u32,
+    modifiers: u8,
+) -> u32 {
+    if hints_ptr == 0 { return HINT_ACT_NONE }
+    let mut st = unsafe { ptr_load[QuickHintsStateObj](builtin.bitcast[i64](hints_ptr), 0) }
+    if !st.active { return HINT_ACT_NONE }
+
+    if key_code == KEY_ESCAPE || key_code == 27 {
+        quick_hints_exit_obj(hints_ptr)
+        return HINT_ACT_CANCELED
+    }
+    if key_code < 65 || (key_code > 90 && key_code < 97) || key_code > 122 {
+        return HINT_ACT_NONE
+    }
+    let shift = ((modifiers & 0x01) != 0) || (key_code >= 65 && key_code <= 90)
+    let ch: u8 = ascii_lower_u8(builtin.truncate[u8](key_code))
+
+    if st.prefix_char == 0 {
+        // Check exact 1-letter match first
+        let mut i: u32 = 0
+        let mut has_prefix = false
+        unsafe {
+            while i < st.hint_count {
+                let e = ptr_load[QuickHintEntryC](builtin.bitcast[i64](st.hints_ptr), i as i64)
+                if e.label_len == 1 && e.label0 == ch {
+                    let tptr = st.text_pool.ptr.wrapping_add(e.text_off as usize)
+                    let tlen = e.text_len as usize
+                    st.last_matched.clear()
+                    let _ = st.last_matched.set_bytes(tptr, tlen)
+                    if !shift {
+                        let _ = kova_pal_clipboard_set_utf8(tptr, tlen)
+                    }
+                    st.active = false
+                    st.prefix_char = 0
+                    st.hint_count = 0
+                    st.generation = st.generation + 1
+                    ptr_store[QuickHintsStateObj](builtin.bitcast[i64](hints_ptr), 0, st)
+                    return if shift { HINT_ACT_OPEN_OR_PASTE } else { HINT_ACT_COPIED }
+                }
+                if e.label_len == 2 && e.label0 == ch {
+                    has_prefix = true
+                }
+                i = i + 1
+            }
+        }
+        if has_prefix {
+            st.prefix_char = ch
+            st.generation = st.generation + 1
+            unsafe { ptr_store[QuickHintsStateObj](builtin.bitcast[i64](hints_ptr), 0, st) }
+            return HINT_ACT_PREFIX
+        }
+        quick_hints_exit_obj(hints_ptr)
+        return HINT_ACT_CANCELED
+    }
+
+    // Second char of a 2-letter label
+    let p0 = st.prefix_char
+    let mut i: u32 = 0
+    unsafe {
+        while i < st.hint_count {
+            let e = ptr_load[QuickHintEntryC](builtin.bitcast[i64](st.hints_ptr), i as i64)
+            if e.label_len == 2 && e.label0 == p0 && e.label1 == ch {
+                let tptr = st.text_pool.ptr.wrapping_add(e.text_off as usize)
+                let tlen = e.text_len as usize
+                st.last_matched.clear()
+                let _ = st.last_matched.set_bytes(tptr, tlen)
+                if !shift {
+                    let _ = kova_pal_clipboard_set_utf8(tptr, tlen)
+                }
+                st.active = false
+                st.prefix_char = 0
+                st.hint_count = 0
+                st.generation = st.generation + 1
+                ptr_store[QuickHintsStateObj](builtin.bitcast[i64](hints_ptr), 0, st)
+                return if shift { HINT_ACT_OPEN_OR_PASTE } else { HINT_ACT_COPIED }
+            }
+            i = i + 1
+        }
+    }
+    quick_hints_exit_obj(hints_ptr)
+    return HINT_ACT_CANCELED
+}
