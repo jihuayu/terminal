@@ -1,0 +1,156 @@
+//! Pure-Kova Embeddable TerminalView SDK & 100-Cycle Zero-Leak Tests (TERMINA-24).
+
+package tests.sdk.test_terminal_sdk
+
+import x.infra.render.{RectF}
+import x.terminal.sdk.{
+    FocusOwnerKind, KeyRouteDecision, TERMINAL_SDK_ABI_VERSION,
+    TerminalSdkConfig, TerminalSdkHostContext, terminal_sdk_abi_version,
+    terminal_sdk_query_capabilities, terminal_sdk_verify_abi_compat,
+}
+import x.terminal.view.multipane_embed_profile.{EmbedCapabilityLevel, EmbedHostTarget}
+
+@test("TERMINA-24: frozen SDK ABI, zero-singleton isolation, 2 independent + 1 mirror shared GPU/atlas & focus arbitration")
+fn test_sdk_embed_and_focus_arbitration() {
+    assert(terminal_sdk_abi_version() == TERMINAL_SDK_ABI_VERSION)
+    assert(terminal_sdk_verify_abi_compat(TERMINAL_SDK_ABI_VERSION))
+    assert(!terminal_sdk_verify_abi_compat(0))
+    assert(!terminal_sdk_verify_abi_compat(999))
+
+    let desktop_caps = terminal_sdk_query_capabilities(EmbedHostTarget.DesktopNativeGpu)
+    let web_caps = terminal_sdk_query_capabilities(EmbedHostTarget.BrowserWasmWebGpu)
+    assert(desktop_caps.links_desktop_native_binary)
+    assert(desktop_caps.local_os_pty_spawn == EmbedCapabilityLevel.Supported)
+    assert(!web_caps.links_desktop_native_binary)
+    assert(web_caps.local_os_pty_spawn == EmbedCapabilityLevel.Unsupported)
+
+    // Two independent host contexts prove zero global singletons
+    let mut host_a = TerminalSdkHostContext.create(1, EmbedHostTarget.DesktopNativeGpu, 0x1001, 0x2002)
+    let mut host_b = TerminalSdkHostContext.create(2, EmbedHostTarget.DesktopNativeGpu, 0x3003, 0x4004)
+    assert(host_a.supports_local_pty())
+    assert(host_a.shared_gpu_device_id != host_b.shared_gpu_device_id)
+
+    // Embed 2 independent TerminalView instances + 2 mirrors (1 read-only, 1 interactive) sharing one GPU/atlas
+    let t1 = host_a.spawn_instance(TerminalSdkConfig { cols: 100, rows: 30 }, true)
+    let t2 = host_a.spawn_instance(TerminalSdkConfig { cols: 80, rows: 24 }, false)
+    let m1 = host_a.attach_mirror(t1, false, true)
+    let m2 = host_a.attach_mirror(t1, true, true)
+    assert(t1 > 0 && t2 > 0 && t1 != t2)
+    assert(m1 > 0 && m2 > 0 && m1 != m2)
+    assert(host_a.live_instances == 2 && host_a.live_mirrors == 2)
+    assert(host_b.active_handle_count() == 0)
+
+    let inst1 = host_a.get_instance(t1) ?? { assert(false); return }
+    let inst2 = host_a.get_instance(t2) ?? { assert(false); return }
+    let mir1 = host_a.get_mirror(m1) ?? { assert(false); return }
+    assert(inst1.shared_gpu_device_id == 0x1001 && inst1.shared_glyph_atlas_id == 0x2002)
+    assert(inst2.shared_gpu_device_id == 0x1001 && inst2.shared_glyph_atlas_id == 0x2002)
+    assert(mir1.shared_gpu_device_id == 0x1001 && mir1.shared_glyph_atlas_id == 0x2002)
+    assert(mir1.source_session_id == inst1.session_id)
+    assert(inst1.session_id != inst2.session_id)
+    assert(inst1.active_mirror_count == 2)
+
+    // Conflict-free focus arbitration with host native inputs & splitters
+    assert(host_a.focus_host_control(FocusOwnerKind.HostNativeInput, 9001))
+    assert(host_a.focus.ime_owner_id == 9001)
+    assert(host_a.route_key_event(t1) == KeyRouteDecision.YieldToHostControl)
+    assert(host_a.route_key_event(m2) == KeyRouteDecision.YieldToHostControl)
+
+    assert(host_a.focus_host_control(FocusOwnerKind.HostSplitter, 9002))
+    assert(host_a.focus.ime_owner_id == 0)
+    assert(host_a.route_key_event(t1) == KeyRouteDecision.YieldToHostControl)
+
+    assert(host_a.focus_instance(t1))
+    assert(host_a.focus.ime_owner_id == t1)
+    assert(host_a.route_key_event(t1) == KeyRouteDecision.DeliverToTerminalInstance)
+    assert(host_a.route_key_event(t2) == KeyRouteDecision.YieldToHostControl)
+
+    // Read-only mirror never steals keystrokes; interactive mirror accepts them
+    assert(host_a.focus_mirror(m1))
+    assert(host_a.focus.ime_owner_id == 0)
+    assert(host_a.route_key_event(m1) == KeyRouteDecision.YieldToHostControl)
+
+    assert(host_a.focus_mirror(m2))
+    assert(host_a.focus.ime_owner_id == m2)
+    assert(host_a.route_key_event(m2) == KeyRouteDecision.DeliverToTerminalMirror)
+
+    // Feed t1 -> marks t1 + m1 + m2 dirty; t2 is hidden and skips GPU render
+    assert(host_a.feed_instance_bytes(t1, 256))
+    assert(host_a.feed_instance_bytes(t2, 64))
+    assert(host_a.set_mirror_scroll_offset(m1, 42))
+    let pass1 = host_a.render_shared_frame_pass()
+    assert(pass1.instances_rendered == 1)
+    assert(pass1.mirrors_rendered == 2)
+    assert(pass1.hidden_skipped == 1)
+    assert(pass1.total_rendered == 3)
+    assert(pass1.shared_gpu_device_id == 0x1001 && pass1.shared_glyph_atlas_id == 0x2002)
+
+    // Second idle pass with no new bytes renders 0 surfaces
+    let pass_idle = host_a.render_shared_frame_pass()
+    assert(pass_idle.total_rendered == 0 && pass_idle.hidden_skipped == 1)
+
+    // Independent mirror scroll offset & resize coalescing/propagation
+    let mir1_after = host_a.get_mirror(m1) ?? { assert(false); return }
+    let mir2_after = host_a.get_mirror(m2) ?? { assert(false); return }
+    assert(mir1_after.scroll_offset_lines == 42 && mir2_after.scroll_offset_lines == 0)
+
+    let same_bounds = RectF { x: 0.0, y: 0.0, w: 812.0, h: 522.0 }
+    assert(!host_a.resize_instance_bounds(t1, same_bounds))
+    let bigger_bounds = RectF { x: 0.0, y: 0.0, w: 972.0, h: 692.0 }
+    assert(host_a.resize_instance_bounds(t1, bigger_bounds))
+    let mir1_resized = host_a.get_mirror(m1) ?? { assert(false); return }
+    assert(mir1_resized.cols == 120 && mir1_resized.rows == 40)
+
+    // Real TerminalView UiNode mounting works for both instance and mirror
+    let _v1 = host_a.build_instance_view(t1) ?? { assert(false); return }
+    let _vm = host_a.build_mirror_view(m1) ?? { assert(false); return }
+
+    // Destroying m1 preserves t1; destroying t1 auto-detaches m2 and clears dangling focus!
+    assert(host_a.destroy_mirror(m1))
+    let inst1_mid = host_a.get_instance(t1) ?? { assert(false); return }
+    assert(inst1_mid.alive && inst1_mid.active_mirror_count == 1)
+
+    assert(host_a.destroy_instance(t1))
+    assert(host_a.live_mirrors == 0)
+    assert(host_a.focus.owner_kind == FocusOwnerKind.Unfocused)
+    assert(host_a.route_key_event(m2) == KeyRouteDecision.IgnoreUnfocused)
+
+    assert(host_a.destroy_instance(t2))
+    assert(host_a.active_handle_count() == 0)
+
+    host_b.destroy()
+    host_a.destroy()
+}
+
+@test("TERMINA-24: 100-cycle open/feed/render/destroy zero-leak & bounded slot reuse")
+fn test_sdk_100_cycle_zero_leak() {
+    let mut host = TerminalSdkHostContext.create(7, EmbedHostTarget.DesktopNativeGpu, 0xAAAA, 0xBBBB)
+    let mut cycle: u32 = 0
+    while cycle < 100 {
+        let inst_id = host.spawn_instance(TerminalSdkConfig { cols: 80, rows: 24 }, true)
+        assert(inst_id > 0)
+        let mir_id = host.attach_mirror(inst_id, false, true)
+        assert(mir_id > 0)
+        assert(host.focus_instance(inst_id))
+        assert(host.feed_instance_bytes(inst_id, 512))
+        let st = host.render_shared_frame_pass()
+        assert(st.instances_rendered == 1 && st.mirrors_rendered == 1)
+        assert(host.destroy_instance(inst_id))
+        assert(host.active_handle_count() == 0)
+        assert(host.focus.owner_kind == FocusOwnerKind.Unfocused)
+        cycle = cycle + 1
+    }
+
+    let ledger = host.resource_ledger()
+    assert(ledger.live_instances == 0 && ledger.live_mirrors == 0 && ledger.active_handles == 0)
+    assert(ledger.total_instances_created == 100 && ledger.total_instances_destroyed == 100)
+    assert(ledger.total_mirrors_created == 100 && ledger.total_mirrors_destroyed == 100)
+    // Slot reuse keeps internal Vec capacity O(concurrent), never O(100)!
+    assert(ledger.instance_slot_capacity <= 2 && ledger.mirror_slot_capacity <= 2)
+    host.destroy()
+}
+
+fn main() {
+    test_sdk_embed_and_focus_arbitration()
+    test_sdk_100_cycle_zero_leak()
+}

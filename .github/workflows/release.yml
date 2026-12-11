@@ -1,0 +1,188 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.1.0)'
+        required: false
+        default: 'v0.1.0-dev'
+
+permissions:
+  contents: write
+
+jobs:
+  build-package:
+    name: Build & Package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-26
+            arch: arm64
+            platform: macos
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            arch: x86_64
+            platform: linux
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            platform: linux
+          - target: windows-x86_64
+            os: windows-2022
+            arch: x86_64
+            platform: windows
+
+    steps:
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "version=${{ inputs.version || 'v0.1.0-dev' }}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout jihuayu/terminal
+        uses: actions/checkout@v4
+
+      - name: Checkout public kova-pl/ui dependency
+        uses: actions/checkout@v4
+        with:
+          repository: kova-pl/ui
+          path: deps/kova-ui
+
+      - name: Install Kova SDK
+        uses: kova-pl/setup-kova@main
+        with:
+          channel: nightly
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Linux system libraries & packagers
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libicu-dev libpango1.0-dev libwebp-dev pkg-config \
+            ninja-build zstd ncurses-bin dpkg
+
+      - name: Install macOS system libraries & packagers
+        if: matrix.platform == 'macos'
+        run: brew install pango webp pkgconf ninja
+
+      - name: Configure & Build (POSIX)
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          KOVA_BIN="$(command -v kova)"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DKOVA_UI_DIR="${PWD}/deps/kova-ui" \
+            -DKOVA_TERMINAL_KOVA_BIN="${KOVA_BIN}"
+          cmake --build build --parallel
+
+      - name: Run SDK Tests, Cold-Start Smoke & Warp Perf Baseline (POSIX)
+        if: matrix.platform != 'windows'
+        shell: bash
+        run: |
+          ./build/kova-terminal --version
+          ./build/kova-terminal --smoke
+          ./build/kova_terminal_sdk_tests
+          ./build/kova_terminal_warp_bench --suite=core
+
+      - name: Package Linux (.tar.zst + .deb)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          bash packaging/linux/package_linux.sh \
+            "${PWD}/build/kova-terminal" \
+            "${{ steps.ver.outputs.version }}" \
+            "${{ matrix.arch }}" \
+            "${PWD}/dist/${{ matrix.target }}"
+
+      - name: Package macOS (.app + .dmg)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          bash packaging/macos/package_macos.sh \
+            "${PWD}/build/kova-terminal" \
+            "${{ steps.ver.outputs.version }}" \
+            "${{ matrix.arch }}" \
+            "${PWD}/dist/${{ matrix.target }}"
+
+      - name: Configure, Build, Smoke, Perf & Package (Windows x86_64)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $kovaBin = (Get-Command kova).Source
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DKOVA_UI_DIR="$PWD/deps/kova-ui" `
+            -DKOVA_TERMINAL_KOVA_BIN="$kovaBin"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          .\build\kova-terminal.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\kova-terminal.exe --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\kova_terminal_sdk_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\kova_terminal_warp_bench.exe --suite=core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          pwsh -NoProfile -File packaging/windows/package_windows.ps1 `
+            -BinaryPath "$PWD\build\kova-terminal.exe" `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -OutputDir "$PWD\dist\${{ matrix.target }}"
+
+      - name: Upload platform release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Aggregate Checksums & Publish Release
+    needs: build-package
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Aggregate release files and canonical SHA256SUMS.txt
+        shell: bash
+        run: |
+          mkdir -p release-out
+          find release-artifacts -type f ! -name 'SHA256SUMS.txt' ! -name '*.iss' -exec cp -v {} release-out/ \;
+          (
+            cd release-out
+            sha256sum * > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          cat release-out/SHA256SUMS.txt
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-combined-checksums
+          path: release-out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-out/*

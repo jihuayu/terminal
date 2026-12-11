@@ -1,0 +1,1066 @@
+//! Frozen Embeddable `TerminalView` SDK Facade (TERMINA-24 / Term F04).
+//!
+//! Public, versioned, zero-global-singleton host integration package designed for
+//! downstream applications (Relay, Kova Editor, IDEs, and custom workbenches).
+//!
+//! Architectural Guarantees:
+//!   1. Zero global singletons: every resource and focus owner lives inside an
+//!      explicit caller-owned `TerminalSdkHostContext`. Multiple host contexts
+//!      coexist in one process with complete isolation.
+//!   2. Multi-instance + mirrored views on one shared GPU device & glyph atlas:
+//!      independent `EmbeddedTerminalInstance` handles and live
+//!      `EmbeddedTerminalMirror` projections share one GPU device/atlas ID and
+//!      coalesce rendering into a single visible-only frame pass.
+//!   3. Conflict-free focus arbitration: host native text inputs and splitters
+//!      explicitly claim/yield focus alongside embedded terminal surfaces so
+//!      keystrokes and IME composition never collide.
+//!   4. Deterministic lifecycle: destroying a mirror preserves its source
+//!      instance; destroying a source instance cleanly detaches all mirrors and
+//!      clears focus; slot reuse keeps memory bounded across 100+ open/close
+//!      cycles.
+
+package x.terminal.sdk
+
+import std.collections.{Vec}
+import x.infra.render.{RectF}
+import x.terminal.view.multipane_embed_profile.{
+    EmbedCapabilityLevel, EmbedHostTarget, TerminalEmbedCapabilityProfile,
+    query_terminal_embed_profile,
+}
+import x.terminal.view.terminal_view.{
+    MonospaceCellMetrics, TerminalFrameSyncState, TerminalGridGeometry, TerminalView,
+    TerminalViewProps, derive_terminal_grid_geometry, frame_sync_create,
+    frame_sync_plan_resize,
+}
+import x.ui.{Style, UiNode}
+
+// =============================================================================
+// Frozen SDK Version & Compatibility Contract
+// =============================================================================
+
+pub const TERMINAL_SDK_ABI_VERSION: u32 = 1
+pub const TERMINAL_SDK_MIN_COMPAT_ABI: u32 = 1
+pub const TERMINAL_SDK_SEMVER: String = "1.0.0"
+pub const TERMINAL_SDK_MAX_INSTANCES_PER_HOST: u32 = 64
+pub const TERMINAL_SDK_MAX_MIRRORS_PER_HOST: u32 = 64
+
+@pure
+@no_alloc
+@no_suspend
+pub fn terminal_sdk_abi_version() -> u32 {
+    return TERMINAL_SDK_ABI_VERSION
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn terminal_sdk_verify_abi_compat(requested_abi: u32) -> bool {
+    return requested_abi >= TERMINAL_SDK_MIN_COMPAT_ABI && requested_abi <= TERMINAL_SDK_ABI_VERSION
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn terminal_sdk_query_capabilities(target: EmbedHostTarget) -> TerminalEmbedCapabilityProfile {
+    return query_terminal_embed_profile(target)
+}
+
+// =============================================================================
+// Focus Arbitration (Host Native Inputs / Splitters vs Embedded Terminals)
+// =============================================================================
+
+pub enum FocusOwnerKind {
+    Unfocused,
+    HostNativeInput,
+    HostSplitter,
+    TerminalInstance,
+    TerminalMirror,
+}
+
+pub struct FocusArbitrationState {
+    pub owner_kind: FocusOwnerKind = FocusOwnerKind.Unfocused,
+    pub owner_id: u64 = 0,
+    pub focus_epoch: u64 = 0,
+    pub ime_owner_id: u64 = 0,
+}
+
+pub enum KeyRouteDecision {
+    DeliverToTerminalInstance,
+    DeliverToTerminalMirror,
+    YieldToHostControl,
+    IgnoreUnfocused,
+}
+
+// =============================================================================
+// Frozen Embedded Instance & Mirror Types
+// =============================================================================
+
+pub struct TerminalSdkConfig {
+    pub cols: u32 = 80,
+    pub rows: u32 = 24,
+    pub font_size_px: f32 = 14.0,
+    pub padding_px: f32 = 6.0,
+    pub cell_width_px: f32 = 8.0,
+    pub cell_height_px: f32 = 17.0,
+    pub baseline_px: f32 = 13.0,
+    pub scrollback_max_lines: u32 = 10000,
+    pub scrollback_max_bytes: u64 = 33554432,
+    pub read_only: bool = false,
+    pub theme_name: String = "kova-dark",
+    pub role_description: String = "Embedded Terminal Surface",
+}
+
+pub struct EmbeddedTerminalInstance {
+    pub instance_id: u64,
+    pub session_id: u64,
+    pub shared_gpu_device_id: u64,
+    pub shared_glyph_atlas_id: u64,
+    pub cols: u32,
+    pub rows: u32,
+    pub visible: bool,
+    pub alive: bool,
+    pub read_only: bool,
+    pub dirty_repaint: bool,
+    pub frame_epoch: u64,
+    pub bytes_fed: u64,
+    pub frames_rendered: u64,
+    pub active_mirror_count: u32,
+    pub font_size_px: f32,
+    pub padding_px: f32,
+    pub cell_metrics: MonospaceCellMetrics,
+    pub sync_state: TerminalFrameSyncState,
+    pub role_description: String,
+}
+
+impl EmbeddedTerminalInstance {
+    @pure
+    @no_suspend
+    pub fn build_view_props(self) -> TerminalViewProps {
+        return TerminalViewProps {
+            session_id: self.session_id,
+            style: Style {},
+            font_size: self.font_size_px,
+            padding_px: self.padding_px,
+            role_description: self.role_description,
+            on_key: None,
+            on_pointer: None,
+            on_wheel: None,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn mount_view(self) -> UiNode {
+        return TerminalView(self.build_view_props())
+    }
+}
+
+pub struct EmbeddedTerminalMirror {
+    pub mirror_id: u64,
+    pub source_instance_id: u64,
+    pub source_session_id: u64,
+    pub shared_gpu_device_id: u64,
+    pub shared_glyph_atlas_id: u64,
+    pub cols: u32,
+    pub rows: u32,
+    pub scroll_offset_lines: u32,
+    pub visible: bool,
+    pub alive: bool,
+    pub interactive_input: bool,
+    pub dirty_repaint: bool,
+    pub frames_rendered: u64,
+    pub last_synced_epoch: u64,
+    pub font_size_px: f32,
+    pub padding_px: f32,
+    pub role_description: String,
+}
+
+impl EmbeddedTerminalMirror {
+    @pure
+    @no_suspend
+    pub fn build_view_props(self) -> TerminalViewProps {
+        return TerminalViewProps {
+            session_id: self.source_session_id,
+            style: Style {},
+            font_size: self.font_size_px,
+            padding_px: self.padding_px,
+            role_description: self.role_description,
+            on_key: None,
+            on_pointer: None,
+            on_wheel: None,
+        }
+    }
+
+    @pure
+    @no_suspend
+    pub fn mount_view(self) -> UiNode {
+        return TerminalView(self.build_view_props())
+    }
+}
+
+pub struct SharedFramePassStats {
+    pub instances_rendered: u32,
+    pub mirrors_rendered: u32,
+    pub hidden_skipped: u32,
+    pub total_rendered: u32,
+    pub shared_gpu_device_id: u64,
+    pub shared_glyph_atlas_id: u64,
+}
+
+pub struct TerminalSdkResourceLedger {
+    pub live_instances: u32,
+    pub live_mirrors: u32,
+    pub active_handles: u32,
+    pub instance_slot_capacity: u32,
+    pub mirror_slot_capacity: u32,
+    pub total_instances_created: u64,
+    pub total_instances_destroyed: u64,
+    pub total_mirrors_created: u64,
+    pub total_mirrors_destroyed: u64,
+    pub shared_gpu_device_id: u64,
+    pub shared_glyph_atlas_id: u64,
+}
+
+// =============================================================================
+// Zero-Global-Singleton Host Context
+// =============================================================================
+
+pub struct TerminalSdkHostContext {
+    pub abi_version: u32,
+    pub host_id: u64,
+    pub target: EmbedHostTarget,
+    pub capability_profile: TerminalEmbedCapabilityProfile,
+    pub shared_gpu_device_id: u64,
+    pub shared_glyph_atlas_id: u64,
+    pub next_handle_id: u64,
+    pub focus: FocusArbitrationState,
+    pub instances: Vec[EmbeddedTerminalInstance],
+    pub mirrors: Vec[EmbeddedTerminalMirror],
+    pub total_instances_created: u64,
+    pub total_instances_destroyed: u64,
+    pub total_mirrors_created: u64,
+    pub total_mirrors_destroyed: u64,
+    pub live_instances: u32,
+    pub live_mirrors: u32,
+    pub total_frame_passes: u64,
+}
+
+impl TerminalSdkHostContext {
+    pub fn create(
+        host_id: u64,
+        target: EmbedHostTarget,
+        shared_gpu_device_id: u64,
+        shared_glyph_atlas_id: u64,
+    ) -> TerminalSdkHostContext {
+        let profile = query_terminal_embed_profile(target)
+        return TerminalSdkHostContext {
+            abi_version: TERMINAL_SDK_ABI_VERSION,
+            host_id: host_id,
+            target: target,
+            capability_profile: profile,
+            shared_gpu_device_id: shared_gpu_device_id,
+            shared_glyph_atlas_id: shared_glyph_atlas_id,
+            next_handle_id: 1,
+            focus: FocusArbitrationState {},
+            instances: Vec[EmbeddedTerminalInstance].new(),
+            mirrors: Vec[EmbeddedTerminalMirror].new(),
+            total_instances_created: 0,
+            total_instances_destroyed: 0,
+            total_mirrors_created: 0,
+            total_mirrors_destroyed: 0,
+            live_instances: 0,
+            live_mirrors: 0,
+            total_frame_passes: 0,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let TerminalSdkHostContext { instances, mirrors, .. } = self
+        instances.destroy()
+        mirrors.destroy()
+    }
+
+    pub fn supports_local_pty(self) -> bool {
+        return self.capability_profile.local_os_pty_spawn != EmbedCapabilityLevel.Unsupported
+    }
+
+    pub fn active_handle_count(self) -> u32 {
+        return self.live_instances + self.live_mirrors
+    }
+
+    pub fn resource_ledger(self) -> TerminalSdkResourceLedger {
+        return TerminalSdkResourceLedger {
+            live_instances: self.live_instances,
+            live_mirrors: self.live_mirrors,
+            active_handles: self.live_instances + self.live_mirrors,
+            instance_slot_capacity: builtin.lossy_to[u32](self.instances.len()),
+            mirror_slot_capacity: builtin.lossy_to[u32](self.mirrors.len()),
+            total_instances_created: self.total_instances_created,
+            total_instances_destroyed: self.total_instances_destroyed,
+            total_mirrors_created: self.total_mirrors_created,
+            total_mirrors_destroyed: self.total_mirrors_destroyed,
+            shared_gpu_device_id: self.shared_gpu_device_id,
+            shared_glyph_atlas_id: self.shared_glyph_atlas_id,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Instance & Mirror Lifecycle (Slot-Reusing, Bounded Memory Across 100+ Cycles)
+    // -------------------------------------------------------------------------
+
+    pub fn spawn_instance(mut self, cfg: TerminalSdkConfig, visible: bool) -> u64 {
+        if self.live_instances >= TERMINAL_SDK_MAX_INSTANCES_PER_HOST {
+            return 0
+        }
+        let id = self.next_handle_id
+        self.next_handle_id = self.next_handle_id + 1
+        let cols: u32 = if cfg.cols < 2 { 2 } else { cfg.cols }
+        let rows: u32 = if cfg.rows < 1 { 1 } else { cfg.rows }
+        let metrics = MonospaceCellMetrics {
+            cell_width_px: cfg.cell_width_px,
+            cell_height_px: cfg.cell_height_px,
+            baseline_px: cfg.baseline_px,
+        }
+        let init_bounds = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: (builtin.lossy_to[f32](cols)) * metrics.cell_width_px + cfg.padding_px * 2.0,
+            h: (builtin.lossy_to[f32](rows)) * metrics.cell_height_px + cfg.padding_px * 2.0,
+        }
+        let sync = frame_sync_create(init_bounds, metrics, cfg.padding_px)
+        let inst = EmbeddedTerminalInstance {
+            instance_id: id,
+            session_id: (self.host_id * 1000000) + id,
+            shared_gpu_device_id: self.shared_gpu_device_id,
+            shared_glyph_atlas_id: self.shared_glyph_atlas_id,
+            cols: cols,
+            rows: rows,
+            visible: visible,
+            alive: true,
+            read_only: cfg.read_only,
+            dirty_repaint: visible,
+            frame_epoch: 1,
+            bytes_fed: 0,
+            frames_rendered: 0,
+            active_mirror_count: 0,
+            font_size_px: cfg.font_size_px,
+            padding_px: cfg.padding_px,
+            cell_metrics: metrics,
+            sync_state: sync,
+            role_description: cfg.role_description,
+        }
+
+        // Reuse any dead slot first so 100+ open/close cycles keep Vec length bounded!
+        let mut reused = false
+        let mut i: i64 = 0
+        while i < self.instances.len() {
+            let cur = self.instances.get(i) ?? { break }
+            if !cur.alive {
+                let _ = self.instances.set(i, inst)
+                reused = true
+                break
+            }
+            i = i + 1
+        }
+        if !reused {
+            self.instances.push(inst)
+        }
+        self.live_instances = self.live_instances + 1
+        self.total_instances_created = self.total_instances_created + 1
+        return id
+    }
+
+    pub fn attach_mirror(
+        mut self,
+        source_instance_id: u64,
+        interactive_input: bool,
+        visible: bool,
+    ) -> u64 {
+        if self.live_mirrors >= TERMINAL_SDK_MAX_MIRRORS_PER_HOST {
+            return 0
+        }
+        let mut src_idx: i64 = -1
+        let mut i: i64 = 0
+        while i < self.instances.len() {
+            let cur = self.instances.get(i) ?? { break }
+            if cur.alive && cur.instance_id == source_instance_id {
+                src_idx = i
+                break
+            }
+            i = i + 1
+        }
+        if src_idx < 0 {
+            return 0
+        }
+        let src = self.instances.get(src_idx) ?? { return 0 }
+        let mid = self.next_handle_id
+        self.next_handle_id = self.next_handle_id + 1
+
+        let mirror = EmbeddedTerminalMirror {
+            mirror_id: mid,
+            source_instance_id: src.instance_id,
+            source_session_id: src.session_id,
+            shared_gpu_device_id: self.shared_gpu_device_id,
+            shared_glyph_atlas_id: self.shared_glyph_atlas_id,
+            cols: src.cols,
+            rows: src.rows,
+            scroll_offset_lines: 0,
+            visible: visible,
+            alive: true,
+            interactive_input: interactive_input && !src.read_only,
+            dirty_repaint: visible,
+            frames_rendered: 0,
+            last_synced_epoch: src.frame_epoch,
+            font_size_px: src.font_size_px,
+            padding_px: src.padding_px,
+            role_description: "Mirrored Terminal Surface",
+        }
+
+        let _ = self.instances.set(src_idx, EmbeddedTerminalInstance {
+            instance_id: src.instance_id,
+            session_id: src.session_id,
+            shared_gpu_device_id: src.shared_gpu_device_id,
+            shared_glyph_atlas_id: src.shared_glyph_atlas_id,
+            cols: src.cols,
+            rows: src.rows,
+            visible: src.visible,
+            alive: src.alive,
+            read_only: src.read_only,
+            dirty_repaint: src.dirty_repaint,
+            frame_epoch: src.frame_epoch,
+            bytes_fed: src.bytes_fed,
+            frames_rendered: src.frames_rendered,
+            active_mirror_count: src.active_mirror_count + 1,
+            font_size_px: src.font_size_px,
+            padding_px: src.padding_px,
+            cell_metrics: src.cell_metrics,
+            sync_state: src.sync_state,
+            role_description: src.role_description,
+        })
+
+        let mut reused = false
+        let mut mi: i64 = 0
+        while mi < self.mirrors.len() {
+            let cur_m = self.mirrors.get(mi) ?? { break }
+            if !cur_m.alive {
+                let _ = self.mirrors.set(mi, mirror)
+                reused = true
+                break
+            }
+            mi = mi + 1
+        }
+        if !reused {
+            self.mirrors.push(mirror)
+        }
+        self.live_mirrors = self.live_mirrors + 1
+        self.total_mirrors_created = self.total_mirrors_created + 1
+        return mid
+    }
+
+    pub fn destroy_mirror(mut self, mirror_id: u64) -> bool {
+        let mut found_idx: i64 = -1
+        let mut mi: i64 = 0
+        while mi < self.mirrors.len() {
+            let m = self.mirrors.get(mi) ?? { break }
+            if m.alive && m.mirror_id == mirror_id {
+                found_idx = mi
+                break
+            }
+            mi = mi + 1
+        }
+        if found_idx < 0 {
+            return false
+        }
+        let m = self.mirrors.get(found_idx) ?? { return false }
+        let src_id = m.source_instance_id
+
+        let _ = self.mirrors.set(found_idx, EmbeddedTerminalMirror {
+            mirror_id: 0,
+            source_instance_id: 0,
+            source_session_id: 0,
+            shared_gpu_device_id: self.shared_gpu_device_id,
+            shared_glyph_atlas_id: self.shared_glyph_atlas_id,
+            cols: 0,
+            rows: 0,
+            scroll_offset_lines: 0,
+            visible: false,
+            alive: false,
+            interactive_input: false,
+            dirty_repaint: false,
+            frames_rendered: 0,
+            last_synced_epoch: 0,
+            font_size_px: 14.0,
+            padding_px: 0.0,
+            role_description: "",
+        })
+        if self.live_mirrors > 0 {
+            self.live_mirrors = self.live_mirrors - 1
+        }
+        self.total_mirrors_destroyed = self.total_mirrors_destroyed + 1
+
+        // Decrement source instance mirror counter cleanly
+        let mut ii: i64 = 0
+        while ii < self.instances.len() {
+            let inst = self.instances.get(ii) ?? { break }
+            if inst.alive && inst.instance_id == src_id {
+                let next_mc: u32 = if inst.active_mirror_count > 0 { inst.active_mirror_count - 1 } else { 0 }
+                let _ = self.instances.set(ii, EmbeddedTerminalInstance {
+                    instance_id: inst.instance_id,
+                    session_id: inst.session_id,
+                    shared_gpu_device_id: inst.shared_gpu_device_id,
+                    shared_glyph_atlas_id: inst.shared_glyph_atlas_id,
+                    cols: inst.cols,
+                    rows: inst.rows,
+                    visible: inst.visible,
+                    alive: inst.alive,
+                    read_only: inst.read_only,
+                    dirty_repaint: inst.dirty_repaint,
+                    frame_epoch: inst.frame_epoch,
+                    bytes_fed: inst.bytes_fed,
+                    frames_rendered: inst.frames_rendered,
+                    active_mirror_count: next_mc,
+                    font_size_px: inst.font_size_px,
+                    padding_px: inst.padding_px,
+                    cell_metrics: inst.cell_metrics,
+                    sync_state: inst.sync_state,
+                    role_description: inst.role_description,
+                })
+                break
+            }
+            ii = ii + 1
+        }
+
+        let _ = self.blur_if_owned(mirror_id)
+        return true
+    }
+
+    pub fn destroy_instance(mut self, instance_id: u64) -> bool {
+        let mut found_idx: i64 = -1
+        let mut ii: i64 = 0
+        while ii < self.instances.len() {
+            let inst = self.instances.get(ii) ?? { break }
+            if inst.alive && inst.instance_id == instance_id {
+                found_idx = ii
+                break
+            }
+            ii = ii + 1
+        }
+        if found_idx < 0 {
+            return false
+        }
+
+        // First detach & release every mirror bound to this instance
+        let mut mi: i64 = 0
+        while mi < self.mirrors.len() {
+            let m = self.mirrors.get(mi) ?? { break }
+            if m.alive && m.source_instance_id == instance_id {
+                let _ = self.destroy_mirror(m.mirror_id)
+            }
+            mi = mi + 1
+        }
+
+        let inst = self.instances.get(found_idx) ?? { return false }
+        let _ = self.instances.set(found_idx, EmbeddedTerminalInstance {
+            instance_id: 0,
+            session_id: 0,
+            shared_gpu_device_id: self.shared_gpu_device_id,
+            shared_glyph_atlas_id: self.shared_glyph_atlas_id,
+            cols: 0,
+            rows: 0,
+            visible: false,
+            alive: false,
+            read_only: false,
+            dirty_repaint: false,
+            frame_epoch: 0,
+            bytes_fed: 0,
+            frames_rendered: 0,
+            active_mirror_count: 0,
+            font_size_px: inst.font_size_px,
+            padding_px: inst.padding_px,
+            cell_metrics: inst.cell_metrics,
+            sync_state: inst.sync_state,
+            role_description: "",
+        })
+        if self.live_instances > 0 {
+            self.live_instances = self.live_instances - 1
+        }
+        self.total_instances_destroyed = self.total_instances_destroyed + 1
+        let _ = self.blur_if_owned(instance_id)
+        return true
+    }
+
+    // -------------------------------------------------------------------------
+    // Data Feed, Resize Coalescing, Mirror Scroll & Shared Frame Pass
+    // -------------------------------------------------------------------------
+
+    pub fn feed_instance_bytes(mut self, instance_id: u64, byte_count: u64) -> bool {
+        let mut ii: i64 = 0
+        while ii < self.instances.len() {
+            let inst = self.instances.get(ii) ?? { break }
+            if inst.alive && inst.instance_id == instance_id {
+                let next_epoch = inst.frame_epoch + 1
+                let _ = self.instances.set(ii, EmbeddedTerminalInstance {
+                    instance_id: inst.instance_id,
+                    session_id: inst.session_id,
+                    shared_gpu_device_id: inst.shared_gpu_device_id,
+                    shared_glyph_atlas_id: inst.shared_glyph_atlas_id,
+                    cols: inst.cols,
+                    rows: inst.rows,
+                    visible: inst.visible,
+                    alive: true,
+                    read_only: inst.read_only,
+                    dirty_repaint: true,
+                    frame_epoch: next_epoch,
+                    bytes_fed: inst.bytes_fed + byte_count,
+                    frames_rendered: inst.frames_rendered,
+                    active_mirror_count: inst.active_mirror_count,
+                    font_size_px: inst.font_size_px,
+                    padding_px: inst.padding_px,
+                    cell_metrics: inst.cell_metrics,
+                    sync_state: inst.sync_state,
+                    role_description: inst.role_description,
+                })
+
+                // Propagate dirty epoch to all attached live mirrors sharing this session
+                let mut mi: i64 = 0
+                while mi < self.mirrors.len() {
+                    let m = self.mirrors.get(mi) ?? { break }
+                    if m.alive && m.source_instance_id == instance_id {
+                        let _ = self.mirrors.set(mi, EmbeddedTerminalMirror {
+                            mirror_id: m.mirror_id,
+                            source_instance_id: m.source_instance_id,
+                            source_session_id: m.source_session_id,
+                            shared_gpu_device_id: m.shared_gpu_device_id,
+                            shared_glyph_atlas_id: m.shared_glyph_atlas_id,
+                            cols: m.cols,
+                            rows: m.rows,
+                            scroll_offset_lines: m.scroll_offset_lines,
+                            visible: m.visible,
+                            alive: true,
+                            interactive_input: m.interactive_input,
+                            dirty_repaint: true,
+                            frames_rendered: m.frames_rendered,
+                            last_synced_epoch: next_epoch,
+                            font_size_px: m.font_size_px,
+                            padding_px: m.padding_px,
+                            role_description: m.role_description,
+                        })
+                    }
+                    mi = mi + 1
+                }
+                return true
+            }
+            ii = ii + 1
+        }
+        return false
+    }
+
+    pub fn resize_instance_bounds(mut self, instance_id: u64, bounds: RectF) -> bool {
+        let mut ii: i64 = 0
+        while ii < self.instances.len() {
+            let inst = self.instances.get(ii) ?? { break }
+            if inst.alive && inst.instance_id == instance_id {
+                let plan = frame_sync_plan_resize(inst.sync_state, bounds, inst.cell_metrics)
+                if !plan.should_apply {
+                    return false
+                }
+                let next_cols = plan.geometry.cols
+                let next_rows = plan.geometry.rows
+                let next_sync = TerminalFrameSyncState {
+                    cols: next_cols,
+                    rows: next_rows,
+                    padding_px: inst.sync_state.padding_px,
+                    frames_presented: inst.sync_state.frames_presented,
+                    idle_skips: inst.sync_state.idle_skips,
+                    sync_2026_holds: inst.sync_state.sync_2026_holds,
+                    sync_timeout_ms: inst.sync_state.sync_timeout_ms,
+                }
+                let next_epoch = inst.frame_epoch + 1
+                let _ = self.instances.set(ii, EmbeddedTerminalInstance {
+                    instance_id: inst.instance_id,
+                    session_id: inst.session_id,
+                    shared_gpu_device_id: inst.shared_gpu_device_id,
+                    shared_glyph_atlas_id: inst.shared_glyph_atlas_id,
+                    cols: next_cols,
+                    rows: next_rows,
+                    visible: inst.visible,
+                    alive: true,
+                    read_only: inst.read_only,
+                    dirty_repaint: true,
+                    frame_epoch: next_epoch,
+                    bytes_fed: inst.bytes_fed,
+                    frames_rendered: inst.frames_rendered,
+                    active_mirror_count: inst.active_mirror_count,
+                    font_size_px: inst.font_size_px,
+                    padding_px: inst.padding_px,
+                    cell_metrics: inst.cell_metrics,
+                    sync_state: next_sync,
+                    role_description: inst.role_description,
+                })
+
+                // Keep mirrors synced to updated grid dimensions
+                let mut mi: i64 = 0
+                while mi < self.mirrors.len() {
+                    let m = self.mirrors.get(mi) ?? { break }
+                    if m.alive && m.source_instance_id == instance_id {
+                        let _ = self.mirrors.set(mi, EmbeddedTerminalMirror {
+                            mirror_id: m.mirror_id,
+                            source_instance_id: m.source_instance_id,
+                            source_session_id: m.source_session_id,
+                            shared_gpu_device_id: m.shared_gpu_device_id,
+                            shared_glyph_atlas_id: m.shared_glyph_atlas_id,
+                            cols: next_cols,
+                            rows: next_rows,
+                            scroll_offset_lines: m.scroll_offset_lines,
+                            visible: m.visible,
+                            alive: true,
+                            interactive_input: m.interactive_input,
+                            dirty_repaint: true,
+                            frames_rendered: m.frames_rendered,
+                            last_synced_epoch: next_epoch,
+                            font_size_px: m.font_size_px,
+                            padding_px: m.padding_px,
+                            role_description: m.role_description,
+                        })
+                    }
+                    mi = mi + 1
+                }
+                return true
+            }
+            ii = ii + 1
+        }
+        return false
+    }
+
+    pub fn set_instance_visibility(mut self, instance_id: u64, visible: bool) -> bool {
+        let mut ii: i64 = 0
+        while ii < self.instances.len() {
+            let inst = self.instances.get(ii) ?? { break }
+            if inst.alive && inst.instance_id == instance_id {
+                let _ = self.instances.set(ii, EmbeddedTerminalInstance {
+                    instance_id: inst.instance_id,
+                    session_id: inst.session_id,
+                    shared_gpu_device_id: inst.shared_gpu_device_id,
+                    shared_glyph_atlas_id: inst.shared_glyph_atlas_id,
+                    cols: inst.cols,
+                    rows: inst.rows,
+                    visible: visible,
+                    alive: true,
+                    read_only: inst.read_only,
+                    dirty_repaint: if visible { true } else { inst.dirty_repaint },
+                    frame_epoch: inst.frame_epoch,
+                    bytes_fed: inst.bytes_fed,
+                    frames_rendered: inst.frames_rendered,
+                    active_mirror_count: inst.active_mirror_count,
+                    font_size_px: inst.font_size_px,
+                    padding_px: inst.padding_px,
+                    cell_metrics: inst.cell_metrics,
+                    sync_state: inst.sync_state,
+                    role_description: inst.role_description,
+                })
+                return true
+            }
+            ii = ii + 1
+        }
+        return false
+    }
+
+    pub fn set_mirror_visibility(mut self, mirror_id: u64, visible: bool) -> bool {
+        let mut mi: i64 = 0
+        while mi < self.mirrors.len() {
+            let m = self.mirrors.get(mi) ?? { break }
+            if m.alive && m.mirror_id == mirror_id {
+                let _ = self.mirrors.set(mi, EmbeddedTerminalMirror {
+                    mirror_id: m.mirror_id,
+                    source_instance_id: m.source_instance_id,
+                    source_session_id: m.source_session_id,
+                    shared_gpu_device_id: m.shared_gpu_device_id,
+                    shared_glyph_atlas_id: m.shared_glyph_atlas_id,
+                    cols: m.cols,
+                    rows: m.rows,
+                    scroll_offset_lines: m.scroll_offset_lines,
+                    visible: visible,
+                    alive: true,
+                    interactive_input: m.interactive_input,
+                    dirty_repaint: if visible { true } else { m.dirty_repaint },
+                    frames_rendered: m.frames_rendered,
+                    last_synced_epoch: m.last_synced_epoch,
+                    font_size_px: m.font_size_px,
+                    padding_px: m.padding_px,
+                    role_description: m.role_description,
+                })
+                return true
+            }
+            mi = mi + 1
+        }
+        return false
+    }
+
+    pub fn set_mirror_scroll_offset(mut self, mirror_id: u64, offset_lines: u32) -> bool {
+        let mut mi: i64 = 0
+        while mi < self.mirrors.len() {
+            let m = self.mirrors.get(mi) ?? { break }
+            if m.alive && m.mirror_id == mirror_id {
+                let _ = self.mirrors.set(mi, EmbeddedTerminalMirror {
+                    mirror_id: m.mirror_id,
+                    source_instance_id: m.source_instance_id,
+                    source_session_id: m.source_session_id,
+                    shared_gpu_device_id: m.shared_gpu_device_id,
+                    shared_glyph_atlas_id: m.shared_glyph_atlas_id,
+                    cols: m.cols,
+                    rows: m.rows,
+                    scroll_offset_lines: offset_lines,
+                    visible: m.visible,
+                    alive: true,
+                    interactive_input: m.interactive_input,
+                    dirty_repaint: true,
+                    frames_rendered: m.frames_rendered,
+                    last_synced_epoch: m.last_synced_epoch,
+                    font_size_px: m.font_size_px,
+                    padding_px: m.padding_px,
+                    role_description: m.role_description,
+                })
+                return true
+            }
+            mi = mi + 1
+        }
+        return false
+    }
+
+    /// Executes a single shared GPU device + glyph atlas frame pass across all
+    /// visible dirty instances and mirrors. Hidden surfaces continue absorbing
+    /// PTY bytes with zero GPU renders.
+    pub fn render_shared_frame_pass(mut self) -> SharedFramePassStats {
+        let mut inst_rendered: u32 = 0
+        let mut mir_rendered: u32 = 0
+        let mut skipped: u32 = 0
+
+        let mut ii: i64 = 0
+        while ii < self.instances.len() {
+            let inst = self.instances.get(ii) ?? { break }
+            if inst.alive {
+                if inst.visible && inst.dirty_repaint {
+                    let next_sync = TerminalFrameSyncState {
+                        cols: inst.sync_state.cols,
+                        rows: inst.sync_state.rows,
+                        padding_px: inst.sync_state.padding_px,
+                        frames_presented: inst.sync_state.frames_presented + 1,
+                        idle_skips: inst.sync_state.idle_skips,
+                        sync_2026_holds: inst.sync_state.sync_2026_holds,
+                        sync_timeout_ms: inst.sync_state.sync_timeout_ms,
+                    }
+                    let _ = self.instances.set(ii, EmbeddedTerminalInstance {
+                        instance_id: inst.instance_id,
+                        session_id: inst.session_id,
+                        shared_gpu_device_id: inst.shared_gpu_device_id,
+                        shared_glyph_atlas_id: inst.shared_glyph_atlas_id,
+                        cols: inst.cols,
+                        rows: inst.rows,
+                        visible: true,
+                        alive: true,
+                        read_only: inst.read_only,
+                        dirty_repaint: false,
+                        frame_epoch: inst.frame_epoch,
+                        bytes_fed: inst.bytes_fed,
+                        frames_rendered: inst.frames_rendered + 1,
+                        active_mirror_count: inst.active_mirror_count,
+                        font_size_px: inst.font_size_px,
+                        padding_px: inst.padding_px,
+                        cell_metrics: inst.cell_metrics,
+                        sync_state: next_sync,
+                        role_description: inst.role_description,
+                    })
+                    inst_rendered = inst_rendered + 1
+                } else if !inst.visible {
+                    skipped = skipped + 1
+                }
+            }
+            ii = ii + 1
+        }
+
+        let mut mi: i64 = 0
+        while mi < self.mirrors.len() {
+            let m = self.mirrors.get(mi) ?? { break }
+            if m.alive {
+                if m.visible && m.dirty_repaint {
+                    let _ = self.mirrors.set(mi, EmbeddedTerminalMirror {
+                        mirror_id: m.mirror_id,
+                        source_instance_id: m.source_instance_id,
+                        source_session_id: m.source_session_id,
+                        shared_gpu_device_id: m.shared_gpu_device_id,
+                        shared_glyph_atlas_id: m.shared_glyph_atlas_id,
+                        cols: m.cols,
+                        rows: m.rows,
+                        scroll_offset_lines: m.scroll_offset_lines,
+                        visible: true,
+                        alive: true,
+                        interactive_input: m.interactive_input,
+                        dirty_repaint: false,
+                        frames_rendered: m.frames_rendered + 1,
+                        last_synced_epoch: m.last_synced_epoch,
+                        font_size_px: m.font_size_px,
+                        padding_px: m.padding_px,
+                        role_description: m.role_description,
+                    })
+                    mir_rendered = mir_rendered + 1
+                } else if !m.visible {
+                    skipped = skipped + 1
+                }
+            }
+            mi = mi + 1
+        }
+
+        self.total_frame_passes = self.total_frame_passes + 1
+        return SharedFramePassStats {
+            instances_rendered: inst_rendered,
+            mirrors_rendered: mir_rendered,
+            hidden_skipped: skipped,
+            total_rendered: inst_rendered + mir_rendered,
+            shared_gpu_device_id: self.shared_gpu_device_id,
+            shared_glyph_atlas_id: self.shared_glyph_atlas_id,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Conflict-Free Focus Arbitration
+    // -------------------------------------------------------------------------
+
+    pub fn focus_host_control(mut self, kind: FocusOwnerKind, control_id: u64) -> bool {
+        if kind != FocusOwnerKind.HostNativeInput && kind != FocusOwnerKind.HostSplitter {
+            return false
+        }
+        self.focus = FocusArbitrationState {
+            owner_kind: kind,
+            owner_id: control_id,
+            focus_epoch: self.focus.focus_epoch + 1,
+            ime_owner_id: if kind == FocusOwnerKind.HostNativeInput { control_id } else { 0 },
+        }
+        return true
+    }
+
+    pub fn focus_instance(mut self, instance_id: u64) -> bool {
+        let mut ii: i64 = 0
+        while ii < self.instances.len() {
+            let inst = self.instances.get(ii) ?? { break }
+            if inst.alive && inst.instance_id == instance_id {
+                self.focus = FocusArbitrationState {
+                    owner_kind: FocusOwnerKind.TerminalInstance,
+                    owner_id: instance_id,
+                    focus_epoch: self.focus.focus_epoch + 1,
+                    ime_owner_id: if inst.read_only { 0 } else { instance_id },
+                }
+                return true
+            }
+            ii = ii + 1
+        }
+        return false
+    }
+
+    pub fn focus_mirror(mut self, mirror_id: u64) -> bool {
+        let mut mi: i64 = 0
+        while mi < self.mirrors.len() {
+            let m = self.mirrors.get(mi) ?? { break }
+            if m.alive && m.mirror_id == mirror_id {
+                self.focus = FocusArbitrationState {
+                    owner_kind: FocusOwnerKind.TerminalMirror,
+                    owner_id: mirror_id,
+                    focus_epoch: self.focus.focus_epoch + 1,
+                    ime_owner_id: if m.interactive_input { mirror_id } else { 0 },
+                }
+                return true
+            }
+            mi = mi + 1
+        }
+        return false
+    }
+
+    pub fn blur_if_owned(mut self, owner_id: u64) -> bool {
+        if self.focus.owner_id == owner_id && self.focus.owner_kind != FocusOwnerKind.Unfocused {
+            self.focus = FocusArbitrationState {
+                owner_kind: FocusOwnerKind.Unfocused,
+                owner_id: 0,
+                focus_epoch: self.focus.focus_epoch + 1,
+                ime_owner_id: 0,
+            }
+            return true
+        }
+        return false
+    }
+
+    pub fn route_key_event(self, surface_id: u64) -> KeyRouteDecision {
+        if self.focus.owner_kind == FocusOwnerKind.Unfocused {
+            return KeyRouteDecision.IgnoreUnfocused
+        }
+        if self.focus.owner_kind == FocusOwnerKind.HostNativeInput ||
+            self.focus.owner_kind == FocusOwnerKind.HostSplitter {
+            return KeyRouteDecision.YieldToHostControl
+        }
+        if self.focus.owner_id != surface_id {
+            return KeyRouteDecision.YieldToHostControl
+        }
+        if self.focus.owner_kind == FocusOwnerKind.TerminalInstance {
+            let inst = self.get_instance(surface_id) ?? { return KeyRouteDecision.IgnoreUnfocused }
+            if inst.read_only {
+                return KeyRouteDecision.YieldToHostControl
+            }
+            return KeyRouteDecision.DeliverToTerminalInstance
+        }
+        if self.focus.owner_kind == FocusOwnerKind.TerminalMirror {
+            let m = self.get_mirror(surface_id) ?? { return KeyRouteDecision.IgnoreUnfocused }
+            if !m.interactive_input {
+                return KeyRouteDecision.YieldToHostControl
+            }
+            return KeyRouteDecision.DeliverToTerminalMirror
+        }
+        return KeyRouteDecision.IgnoreUnfocused
+    }
+
+    // -------------------------------------------------------------------------
+    // Queries & UiNode Mounting
+    // -------------------------------------------------------------------------
+
+    pub fn get_instance(self, instance_id: u64) -> Option[EmbeddedTerminalInstance] {
+        let mut ii: i64 = 0
+        while ii < self.instances.len() {
+            let inst = self.instances.get(ii) ?? { break }
+            if inst.alive && inst.instance_id == instance_id {
+                return Some(inst)
+            }
+            ii = ii + 1
+        }
+        return None
+    }
+
+    pub fn get_mirror(self, mirror_id: u64) -> Option[EmbeddedTerminalMirror] {
+        let mut mi: i64 = 0
+        while mi < self.mirrors.len() {
+            let m = self.mirrors.get(mi) ?? { break }
+            if m.alive && m.mirror_id == mirror_id {
+                return Some(m)
+            }
+            mi = mi + 1
+        }
+        return None
+    }
+
+    pub fn build_instance_view(self, instance_id: u64) -> Option[UiNode] {
+        let inst = self.get_instance(instance_id) ?? { return None }
+        return Some(inst.mount_view())
+    }
+
+    pub fn build_mirror_view(self, mirror_id: u64) -> Option[UiNode] {
+        let m = self.get_mirror(mirror_id) ?? { return None }
+        return Some(m.mount_view())
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_embedded_grid(
+    bounds: RectF,
+    metrics: MonospaceCellMetrics,
+    padding_px: f32,
+) -> TerminalGridGeometry {
+    return derive_terminal_grid_geometry(bounds, metrics, padding_px)
+}
