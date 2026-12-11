@@ -652,6 +652,8 @@ typedef struct {
     uint32_t scrollback_limit;
     uint32_t shell_arg_count;
     uint32_t keybinding_count;
+    bool custom_glyphs;
+    bool ligatures;
 } kova_terminal_config_snapshot_c_t;
 
 typedef struct {
@@ -736,6 +738,29 @@ bool kova_vt_session_scrollbar_metrics(const kova_vt_session_t* session,
                                        float* out_thumb_y,
                                        float* out_thumb_h,
                                        float* out_scroll_ratio);
+
+/* TERMINA-10: Custom Procedural Glyphs & Opt-In Ligature ABI */
+typedef enum {
+    KOVA_CUSTOM_GLYPH_NONE = 0,
+    KOVA_CUSTOM_GLYPH_BOX_DRAWING = 1,
+    KOVA_CUSTOM_GLYPH_BLOCK_ELEMENT = 2,
+    KOVA_CUSTOM_GLYPH_BRAILLE = 3,
+    KOVA_CUSTOM_GLYPH_POWERLINE = 4,
+} kova_custom_glyph_kind_c_t;
+
+uint32_t kova_terminal_classify_custom_glyph(uint32_t codepoint);
+bool kova_terminal_rasterize_custom_glyph_alpha(uint32_t codepoint,
+                                                uint32_t cell_w_px,
+                                                uint32_t cell_h_px,
+                                                float dpi_scale,
+                                                uint8_t* out_alpha_buf,
+                                                size_t out_buf_cap);
+uint32_t kova_terminal_match_ligature_at(const kova_vt_session_t* session,
+                                         uint32_t row,
+                                         uint32_t col);
+bool kova_terminal_renderer_v2_set_glyph_opts(kova_terminal_renderer_v2_t* renderer,
+                                              bool custom_glyphs,
+                                              bool ligatures);
 
 #ifdef __cplusplus
 }
