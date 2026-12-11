@@ -145,6 +145,103 @@ pub struct HyperlinkSlotRaw {
     pub buf: RawBuf,
 }
 
+pub const MOUSE_TRACK_OFF: u8 = 0
+pub const MOUSE_TRACK_NORMAL_1000: u8 = 1
+pub const MOUSE_TRACK_BUTTON_1002: u8 = 2
+pub const MOUSE_TRACK_ANY_1003: u8 = 3
+
+@repr(c)
+pub struct KittyKbdStackRaw {
+    pub lo: u64 = 0,
+    pub hi: u64 = 0,
+    pub len: u8 = 0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn kitty_stack_get_slot(st: KittyKbdStackRaw, idx: u8) -> u32 {
+    if idx < 8 {
+        let shift: u64 = (idx as u64) * 8
+        return builtin.truncate[u32]((st.lo >> shift) & 0x1f)
+    }
+    let shift: u64 = ((idx - 8) as u64) * 8
+    return builtin.truncate[u32]((st.hi >> shift) & 0x1f)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn kitty_stack_set_slot(mut st: KittyKbdStackRaw, idx: u8, val: u32) -> KittyKbdStackRaw {
+    let v: u64 = (val & 0x1f) as u64
+    if idx < 8 {
+        let shift: u64 = (idx as u64) * 8
+        let clear_mask: u64 = (0xff << shift) ^ 0xffffffffffffffff
+        st.lo = (st.lo & clear_mask) | (v << shift)
+    } else {
+        let shift: u64 = ((idx - 8) as u64) * 8
+        let clear_mask: u64 = (0xff << shift) ^ 0xffffffffffffffff
+        st.hi = (st.hi & clear_mask) | (v << shift)
+    }
+    return st
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kitty_stack_current(st: KittyKbdStackRaw) -> u32 {
+    if st.len == 0 { return 0 }
+    return kitty_stack_get_slot(st, st.len - 1)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kitty_stack_push(mut st: KittyKbdStackRaw, flags: u32) -> KittyKbdStackRaw {
+    let f: u64 = (flags & 0x1f) as u64
+    if st.len < 16 {
+        st = kitty_stack_set_slot(st, st.len, flags & 0x1f)
+        st.len = st.len + 1
+    } else {
+        // Bounded depth-16 circular eviction of oldest entry (Kitty spec)
+        st.lo = (st.lo >> 8) | ((st.hi & 0xff) << 56)
+        st.hi = (st.hi >> 8) | (f << 56)
+    }
+    return st
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kitty_stack_pop(mut st: KittyKbdStackRaw, count: u32) -> KittyKbdStackRaw {
+    let n: u32 = if count == 0 { 1 } else { count }
+    if n >= (st.len as u32) {
+        return KittyKbdStackRaw {}
+    }
+    st.len = st.len - builtin.truncate[u8](n)
+    return st
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kitty_stack_set_mode(mut st: KittyKbdStackRaw, flags: u32, mode: u32) -> KittyKbdStackRaw {
+    let f = flags & 0x1f
+    if st.len == 0 {
+        st = kitty_stack_push(st, 0)
+    }
+    let top_idx = st.len - 1
+    let cur = kitty_stack_get_slot(st, top_idx)
+    let next: u32 = if mode == 2 {
+        (cur | f) & 0x1f
+    } else if mode == 3 {
+        cur & (f ^ 0x1f)
+    } else {
+        f
+    }
+    return kitty_stack_set_slot(st, top_idx, next)
+}
+
 @repr(c)
 pub struct VtSessionObj {
     pub cols: u32,
@@ -315,6 +412,37 @@ pub struct VtSessionObj {
     pub search_hl_len: usize,
     pub search_hl_cap: usize,
     pub search_hl_active: i32,
+
+    // TERMINA-9: Kitty Keyboard Protocol stacks (Primary vs Alternate isolated),
+    // xterm modifyOtherKeys & fine-grained mouse tracking (1000/1002/1003/1016)
+    pub mouse_track_mode: u8,
+    pub mouse_sgr_pixels_1016: bool,
+    pub modify_other_keys_primary: u8,
+    pub modify_other_keys_alt: u8,
+    pub kitty_kbd_primary: KittyKbdStackRaw,
+    pub kitty_kbd_alternate: KittyKbdStackRaw,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn vt_session_active_kitty_kbd_flags(s: VtSessionObj) -> u32 {
+    return if s.use_alternate {
+        kitty_stack_current(s.kitty_kbd_alternate)
+    } else {
+        kitty_stack_current(s.kitty_kbd_primary)
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn vt_session_active_modify_other_keys(s: VtSessionObj) -> u8 {
+    return if s.use_alternate {
+        s.modify_other_keys_alt
+    } else {
+        s.modify_other_keys_primary
+    }
 }
 
 fn free_rawbuf_ptr(b: RawBuf) -> RawBuf {
@@ -1527,7 +1655,16 @@ fn csi_arg_or(s: VtSessionObj, idx: u32, def_val: u32) -> u32 {
 }
 
 fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
-    if s.csi_prefix == 63 { // '?' DEC private sequences
+    if s.csi_prefix == 63 { // '?' DEC private sequences + Kitty keyboard query (`CSI ? u`)
+        if s.csi_inter == 0 && final_b == 117 { // CSI ? u (Kitty keyboard protocol query)
+            let active_flags = vt_session_active_kitty_kbd_flags(s)
+            let mut q = s.pty_reply_queue
+            let _ = q.append_lit("\x1b[?")
+            q.append_u64_dec(active_flags as u64)
+            let _ = q.push_u8(117) // 'u'
+            s.pty_reply_queue = q
+            return s
+        }
         if s.csi_inter == 36 && final_b == 112 { // CSI ? Ps $ p (DECRQM)
             let ps: u32 = if s.csi_count > 0 { unsafe { ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), 0) } } else { 0 }
             let mut pm: u64 = 0
@@ -1536,7 +1673,11 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
             else if ps == 7 { pm = if s.decawm { 1 } else { 2 } }
             else if ps == 25 { pm = if s.cursor_visible { 1 } else { 2 } }
             else if ps == 47 || ps == 1047 || ps == 1049 { pm = if s.use_alternate { 1 } else { 2 } }
-            else if ps == 1000 || ps == 1002 || ps == 1003 || ps == 1006 { pm = if s.mouse_sgr_1006 { 1 } else { 2 } }
+            else if ps == 1000 { pm = if s.mouse_track_mode == MOUSE_TRACK_NORMAL_1000 { 1 } else { 2 } }
+            else if ps == 1002 { pm = if s.mouse_track_mode == MOUSE_TRACK_BUTTON_1002 { 1 } else { 2 } }
+            else if ps == 1003 { pm = if s.mouse_track_mode == MOUSE_TRACK_ANY_1003 { 1 } else { 2 } }
+            else if ps == 1006 { pm = if s.mouse_sgr_1006 { 1 } else { 2 } }
+            else if ps == 1016 { pm = if s.mouse_sgr_pixels_1016 { 1 } else { 2 } }
             else if ps == 1004 { pm = if s.focus_reporting { 1 } else { 2 } }
             else if ps == 2004 { pm = if s.bracketed_paste { 1 } else { 2 } }
             else if ps == 2026 { pm = if s.sync_output_2026 { 1 } else { 2 } }
@@ -1581,6 +1722,8 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
                             s.primary.saved_row = s.primary.cursor_row
                         }
                         s.use_alternate = true
+                        s.kitty_kbd_alternate = KittyKbdStackRaw {}
+                        s.modify_other_keys_alt = 0
                         let (a1, id1) = plane_init(s.alternate, s.cols, s.rows, s.next_logical_line_id)
                         s.alternate = a1
                         s.next_logical_line_id = id1
@@ -1588,14 +1731,30 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
                         mark_all_dirty_raw(s)
                     } else if !set_mode && s.use_alternate {
                         s.use_alternate = false
+                        // Reset alternate-screen keyboard stacks on exit so a crashed TUI never leaks CSI u into Primary!
+                        s.kitty_kbd_alternate = KittyKbdStackRaw {}
+                        s.modify_other_keys_alt = 0
                         if mode == 1049 {
                             s.primary.cursor_col = if s.primary.saved_col < s.cols { s.primary.saved_col } else { s.cols - 1 }
                             s.primary.cursor_row = if s.primary.saved_row < s.rows { s.primary.saved_row } else { s.rows - 1 }
                         }
                         mark_all_dirty_raw(s)
                     }
-                } else if mode == 1000 || mode == 1002 || mode == 1003 || mode == 1006 {
+                } else if mode == 1000 {
+                    if set_mode { s.mouse_track_mode = MOUSE_TRACK_NORMAL_1000 }
+                    else if s.mouse_track_mode == MOUSE_TRACK_NORMAL_1000 { s.mouse_track_mode = MOUSE_TRACK_OFF }
+                } else if mode == 1002 {
+                    if set_mode { s.mouse_track_mode = MOUSE_TRACK_BUTTON_1002 }
+                    else if s.mouse_track_mode == MOUSE_TRACK_BUTTON_1002 { s.mouse_track_mode = MOUSE_TRACK_OFF }
+                } else if mode == 1003 {
+                    if set_mode { s.mouse_track_mode = MOUSE_TRACK_ANY_1003 }
+                    else if s.mouse_track_mode == MOUSE_TRACK_ANY_1003 { s.mouse_track_mode = MOUSE_TRACK_OFF }
+                } else if mode == 1006 {
                     s.mouse_sgr_1006 = set_mode
+                    if set_mode { s.mouse_sgr_pixels_1016 = false }
+                } else if mode == 1016 {
+                    s.mouse_sgr_pixels_1016 = set_mode
+                    if set_mode { s.mouse_sgr_1006 = false }
                 } else if mode == 1004 {
                     s.focus_reporting = set_mode
                 } else if mode == 2004 {
@@ -1612,8 +1771,9 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
         return s
     }
 
-    if s.csi_prefix == 62 { // '>' secondary device queries (DA2 / XTVERSION)
+    if s.csi_prefix == 62 { // '>' DA2, XTVERSION, Kitty push (`CSI > flags u`), xterm modifyOtherKeys (`CSI > 4 ; mode m`)
         let p0: u32 = if s.csi_count > 0 { unsafe { ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), 0) } } else { 0 }
+        let p1: u32 = if s.csi_count > 1 { unsafe { ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), 1) } } else { 0 }
         if s.csi_inter == 0 && final_b == 99 && p0 == 0 { // CSI > c / CSI > 0 c (DA2)
             let mut q = s.pty_reply_queue
             let _ = q.append_lit("\x1b[>0;20;0c")
@@ -1622,6 +1782,44 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
             let mut q = s.pty_reply_queue
             let _ = q.append_lit("\x1bP>|KovaTerminal(0.2)\x1b\\")
             s.pty_reply_queue = q
+        } else if s.csi_inter == 0 && final_b == 117 { // CSI > [flags] u (Kitty push)
+            if s.use_alternate {
+                s.kitty_kbd_alternate = kitty_stack_push(s.kitty_kbd_alternate, p0)
+            } else {
+                s.kitty_kbd_primary = kitty_stack_push(s.kitty_kbd_primary, p0)
+            }
+        } else if s.csi_inter == 0 && final_b == 109 { // CSI > 4 ; mode m (xterm modifyOtherKeys)
+            if s.csi_count == 0 {
+                if s.use_alternate { s.modify_other_keys_alt = 0 } else { s.modify_other_keys_primary = 0 }
+            } else if p0 == 4 {
+                let mk: u8 = if s.csi_count < 2 { 0 } else if p1 > 2 { 2 } else { builtin.truncate[u8](p1) }
+                if s.use_alternate { s.modify_other_keys_alt = mk } else { s.modify_other_keys_primary = mk }
+            }
+        }
+        return s
+    }
+
+    if s.csi_prefix == 60 { // '<' Kitty keyboard pop (`CSI < [count] u`)
+        if s.csi_inter == 0 && final_b == 117 {
+            let cnt: u32 = if s.csi_count > 0 { unsafe { ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), 0) } } else { 1 }
+            if s.use_alternate {
+                s.kitty_kbd_alternate = kitty_stack_pop(s.kitty_kbd_alternate, cnt)
+            } else {
+                s.kitty_kbd_primary = kitty_stack_pop(s.kitty_kbd_primary, cnt)
+            }
+        }
+        return s
+    }
+
+    if s.csi_prefix == 61 { // '=' Kitty keyboard set/OR/AND-NOT (`CSI = flags [; mode] u`)
+        if s.csi_inter == 0 && final_b == 117 {
+            let flags: u32 = if s.csi_count > 0 { unsafe { ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), 0) } } else { 0 }
+            let mode: u32 = if s.csi_count > 1 { unsafe { ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), 1) } } else { 1 }
+            if s.use_alternate {
+                s.kitty_kbd_alternate = kitty_stack_set_mode(s.kitty_kbd_alternate, flags, mode)
+            } else {
+                s.kitty_kbd_primary = kitty_stack_set_mode(s.kitty_kbd_primary, flags, mode)
+            }
         }
         return s
     }
@@ -3746,6 +3944,13 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             s = apply_sgr_reset(s)
             s.cur_hyperlink_slot = 0
             s.last_printed_cp = 0
+            s.mouse_track_mode = MOUSE_TRACK_OFF
+            s.mouse_sgr_1006 = false
+            s.mouse_sgr_pixels_1016 = false
+            s.modify_other_keys_primary = 0
+            s.modify_other_keys_alt = 0
+            s.kitty_kbd_primary = KittyKbdStackRaw {}
+            s.kitty_kbd_alternate = KittyKbdStackRaw {}
             mark_all_dirty_raw(s)
             s.parse_state = PARSE_GROUND
         } else {
@@ -3754,7 +3959,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
         return s
     }
     if s.parse_state == PARSE_CSI {
-        if (b == 63 || b == 62) && !s.csi_has_any && s.csi_count == 0 && s.csi_prefix == 0 { // '?' or '>'
+        if (b == 60 || b == 61 || b == 62 || b == 63) && !s.csi_has_any && s.csi_count == 0 && s.csi_prefix == 0 { // '<', '=', '>', '?'
             s.csi_prefix = b
             s.csi_private_q = b == 63
         } else if b >= 48 && b <= 57 {
