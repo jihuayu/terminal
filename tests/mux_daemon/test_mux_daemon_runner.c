@@ -7,6 +7,9 @@
 #if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 
 #include "kova/ffi/kova_terminal_abi.h"
 #include "kova/pal/kova_mux_ipc_pal.h"
@@ -36,13 +39,21 @@ static void must(bool cond, const char* msg, int line) {
 }
 #define CHECK(c, m) must((c), (m), __LINE__)
 
+#if !defined(_WIN32)
+static char endpoint_dir[] = "/tmp/kova-mux-e03-XXXXXX";
+
+static void remove_endpoint_dir(void) {
+    (void)rmdir(endpoint_dir);
+}
+#endif
+
 static void make_ep(const char* tag, char out[256]) {
+#if defined(_WIN32)
     unsigned pid = (unsigned)kova_pal_mux_current_pid();
     unsigned tick = (unsigned)(kova_pal_mux_monotonic_ms() & 0xFFFFFFu);
-#if defined(_WIN32)
     snprintf(out, 256, "\\\\.\\pipe\\kova-mux-e03-%s-%u-%x", tag, pid, tick);
 #else
-    snprintf(out, 256, "/tmp/kova-mux-e03-%s-%u-%x.sock", tag, pid, tick);
+    snprintf(out, 256, "%s/%s.sock", endpoint_dir, tag);
 #endif
 }
 
@@ -141,6 +152,11 @@ static proc_handle_t spawn_stdio_proxy(const char* ep, kova_mux_ipc_conn_t** out
 }
 
 int main(void) {
+#if !defined(_WIN32)
+    /* The daemon requires a user-owned, non-symlink socket directory. */
+    CHECK(mkdtemp(endpoint_dir) != NULL, "create private socket directory");
+    CHECK(atexit(remove_endpoint_dir) == 0, "register socket directory cleanup");
+#endif
     char ep[256], tok[65];
     int ec = -1;
 

@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(kova-terminal LANGUAGES C CXX)
+if(APPLE)
+    enable_language(OBJC)
+endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -69,6 +72,7 @@ endfunction()
 _kova_terminal_link_dir("${KOVA_UI_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui")
 _kova_terminal_link_dir("${KOVA_UI_DIR}/x/ui" "${CMAKE_CURRENT_SOURCE_DIR}/x/ui")
 _kova_terminal_link_dir("${KOVA_UI_DIR}/x/infra" "${CMAKE_CURRENT_SOURCE_DIR}/x/infra")
+_kova_terminal_link_dir("${KOVA_UI_DIR}/x/pal" "${CMAKE_CURRENT_SOURCE_DIR}/x/pal")
 
 set(_saved_build_testing "${BUILD_TESTING}")
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -174,6 +178,12 @@ add_executable(kova_terminal_cli
 )
 set_target_properties(kova_terminal_cli PROPERTIES OUTPUT_NAME "kova-terminal")
 target_link_libraries(kova_terminal_cli PRIVATE kova_terminal)
+if(APPLE)
+    target_sources(kova_terminal_cli PRIVATE cmd/kova_terminal/desktop_host_pal_macos.m)
+    set_source_files_properties(cmd/kova_terminal/desktop_host_pal_macos.m
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(kova_terminal_cli PRIVATE "-framework Cocoa" "-framework QuartzCore")
+endif()
 if(WIN32)
     target_link_libraries(kova_terminal_cli PRIVATE user32 gdi32 dwmapi imm32)
     # Link as Windows GUI subsystem so double-clicking kova-terminal.exe opens zero black console
@@ -405,7 +415,12 @@ if(BUILD_TESTING)
     if(WIN32)
         target_link_libraries(kova_terminal_soak_tests PRIVATE psapi user32)
     endif()
-    add_test(NAME kova_terminal_soak_smoke COMMAND kova_terminal_soak_tests --duration-sec=2)
+    if(APPLE)
+        # Allow initial RSS growth to settle before the steady-state samples.
+        add_test(NAME kova_terminal_soak_smoke COMMAND kova_terminal_soak_tests --duration-sec=10 --sample-interval-sec=1)
+    else()
+        add_test(NAME kova_terminal_soak_smoke COMMAND kova_terminal_soak_tests --duration-sec=2)
+    endif()
     set_tests_properties(kova_terminal_soak_smoke PROPERTIES LABELS "soak")
 
     if(WIN32)
@@ -431,6 +446,14 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:kova_terminal_visual_report>
             --out-dir "${CMAKE_CURRENT_BINARY_DIR}/visual-report-test-out"
     )
+
+    if(APPLE)
+        add_executable(kova_terminal_macos_host_tests tests/cli/test_macos_host.m)
+        target_compile_options(kova_terminal_macos_host_tests PRIVATE -fobjc-arc)
+        target_include_directories(kova_terminal_macos_host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+        target_link_libraries(kova_terminal_macos_host_tests PRIVATE kova_terminal "-framework Cocoa" "-framework QuartzCore")
+        add_test(NAME kova_terminal_macos_host_tests COMMAND kova_terminal_macos_host_tests)
+    endif()
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
     # The Python E2E suites exercise the POSIX pty/termios/fcntl modules directly.
