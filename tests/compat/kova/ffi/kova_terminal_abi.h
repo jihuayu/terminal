@@ -1622,6 +1622,21 @@ size_t kova_vt_session_encode_mouse_event(const kova_vt_session_t* session,
                                           uint8_t* out_bytes,
                                           size_t buf_cap);
 
+
+/* TERMINA-12: Multi-Font Fallback Chain & HiDPI Integer-Pixel Metrics ABI */
+void kova_terminal_snap_hidpi_metrics(float raw_cell_w,
+                                      float raw_cell_h,
+                                      float raw_baseline,
+                                      float dpi_scale,
+                                      float line_height,
+                                      float* out_cell_w,
+                                      float* out_cell_h,
+                                      float* out_baseline);
+size_t kova_terminal_config_resolve_font_fallback(const char* toml_utf8,
+                                                  size_t toml_len,
+                                                  uint32_t backend_kind,
+                                                  char* out_joined_utf8,
+                                                  size_t out_cap);
 #ifdef __cplusplus
 }
 #endif
