@@ -38,6 +38,15 @@ import x.terminal.core.raw_mem.{
 import x.terminal.core.png_zlib_codec.{
     decode_png_rgba_raw, is_safe_transfer_path_raw, zlib_inflate_raw,
 }
+import std.collections.{Vec}
+import std.text.{byte_address, byte_len}
+import x.terminal.agent.program_status.{
+    ProgramStatusRecord, ProgramStatusTableRaw,
+    agent_cbytes_to_string, prog_status_acknowledge_attention_raw, prog_status_destroy_raw,
+    prog_status_feed_osc7501_raw, prog_status_feed_osc9_raw,
+    prog_status_find_record, prog_status_on_prompt_or_exit_raw,
+    prog_status_reset_ris_raw, prog_status_snapshot_records,
+}
 import x.terminal.core.scrollback_arena.{ScrollbackStore, SparseStyleSpan}
 
 pub const PARSE_GROUND: u8 = 0
@@ -440,6 +449,9 @@ pub struct VtSessionObj {
     pub modify_other_keys_alt: u8,
     pub kitty_kbd_primary: KittyKbdStackRaw,
     pub kitty_kbd_alternate: KittyKbdStackRaw,
+
+    // TERMINA-25: Agent Program Status Protocol (OSC 7501 v0.4 & OSC 9;4)
+    pub prog_status: ProgramStatusTableRaw,
 }
 
 @pure
@@ -731,6 +743,7 @@ pub fn vt_session_create_obj(cols: u32, rows: u32) -> usize {
     s.next_notif_seq = 1
     s.osc99_urgency = 1
     s.visual_bell_duration_ms = 180
+    s.prog_status = ProgramStatusTableRaw { next_seq: 1 }
 
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](ptr), 0, s) }
     return ptr
@@ -782,6 +795,7 @@ pub fn vt_session_destroy_obj(ptr: usize) -> void {
     s.osc99_title = free_rawbuf_ptr(s.osc99_title)
     s.osc99_body = free_rawbuf_ptr(s.osc99_body)
     s.render_ext_pool = free_rawbuf_ptr(s.render_ext_pool)
+    s.prog_status = prog_status_destroy_raw(s.prog_status)
 
     unsafe {
         let mut hi: usize = 0
@@ -1991,6 +2005,20 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
         return s
     }
 
+    if s.csi_inter == 33 && final_b == 112 { // CSI ! p (DECSTR soft reset: preserves OSC 7501 status)
+        s.irm = false
+        s.decom = false
+        s.decawm = true
+        s.app_cursor_keys = false
+        s.cursor_visible = true
+        s.g0_charset = 0
+        s.g1_charset = 0
+        s.active_gl = 0
+        s = apply_sgr_reset(s)
+        s.cur_hyperlink_slot = 0
+        return s
+    }
+
     if s.csi_inter != 0 {
         return s
     }
@@ -2909,8 +2937,24 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
             if s.shell_integration_opt_in {
                 s.current_cwd = decode_osc7_cwd(pay_ptr, pay_len, s.current_cwd)
             }
+        } else if bytes_eq_lit(code_ptr, code_len, "7501") {
+            let (ntbl, rep, _ok) = prog_status_feed_osc7501_raw(
+                s.prog_status,
+                pay_ptr,
+                pay_len,
+                s.total_rx_bytes,
+            )
+            s.prog_status = ntbl
+            if byte_len(rep) > 0 {
+                let mut q = s.pty_reply_queue
+                let _ = q.append_lit(rep)
+                s.pty_reply_queue = q
+            }
         } else if bytes_eq_lit(code_ptr, code_len, "133") || bytes_eq_lit(code_ptr, code_len, "633") {
             let is_633 = bytes_eq_lit(code_ptr, code_len, "633")
+            if !s.use_alternate && pay_len > 0 && (unsafe { ptr_load[u8](builtin.bitcast[i64](pay_ptr), 0) } == 65) {
+                s.prog_status = prog_status_on_prompt_or_exit_raw(s.prog_status)
+            }
             if !s.shell_integration_opt_in || s.use_alternate {
                 s.shell_phase = SHELL_PHASE_RAW_FALLBACK
             } else if pay_len > 0 {
@@ -3088,10 +3132,13 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
                 }
             }
         } else if bytes_eq_lit(code_ptr, code_len, "9") {
-            // iTerm2 / ConEmu notification: OSC 9 ; <message> (ignore 9;4;... progress bars)
+            // iTerm2 / ConEmu notification (OSC 9;<msg>) & ConEmu/WT/Ghostty progress (OSC 9;4;st[;pct], TERMINA-25)
             let is_progress = pay_len >= 2 &&
                 unsafe { ptr_load[u8](builtin.bitcast[i64](pay_ptr), 0) == 52 && ptr_load[u8](builtin.bitcast[i64](pay_ptr), 1) == 59 }
-            if !is_progress && pay_len > 0 {
+            if is_progress {
+                let (ntbl, _ok) = prog_status_feed_osc9_raw(s.prog_status, pay_ptr, pay_len)
+                s.prog_status = ntbl
+            } else if pay_len > 0 {
                 s = push_notification(s, 9, 1, 0, 0, 0, 0, pay_ptr, pay_len)
             }
         } else if bytes_eq_lit(code_ptr, code_len, "99") {
@@ -4094,6 +4141,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             s.modify_other_keys_alt = 0
             s.kitty_kbd_primary = KittyKbdStackRaw {}
             s.kitty_kbd_alternate = KittyKbdStackRaw {}
+            s.prog_status = prog_status_reset_ris_raw(s.prog_status)
             mark_all_dirty_raw(s)
             s.parse_state = PARSE_GROUND
         } else {
@@ -6159,4 +6207,59 @@ pub fn vt_snapshot_restore_history_obj(
         unsafe { ptr_store[u32](builtin.bitcast[i64](out_rows_loaded_ptr), 0, loaded) }
     }
     return SNAPSHOT_OK
+}
+
+// ============================================================================
+// Agent Program Status Protocol Helpers (OSC 7501 v0.4 & OSC 9;4, TERMINA-25)
+// ============================================================================
+
+@io
+pub fn vt_session_feed_str(session_ptr: usize, text: String) -> bool {
+    if session_ptr == 0 { return false }
+    let n = byte_len(text)
+    if n <= 0 { return true }
+    let addr = builtin.bitcast[usize](byte_address(text))
+    return vt_session_feed_fast(session_ptr, addr, builtin.bitcast[usize](n))
+}
+
+@io
+pub fn vt_session_take_pty_reply_str(session_ptr: usize) -> String {
+    if session_ptr == 0 { return "" }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    let out = agent_cbytes_to_string(s.pty_reply_queue.ptr, s.pty_reply_queue.len)
+    let mut q = s.pty_reply_queue
+    q.clear()
+    s.pty_reply_queue = q
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
+    return out
+}
+
+@io
+pub fn vt_session_on_process_exit_obj(session_ptr: usize) -> void {
+    if session_ptr == 0 { return }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    s.prog_status = prog_status_on_prompt_or_exit_raw(s.prog_status)
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
+}
+
+@io
+pub fn vt_session_acknowledge_attention_obj(session_ptr: usize) -> void {
+    if session_ptr == 0 { return }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    s.prog_status = prog_status_acknowledge_attention_raw(s.prog_status)
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
+}
+
+@io
+pub fn vt_session_snapshot_program_statuses_obj(session_ptr: usize) -> Vec[ProgramStatusRecord] {
+    if session_ptr == 0 { return Vec[ProgramStatusRecord].new() }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    return prog_status_snapshot_records(s.prog_status)
+}
+
+@io
+pub fn vt_session_find_program_status_obj(session_ptr: usize, id: String) -> Option[ProgramStatusRecord] {
+    if session_ptr == 0 { return None }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    return prog_status_find_record(s.prog_status, id)
 }
