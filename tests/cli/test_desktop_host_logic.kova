@@ -1,12 +1,13 @@
-//! Pure-Kova unit tests for desktop host non-syscall logic (Thin-PAL Wave C).
+//! Pure-Kova unit tests for desktop host non-syscall logic (Thin-PAL Wave C + GUI selection/menu).
 
 package tests.cli.test_desktop_host_logic
 
 import x.terminal.workbench.desktop_host_logic.{
-    VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_TAB, VK_UP, Utf16SurrogateDecoder, WheelDetentAccumulator,
-    build_shell_integration_candidates, plan_shell_argv, split_posix_path_candidates,
-    str_contains_ci, translate_win32_keydown,
+    ContextMenuAction, DesktopSelectionState, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    Utf16SurrogateDecoder, WheelDetentAccumulator, build_shell_integration_candidates,
+    decode_context_menu_command, pixel_to_cell, plan_shell_argv, should_forward_mouse_to_pty,
+    split_posix_path_candidates, str_contains_ci, translate_win32_keydown,
 }
 
 @test("Thin-PAL Wave C: Win32 key translation, UTF-16 surrogates, AltGr & wheel accumulator")
@@ -27,20 +28,21 @@ fn test_host_input_translation() {
     // Ctrl+C -> lowercase 'c' (99) with Ctrl modifier
     let ctrl_c = translate_win32_keydown(67, 0x02)
     assert(ctrl_c.valid && ctrl_c.key_code == 99 && ctrl_c.modifiers == 0x02)
+    // Ctrl+Shift+Space -> 32 with Ctrl+Shift (0x03) for Vi Copy Mode toggle
+    let ctrl_shift_space = translate_win32_keydown(VK_SPACE, 0x03)
+    assert(ctrl_shift_space.valid && ctrl_shift_space.key_code == 32 && ctrl_shift_space.modifiers == 0x03)
     // Ctrl+Alt+C (AltGr) does NOT trigger Ctrl+A..Z shortcut
     assert(!translate_win32_keydown(67, 0x06).valid)
 
-    // UTF-16 surrogate pair (🚀 U+1F680 = D83D DE80) + AltGr filtering
+    // UTF-16 surrogate pair (U+1F680 = D83D DE80) + AltGr filtering
     let mut dec = Utf16SurrogateDecoder {}
     assert(!dec.decode_char(0xD83D, 0).valid)
     let rocket = dec.decode_char(0xDE80, 0)
     assert(rocket.valid && rocket.key_code == 0x1F680 && rocket.modifiers == 0)
-    // AltGr (Ctrl+Alt=0x06) emits modifiers=0; pure Alt (0x04) emits modifiers=0x04
     let altgr = dec.decode_char(64, 0x06)
     assert(altgr.valid && altgr.key_code == 64 && altgr.modifiers == 0)
     let alt_x = dec.decode_char(120, 0x04)
     assert(alt_x.valid && alt_x.key_code == 120 && alt_x.modifiers == 0x04)
-    // Control chars < 0x20 and DEL 0x7F suppressed
     assert(!dec.decode_char(0x0D, 0).valid)
     assert(!dec.decode_char(0x7F, 0).valid)
 
@@ -90,7 +92,68 @@ fn test_shell_argv_and_paths() {
     ppaths.destroy()
 }
 
+@test("Desktop UX: pixel-to-cell clamping, drag/word/triple-click selection, mouse-track bypass & context menu")
+fn test_selection_and_context_menu() {
+    // 1. Pixel -> cell mapping with padding & clamping (incl. negative drag outside window)
+    let c0 = pixel_to_cell(-20, -10, 8.0, 9.0, 18.0, 80, 24)
+    assert(c0.col == 0 && c0.row == 0)
+    let c1 = pixel_to_cell(8 + 9 * 10 + 2, 8 + 18 * 5 + 3, 8.0, 9.0, 18.0, 80, 24)
+    assert(c1.col == 10 && c1.row == 5)
+    let cmax = pixel_to_cell(9999, 9999, 8.0, 9.0, 18.0, 80, 24)
+    assert(cmax.col == 79 && cmax.row == 23)
+
+    // 2. Mouse tracking forwarding vs Shift bypass
+    assert(!should_forward_mouse_to_pty(0, 0))
+    assert(should_forward_mouse_to_pty(1, 0))
+    assert(should_forward_mouse_to_pty(3, 0x02))
+    assert(!should_forward_mouse_to_pty(1, 0x01))
+    assert(!should_forward_mouse_to_pty(3, 0x03))
+
+    // 3. Left-drag selection: empty single click clears, reverse drag normalizes cleanly
+    let mut sel = DesktopSelectionState {}
+    assert(!sel.begin_drag(12, 4, 1000))
+    assert(!sel.finish_drag(12, 4))
+    assert(!sel.normalized().has_selection)
+
+    assert(!sel.begin_drag(20, 6, 1100))
+    assert(sel.update_drag(5, 3))
+    let rev = sel.normalized()
+    assert(rev.has_selection && rev.start_row == 3 && rev.start_col == 5 &&
+        rev.end_row == 6 && rev.end_col == 20)
+    assert(sel.finish_drag(5, 3))
+
+    // 4. Double-click word -> triple-click within 450 ms detected; > 450 ms starts fresh drag
+    sel.set_word_selection(7, 4, 15, 9, 2000)
+    let wnorm = sel.normalized()
+    assert(wnorm.has_selection && wnorm.start_row == 7 && wnorm.start_col == 4 && wnorm.end_col == 15)
+    assert(sel.begin_drag(9, 7, 2300)) // 300 ms <= 450 ms on same cell -> triple-click!
+    sel.set_range_selection(7, 0, 8, 79)
+    let lnorm = sel.normalized()
+    assert(lnorm.has_selection && lnorm.start_row == 7 && lnorm.start_col == 0 &&
+        lnorm.end_row == 8 && lnorm.end_col == 79)
+
+    // Expired triple-click window (> 450 ms) starts fresh drag instead
+    sel.set_word_selection(7, 4, 15, 9, 3000)
+    assert(!sel.begin_drag(9, 7, 3600))
+    sel.clear()
+    assert(!sel.normalized().has_selection)
+
+    // 5. Native context menu command dispatch & disabled-state guards
+    assert(decode_context_menu_command(1, false, false) == ContextMenuAction.None)
+    assert(decode_context_menu_command(1, true, false) == ContextMenuAction.Copy)
+    assert(decode_context_menu_command(2, false, false) == ContextMenuAction.Paste)
+    assert(decode_context_menu_command(3, false, false) == ContextMenuAction.SelectAll)
+    assert(decode_context_menu_command(4, false, false) == ContextMenuAction.ClearScreen)
+    assert(decode_context_menu_command(5, false, false) == ContextMenuAction.None)
+    assert(decode_context_menu_command(5, false, true) == ContextMenuAction.ScrollToBottom)
+    assert(decode_context_menu_command(6, false, false) == ContextMenuAction.ToggleViCopyMode)
+    assert(decode_context_menu_command(7, false, false) == ContextMenuAction.ToggleQuickHints)
+    assert(decode_context_menu_command(8, false, false) == ContextMenuAction.CloseWindow)
+    assert(decode_context_menu_command(99, true, true) == ContextMenuAction.None)
+}
+
 fn main() {
     test_host_input_translation()
     test_shell_argv_and_paths()
+    test_selection_and_context_menu()
 }

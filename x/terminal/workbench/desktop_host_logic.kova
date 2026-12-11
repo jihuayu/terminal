@@ -19,12 +19,18 @@ pub const HOST_EV_KEYDOWN: u32 = 1
 pub const HOST_EV_CHAR: u32 = 2
 pub const HOST_EV_WHEEL: u32 = 3
 pub const HOST_EV_LBUTTONDOWN: u32 = 4
+pub const HOST_EV_MOUSEMOVE: u32 = 5
+pub const HOST_EV_LBUTTONUP: u32 = 6
+pub const HOST_EV_LBUTTONDBLCLK: u32 = 7
+pub const HOST_EV_RBUTTONUP: u32 = 8
+pub const HOST_EV_MBUTTONDOWN: u32 = 9
 
 // Win32 virtual key constants (pure integer values, zero OS header coupling)
 pub const VK_BACK: u32 = 0x08
 pub const VK_TAB: u32 = 0x09
 pub const VK_RETURN: u32 = 0x0D
 pub const VK_ESCAPE: u32 = 0x1B
+pub const VK_SPACE: u32 = 0x20
 pub const VK_PRIOR: u32 = 0x21
 pub const VK_NEXT: u32 = 0x22
 pub const VK_END: u32 = 0x23
@@ -34,12 +40,15 @@ pub const VK_UP: u32 = 0x26
 pub const VK_RIGHT: u32 = 0x27
 pub const VK_DOWN: u32 = 0x28
 
+pub const TRIPLE_CLICK_WINDOW_MS: u64 = 450
+
 @repr(c)
 pub struct HostWindowEventC {
     pub kind: u32,
     pub a: i32,
     pub b: i32,
     pub c: u32,
+    pub d: u32,
 }
 
 // =============================================================================
@@ -340,6 +349,9 @@ pub fn translate_win32_keydown(vk: u32, mods: u8) -> TranslatedKey {
     if ctrl && !alt && vk >= 65 && vk <= 90 {
         return TranslatedKey { valid: true, key_code: 97 + (vk - 65), modifiers: mods }
     }
+    if ctrl && !alt && vk == VK_SPACE {
+        return TranslatedKey { valid: true, key_code: 32, modifiers: mods }
+    }
     return TranslatedKey {}
 }
 
@@ -414,4 +426,213 @@ pub fn swizzle_rgba_to_bgra_in_place(pixels: usize, width_px: u32, height_px: u3
             off = off + 4
         }
     }
+}
+
+// =============================================================================
+// 5. Desktop Pixel->Cell Mapping, Mouse Selection & Context Menu Dispatch
+// =============================================================================
+
+pub struct GridCellCoord {
+    pub col: u32,
+    pub row: u32,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pixel_to_cell(
+    px_x: i32,
+    px_y: i32,
+    padding_px: f32,
+    cell_w: f32,
+    cell_h: f32,
+    cols: u32,
+    rows: u32,
+) -> GridCellCoord {
+    let cw: f32 = if cell_w > 1.0 { cell_w } else { 8.0 }
+    let ch: f32 = if cell_h > 1.0 { cell_h } else { 17.0 }
+    let fx: f32 = builtin.lossy_to[f32](px_x)
+    let fy: f32 = builtin.lossy_to[f32](px_y)
+    let rx: f32 = if fx > padding_px { fx - padding_px } else { 0.0 }
+    let ry: f32 = if fy > padding_px { fy - padding_px } else { 0.0 }
+    let mut col = builtin.lossy_to[u32](rx / cw)
+    let mut row = builtin.lossy_to[u32](ry / ch)
+    if cols > 0 && col >= cols {
+        col = cols - 1
+    }
+    if rows > 0 && row >= rows {
+        row = rows - 1
+    }
+    return GridCellCoord { col: col, row: row }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn should_forward_mouse_to_pty(mouse_track_mode: u8, mods: u8) -> bool {
+    return mouse_track_mode != 0 && (mods & 0x01) == 0
+}
+
+pub struct NormalizedSelection {
+    pub has_selection: bool = false,
+    pub start_row: u32 = 0,
+    pub start_col: u32 = 0,
+    pub end_row: u32 = 0,
+    pub end_col: u32 = 0,
+}
+
+pub struct DesktopSelectionState {
+    pub active: bool = false,
+    pub dragging: bool = false,
+    pub anchor_col: u32 = 0,
+    pub anchor_row: u32 = 0,
+    pub end_col: u32 = 0,
+    pub end_row: u32 = 0,
+    pub last_dblclk_ms: u64 = 0,
+    pub last_dblclk_col: u32 = 0,
+    pub last_dblclk_row: u32 = 0,
+}
+
+impl DesktopSelectionState {
+    /// Returns true if this click is a triple-click (3rd click within 450 ms on same cell).
+    pub fn begin_drag(mut self, col: u32, row: u32, now_ms: u64) -> bool {
+        if self.last_dblclk_ms > 0 &&
+            now_ms >= self.last_dblclk_ms &&
+            (now_ms - self.last_dblclk_ms) <= TRIPLE_CLICK_WINDOW_MS &&
+            col == self.last_dblclk_col &&
+            row == self.last_dblclk_row {
+            self.last_dblclk_ms = 0
+            self.dragging = false
+            return true
+        }
+        self.last_dblclk_ms = 0
+        self.dragging = true
+        self.active = false
+        self.anchor_col = col
+        self.anchor_row = row
+        self.end_col = col
+        self.end_row = row
+        return false
+    }
+
+    pub fn update_drag(mut self, col: u32, row: u32) -> bool {
+        if !self.dragging {
+            return false
+        }
+        self.end_col = col
+        self.end_row = row
+        self.active = (col != self.anchor_col) || (row != self.anchor_row)
+        return true
+    }
+
+    pub fn finish_drag(mut self, col: u32, row: u32) -> bool {
+        if !self.dragging {
+            return false
+        }
+        self.end_col = col
+        self.end_row = row
+        self.dragging = false
+        self.active = (col != self.anchor_col) || (row != self.anchor_row)
+        return self.active
+    }
+
+    pub fn set_word_selection(
+        mut self,
+        row: u32,
+        col_start: u32,
+        col_end: u32,
+        click_col: u32,
+        now_ms: u64,
+    ) -> void {
+        self.active = true
+        self.dragging = false
+        self.anchor_row = row
+        self.anchor_col = col_start
+        self.end_row = row
+        self.end_col = col_end
+        self.last_dblclk_ms = now_ms
+        self.last_dblclk_col = click_col
+        self.last_dblclk_row = row
+    }
+
+    pub fn set_range_selection(
+        mut self,
+        start_row: u32,
+        start_col: u32,
+        end_row: u32,
+        end_col: u32,
+    ) -> void {
+        self.active = true
+        self.dragging = false
+        self.anchor_row = start_row
+        self.anchor_col = start_col
+        self.end_row = end_row
+        self.end_col = end_col
+    }
+
+    pub fn clear(mut self) -> void {
+        self.active = false
+        self.dragging = false
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn normalized(self) -> NormalizedSelection {
+        if !self.active {
+            return NormalizedSelection {}
+        }
+        if self.anchor_row > self.end_row ||
+            (self.anchor_row == self.end_row && self.anchor_col > self.end_col) {
+            return NormalizedSelection {
+                has_selection: true,
+                start_row: self.end_row,
+                start_col: self.end_col,
+                end_row: self.anchor_row,
+                end_col: self.anchor_col,
+            }
+        }
+        return NormalizedSelection {
+            has_selection: true,
+            start_row: self.anchor_row,
+            start_col: self.anchor_col,
+            end_row: self.end_row,
+            end_col: self.end_col,
+        }
+    }
+}
+
+pub enum ContextMenuAction {
+    None,
+    Copy,
+    Paste,
+    SelectAll,
+    ClearScreen,
+    ScrollToBottom,
+    ToggleViCopyMode,
+    ToggleQuickHints,
+    CloseWindow,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn decode_context_menu_command(
+    cmd: u32,
+    has_selection: bool,
+    scrolled_back: bool,
+) -> ContextMenuAction {
+    if cmd == 1 {
+        return if has_selection { ContextMenuAction.Copy } else { ContextMenuAction.None }
+    }
+    if cmd == 2 { return ContextMenuAction.Paste }
+    if cmd == 3 { return ContextMenuAction.SelectAll }
+    if cmd == 4 { return ContextMenuAction.ClearScreen }
+    if cmd == 5 {
+        return if scrolled_back { ContextMenuAction.ScrollToBottom } else { ContextMenuAction.None }
+    }
+    if cmd == 6 { return ContextMenuAction.ToggleViCopyMode }
+    if cmd == 7 { return ContextMenuAction.ToggleQuickHints }
+    if cmd == 8 { return ContextMenuAction.CloseWindow }
+    return ContextMenuAction.None
 }
