@@ -899,6 +899,12 @@ bool kova_terminal_scan_hover_at(const kova_vt_session_t* session,
                                  char* out_target_buf,
                                  size_t target_cap);
 
+/* TERMINA-7: DECSCUSR cursor style (0..6) & XTWINOPS cell pixel size */
+uint32_t kova_vt_session_cursor_style(const kova_vt_session_t* session);
+bool kova_vt_session_set_cell_pixel_size(kova_vt_session_t* session,
+                                         uint32_t cell_w_px,
+                                         uint32_t cell_h_px);
+
 #ifdef __cplusplus
 }
 #endif

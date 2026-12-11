@@ -60,6 +60,7 @@ pub struct RendererV2Obj {
     pub prev_ime_row: u32,
     pub custom_glyphs_enabled: bool,
     pub ligatures_enabled: bool,
+    pub prev_cursor_shape: u8,
 }
 
 @io
@@ -327,6 +328,84 @@ fn draw_scrollbar_overlay(
     let _ = unsafe { kova_render_2d_fill_rounded_rect(dev, target_tex, thumb_rect, 3.0, thumb_color) }
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn resolve_cursor_shape(vt_style: u8, cfg_style: u32) -> u8 {
+    if vt_style == 3 || vt_style == 4 { return 1 } // Underline (2px bottom bar)
+    if vt_style == 5 || vt_style == 6 { return 2 } // Beam (2px left bar)
+    if vt_style == 1 || vt_style == 2 { return 0 } // Block
+    if cfg_style == 2 { return 1 }
+    if cfg_style == 1 { return 2 }
+    return 0
+}
+
+fn emit_block_cursor_and_invert(
+    s: VtSessionObj,
+    cursor_vrow: u32,
+    ccol: u32,
+    bg_total: u32,
+    glyph_draws: u32,
+    cursor_rgb: u32,
+    bg_rgb: u32,
+) -> u32 {
+    let target_r = builtin.truncate[u16](cursor_vrow)
+    let target_c = builtin.truncate[u16](ccol)
+    let mut inverted = false
+    let mut gi = glyph_draws
+    unsafe {
+        while gi > 0 {
+            gi = gi - 1
+            let mut g = ptr_load[MonoGlyphInstC](builtin.bitcast[i64](s.render_gl_ptr), gi as i64)
+            if g.row == target_r && g.col == target_c {
+                g.fg_rgba8 = (bg_rgb << 8) | 0xff
+                ptr_store[MonoGlyphInstC](builtin.bitcast[i64](s.render_gl_ptr), gi as i64, g)
+                inverted = true
+                break
+            }
+            if g.row < target_r { break }
+        }
+        ptr_store[MonoBgSpanC](builtin.bitcast[i64](s.render_bg_ptr), bg_total as i64, MonoBgSpanC {
+            row: target_r,
+            start_col: target_c,
+            span_cols: 1,
+            layer: if inverted { 0 } else { 2 },
+            rgba8: if inverted { (cursor_rgb << 8) | 0xff } else { (cursor_rgb << 8) | 0xb4 },
+            radius_px: 1.0,
+        })
+    }
+    return bg_total + 1
+}
+
+@io
+fn draw_cursor_bar_overlay(
+    dev: usize,
+    target_tex: GpuTextureHandleC,
+    shape: u8,
+    cursor_vrow: u32,
+    ccol: u32,
+    pad: f32,
+    cw: f32,
+    ch: f32,
+    cursor_rgb: u32,
+) -> void {
+    if dev == 0 || shape == 0 { return }
+    let cx = pad + (builtin.lossy_to[f32](ccol)) * cw
+    let cy = pad + (builtin.lossy_to[f32](cursor_vrow)) * ch
+    let rect = if shape == 1 {
+        HostRectC { x: cx, y: (cy + ch) - 2.0, w: cw, h: 2.0 }
+    } else {
+        HostRectC { x: cx, y: cy, w: 2.0, h: ch }
+    }
+    let rgba = HostRgbaC {
+        r: builtin.truncate[u8]((cursor_rgb >> 16) & 0xff),
+        g: builtin.truncate[u8]((cursor_rgb >> 8) & 0xff),
+        b: builtin.truncate[u8](cursor_rgb & 0xff),
+        a: 255,
+    }
+    let _ = unsafe { kova_render_2d_fill_rounded_rect(dev, target_tex, rect, 0.0, rgba) }
+}
+
 fn emit_row_spans_and_glyphs(
     mut s: VtSessionObj,
     row_ptr: usize,
@@ -569,11 +648,14 @@ pub fn render_full_to_texture(
         return false
     }
     s.render_ext_pool.len = 0
+    s.cell_px_w = builtin.lossy_to[u32](cw + 0.5)
+    s.cell_px_h = builtin.lossy_to[u32](ch + 0.5)
 
     let active_plane = if s.use_alternate { s.alternate } else { s.primary }
     let ccol = active_plane.cursor_col
     let crow = active_plane.cursor_row
     let eff_offset = effective_scroll_offset(s)
+    let cur_shape = resolve_cursor_shape(s.cursor_style, 0)
 
     let mut bg_total: u32 = 0
     let mut bg_draws: u32 = 0
@@ -599,18 +681,11 @@ pub fn render_full_to_texture(
     }
 
     let cursor_vrow_i64 = (crow as i64) + (eff_offset as i64)
-    if s.cursor_visible && cursor_vrow_i64 >= 0 && cursor_vrow_i64 < (s.rows as i64) {
-        unsafe {
-            ptr_store[MonoBgSpanC](builtin.bitcast[i64](s.render_bg_ptr), bg_total as i64, MonoBgSpanC {
-                row: builtin.truncate[u16](cursor_vrow_i64),
-                start_col: builtin.truncate[u16](ccol),
-                span_cols: 1,
-                layer: 2,
-                rgba8: 0xf1fa8cb4,
-                radius_px: 1.0,
-            })
-        }
-        bg_total = bg_total + 1
+    let cursor_visible_in_view = s.cursor_visible && cursor_vrow_i64 >= 0 && cursor_vrow_i64 < (s.rows as i64)
+    if cursor_visible_in_view && cur_shape == 0 {
+        bg_total = emit_block_cursor_and_invert(
+            s, builtin.truncate[u32](cursor_vrow_i64), ccol, bg_total, glyph_draws, 0xf1fa8c, DEFAULT_BG_RGB,
+        )
     }
     let (s_ime, bt_ime, gd_ime) = emit_ime_preedit_overlay(
         s, ccol, crow, bg_total, glyph_draws, DEFAULT_FG_RGB, DEFAULT_BG_RGB, 0x58a6ff,
@@ -652,6 +727,9 @@ pub fn render_full_to_texture(
     if !ok {
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
+    }
+    if cursor_visible_in_view && cur_shape != 0 {
+        draw_cursor_bar_overlay(dev, target_tex, cur_shape, builtin.truncate[u32](cursor_vrow_i64), ccol, pad, cw, ch, 0xf1fa8c)
     }
     if !s.use_alternate && s.sb.lines_len > 0 {
         draw_scrollbar_overlay(dev, target_tex, s, eff_offset, DEFAULT_BG_RGB, false)
@@ -805,11 +883,15 @@ pub fn render_v2_incremental(
     let cursor_vrow_i64 = (crow as i64) + (eff_offset as i64)
     let cursor_in_view = cvis && cursor_vrow_i64 >= 0 && cursor_vrow_i64 < (s.rows as i64)
     let cursor_vrow: u32 = if cursor_in_view { builtin.truncate[u32](cursor_vrow_i64) } else { 0xffffffff }
+    let cur_shape = resolve_cursor_shape(s.cursor_style, r2.cursor_style)
+    s.cell_px_w = builtin.lossy_to[u32](cw + 0.5)
+    s.cell_px_h = builtin.lossy_to[u32](ch + 0.5)
 
     let cursor_changed = full_invalidate ||
         ccol != r2.prev_cursor_col ||
         cursor_vrow != r2.prev_cursor_row ||
-        cursor_in_view != r2.prev_cursor_visible
+        cursor_in_view != r2.prev_cursor_visible ||
+        cur_shape != r2.prev_cursor_shape
     let sel_changed = full_invalidate ||
         sel_sr != r2.prev_sel_sr ||
         sel_sc != r2.prev_sel_sc ||
@@ -914,18 +996,10 @@ pub fn render_v2_incremental(
             sel_draws = sd
             glyph_draws = gd
 
-            if cursor_in_view && r == cursor_vrow {
-                unsafe {
-                    ptr_store[MonoBgSpanC](builtin.bitcast[i64](s.render_bg_ptr), bg_total as i64, MonoBgSpanC {
-                        row: builtin.truncate[u16](cursor_vrow),
-                        start_col: builtin.truncate[u16](ccol),
-                        span_cols: 1,
-                        layer: 2,
-                        rgba8: (r2.theme_cursor_rgb << 8) | 0xb4,
-                        radius_px: 1.0,
-                    })
-                }
-                bg_total = bg_total + 1
+            if cursor_in_view && r == cursor_vrow && cur_shape == 0 {
+                bg_total = emit_block_cursor_and_invert(
+                    s, cursor_vrow, ccol, bg_total, glyph_draws, r2.theme_cursor_rgb, r2.theme_bg_rgb,
+                )
             }
             if cur_ime_hash != 0 && r == crow {
                 let (s_ime, bt_ime, gd_ime) = emit_ime_preedit_overlay(
@@ -979,7 +1053,18 @@ pub fn render_v2_incremental(
         }
         return false
     }
-    if !s.use_alternate && (s.sb.lines_len > 0 || r2.prev_scrollback_len > 0) {
+    if cursor_in_view && cur_shape != 0 {
+        let cw_idx = (cursor_vrow >> 6) as i64
+        let cbit = (builtin.bitcast[u64](1)) << ((cursor_vrow & 63) as u64)
+        let cursor_row_painted = full_invalidate || (unsafe { ptr_load[u64](builtin.bitcast[i64](s.render_bitset_ptr), cw_idx) } & cbit) != 0
+        if cursor_row_painted {
+            draw_cursor_bar_overlay(dev, target_tex, cur_shape, cursor_vrow, ccol, pad, cw, ch, r2.theme_cursor_rgb)
+        }
+    }
+    let tex_w_f = builtin.lossy_to[f32](target_tex.width)
+    let text_overlaps_gutter = (pad + (builtin.lossy_to[f32](s.cols)) * cw) > (tex_w_f - 10.0)
+    if !s.use_alternate && (s.sb.lines_len > 0 || r2.prev_scrollback_len > 0) &&
+       (full_invalidate || scrollbar_changed || text_overlaps_gutter) {
         draw_scrollbar_overlay(dev, target_tex, s, eff_offset, r2.theme_bg_rgb, s.sb.lines_len == 0)
     }
 
@@ -1011,6 +1096,7 @@ pub fn render_v2_incremental(
     r2.prev_cursor_col = ccol
     r2.prev_cursor_row = cursor_vrow
     r2.prev_cursor_visible = cursor_in_view
+    r2.prev_cursor_shape = cur_shape
     r2.prev_sel_sr = sel_sr
     r2.prev_sel_sc = sel_sc
     r2.prev_sel_er = sel_er
@@ -1081,11 +1167,14 @@ pub fn render_v3_layers_to_texture(
         return false
     }
     s.render_ext_pool.len = 0
+    s.cell_px_w = builtin.lossy_to[u32](cw + 0.5)
+    s.cell_px_h = builtin.lossy_to[u32](ch + 0.5)
 
     let active_plane = if s.use_alternate { s.alternate } else { s.primary }
     let ccol = active_plane.cursor_col
     let crow = active_plane.cursor_row
     let eff_offset = effective_scroll_offset(s)
+    let cur_shape = resolve_cursor_shape(s.cursor_style, 0)
 
     let mut bg_total: u32 = 0
     let mut bg_draws: u32 = 0
@@ -1138,18 +1227,14 @@ pub fn render_v3_layers_to_texture(
     }
 
     let cursor_vrow_i64 = (crow as i64) + (eff_offset as i64)
-    if s.cursor_visible && cursor_vrow_i64 >= 0 && cursor_vrow_i64 < (s.rows as i64) {
-        unsafe {
-            ptr_store[MonoBgSpanC](builtin.bitcast[i64](s.render_bg_ptr), bg_total as i64, MonoBgSpanC {
-                row: builtin.truncate[u16](cursor_vrow_i64),
-                start_col: builtin.truncate[u16](ccol),
-                span_cols: 1,
-                layer: 2,
-                rgba8: 0xf1fa8cb4,
-                radius_px: 1.0,
-            })
+    let cur_shape3 = resolve_cursor_shape(s.cursor_style, 0)
+    let cursor_visible3 = s.cursor_visible && cursor_vrow_i64 >= 0 && cursor_vrow_i64 < (s.rows as i64)
+    if cursor_visible3 {
+        if cur_shape3 == 0 {
+            bg_total = emit_block_cursor_and_invert(
+                s, builtin.truncate[u32](cursor_vrow_i64), ccol, bg_total, glyph_draws, 0xf1fa8c, DEFAULT_BG_RGB,
+            )
         }
-        bg_total = bg_total + 1
         cursor_draws = 1
     }
     let (s_ime3, bt_ime3, gd_ime3) = emit_ime_preedit_overlay(
@@ -1191,6 +1276,9 @@ pub fn render_v3_layers_to_texture(
     if !ok {
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
+    }
+    if cursor_visible3 && cur_shape3 != 0 {
+        draw_cursor_bar_overlay(dev, target_tex, cur_shape3, builtin.truncate[u32](cursor_vrow_i64), ccol, pad, cw, ch, 0xf1fa8c)
     }
     if !s.use_alternate && s.sb.lines_len > 0 {
         draw_scrollbar_overlay(dev, target_tex, s, eff_offset, DEFAULT_BG_RGB, false)
