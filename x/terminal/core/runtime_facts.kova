@@ -1,0 +1,258 @@
+//! Zero-Injection Passive Runtime Facts Collector for Pane Scope Arbitration (TERMINA-30).
+//! Aggregates authoritative VT/OSC signals (OSC 7, OSC 133, OSC 7501/7577), local PTY/OS foreground process & termios
+//! state, and passive live-screen heuristics while strictly guaranteeing 0 bytes injected into PTY stdin.
+
+package x.terminal.core.runtime_facts
+
+import std.text.{
+    byte_at, byte_len, byte_slice, contains, ends_with, find_byte_offset, split_vec, starts_with, to_lower, trim_ascii,
+}
+import x.terminal.core.raw_mem.{
+    SHELL_PHASE_COMMAND_IDLE, SHELL_PHASE_EXECUTING, SHELL_PHASE_FINISHED,
+    SHELL_PHASE_PROMPT_ACTIVE, SHELL_PHASE_RAW_FALLBACK,
+}
+
+pub struct Osc7Location {
+    pub valid: bool = false,
+    pub host: String = "",
+    pub cwd: String = "",
+}
+
+pub struct RuntimeFacts {
+    // 1. Authoritative VT / Protocol signals
+    pub osc7_raw_uri: String = "",
+    pub osc133_phase: u32 = SHELL_PHASE_RAW_FALLBACK,
+    pub osc133_command: String = "",
+    pub osc7501_active_app: String = "",
+    pub osc7501_is_working_or_blocked: bool = false,
+    pub osc7577_active_app: String = "",
+
+    // 2. Authoritative Local PTY / OS transport signals
+    pub local_hostname: String = "localhost",
+    pub local_cwd: String = "~",
+    pub local_shell_name: String = "zsh",
+    pub foreground_process_name: String = "",
+    pub has_native_ssh_transport: bool = false,
+    pub native_ssh_host: String = "",
+    pub termios_echo_enabled: bool = true,
+    pub termios_icanon_enabled: bool = true,
+
+    // 3. Passive screen & terminal mode signals (inferred only; window title is NEVER authoritative)
+    pub use_alternate_screen: bool = false,
+    pub mouse_tracking_active: bool = false,
+    pub bracketed_paste_active: bool = false,
+    pub dcs_multiplexer_passthrough: bool = false,
+    pub mux_name_hint: String = "",
+    pub bottom_prompt_line: String = "",
+    pub osc0_window_title: String = "",
+
+    // Hard zero-injection invariant counter (must always equal 0)
+    pub pty_stdin_bytes_injected: u64 = 0,
+}
+
+pub fn assert_zero_pty_stdin_injection(facts: RuntimeFacts) -> bool {
+    return facts.pty_stdin_bytes_injected == 0
+}
+
+/// Parses `OSC 7` `file://[host]/path` URI without network calls or side effects.
+pub fn parse_osc7_uri(uri: String) -> Osc7Location {
+    let trimmed = trim_ascii(uri)
+    if !starts_with(trimmed, "file://") {
+        return Osc7Location { valid: false }
+    }
+    let rest = byte_slice(trimmed, 7, byte_len(trimmed))
+    let slash_opt = find_byte_offset(rest, "/", 0)
+    if slash_opt == None {
+        return Osc7Location { valid: false }
+    }
+    let slash_idx = slash_opt ?? { 0 }
+    let host = byte_slice(rest, 0, slash_idx)
+    let path = byte_slice(rest, slash_idx, byte_len(rest))
+    if byte_len(path) == 0 {
+        return Osc7Location { valid: false }
+    }
+    return Osc7Location {
+        valid: true,
+        host: host,
+        cwd: path,
+    }
+}
+
+pub fn is_same_local_host(host: String, local_hostname: String) -> bool {
+    let h = to_lower(trim_ascii(host))
+    if byte_len(h) == 0 || h == "localhost" || h == "127.0.0.1" || h == "::1" {
+        return true
+    }
+    let lh = to_lower(trim_ascii(local_hostname))
+    if byte_len(lh) > 0 && h == lh {
+        return true
+    }
+    return false
+}
+
+/// Extracts executable basename in lowercase from a command line or argv[0] path
+/// (skipping leading `sudo`, `env`, or `KEY=VAL` assignments).
+pub fn extract_command_head(cmd_line: String) -> String {
+    let trimmed = trim_ascii(cmd_line)
+    if byte_len(trimmed) == 0 { return "" }
+    let toks = split_vec(trimmed, " ")
+    let mut head = ""
+    let mut i: i64 = 0
+    while i < toks.len() {
+        let t = trim_ascii(toks.get(i) ?? { "" })
+        if byte_len(t) > 0 {
+            let eq = find_byte_offset(t, "=", 0)
+            let is_env_assign = eq != None && (eq ?? { 0 }) > 0 && byte_at(t, 0) != 45
+            if t != "sudo" && t != "env" && t != "command" && !is_env_assign && byte_at(t, 0) != 45 {
+                head = t
+                break
+            }
+        }
+        i = i + 1
+    }
+    toks.destroy()
+    if byte_len(head) == 0 { return "" }
+
+    // Strip directory prefix `/` or `\`
+    let n = byte_len(head)
+    let mut last_sep: i64 = -1
+    let mut k: i64 = 0
+    while k < n {
+        let ch = byte_at(head, k)
+        if ch == 47 || ch == 92 { last_sep = k }
+        k = k + 1
+    }
+    let base = if last_sep >= 0 { byte_slice(head, last_sep + 1, n) } else { head }
+    let low = to_lower(base)
+    if ends_with(low, ".exe") && byte_len(low) > 4 {
+        return byte_slice(low, 0, byte_len(low) - 4)
+    }
+    return low
+}
+
+/// Extracts target SSH host from an `ssh [flags] [user@]host` command string when available.
+pub fn extract_ssh_target_from_command(cmd_line: String) -> String {
+    let trimmed = trim_ascii(cmd_line)
+    if byte_len(trimmed) == 0 { return "" }
+    let toks = split_vec(trimmed, " ")
+    let mut saw_ssh = false
+    let mut skip_next = false
+    let mut target = ""
+    let mut i: i64 = 0
+    while i < toks.len() {
+        let t = trim_ascii(toks.get(i) ?? { "" })
+        if byte_len(t) > 0 {
+            if skip_next {
+                skip_next = false
+            } else if !saw_ssh {
+                let h = extract_command_head(t)
+                if h == "ssh" || h == "mosh" {
+                    saw_ssh = true
+                }
+            } else if byte_at(t, 0) == 45 {
+                // Common 1-arg OpenSSH flags
+                if t == "-p" || t == "-i" || t == "-l" || t == "-J" || t == "-o" || t == "-F" || t == "-L" || t == "-R" {
+                    skip_next = true
+                }
+            } else {
+                let at_opt = find_byte_offset(t, "@", 0)
+                target = if at_opt != None {
+                    let at_i = at_opt ?? { 0 }
+                    byte_slice(t, at_i + 1, byte_len(t))
+                } else {
+                    t
+                }
+                break
+            }
+        }
+        i = i + 1
+    }
+    toks.destroy()
+    return target
+}
+
+/// Passive bottom-line REPL prompt detector (strictly read-only over live bottom viewport row).
+/// Returns canonical REPL command head (`"mysql"`, `"psql"`, `"redis-cli"`, `"kvrocks-cli"`, `"sqlite3"`, or `""`).
+pub fn infer_database_repl_from_prompt(bottom_line: String) -> String {
+    let line = trim_ascii(bottom_line)
+    let n = byte_len(line)
+    if n == 0 || n > 120 { return "" }
+    let low = to_lower(line)
+
+    if low == "mysql>" || starts_with(low, "mysql [") && ends_with(low, ">") {
+        return "mysql"
+    }
+    if starts_with(low, "mariadb [") && ends_with(low, ">") {
+        return "mysql"
+    }
+    if low == "sqlite>" || low == "sqlite3>" {
+        return "sqlite3"
+    }
+    // PostgreSQL psql prompt: `dbname=#`, `dbname=>`, `postgres-#`
+    if (ends_with(low, "=#") || ends_with(low, "=>")) && !contains(low, " ") && n >= 3 && n <= 48 {
+        return "psql"
+    }
+    // Redis / Kvrocks `host:port>` or `127.0.0.1:6666>`
+    if ends_with(low, ">") && contains(low, ":") && !contains(low, " ") {
+        if contains(low, ":6666>") {
+            return "kvrocks-cli"
+        }
+        let colon_opt = find_byte_offset(low, ":", 0)
+        if colon_opt != None {
+            let ci = colon_opt ?? { 0 }
+            let port_part = byte_slice(low, ci + 1, n - 1)
+            let plen = byte_len(port_part)
+            if plen >= 2 && plen <= 5 {
+                let mut all_digits = true
+                let mut k: i64 = 0
+                while k < plen {
+                    let b = byte_at(port_part, k)
+                    if b < 48 || b > 57 { all_digits = false; break }
+                    k = k + 1
+                }
+                if all_digits {
+                    return "redis-cli"
+                }
+            }
+        }
+    }
+    return ""
+}
+
+pub fn is_known_shell_bin(name: String) -> bool {
+    let b = to_lower(name)
+    return b == "sh" || b == "bash" || b == "zsh" || b == "fish" || b == "pwsh" || b == "powershell" || b == "cmd" || b == "nu"
+}
+
+pub fn is_known_multiplexer_bin(name: String) -> bool {
+    let b = to_lower(name)
+    return b == "tmux" || b == "screen" || b == "zellij" || b == "kmux" || b == "kova-terminal-mux"
+}
+
+pub fn is_known_database_repl_bin(name: String) -> bool {
+    let b = to_lower(name)
+    return b == "mysql" || b == "mariadb" || b == "psql" || b == "redis-cli" || b == "kvrocks-cli" ||
+        b == "sqlite3" || b == "clickhouse-client" || b == "duckdb"
+}
+
+pub fn is_known_coding_agent_bin(name: String) -> bool {
+    let b = to_lower(name)
+    return b == "claude" || b == "claude-code" || b == "codex" || b == "antigravity" ||
+        b == "opencode" || b == "cursor" || b == "cursor-agent" || b == "pi" || b == "aider"
+}
+
+pub fn is_known_fullscreen_tui_bin(name: String) -> bool {
+    let b = to_lower(name)
+    return b == "vim" || b == "nvim" || b == "vi" || b == "nano" || b == "emacs" ||
+        b == "less" || b == "more" || b == "man" || b == "htop" || b == "btop" || b == "top" || b == "lazygit"
+}
+
+pub fn is_osc133_shell_idle(phase: u32) -> bool {
+    return phase == SHELL_PHASE_PROMPT_ACTIVE ||
+        phase == SHELL_PHASE_COMMAND_IDLE ||
+        phase == SHELL_PHASE_FINISHED
+}
+
+pub fn is_osc133_executing(phase: u32) -> bool {
+    return phase == SHELL_PHASE_EXECUTING
+}

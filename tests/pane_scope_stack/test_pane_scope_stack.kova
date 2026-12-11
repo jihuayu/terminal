@@ -1,0 +1,132 @@
+package tests.pane_scope_stack.test_pane_scope_stack
+
+import std.text.{byte_slice, contains}
+import x.terminal.agent.pane_scope_stack.{
+    MAX_PANE_SCOPE_DEPTH, NativeEditorGateMode, PaneScopeStack, ScopeConfidence, ScopeFrame,
+    ScopeKind, format_scope_breadcrumb, pane_scope_stack_to_json, push_explicit_scope_frame,
+    reduce_pane_scope_stack, resolve_native_editor_gate,
+}
+import x.terminal.core.raw_mem.{SHELL_PHASE_COMMAND_IDLE, SHELL_PHASE_EXECUTING, SHELL_PHASE_RAW_FALLBACK}
+import x.terminal.core.runtime_facts.{RuntimeFacts, infer_database_repl_from_prompt}
+
+@test("TERMINA-30: Local -> SSH -> tmux -> RemoteShell -> MySQL/Kvrocks REPL nested stack & entered_at_gen retention")
+fn test_nested_ssh_tmux_repl_scope_reduction() {
+    let empty = PaneScopeStack.create_empty()
+    defer empty.destroy()
+
+    // Generation 10: Idle local zsh shell -> Authoritative LocalShell, native block editor allowed
+    let f_local = RuntimeFacts {
+        osc7_raw_uri: "file://macbook.local/Users/jihuayu/terminal",
+        osc133_phase: SHELL_PHASE_COMMAND_IDLE,
+        local_hostname: "macbook.local",
+        local_shell_name: "/bin/zsh",
+        foreground_process_name: "zsh",
+    }
+    let st1 = reduce_pane_scope_stack(empty, f_local, 10)
+    assert_eq(st1.depth(), 1)
+    assert(st1.top().kind == ScopeKind.LocalShell)
+    assert(st1.top().confidence == ScopeConfidence.Authoritative)
+    assert(st1.top().cwd == "/Users/jihuayu/terminal")
+    assert(resolve_native_editor_gate(st1, f_local) == NativeEditorGateMode.AllowMultilineBlockEditor)
+
+    // Generation 25: SSH into prod-db-01 + tmux + remote OSC 7 + passive `mysql>` REPL prompt
+    let f_nested = RuntimeFacts {
+        osc7_raw_uri: "file://prod-db-01/var/lib/mysql",
+        osc133_phase: SHELL_PHASE_EXECUTING,
+        osc133_command: "ssh -p 2222 admin@prod-db-01",
+        local_hostname: "macbook.local",
+        local_shell_name: "/bin/zsh",
+        foreground_process_name: "ssh",
+        dcs_multiplexer_passthrough: true,
+        mux_name_hint: "tmux",
+        bottom_prompt_line: "mysql> ",
+    }
+    let st2 = reduce_pane_scope_stack(st1, f_nested, 25)
+    st1.destroy()
+
+    // Expect 5 nested frames: LocalShell (gen 10 preserved!) -> SshSession -> Multiplexer(tmux) -> RemoteShell -> DatabaseRepl(mysql, Inferred)
+    assert_eq(st2.depth(), 5)
+    let fr0 = st2.frames.get(0) ?? { assert(false); return }
+    assert(fr0.kind == ScopeKind.LocalShell && fr0.entered_at_gen == 10)
+    let fr1 = st2.frames.get(1) ?? { assert(false); return }
+    assert(fr1.kind == ScopeKind.SshSession && fr1.host == "prod-db-01" && fr1.confidence == ScopeConfidence.Authoritative)
+    let fr2 = st2.frames.get(2) ?? { assert(false); return }
+    assert(fr2.kind == ScopeKind.Multiplexer && fr2.command_head == "tmux")
+    let fr3 = st2.frames.get(3) ?? { assert(false); return }
+    assert(fr3.kind == ScopeKind.RemoteShell && fr3.cwd == "/var/lib/mysql")
+    let top = st2.top()
+    assert(top.kind == ScopeKind.DatabaseRepl && top.command_head == "mysql")
+    assert(top.confidence == ScopeConfidence.Inferred)
+
+    // Native multiline block editor MUST lock to Raw PTY passthrough inside REPL!
+    assert(resolve_native_editor_gate(st2, f_nested) == NativeEditorGateMode.ForceRawPtyPassthrough)
+    assert(contains(format_scope_breadcrumb(st2), "ssh:prod-db-01"))
+    assert(contains(pane_scope_stack_to_json(st2), "\"command_head\":\"mysql\""))
+    st2.destroy()
+
+    // Verify Kvrocks & PostgreSQL prompt classifiers
+    assert(infer_database_repl_from_prompt("127.0.0.1:6666>") == "kvrocks-cli")
+    assert(infer_database_repl_from_prompt("127.0.0.1:6379>") == "redis-cli")
+    assert(infer_database_repl_from_prompt("postgres=#") == "psql")
+}
+
+@test("TERMINA-30: zero PTY injection guard, OSC 0/2 title non-promotion & 12-frame depth bound")
+fn test_title_non_promotion_zero_injection_and_12_frame_bound() {
+    let empty = PaneScopeStack.create_empty()
+    defer empty.destroy()
+
+    // Spoofed OSC 0/2 window title over uninstrumented SSH MUST NEVER be promoted to Authoritative!
+    let f_uninst_ssh = RuntimeFacts {
+        osc133_phase: SHELL_PHASE_RAW_FALLBACK,
+        local_hostname: "devbox",
+        local_shell_name: "zsh",
+        foreground_process_name: "ssh",
+        has_native_ssh_transport: true,
+        native_ssh_host: "bastion.corp",
+        termios_echo_enabled: false,
+        termios_icanon_enabled: false,
+        osc0_window_title: "root@bastion.corp:/etc/shadow - mysql",
+    }
+    let st_uninst = reduce_pane_scope_stack(empty, f_uninst_ssh, 1)
+    assert(st_uninst.top().kind == ScopeKind.Unknown)
+    assert(st_uninst.top().confidence == ScopeConfidence.Unknown)
+    assert(resolve_native_editor_gate(st_uninst, f_uninst_ssh) == NativeEditorGateMode.ForceRawPtyPassthrough)
+
+    // Non-zero pty_stdin_bytes_injected violates zero-injection invariant -> immediate Unknown degradation
+    let f_bad_inj = RuntimeFacts {
+        osc133_phase: SHELL_PHASE_COMMAND_IDLE,
+        foreground_process_name: "zsh",
+        pty_stdin_bytes_injected: 1,
+    }
+    let st_bad = reduce_pane_scope_stack(st_uninst, f_bad_inj, 2)
+    assert_eq(st_bad.depth(), 1)
+    assert(st_bad.top().kind == ScopeKind.Unknown)
+    st_bad.destroy()
+
+    // 12-frame bounded stack test: pushing 16 nested hops caps depth strictly at 12 while keeping root frame[0]
+    let mut cur = PaneScopeStack.create_empty()
+    let mut hop: u64 = 0
+    while hop < 16 {
+        let k = if hop == 0 { ScopeKind.LocalShell } else { ScopeKind.SshSession }
+        let next_st = push_explicit_scope_frame(cur, ScopeFrame {
+            kind: k,
+            confidence: ScopeConfidence.Authoritative,
+            host: "hop",
+            command_head: if hop == 0 { "zsh" } else { "ssh" },
+        }, hop + 1)
+        cur.destroy()
+        cur = next_st
+        hop = hop + 1
+    }
+    assert_eq(cur.depth(), MAX_PANE_SCOPE_DEPTH)
+    assert_eq(cur.overflow_evicted_count, 4)
+    let root_f = cur.frames.get(0) ?? { assert(false); return }
+    assert(root_f.kind == ScopeKind.LocalShell)
+    cur.destroy()
+    st_uninst.destroy()
+}
+
+fn main() {
+    test_nested_ssh_tmux_repl_scope_reduction()
+    test_title_non_promotion_zero_injection_and_12_frame_bound()
+}
