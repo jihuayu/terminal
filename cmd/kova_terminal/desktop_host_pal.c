@@ -315,6 +315,7 @@ static void attach_parent_console_if_cli(int argc, char** argv) {
 }
 #endif
 
+#if defined(_WIN32) || !defined(__APPLE__)
 kova_term_window_t* kova_term_window_create(const char* title_utf8, uint32_t width_px, uint32_t height_px) {
     kova_term_window_t* win = (kova_term_window_t*)calloc(1, sizeof(kova_term_window_t));
     if (!win) return NULL;
@@ -355,7 +356,7 @@ kova_term_window_t* kova_term_window_create(const char* title_utf8, uint32_t wid
         win->client_w = (uint32_t)(rc.right - rc.left); win->client_h = (uint32_t)(rc.bottom - rc.top);
     }
     ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd);
-#else
+#elif !defined(__APPLE__)
     (void)title_utf8;
 #endif
     return win;
@@ -496,6 +497,7 @@ bool kova_term_window_poll_ime(kova_term_window_t* win, bool is_commit, char* ou
     if (out_len) *out_len = cp;
     return cp > 0;
 }
+#endif
 
 int main(int argc, char** argv) {
 #if defined(_WIN32)

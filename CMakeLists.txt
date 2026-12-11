@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(kova-terminal LANGUAGES C CXX)
+if(APPLE)
+    enable_language(OBJC)
+endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -174,6 +177,12 @@ add_executable(kova_terminal_cli
 )
 set_target_properties(kova_terminal_cli PROPERTIES OUTPUT_NAME "kova-terminal")
 target_link_libraries(kova_terminal_cli PRIVATE kova_terminal)
+if(APPLE)
+    target_sources(kova_terminal_cli PRIVATE cmd/kova_terminal/desktop_host_pal_macos.m)
+    set_source_files_properties(cmd/kova_terminal/desktop_host_pal_macos.m
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(kova_terminal_cli PRIVATE "-framework Cocoa" "-framework QuartzCore")
+endif()
 if(WIN32)
     target_link_libraries(kova_terminal_cli PRIVATE user32 gdi32 dwmapi imm32)
     # Link as Windows GUI subsystem so double-clicking kova-terminal.exe opens zero black console
