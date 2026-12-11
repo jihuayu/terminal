@@ -85,6 +85,7 @@ endif()
 add_library(kova_terminal_pal STATIC
     src/pal/pty_pal_posix.c
     src/pal/pty_pal_win32.c
+    src/pal/clipboard_pal.c
 )
 target_include_directories(kova_terminal_pal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set_target_properties(kova_terminal_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -120,6 +121,7 @@ add_library(kova_terminal STATIC
     "${KOVA_TERMINAL_PURE_OBJ}"
     src/pal/pty_pal_posix.c
     src/pal/pty_pal_win32.c
+    src/pal/clipboard_pal.c
 )
 target_include_directories(kova_terminal
     PUBLIC
@@ -182,6 +184,11 @@ if(BUILD_TESTING)
     target_include_directories(kova_terminal_a01_host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
     target_link_libraries(kova_terminal_a01_host_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_a01_host_tests COMMAND kova_terminal_a01_host_tests)
+
+    add_executable(kova_terminal_input_encoder_tests tests/input_encoder/test_input_encoder_cabi.cpp)
+    target_include_directories(kova_terminal_input_encoder_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_input_encoder_tests PRIVATE kova_terminal)
+    add_test(NAME kova_terminal_input_encoder_tests COMMAND kova_terminal_input_encoder_tests)
 
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32

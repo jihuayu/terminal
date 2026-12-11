@@ -1,0 +1,419 @@
+//! Comprehensive unit tests for TERMINA-2:
+//! - All 26 Ctrl+A..Z (upper & lower), Ctrl+@/[/\/]/^/_/? C0 keys + Alt prefixes
+//! - F1..F12 + Home/End/PageUp/PageDown/Insert/Delete/Arrows in Normal & DECCKM + all modifier combos
+//! - Bracketed paste ESC/NUL sanitization
+//! - Shortcut router + clipboard effects + OSC 52 Base64/policy roundtrip
+//! - Mouse left-drag selection, Shift bypass over SGR 1006, right/middle-click paste policy, CJK text extraction
+
+package tests.input_encoder
+
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len}
+import x.terminal.core.input_encoder.{
+    KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP,
+    KEY_BACKSPACE, KEY_DELETE, KEY_END, KEY_ENTER, KEY_ESCAPE,
+    KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6,
+    KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12,
+    KEY_HOME, KEY_INSERT, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_TAB,
+    MouseActionKind, MouseSelectionAction, MouseSelectionState,
+    Osc52ClipboardOutcome, RightMiddleClickPastePolicy, SelectionRange,
+    encode_owner_bracketed_paste, encode_owner_key_sequence,
+    extract_vt_selection_text, osc52_base64_decode, osc52_base64_encode,
+    process_osc52_with_clipboard, sanitize_paste_payload,
+}
+import x.terminal.core.scrollback_search.{OscSecurityPolicy}
+import x.terminal.core.vt_session.{VtModeFlags, VtSessionModel}
+import x.terminal.workbench.shortcut_router.{
+    ShortcutClipboardEffect, ShortcutDispatchTarget, TerminalShortcutContext,
+    encode_safe_paste_payload, execute_shortcut_with_clipboard,
+    route_terminal_key_chord, route_terminal_key_chord_ext,
+}
+
+fn check_c0_ctrl_keys() -> void {
+    let modes = VtModeFlags {}
+    // All 26 Ctrl+A..Z (both uppercase 65..90 and lowercase 97..122) -> exact byte 0x01..0x1A
+    let mut i: u32 = 0
+    while i < 26 {
+        let expected: i64 = (i as i64) + 1
+        let upper_seq = encode_owner_key_sequence(1, 1, modes, 65 + i, false, true, false) catch {
+            assert(false); return
+        }
+        assert_eq(byte_len(upper_seq), 1)
+        assert_eq(byte_at(upper_seq, 0), expected)
+
+        let lower_seq = encode_owner_key_sequence(1, 1, modes, 97 + i, false, true, false) catch {
+            assert(false); return
+        }
+        assert_eq(byte_len(lower_seq), 1)
+        assert_eq(byte_at(lower_seq, 0), expected)
+
+        // Ctrl+Alt+a..z -> ESC + C0 byte
+        let alt_seq = encode_owner_key_sequence(1, 1, modes, 97 + i, false, true, true) catch {
+            assert(false); return
+        }
+        assert_eq(byte_len(alt_seq), 2)
+        assert_eq(byte_at(alt_seq, 0), 0x1b)
+        assert_eq(byte_at(alt_seq, 1), expected)
+
+        i = i + 1
+    }
+
+    // Ctrl + @ / Space / 2 -> 0x00 (NUL)
+    let ctrl_at = encode_owner_key_sequence(1, 1, modes, 64, false, true, false) catch { assert(false); return }
+    assert_eq(byte_len(ctrl_at), 1)
+    assert_eq(byte_at(ctrl_at, 0), 0x00)
+    let ctrl_sp = encode_owner_key_sequence(1, 1, modes, 32, false, true, false) catch { assert(false); return }
+    assert_eq(byte_len(ctrl_sp), 1)
+    assert_eq(byte_at(ctrl_sp, 0), 0x00)
+
+    // Ctrl + [ / \ / ] / ^ / _ -> 0x1B..0x1F
+    let ctrl_lbr = encode_owner_key_sequence(1, 1, modes, 91, false, true, false) catch { assert(false); return }
+    assert_eq(byte_len(ctrl_lbr), 1)
+    assert_eq(byte_at(ctrl_lbr, 0), 0x1b)
+
+    let ctrl_bsl = encode_owner_key_sequence(1, 1, modes, 92, false, true, false) catch { assert(false); return }
+    assert_eq(byte_len(ctrl_bsl), 1)
+    assert_eq(byte_at(ctrl_bsl, 0), 0x1c)
+
+    let ctrl_rbr = encode_owner_key_sequence(1, 1, modes, 93, false, true, false) catch { assert(false); return }
+    assert_eq(byte_len(ctrl_rbr), 1)
+    assert_eq(byte_at(ctrl_rbr, 0), 0x1d)
+
+    let ctrl_car = encode_owner_key_sequence(1, 1, modes, 94, false, true, false) catch { assert(false); return }
+    assert_eq(byte_len(ctrl_car), 1)
+    assert_eq(byte_at(ctrl_car, 0), 0x1e)
+
+    let ctrl_und = encode_owner_key_sequence(1, 1, modes, 95, false, true, false) catch { assert(false); return }
+    assert_eq(byte_len(ctrl_und), 1)
+    assert_eq(byte_at(ctrl_und, 0), 0x1f)
+
+    // Ctrl+Alt+\ -> ESC + 0x1C
+    let ctrl_alt_bsl = encode_owner_key_sequence(1, 1, modes, 92, false, true, true) catch { assert(false); return }
+    assert_eq(byte_len(ctrl_alt_bsl), 2)
+    assert_eq(byte_at(ctrl_alt_bsl, 0), 0x1b)
+    assert_eq(byte_at(ctrl_alt_bsl, 1), 0x1c)
+
+    // Ctrl+? -> 0x7F
+    let ctrl_q = encode_owner_key_sequence(1, 1, modes, 63, false, true, false) catch { assert(false); return }
+    assert_eq(byte_len(ctrl_q), 1)
+    assert_eq(byte_at(ctrl_q, 0), 0x7f)
+
+    // Owner thread mismatch rejected
+    assert(encode_owner_key_sequence(2, 1, modes, 97, false, true, false).is_err())
+}
+
+fn check_alt_and_control_keys() -> void {
+    let modes = VtModeFlags {}
+    assert_eq(encode_owner_key_sequence(1, 1, modes, 98, false, false, true) catch { assert(false); return }, "\x1bb")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, 102, true, false, true) catch { assert(false); return }, "\x1bF")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, KEY_ENTER, false, false, false) catch { assert(false); return }, "\r")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, KEY_ENTER, false, false, true) catch { assert(false); return }, "\x1b\r")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, KEY_TAB, false, false, false) catch { assert(false); return }, "\t")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, KEY_TAB, true, false, false) catch { assert(false); return }, "\x1b[Z")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, KEY_ESCAPE, false, false, false) catch { assert(false); return }, "\x1b")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, KEY_BACKSPACE, false, false, false) catch { assert(false); return }, "\x7f")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, KEY_BACKSPACE, false, false, true) catch { assert(false); return }, "\x1b\x7f")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, KEY_BACKSPACE, false, true, false) catch { assert(false); return }, "\x08")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, KEY_BACKSPACE, false, true, true) catch { assert(false); return }, "\x1b\x08")
+    // Printable ASCII & CJK scalar
+    assert_eq(encode_owner_key_sequence(1, 1, modes, 65, false, false, false) catch { assert(false); return }, "A")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, 0x4f60, false, false, false) catch { assert(false); return }, "你")
+    assert_eq(encode_owner_key_sequence(1, 1, modes, 0x4f60, false, false, true) catch { assert(false); return }, "\x1b你")
+}
+
+fn check_nav_and_function_keys() -> void {
+    let normal = VtModeFlags { app_cursor_keys: false }
+    let decckm = VtModeFlags { app_cursor_keys: true }
+
+    // Normal vs DECCKM unmodified: Arrows + Home + End
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_ARROW_UP, false, false, false) catch { assert(false); return }, "\x1b[A")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_ARROW_DOWN, false, false, false) catch { assert(false); return }, "\x1b[B")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_ARROW_RIGHT, false, false, false) catch { assert(false); return }, "\x1b[C")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_ARROW_LEFT, false, false, false) catch { assert(false); return }, "\x1b[D")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_HOME, false, false, false) catch { assert(false); return }, "\x1b[H")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_END, false, false, false) catch { assert(false); return }, "\x1b[F")
+
+    assert_eq(encode_owner_key_sequence(1, 1, decckm, KEY_ARROW_UP, false, false, false) catch { assert(false); return }, "\x1bOA")
+    assert_eq(encode_owner_key_sequence(1, 1, decckm, KEY_ARROW_DOWN, false, false, false) catch { assert(false); return }, "\x1bOB")
+    assert_eq(encode_owner_key_sequence(1, 1, decckm, KEY_ARROW_RIGHT, false, false, false) catch { assert(false); return }, "\x1bOC")
+    assert_eq(encode_owner_key_sequence(1, 1, decckm, KEY_ARROW_LEFT, false, false, false) catch { assert(false); return }, "\x1bOD")
+    assert_eq(encode_owner_key_sequence(1, 1, decckm, KEY_HOME, false, false, false) catch { assert(false); return }, "\x1bOH")
+    assert_eq(encode_owner_key_sequence(1, 1, decckm, KEY_END, false, false, false) catch { assert(false); return }, "\x1bOF")
+
+    // Tilde navigation unmodified
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_INSERT, false, false, false) catch { assert(false); return }, "\x1b[2~")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_DELETE, false, false, false) catch { assert(false); return }, "\x1b[3~")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_PAGE_UP, false, false, false) catch { assert(false); return }, "\x1b[5~")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_PAGE_DOWN, false, false, false) catch { assert(false); return }, "\x1b[6~")
+
+    // F1..F12 unmodified
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F1, false, false, false) catch { assert(false); return }, "\x1bOP")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F2, false, false, false) catch { assert(false); return }, "\x1bOQ")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F3, false, false, false) catch { assert(false); return }, "\x1bOR")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F4, false, false, false) catch { assert(false); return }, "\x1bOS")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F5, false, false, false) catch { assert(false); return }, "\x1b[15~")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F6, false, false, false) catch { assert(false); return }, "\x1b[17~")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F7, false, false, false) catch { assert(false); return }, "\x1b[18~")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F8, false, false, false) catch { assert(false); return }, "\x1b[19~")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F9, false, false, false) catch { assert(false); return }, "\x1b[20~")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F10, false, false, false) catch { assert(false); return }, "\x1b[21~")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F11, false, false, false) catch { assert(false); return }, "\x1b[23~")
+    assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F12, false, false, false) catch { assert(false); return }, "\x1b[24~")
+
+    // Verify all 7 non-trivial Shift/Alt/Ctrl modifier combinations (mod = 2..8)
+    let mut mask: i64 = 1
+    while mask <= 7 {
+        let sh = (mask & 1) != 0
+        let al = (mask & 2) != 0
+        let ct = (mask & 4) != 0
+        let mod_s = fmt_i64(1 + mask)
+
+        // Modified Home/End/Arrows always use CSI 1;{mod}X even when DECCKM is on
+        assert_eq(encode_owner_key_sequence(1, 1, decckm, KEY_HOME, sh, ct, al) catch { assert(false); return }, "\x1b[1;" + mod_s + "H")
+        assert_eq(encode_owner_key_sequence(1, 1, decckm, KEY_END, sh, ct, al) catch { assert(false); return }, "\x1b[1;" + mod_s + "F")
+        assert_eq(encode_owner_key_sequence(1, 1, decckm, KEY_ARROW_UP, sh, ct, al) catch { assert(false); return }, "\x1b[1;" + mod_s + "A")
+
+        // Modified Delete / PageUp / PageDown / Insert
+        assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_INSERT, sh, ct, al) catch { assert(false); return }, "\x1b[2;" + mod_s + "~")
+        assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_DELETE, sh, ct, al) catch { assert(false); return }, "\x1b[3;" + mod_s + "~")
+        assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_PAGE_UP, sh, ct, al) catch { assert(false); return }, "\x1b[5;" + mod_s + "~")
+        assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_PAGE_DOWN, sh, ct, al) catch { assert(false); return }, "\x1b[6;" + mod_s + "~")
+
+        // Modified F1..F4 and F5..F12
+        assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F1, sh, ct, al) catch { assert(false); return }, "\x1b[1;" + mod_s + "P")
+        assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F4, sh, ct, al) catch { assert(false); return }, "\x1b[1;" + mod_s + "S")
+        assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F5, sh, ct, al) catch { assert(false); return }, "\x1b[15;" + mod_s + "~")
+        assert_eq(encode_owner_key_sequence(1, 1, normal, KEY_F12, sh, ct, al) catch { assert(false); return }, "\x1b[24;" + mod_s + "~")
+
+        mask = mask + 1
+    }
+}
+
+fn check_bracketed_paste_and_osc52() -> void {
+    let bp_on = VtModeFlags { bracketed_paste: true }
+    let bp_off = VtModeFlags { bracketed_paste: false }
+
+    // Sanitize ESC (\x1b) and NUL (\x00) in both bracketed and non-bracketed modes
+    let malicious = "hello\x00world\x1b[201~;rm -rf /\x1b"
+    assert_eq(sanitize_paste_payload(malicious), "helloworld[201~;rm -rf /")
+    assert_eq(
+        encode_owner_bracketed_paste(1, 1, bp_on, malicious) catch { assert(false); return },
+        "\x1b[200~helloworld[201~;rm -rf /\x1b[201~"
+    )
+    assert_eq(
+        encode_owner_bracketed_paste(1, 1, bp_off, malicious) catch { assert(false); return },
+        "helloworld[201~;rm -rf /"
+    )
+    assert_eq(
+        encode_safe_paste_payload("abc\x00\x1b[201~def", true),
+        "\x1b[200~abc[201~def\x1b[201~"
+    )
+    assert_eq(encode_safe_paste_payload("abc\x00\x1bdef", false), "abcdef")
+
+    // Base64 roundtrip (ASCII + CJK UTF-8)
+    assert_eq(osc52_base64_encode("Hello"), "SGVsbG8=")
+    assert_eq(osc52_base64_encode("Kova终端"), "S292Yee7iOerrw==")
+    assert_eq(osc52_base64_decode("SGVsbG8=") ?? "", "Hello")
+    assert_eq(osc52_base64_decode("S292Yee7iOerrw==") ?? "", "Kova终端")
+    assert(osc52_base64_decode("not!valid").is_none())
+    assert(osc52_base64_decode("abc").is_none())
+
+    // OSC 52 security policy: default denies read & write
+    let deny_pol = OscSecurityPolicy {}
+    match process_osc52_with_clipboard(deny_pol, false, "SGVsbG8=", "") {
+        .DeniedByPolicy => {},
+        _ => { assert(false) },
+    }
+    match process_osc52_with_clipboard(deny_pol, true, "", "secret") {
+        .DeniedByPolicy => {},
+        _ => { assert(false) },
+    }
+
+    // Authorized OSC 52 write decodes payload; authorized read emits OSC 52 reply with ST
+    let allow_pol = OscSecurityPolicy {
+        allow_osc52_write: true,
+        allow_osc52_read: true,
+        max_osc52_payload_bytes: 1024,
+    }
+    match process_osc52_with_clipboard(allow_pol, false, "S292Yee7iOerrw==", "") {
+        .WroteClipboard(text) => { assert_eq(text, "Kova终端") },
+        _ => { assert(false) },
+    }
+    match process_osc52_with_clipboard(allow_pol, true, "", "Hello") {
+        .ReadReplyToPty(reply) => { assert_eq(reply, "\x1b]52;c;SGVsbG8=\x1b\\") },
+        _ => { assert(false) },
+    }
+    match process_osc52_with_clipboard(allow_pol, false, "bad!", "") {
+        .InvalidBase64 => {},
+        _ => { assert(false) },
+    }
+}
+
+fn check_shortcut_router_and_clipboard_wiring() -> void {
+    let ctx = TerminalShortcutContext {
+        terminal_focused: true,
+        has_active_selection: true,
+        bracketed_paste_enabled: true,
+        app_cursor_keys_enabled: true,
+    }
+
+    // Ctrl+A..Z (except host Ctrl+Shift+C/V) route all 26 C0 bytes cleanly!
+    match route_terminal_key_chord(ctx, 97, true, false, false) {
+        .SendRawToPty(b) => { assert_eq(byte_at(b, 0), 0x01) },
+        _ => { assert(false) },
+    }
+    match route_terminal_key_chord(ctx, 101, true, false, false) {
+        .SendRawToPty(b) => { assert_eq(byte_at(b, 0), 0x05) },
+        _ => { assert(false) },
+    }
+    match route_terminal_key_chord(ctx, 119, true, false, false) {
+        .SendRawToPty(b) => { assert_eq(byte_at(b, 0), 0x17) },
+        _ => { assert(false) },
+    }
+    // Alt+b / F5 / Home routed via extended router
+    match route_terminal_key_chord_ext(ctx, 98, false, false, true, false) {
+        .SendRawToPty(b) => { assert_eq(b, "\x1bb") },
+        _ => { assert(false) },
+    }
+    match route_terminal_key_chord_ext(ctx, KEY_F5, false, false, false, false) {
+        .SendRawToPty(b) => { assert_eq(b, "\x1b[15~") },
+        _ => { assert(false) },
+    }
+    match route_terminal_key_chord_ext(ctx, KEY_HOME, false, false, false, false) {
+        .SendRawToPty(b) => { assert_eq(b, "\x1bOH") },
+        _ => { assert(false) },
+    }
+
+    // Copy & Paste shortcuts (Ctrl+Shift+C/V, Ctrl+Insert, Shift+Insert, Cmd+C/V)
+    let copy_t = route_terminal_key_chord(ctx, 67, true, true, false)
+    assert(copy_t == ShortcutDispatchTarget.CopySelectionToClipboard)
+    assert(route_terminal_key_chord(ctx, KEY_INSERT, true, false, false) == ShortcutDispatchTarget.CopySelectionToClipboard)
+
+    let paste_t = route_terminal_key_chord(ctx, 86, true, true, false)
+    assert(paste_t == ShortcutDispatchTarget.PasteClipboardToPty)
+    assert(route_terminal_key_chord(ctx, KEY_INSERT, false, true, false) == ShortcutDispatchTarget.PasteClipboardToPty)
+
+    // Execute copy & paste effects against clipboard state
+    match execute_shortcut_with_clipboard(copy_t, ctx, "selected text", "") {
+        .CopiedToClipboard(t) => { assert_eq(t, "selected text") },
+        _ => { assert(false) },
+    }
+    match execute_shortcut_with_clipboard(paste_t, ctx, "", "echo \x1b[201~hi") {
+        .WriteBytesToPty(bytes) => { assert_eq(bytes, "\x1b[200~echo [201~hi\x1b[201~") },
+        _ => { assert(false) },
+    }
+}
+
+fn check_mouse_selection_shift_bypass_and_extract() -> void {
+    let tui_modes = VtModeFlags { mouse_sgr_1006: true }
+    let plain_modes = VtModeFlags { mouse_sgr_1006: false }
+    let mut sel = MouseSelectionState {
+        paste_policy: RightMiddleClickPastePolicy.MiddleAndRightClickPaste,
+    }
+
+    // Without Shift in SGR 1006 mode -> forwarded to TUI app!
+    let app_evt = sel.handle_mouse_event(1, 1, tui_modes, 0, MouseActionKind.Press, 5, 2, false, false, false) catch {
+        assert(false); return
+    }
+    match app_evt {
+        .ForwardAppMouseSgr(seq) => { assert_eq(seq, "\x1b[<0;6;3M") },
+        _ => { assert(false) },
+    }
+    assert(!sel.dragging && !sel.has_selection)
+
+    // WITH Shift in SGR 1006 mode -> bypasses TUI capture for host drag selection!
+    let start_evt = sel.handle_mouse_event(1, 1, tui_modes, 0, MouseActionKind.Press, 1, 0, true, false, false) catch {
+        assert(false); return
+    }
+    match start_evt {
+        .SelectionStarted(c, r) => { assert_eq(c, 1); assert_eq(r, 0) },
+        _ => { assert(false) },
+    }
+    let drag_evt = sel.handle_mouse_event(1, 1, tui_modes, 0, MouseActionKind.Drag, 6, 1, true, false, false) catch {
+        assert(false); return
+    }
+    match drag_evt {
+        .SelectionUpdated(rng) => {
+            assert(rng.active)
+            assert_eq(rng.start_row, 0)
+            assert_eq(rng.start_col, 1)
+            assert_eq(rng.end_row, 1)
+            assert_eq(rng.end_col, 6)
+        },
+        _ => { assert(false) },
+    }
+    let fin_evt = sel.handle_mouse_event(1, 1, tui_modes, 0, MouseActionKind.Release, 5, 1, true, false, false) catch {
+        assert(false); return
+    }
+    let mut final_range = SelectionRange {}
+    match fin_evt {
+        .SelectionFinished(rng) => {
+            final_range = rng
+            assert(rng.active)
+            assert_eq(rng.start_row, 0)
+            assert_eq(rng.start_col, 1)
+            assert_eq(rng.end_row, 1)
+            assert_eq(rng.end_col, 5)
+        },
+        _ => { assert(false) },
+    }
+
+    // Extract multi-line + CJK wide-char selection text from VtSessionModel
+    let mut vt = VtSessionModel.create(16, 4) catch { assert(false); return }
+    defer vt.destroy()
+    // Row 0: "X你A" -> col 0='X', col 1..2='你' (wide), col 3='A'
+    vt.put_codepoint(88) catch { assert(false); return }
+    vt.put_codepoint(0x4f60) catch { assert(false); return }
+    vt.put_codepoint(65) catch { assert(false); return }
+    // Row 1: "hello"
+    vt.cursor_row = 1
+    vt.cursor_col = 0
+    vt.put_codepoint(104) catch { assert(false); return }
+    vt.put_codepoint(101) catch { assert(false); return }
+    vt.put_codepoint(108) catch { assert(false); return }
+    vt.put_codepoint(108) catch { assert(false); return }
+    vt.put_codepoint(111) catch { assert(false); return }
+
+    let extracted = extract_vt_selection_text(vt, final_range)
+    assert_eq(extracted, "你A\nhello")
+
+    // Reverse drag (bottom-right -> top-left) normalizes cleanly
+    let _ = sel.handle_mouse_event(1, 1, plain_modes, 0, MouseActionKind.Press, 5, 1, false, false, false) catch {
+        assert(false); return
+    }
+    let rev_fin = sel.handle_mouse_event(1, 1, plain_modes, 0, MouseActionKind.Release, 1, 0, false, false, false) catch {
+        assert(false); return
+    }
+    match rev_fin {
+        .SelectionFinished(rng) => {
+            assert_eq(extract_vt_selection_text(vt, rng), "你A\nhello")
+        },
+        _ => { assert(false) },
+    }
+
+    // Right & Middle click paste policies
+    let mid_evt = sel.handle_mouse_event(1, 1, plain_modes, 1, MouseActionKind.Press, 2, 0, false, false, false) catch {
+        assert(false); return
+    }
+    assert(mid_evt == MouseSelectionAction.PasteClipboardToPty)
+
+    let right_evt = sel.handle_mouse_event(1, 1, tui_modes, 2, MouseActionKind.Press, 2, 0, true, false, false) catch {
+        assert(false); return
+    }
+    assert(right_evt == MouseSelectionAction.PasteClipboardToPty)
+
+    sel.paste_policy = RightMiddleClickPastePolicy.Disabled
+    let dis_evt = sel.handle_mouse_event(1, 1, plain_modes, 1, MouseActionKind.Press, 2, 0, false, false, false) catch {
+        assert(false); return
+    }
+    assert(dis_evt == MouseSelectionAction.Ignored)
+}
+
+fn main() {
+    check_c0_ctrl_keys()
+    check_alt_and_control_keys()
+    check_nav_and_function_keys()
+    check_bracketed_paste_and_osc52()
+    check_shortcut_router_and_clipboard_wiring()
+    check_mouse_selection_shift_bypass_and_extract()
+}

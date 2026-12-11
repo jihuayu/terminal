@@ -1,13 +1,46 @@
-//! Cross-platform PTY/ConPTY transport contract & owner-bound VT input encoders (KOV-1004).
-//! Enforces single-owner mode-snapshot alignment for key, SGR 1006 mouse, focus, paste & DSR/DA replies.
+//! Cross-platform PTY/ConPTY transport contract & owner-bound VT input encoders (KOV-1004 / TERMINA-2).
+//! Enforces single-owner mode-snapshot alignment for key, C0/Alt/Fn/nav matrix, SGR 1006 mouse,
+//! host selection + Shift bypass, focus, sanitized bracketed paste, OSC 52 policy & DSR/DA replies.
 
 package x.terminal.core.input_encoder
 
+import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
-import std.text.{byte_at, byte_len, byte_slice}
-import x.terminal.core.vt_session.{VtModeFlags}
+import std.text.{byte_at, byte_len}
+import x.terminal.core.scrollback_search.{
+    OscEffectDecision, OscSecurityPolicy, evaluate_osc52_clipboard,
+}
+import x.terminal.core.vt_session.{VtModeFlags, VtSessionModel}
 
 pub const DEFAULT_TERM_ENV: String = "xterm-256color"
+
+// Canonical LogicalKey codes aligned with x.ui (events.kova) + F1..F12.
+pub const KEY_ENTER: u32 = 0x110000
+pub const KEY_TAB: u32 = 0x110001
+pub const KEY_ESCAPE: u32 = 0x110002
+pub const KEY_BACKSPACE: u32 = 0x110003
+pub const KEY_DELETE: u32 = 0x110004
+pub const KEY_INSERT: u32 = 0x110005
+pub const KEY_HOME: u32 = 0x110006
+pub const KEY_END: u32 = 0x110007
+pub const KEY_PAGE_UP: u32 = 0x110008
+pub const KEY_PAGE_DOWN: u32 = 0x110009
+pub const KEY_ARROW_LEFT: u32 = 0x11000a
+pub const KEY_ARROW_RIGHT: u32 = 0x11000b
+pub const KEY_ARROW_UP: u32 = 0x11000c
+pub const KEY_ARROW_DOWN: u32 = 0x11000d
+pub const KEY_F1: u32 = 0x110010
+pub const KEY_F2: u32 = 0x110011
+pub const KEY_F3: u32 = 0x110012
+pub const KEY_F4: u32 = 0x110013
+pub const KEY_F5: u32 = 0x110014
+pub const KEY_F6: u32 = 0x110015
+pub const KEY_F7: u32 = 0x110016
+pub const KEY_F8: u32 = 0x110017
+pub const KEY_F9: u32 = 0x110018
+pub const KEY_F10: u32 = 0x110019
+pub const KEY_F11: u32 = 0x11001a
+pub const KEY_F12: u32 = 0x11001b
 
 pub enum PtyPlatformBackend {
     LinuxOpenPtyEpoll,
@@ -28,6 +61,48 @@ pub enum MouseActionKind {
     Release,
     WheelUp,
     WheelDown,
+}
+
+pub enum RightMiddleClickPastePolicy {
+    Disabled,
+    MiddleClickPaste,
+    RightClickPaste,
+    MiddleAndRightClickPaste,
+}
+
+pub struct SelectionRange {
+    pub active: bool = false,
+    pub start_row: u32 = 0,
+    pub start_col: u32 = 0,
+    pub end_row: u32 = 0,
+    pub end_col: u32 = 0,
+}
+
+pub enum MouseSelectionAction {
+    ForwardAppMouseSgr(String),
+    SelectionStarted(u32, u32),
+    SelectionUpdated(SelectionRange),
+    SelectionFinished(SelectionRange),
+    SelectionCleared,
+    PasteClipboardToPty,
+    Ignored,
+}
+
+pub struct MouseSelectionState {
+    pub dragging: bool = false,
+    pub has_selection: bool = false,
+    pub anchor_row: u32 = 0,
+    pub anchor_col: u32 = 0,
+    pub active_row: u32 = 0,
+    pub active_col: u32 = 0,
+    pub paste_policy: RightMiddleClickPastePolicy = RightMiddleClickPastePolicy.MiddleClickPaste,
+}
+
+pub enum Osc52ClipboardOutcome {
+    WroteClipboard(String),
+    ReadReplyToPty(String),
+    DeniedByPolicy,
+    InvalidBase64,
 }
 
 pub struct PtyTransportAdapter {
@@ -91,6 +166,154 @@ impl PtyTransportAdapter {
     }
 }
 
+fn emit_byte(out: Bytes, b: u8) -> void {
+    out.push_byte(b) catch { return }
+}
+
+fn push_utf8_scalar(out: Bytes, cp: u32) -> void {
+    if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+        return
+    }
+    if cp < 0x80 {
+        emit_byte(out, builtin.truncate[u8](cp))
+    } else if cp < 0x800 {
+        emit_byte(out, builtin.truncate[u8](0xc0 | (cp >> 6)))
+        emit_byte(out, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    } else if cp < 0x10000 {
+        emit_byte(out, builtin.truncate[u8](0xe0 | (cp >> 12)))
+        emit_byte(out, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+        emit_byte(out, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    } else {
+        emit_byte(out, builtin.truncate[u8](0xf0 | (cp >> 18)))
+        emit_byte(out, builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3f)))
+        emit_byte(out, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+        emit_byte(out, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn encode_control_byte(b: u8) -> String {
+    if b == 0x00 { return "\x00" }
+    if b == 0x01 { return "\x01" }
+    if b == 0x02 { return "\x02" }
+    if b == 0x03 { return "\x03" }
+    if b == 0x04 { return "\x04" }
+    if b == 0x05 { return "\x05" }
+    if b == 0x06 { return "\x06" }
+    if b == 0x07 { return "\x07" }
+    if b == 0x08 { return "\x08" }
+    if b == 0x09 { return "\x09" }
+    if b == 0x0a { return "\x0a" }
+    if b == 0x0b { return "\x0b" }
+    if b == 0x0c { return "\x0c" }
+    if b == 0x0d { return "\x0d" }
+    if b == 0x0e { return "\x0e" }
+    if b == 0x0f { return "\x0f" }
+    if b == 0x10 { return "\x10" }
+    if b == 0x11 { return "\x11" }
+    if b == 0x12 { return "\x12" }
+    if b == 0x13 { return "\x13" }
+    if b == 0x14 { return "\x14" }
+    if b == 0x15 { return "\x15" }
+    if b == 0x16 { return "\x16" }
+    if b == 0x17 { return "\x17" }
+    if b == 0x18 { return "\x18" }
+    if b == 0x19 { return "\x19" }
+    if b == 0x1a { return "\x1a" }
+    if b == 0x1b { return "\x1b" }
+    if b == 0x1c { return "\x1c" }
+    if b == 0x1d { return "\x1d" }
+    if b == 0x1e { return "\x1e" }
+    if b == 0x1f { return "\x1f" }
+    if b == 0x7f { return "\x7f" }
+    return ""
+}
+
+fn encode_single_byte(b: u8) -> String {
+    if b <= 0x1f || b == 0x7f {
+        return encode_control_byte(b)
+    }
+    let buf = Bytes.with_capacity(2) catch { return "" }
+    defer buf.destroy()
+    emit_byte(buf, b)
+    return buf.to_str() catch { return "" }
+}
+
+fn encode_esc_and_byte(b: u8) -> String {
+    if b <= 0x1f || b == 0x7f {
+        return "\x1b" + encode_control_byte(b)
+    }
+    let buf = Bytes.with_capacity(2) catch { return "" }
+    defer buf.destroy()
+    emit_byte(buf, 0x1b)
+    emit_byte(buf, b)
+    return buf.to_str() catch { return "" }
+}
+
+fn encode_utf8_scalar(cp: u32, alt_prefix: bool) -> String {
+    if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+        return ""
+    }
+    let buf = Bytes.with_capacity(6) catch { return "" }
+    defer buf.destroy()
+    if alt_prefix {
+        emit_byte(buf, 0x1b)
+    }
+    push_utf8_scalar(buf, cp)
+    return buf.to_str() catch { return "" }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn xterm_mod_param(shift: bool, ctrl: bool, alt: bool) -> i64 {
+    return 1 + (if shift { 1 } else { 0 }) + (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 })
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ctrl_c0_byte(key_code: u32) -> Option[u8] {
+    // Ctrl + A..Z / a..z -> 0x01..0x1A
+    if key_code >= 65 && key_code <= 90 {
+        return Some(builtin.truncate[u8](key_code - 64))
+    }
+    if key_code >= 97 && key_code <= 122 {
+        return Some(builtin.truncate[u8](key_code - 96))
+    }
+    // Ctrl + @ / Space / 2 -> 0x00 (NUL)
+    if key_code == 64 || key_code == 32 || key_code == 50 {
+        return Some(0x00)
+    }
+    // Ctrl + [ / 3 -> 0x1B (ESC)
+    if key_code == 91 || key_code == 51 {
+        return Some(0x1b)
+    }
+    // Ctrl + \ / 4 -> 0x1C (FS)
+    if key_code == 92 || key_code == 52 {
+        return Some(0x1c)
+    }
+    // Ctrl + ] / 5 -> 0x1D (GS)
+    if key_code == 93 || key_code == 53 {
+        return Some(0x1d)
+    }
+    // Ctrl + ^ / 6 -> 0x1E (RS)
+    if key_code == 94 || key_code == 54 {
+        return Some(0x1e)
+    }
+    // Ctrl + _ / / / 7 -> 0x1F (US)
+    if key_code == 95 || key_code == 47 || key_code == 55 {
+        return Some(0x1f)
+    }
+    // Ctrl + ? / 8 -> 0x7F (DEL)
+    if key_code == 63 || key_code == 56 {
+        return Some(0x7f)
+    }
+    return None
+}
+
 pub fn encode_owner_key_sequence(
     caller_owner_id: u64,
     session_owner_id: u64,
@@ -104,18 +327,25 @@ pub fn encode_owner_key_sequence(
         return Err(InputEncodeError.CrossThreadOwnerViolation)
     }
 
-    // Arrow keys: 0x11000a = Left, 0x11000b = Right, 0x11000c = Up, 0x11000d = Down
-    if key_code >= 0x11000a && key_code <= 0x11000d {
-        let suffix = if key_code == 0x11000a {
+    let mod_param = xterm_mod_param(shift, ctrl, alt)
+
+    // Arrow keys & Home/End (CSI/SS3 letter suffix, DECCKM aware when unmodified)
+    if (key_code >= KEY_ARROW_LEFT && key_code <= KEY_ARROW_DOWN) ||
+        key_code == KEY_HOME ||
+        key_code == KEY_END {
+        let suffix = if key_code == KEY_ARROW_LEFT {
             "D"
-        } else if key_code == 0x11000b {
+        } else if key_code == KEY_ARROW_RIGHT {
             "C"
-        } else if key_code == 0x11000c {
+        } else if key_code == KEY_ARROW_UP {
             "A"
-        } else {
+        } else if key_code == KEY_ARROW_DOWN {
             "B"
+        } else if key_code == KEY_HOME {
+            "H"
+        } else {
+            "F"
         }
-        let mod_param: i64 = 1 + (if shift { 1 } else { 0 }) + (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 })
         if mod_param > 1 {
             return Ok("\x1b[1;" + fmt_i64(mod_param) + suffix)
         }
@@ -126,34 +356,101 @@ pub fn encode_owner_key_sequence(
         }
     }
 
-    if key_code == 0x110000 {
-        return Ok(if alt { "\x1b\r" } else { "\r" })
-    }
-    if key_code == 0x110001 {
-        return Ok(if shift { "\x1b[Z" } else { "\t" })
-    }
-    if key_code == 0x110002 {
-        return Ok("\x1b")
-    }
-    if key_code == 0x110003 {
-        return Ok(if alt { "\x1b\x7f" } else { "\x7f" })
+    // Tilde navigation keys: Insert(2), Delete(3), PageUp(5), PageDown(6)
+    if key_code == KEY_INSERT ||
+        key_code == KEY_DELETE ||
+        key_code == KEY_PAGE_UP ||
+        key_code == KEY_PAGE_DOWN {
+        let code = if key_code == KEY_INSERT {
+            "2"
+        } else if key_code == KEY_DELETE {
+            "3"
+        } else if key_code == KEY_PAGE_UP {
+            "5"
+        } else {
+            "6"
+        }
+        if mod_param > 1 {
+            return Ok("\x1b[" + code + ";" + fmt_i64(mod_param) + "~")
+        }
+        return Ok("\x1b[" + code + "~")
     }
 
-    // Ctrl + ASCII letter -> C0 control byte (1..26)
-    if ctrl && ((key_code >= 97 && key_code <= 122) || (key_code >= 65 && key_code <= 90)) {
-        let lower = if key_code >= 97 { key_code - 96 } else { key_code - 64 }
-        let c0 = if lower == 3 {
-            "\x03"
-        } else if lower == 4 {
-            "\x04"
-        } else if lower == 12 {
-            "\x0c"
-        } else if lower == 26 {
-            "\x1a"
+    // Function keys F1..F4 (SS3 P..S unmodified, CSI 1;{mod}{P..S} modified)
+    if key_code >= KEY_F1 && key_code <= KEY_F4 {
+        let code = if key_code == KEY_F1 {
+            "P"
+        } else if key_code == KEY_F2 {
+            "Q"
+        } else if key_code == KEY_F3 {
+            "R"
         } else {
-            "\x01"
+            "S"
         }
-        return Ok(if alt { "\x1b" + c0 } else { c0 })
+        if mod_param > 1 {
+            return Ok("\x1b[1;" + fmt_i64(mod_param) + code)
+        }
+        return Ok("\x1bO" + code)
+    }
+
+    // Function keys F5..F12 (xterm tilde sequences: 15, 17, 18, 19, 20, 21, 23, 24)
+    if key_code >= KEY_F5 && key_code <= KEY_F12 {
+        let code = if key_code == KEY_F5 {
+            "15"
+        } else if key_code == KEY_F6 {
+            "17"
+        } else if key_code == KEY_F7 {
+            "18"
+        } else if key_code == KEY_F8 {
+            "19"
+        } else if key_code == KEY_F9 {
+            "20"
+        } else if key_code == KEY_F10 {
+            "21"
+        } else if key_code == KEY_F11 {
+            "23"
+        } else {
+            "24"
+        }
+        if mod_param > 1 {
+            return Ok("\x1b[" + code + ";" + fmt_i64(mod_param) + "~")
+        }
+        return Ok("\x1b[" + code + "~")
+    }
+
+    // Core control keys: Enter, Tab, Escape, Backspace
+    if key_code == KEY_ENTER {
+        return Ok(if alt { "\x1b\r" } else { "\r" })
+    }
+    if key_code == KEY_TAB {
+        if shift {
+            return Ok(if alt { "\x1b\x1b[Z" } else { "\x1b[Z" })
+        }
+        return Ok(if alt { "\x1b\t" } else { "\t" })
+    }
+    if key_code == KEY_ESCAPE {
+        return Ok(if alt { "\x1b\x1b" } else { "\x1b" })
+    }
+    if key_code == KEY_BACKSPACE {
+        let bs: u8 = if ctrl { 0x08 } else { 0x7f }
+        return Ok(if alt { encode_esc_and_byte(bs) } else { encode_single_byte(bs) })
+    }
+
+    // Ctrl + ASCII C0 matrix (0x00..0x1F, 0x7F) + optional Alt ESC prefix
+    if ctrl {
+        if let Some(c0) = ctrl_c0_byte(key_code) {
+            return Ok(if alt { encode_esc_and_byte(c0) } else { encode_single_byte(c0) })
+        }
+        return Ok("")
+    }
+
+    // Printable scalar (plain or Alt-prefixed)
+    if key_code >= 32 && key_code < 0x110000 {
+        let mut cp = key_code
+        if shift && cp >= 97 && cp <= 122 {
+            cp = cp - 32
+        }
+        return Ok(encode_utf8_scalar(cp, alt))
     }
 
     return Ok("")
@@ -214,6 +511,21 @@ pub fn encode_owner_focus_report(
     return Ok(if focused { "\x1b[I" } else { "\x1b[O" })
 }
 
+pub fn sanitize_paste_payload(utf8_payload: String) -> String {
+    let n = byte_len(utf8_payload)
+    let out = Bytes.with_capacity(n + 1) catch { return "" }
+    defer out.destroy()
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(utf8_payload, i)
+        if b != 0x00 && b != 0x1b {
+            emit_byte(out, builtin.truncate[u8](b))
+        }
+        i = i + 1
+    }
+    return out.to_str() catch { return "" }
+}
+
 pub fn encode_owner_bracketed_paste(
     caller_owner_id: u64,
     session_owner_id: u64,
@@ -223,18 +535,320 @@ pub fn encode_owner_bracketed_paste(
     if caller_owner_id != session_owner_id {
         return Err(InputEncodeError.CrossThreadOwnerViolation)
     }
-    let n = byte_len(utf8_payload)
-    let mut sanitized = ""
-    let mut i: i64 = 0
-    while i < n {
-        let b = byte_at(utf8_payload, i)
-        if b != 0x00 && b != 0x1b {
-            sanitized = sanitized + byte_slice(utf8_payload, i, i + 1)
-        }
-        i = i + 1
-    }
+    let sanitized = sanitize_paste_payload(utf8_payload)
     if !modes.bracketed_paste {
         return Ok(sanitized)
     }
     return Ok("\x1b[200~" + sanitized + "\x1b[201~")
+}
+
+// ============================================================================
+// Mouse Selection Loop (Left-Drag, Shift Bypass over TUI Capture, Paste Policy)
+// ============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn should_trigger_click_paste(policy: RightMiddleClickPastePolicy, button: u8) -> bool {
+    return match policy {
+        .Disabled => false,
+        .MiddleClickPaste => button == 1,
+        .RightClickPaste => button == 2,
+        .MiddleAndRightClickPaste => button == 1 || button == 2,
+    }
+}
+
+impl MouseSelectionState {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn normalized_range(self) -> SelectionRange {
+        let anchor_before = self.anchor_row < self.active_row ||
+            (self.anchor_row == self.active_row && self.anchor_col <= self.active_col)
+        let active = self.has_selection &&
+            (self.anchor_row != self.active_row || self.anchor_col != self.active_col)
+        if anchor_before {
+            return SelectionRange {
+                active: active,
+                start_row: self.anchor_row,
+                start_col: self.anchor_col,
+                end_row: self.active_row,
+                end_col: self.active_col,
+            }
+        }
+        return SelectionRange {
+            active: active,
+            start_row: self.active_row,
+            start_col: self.active_col,
+            end_row: self.anchor_row,
+            end_col: self.anchor_col,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn clear(mut self) -> void {
+        self.dragging = false
+        self.has_selection = false
+    }
+
+    pub fn handle_mouse_event(
+        mut self,
+        caller_owner_id: u64,
+        session_owner_id: u64,
+        modes: VtModeFlags,
+        button: u8,
+        action: MouseActionKind,
+        col_zero_based: u32,
+        row_zero_based: u32,
+        shift: bool,
+        alt: bool,
+        ctrl: bool,
+    ) -> Result[MouseSelectionAction, InputEncodeError] {
+        if caller_owner_id != session_owner_id {
+            return Err(InputEncodeError.CrossThreadOwnerViolation)
+        }
+        if col_zero_based > 2048 || row_zero_based > 2048 {
+            return Err(InputEncodeError.InvalidCoordinates)
+        }
+
+        // Shift always bypasses TUI SGR 1006 mouse capture so the user can select/copy/paste in vim/tmux.
+        if modes.mouse_sgr_1006 && !shift {
+            let seq = encode_owner_sgr_1006_mouse(
+                caller_owner_id,
+                session_owner_id,
+                modes,
+                button,
+                action,
+                col_zero_based,
+                row_zero_based,
+                false,
+                alt,
+                ctrl,
+            )?
+            return Ok(MouseSelectionAction.ForwardAppMouseSgr(seq))
+        }
+
+        // Right/Middle-click paste policy (Press triggers paste when enabled).
+        if button == 1 || button == 2 {
+            match action {
+                .Press => {
+                    if should_trigger_click_paste(self.paste_policy, button) {
+                        return Ok(MouseSelectionAction.PasteClipboardToPty)
+                    }
+                    return Ok(MouseSelectionAction.Ignored)
+                },
+                _ => { return Ok(MouseSelectionAction.Ignored) },
+            }
+        }
+
+        // Left button drag-selection loop.
+        if button == 0 {
+            match action {
+                .Press => {
+                    self.dragging = true
+                    self.has_selection = false
+                    self.anchor_row = row_zero_based
+                    self.anchor_col = col_zero_based
+                    self.active_row = row_zero_based
+                    self.active_col = col_zero_based
+                    return Ok(MouseSelectionAction.SelectionStarted(col_zero_based, row_zero_based))
+                },
+                .Drag => {
+                    if !self.dragging {
+                        return Ok(MouseSelectionAction.Ignored)
+                    }
+                    self.active_row = row_zero_based
+                    self.active_col = col_zero_based
+                    self.has_selection = self.anchor_row != self.active_row || self.anchor_col != self.active_col
+                    return Ok(MouseSelectionAction.SelectionUpdated(self.normalized_range()))
+                },
+                .Release => {
+                    if !self.dragging {
+                        return Ok(MouseSelectionAction.Ignored)
+                    }
+                    self.dragging = false
+                    self.active_row = row_zero_based
+                    self.active_col = col_zero_based
+                    if self.anchor_row != self.active_row || self.anchor_col != self.active_col {
+                        self.has_selection = true
+                        return Ok(MouseSelectionAction.SelectionFinished(self.normalized_range()))
+                    }
+                    self.has_selection = false
+                    return Ok(MouseSelectionAction.SelectionCleared)
+                },
+                _ => { return Ok(MouseSelectionAction.Ignored) },
+            }
+        }
+
+        return Ok(MouseSelectionAction.Ignored)
+    }
+}
+
+// Extract UTF-8 text from a normalized half-open [start, end) selection range on VtSessionModel.
+pub fn extract_vt_selection_text(session: VtSessionModel, sel: SelectionRange) -> String {
+    if !sel.active || session.cols == 0 || session.rows == 0 {
+        return ""
+    }
+    let sr = if sel.start_row < session.rows { sel.start_row } else { session.rows - 1 }
+    let er = if sel.end_row < session.rows { sel.end_row } else { session.rows - 1 }
+    if er < sr {
+        return ""
+    }
+    let out = Bytes.with_capacity(128) catch { return "" }
+    defer out.destroy()
+
+    let mut r = sr
+    while r <= er {
+        let c_start = if r == sr { sel.start_col } else { 0 }
+        let c_limit = if r == er {
+            if sel.end_col <= session.cols { sel.end_col } else { session.cols }
+        } else {
+            session.cols
+        }
+        if c_start < c_limit {
+            // Find last non-space cell on this selected row span to trim trailing empty cells.
+            let mut last_non_space = c_start
+            let mut scan = c_start
+            while scan < c_limit {
+                let cell = session.cell_at(scan, r) catch { break }
+                if !cell.is_wide_continuation && cell.codepoint != 32 && cell.codepoint != 0 {
+                    last_non_space = scan + 1
+                }
+                scan = scan + 1
+            }
+            let mut c = c_start
+            while c < last_non_space {
+                let cell = session.cell_at(c, r) catch { break }
+                if !cell.is_wide_continuation {
+                    let cp: u32 = if cell.codepoint == 0 { 32 } else { cell.codepoint }
+                    push_utf8_scalar(out, cp)
+                }
+                c = c + 1
+            }
+        }
+        if r < er {
+            emit_byte(out, 10) // '\n'
+        }
+        r = r + 1
+    }
+    return out.to_str() catch { return "" }
+}
+
+// ============================================================================
+// Base64 & Policy-Authorized OSC 52 Clipboard Controller
+// ============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn b64_encode_char(idx: u8) -> u8 {
+    if idx < 26 { return 65 + idx } // 'A'..'Z'
+    if idx < 52 { return 97 + (idx - 26) } // 'a'..'z'
+    if idx < 62 { return 48 + (idx - 52) } // '0'..'9'
+    if idx == 62 { return 43 } // '+'
+    return 47 // '/'
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b64_decode_val(ch: u8) -> i32 {
+    if ch >= 65 && ch <= 90 { return (ch - 65) as i32 }
+    if ch >= 97 && ch <= 122 { return ((ch - 97) as i32) + 26 }
+    if ch >= 48 && ch <= 57 { return ((ch - 48) as i32) + 52 }
+    if ch == 43 { return 62 }
+    if ch == 47 { return 63 }
+    return -1
+}
+
+pub fn osc52_base64_encode(raw: String) -> String {
+    let n = byte_len(raw)
+    if n <= 0 { return "" }
+    let out = Bytes.with_capacity(((n + 2) / 3) * 4) catch { return "" }
+    defer out.destroy()
+    let mut i: i64 = 0
+    while i < n {
+        let b0: u32 = builtin.truncate[u32](byte_at(raw, i) & 0xff)
+        let has1 = (i + 1) < n
+        let has2 = (i + 2) < n
+        let b1: u32 = if has1 { builtin.truncate[u32](byte_at(raw, i + 1) & 0xff) } else { 0 }
+        let b2: u32 = if has2 { builtin.truncate[u32](byte_at(raw, i + 2) & 0xff) } else { 0 }
+        let triple: u32 = (b0 << 16) | (b1 << 8) | b2
+        emit_byte(out, b64_encode_char(builtin.truncate[u8]((triple >> 18) & 63)))
+        emit_byte(out, b64_encode_char(builtin.truncate[u8]((triple >> 12) & 63)))
+        if has1 {
+            emit_byte(out, b64_encode_char(builtin.truncate[u8]((triple >> 6) & 63)))
+        } else {
+            emit_byte(out, 61) // '='
+        }
+        if has2 {
+            emit_byte(out, b64_encode_char(builtin.truncate[u8](triple & 63)))
+        } else {
+            emit_byte(out, 61) // '='
+        }
+        i = i + 3
+    }
+    return out.to_str() catch { return "" }
+}
+
+pub fn osc52_base64_decode(b64: String) -> Option[String] {
+    let n = byte_len(b64)
+    if n == 0 { return Some("") }
+    if (n % 4) != 0 { return None }
+    let out = Bytes.with_capacity((n / 4) * 3) catch { return None }
+    defer out.destroy()
+    let mut i: i64 = 0
+    while i < n {
+        let c0 = builtin.truncate[u8](byte_at(b64, i))
+        let c1 = builtin.truncate[u8](byte_at(b64, i + 1))
+        let c2 = builtin.truncate[u8](byte_at(b64, i + 2))
+        let c3 = builtin.truncate[u8](byte_at(b64, i + 3))
+        let v0 = b64_decode_val(c0)
+        let v1 = b64_decode_val(c1)
+        if v0 < 0 || v1 < 0 { return None }
+        let pad2 = c2 == 61
+        let pad3 = c3 == 61
+        if pad2 && !pad3 { return None }
+        if (pad2 || pad3) && (i + 4) < n { return None }
+        let v2: i32 = if pad2 { 0 } else { b64_decode_val(c2) }
+        let v3: i32 = if pad3 { 0 } else { b64_decode_val(c3) }
+        if v2 < 0 || v3 < 0 { return None }
+        let triple: u32 = ((builtin.bitcast[u32](v0)) << 18) |
+            ((builtin.bitcast[u32](v1)) << 12) |
+            ((builtin.bitcast[u32](v2)) << 6) |
+            (builtin.bitcast[u32](v3))
+        emit_byte(out, builtin.truncate[u8]((triple >> 16) & 0xff))
+        if !pad2 {
+            emit_byte(out, builtin.truncate[u8]((triple >> 8) & 0xff))
+        }
+        if !pad3 {
+            emit_byte(out, builtin.truncate[u8](triple & 0xff))
+        }
+        i = i + 4
+    }
+    let text = out.to_str() catch { return None }
+    return Some(text)
+}
+
+pub fn process_osc52_with_clipboard(
+    policy: OscSecurityPolicy,
+    is_read_query: bool,
+    b64_payload: String,
+    current_clipboard_utf8: String,
+) -> Osc52ClipboardOutcome {
+    let payload_len = builtin.lossy_to[u32](byte_len(b64_payload))
+    let decision = evaluate_osc52_clipboard(policy, is_read_query, payload_len)
+    if decision != OscEffectDecision.Allowed {
+        return Osc52ClipboardOutcome.DeniedByPolicy
+    }
+    if is_read_query {
+        let encoded = osc52_base64_encode(current_clipboard_utf8)
+        return Osc52ClipboardOutcome.ReadReplyToPty("\x1b]52;c;" + encoded + "\x1b\\")
+    }
+    let decoded = osc52_base64_decode(b64_payload) ?? {
+        return Osc52ClipboardOutcome.InvalidBase64
+    }
+    return Osc52ClipboardOutcome.WroteClipboard(decoded)
 }
