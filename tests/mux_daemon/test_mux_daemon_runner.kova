@@ -1,0 +1,231 @@
+//! Pure-Kova Out-of-Process Child Launcher for `kova-terminal-mux` E2E CTest (TERMINA-35).
+//! Replaces `tests/mux_daemon/test_mux_daemon_runner.c`: spawns real `kova-terminal-mux` daemon
+//! & `--attach-stdio` processes while 100% of KMUX v1 framing, hydration, 100k scrollback,
+//! alt-screen & SSH assertions run in Pure Kova.
+
+package tests.mux_daemon.test_mux_daemon_runner
+
+import std.fmt.{fmt_u64}
+import std.process.{current_args, exit}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    alloc_cstr, cstr_to_string, kova_pal_calloc, kova_pal_free, kova_pal_fs_mkdir_p,
+    kova_pal_fs_remove_all,
+}
+import x.terminal.testing.os_test_metrics.{
+    chmod_owner_only_dir, resolve_sibling_exe, spawn_bg_process, spawn_stdio_piped_process,
+    wait_bg_process,
+}
+
+extern "c" fn kova_pal_pty_backend_kind() -> u32
+extern "c" fn kova_pal_mux_current_pid() -> u32
+extern "c" fn kova_pal_mux_monotonic_ms() -> u64
+extern "c" fn kova_pal_mux_wrap_os_pipes(read_h: usize, write_h: usize) -> usize
+extern "c" fn kova_pal_mux_conn_close(conn: usize) -> void
+
+extern "c" fn kova_kmux_generate_token_hex(out_hex65: usize) -> bool
+extern "c" fn kova_kmux_e2e_verify_negative_auth(endpoint_cstr: usize, valid_token_cstr: usize) -> bool
+extern "c" fn kova_kmux_e2e_client1_populate_and_hardkill(
+    endpoint_cstr: usize,
+    token_cstr: usize,
+    pty_child_cstr: usize,
+    out_sid: usize,
+) -> bool
+extern "c" fn kova_kmux_e2e_client2_reattach_verify(
+    endpoint_cstr: usize,
+    token_cstr: usize,
+    sid: u64,
+    out_hydrate_ms: usize,
+    out_hist_ms: usize,
+    out_rows: usize,
+) -> bool
+extern "c" fn kova_kmux_e2e_verify_stdio_conn_and_shutdown(
+    conn: usize,
+    token_cstr: usize,
+    sid: u64,
+) -> bool
+extern "c" fn kova_kmux_e2e_trigger_empty_daemon_autoreap(endpoint_cstr: usize, token_cstr: usize) -> bool
+
+fn mux_starts_with(s: String, prefix: String) -> bool {
+    let sl = byte_len(s)
+    let pl = byte_len(prefix)
+    if pl > sl { return false }
+    let mut i: i64 = 0
+    while i < pl {
+        if byte_at(s, i) != byte_at(prefix, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn must(cond: bool, msg: String, cleanup_dir: String) -> void {
+    if cond { return }
+    println("[MUX-E2E FAIL] " + msg)
+    if byte_len(cleanup_dir) > 0 {
+        let p = alloc_cstr(cleanup_dir)
+        let _ = unsafe { kova_pal_fs_remove_all(p) }
+        unsafe { kova_pal_free(p) }
+    }
+    exit(1)
+}
+
+fn gen_token_str(cleanup_dir: String) -> String {
+    let buf = unsafe { kova_pal_calloc(65, 1) }
+    let ok = unsafe { kova_kmux_generate_token_hex(buf) }
+    must(ok, "kova_kmux_generate_token_hex", cleanup_dir)
+    let tok = cstr_to_string(buf)
+    unsafe { kova_pal_free(buf) }
+    return tok
+}
+
+fn make_endpoint(is_win: bool, sock_dir: String, tag: String) -> String {
+    let pid = unsafe { kova_pal_mux_current_pid() } as u64
+    let tick = unsafe { kova_pal_mux_monotonic_ms() } & 0xFFFFFF
+    if is_win {
+        return "\\\\.\\pipe\\kova-mux-e03-" + tag + "-" + fmt_u64(pid) + "-" + fmt_u64(tick)
+    }
+    return sock_dir + "/" + tag + ".sock"
+}
+
+fn spawn_daemon(
+    mux_bin: String,
+    ep: String,
+    tok: String,
+    idle_ms: u64,
+    ephemeral: bool,
+    cleanup_dir: String,
+) -> usize {
+    let idle_str = fmt_u64(idle_ms)
+    let h = if ephemeral {
+        spawn_bg_process(mux_bin, "--daemon\n--endpoint\n" + ep + "\n--token\n" + tok + "\n--idle-ms\n" + idle_str + "\n--ephemeral")
+    } else {
+        spawn_bg_process(mux_bin, "--daemon\n--endpoint\n" + ep + "\n--token\n" + tok + "\n--idle-ms\n" + idle_str)
+    }
+    must(h != 0, "spawn kova-terminal-mux daemon", cleanup_dir)
+    return h
+}
+
+fn main() {
+    let args = current_args()
+    let argv0 = if args.len() > 0 { args.get(0) ?? "" } else { "" }
+    let mut mux_bin = ""
+    let mut pty_child = ""
+    let mut i: i64 = 1
+    while i < args.len() {
+        let a = args.get(i) ?? ""
+        if mux_starts_with(a, "--mux-bin=") {
+            mux_bin = a[10..byte_len(a)] + ""
+        } else if mux_starts_with(a, "--pty-child=") {
+            pty_child = a[12..byte_len(a)] + ""
+        }
+        i += 1
+    }
+    args.destroy()
+
+    let is_win = unsafe { kova_pal_pty_backend_kind() } == 3
+    if byte_len(mux_bin) == 0 {
+        mux_bin = resolve_sibling_exe(argv0, "kova-terminal-mux")
+    }
+    if is_win && byte_len(pty_child) == 0 {
+        pty_child = resolve_sibling_exe(argv0, "kova_terminal_pty_test_child")
+    }
+
+    let mut sock_dir = ""
+    if !is_win {
+        let pid = unsafe { kova_pal_mux_current_pid() } as u64
+        let tick = unsafe { kova_pal_mux_monotonic_ms() } & 0xFFFFFF
+        sock_dir = "/tmp/kova-mux-e03-" + fmt_u64(pid) + "-" + fmt_u64(tick)
+        let d_cstr = alloc_cstr(sock_dir)
+        let ok_mk = unsafe { kova_pal_fs_mkdir_p(d_cstr) }
+        unsafe { kova_pal_free(d_cstr) }
+        must(ok_mk && chmod_owner_only_dir(sock_dir), "create 0700 private socket directory", sock_dir)
+    }
+
+    // 1. Version & Token Negative Security Matrix (Pure-Kova client vs out-of-process daemon)
+    let ep_auth = make_endpoint(is_win, sock_dir, "auth")
+    let tok_auth = gen_token_str(sock_dir)
+    let d_auth = spawn_daemon(mux_bin, ep_auth, tok_auth, 200, true, sock_dir)
+    let ep_auth_c = alloc_cstr(ep_auth)
+    let tok_auth_c = alloc_cstr(tok_auth)
+    let ok_neg = unsafe { kova_kmux_e2e_verify_negative_auth(ep_auth_c, tok_auth_c) }
+    unsafe {
+        kova_pal_free(ep_auth_c)
+        kova_pal_free(tok_auth_c)
+    }
+    must(ok_neg, "Pure-Kova negative auth & clean shutdown", sock_dir)
+    let (ok_w1, ec1) = wait_bg_process(d_auth, 4000)
+    must(ok_w1 && ec1 == 0, "auth daemon exit 0", sock_dir)
+
+    // 2. Real Live OS PTY + 100k-Line Scrollback + ?1049h Alt-Screen TUI + Split Topology
+    //    Survival Across Hard-Kill + < 200 ms Re-Attach + Concurrent Live PTY + --attach-stdio
+    let ep_e2e = make_endpoint(is_win, sock_dir, "e2e")
+    let tok_e2e = gen_token_str(sock_dir)
+    let d_e2e = spawn_daemon(mux_bin, ep_e2e, tok_e2e, 30000, false, sock_dir)
+
+    let ep_e2e_c = alloc_cstr(ep_e2e)
+    let tok_e2e_c = alloc_cstr(tok_e2e)
+    let pty_child_c = alloc_cstr(pty_child)
+    let out_boxes = unsafe { kova_pal_calloc(4, 8) }
+    let sid_p = out_boxes
+    let hyd_p = out_boxes.wrapping_add(8)
+    let hist_p = out_boxes.wrapping_add(16)
+    let rows_p = out_boxes.wrapping_add(24)
+
+    let ok_c1 = unsafe { kova_kmux_e2e_client1_populate_and_hardkill(ep_e2e_c, tok_e2e_c, pty_child_c, sid_p) }
+    must(ok_c1, "Client #1 live PTY + 100k scrollback + ?1049h TUI + abrupt hard-kill", sock_dir)
+    let sid = unsafe { ptr_load[u64](builtin.bitcast[i64](sid_p), 0) }
+    let ok_c2 = unsafe { kova_kmux_e2e_client2_reattach_verify(ep_e2e_c, tok_e2e_c, sid, hyd_p, hist_p, rows_p) }
+    must(ok_c2, "Client #2 <200ms active hydrate + topology + alt-screen + 100k history + live PTY echo", sock_dir)
+    let hydrate_ms = unsafe { ptr_load[u64](builtin.bitcast[i64](hyd_p), 0) }
+    let hist_ms = unsafe { ptr_load[u64](builtin.bitcast[i64](hist_p), 0) }
+    let hydrated_rows = unsafe { ptr_load[u32](builtin.bitcast[i64](rows_p), 0) } as u64
+    println(
+        "[TERMINA-20 BENCH] reconnect_active_hydrate=" + fmt_u64(hydrate_ms) +
+        " ms (<200ms gate) | 100k_history+live_pty=" + fmt_u64(hist_ms) +
+        " ms (" + fmt_u64(hydrated_rows) + " rows)"
+    )
+
+    let (p_stdio, rd_h, wr_h) = if is_win {
+        spawn_stdio_piped_process(mux_bin, "--attach-stdio\n--workspace\ne03\n--endpoint\n" + ep_e2e)
+    } else {
+        spawn_stdio_piped_process(mux_bin, "--attach-stdio\n--endpoint\n" + ep_e2e)
+    }
+    must(p_stdio != 0, "spawn --attach-stdio proxy", sock_dir)
+    let proxy_conn = unsafe { kova_pal_mux_wrap_os_pipes(rd_h, wr_h) }
+    let ok_stdio = unsafe { kova_kmux_e2e_verify_stdio_conn_and_shutdown(proxy_conn, tok_e2e_c, sid) }
+    unsafe { kova_pal_mux_conn_close(proxy_conn) }
+    unsafe {
+        kova_pal_free(ep_e2e_c)
+        kova_pal_free(tok_e2e_c)
+        kova_pal_free(pty_child_c)
+        kova_pal_free(out_boxes)
+    }
+    must(ok_stdio, "--attach-stdio 8-bit binary PING/PONG & SHUTDOWN", sock_dir)
+    let (ok_ws, ecs) = wait_bg_process(p_stdio, 4000)
+    must(ok_ws && ecs == 0, "--attach-stdio exit 0", sock_dir)
+    let (ok_we, ece) = wait_bg_process(d_e2e, 4000)
+    must(ok_we && ece == 0, "e2e daemon exit 0 (0 orphan processes)", sock_dir)
+
+    // 3. Standard Non-Ephemeral Empty-Daemon Deterministic Idle Auto-Reap
+    let ep_reap = make_endpoint(is_win, sock_dir, "reap")
+    let tok_reap = gen_token_str(sock_dir)
+    let d_reap = spawn_daemon(mux_bin, ep_reap, tok_reap, 120, false, sock_dir)
+    let ep_reap_c = alloc_cstr(ep_reap)
+    let tok_reap_c = alloc_cstr(tok_reap)
+    let ok_reap = unsafe { kova_kmux_e2e_trigger_empty_daemon_autoreap(ep_reap_c, tok_reap_c) }
+    unsafe {
+        kova_pal_free(ep_reap_c)
+        kova_pal_free(tok_reap_c)
+    }
+    must(ok_reap, "close last pane & drop client", sock_dir)
+    let (ok_wr, ecr) = wait_bg_process(d_reap, 3000)
+    must(ok_wr && ecr == 0, "empty daemon auto-reaped exit 0", sock_dir)
+
+    if byte_len(sock_dir) > 0 {
+        let d_cstr = alloc_cstr(sock_dir)
+        let _ = unsafe { kova_pal_fs_remove_all(d_cstr) }
+        unsafe { kova_pal_free(d_cstr) }
+    }
+    println("[PASS] kova_terminal_mux_daemon_tests (Pure-Kova E2E + 0 orphan daemons)")
+    exit(0)
+}

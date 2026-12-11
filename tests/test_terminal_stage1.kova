@@ -1,0 +1,346 @@
+//! Pure-Kova Stage 1 End-to-End VT, Real OS PTY & Shared GPU Grid Test Suite (TERMINA-35).
+//! Migrated from `tests/test_terminal_stage1.cpp` (KOV-996..998, 1000..1002) with 0 C/C++.
+
+package tests.test_terminal_stage1
+
+import std.process.{current_args, exit}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    alloc_cstr, cstr_to_string, kova_pal_calloc, kova_pal_free, kova_pal_monotonic_ns,
+    kova_pal_sleep_ms, ptr_to_string_len, sb_byte, sb_finish, sb_new,
+}
+import x.terminal.testing.os_test_metrics.{resolve_sibling_exe}
+import x.terminal.testing.vt_test_abi.{
+    ATTR_BOLD, ATTR_WIDE_CONT, GpuTextureHandleC, KOVA_TERMINAL_ABI_VERSION,
+    PTY_BACKEND_WINDOWS_CONPTY, TerminalRenderOptsC, TerminalRenderStatsC, VtCellC,
+    VtStateSnapshotC, cell_at, check, feed_str, kova_glyph_atlas_create,
+    kova_glyph_atlas_destroy, kova_gpu_device_active_textures, kova_gpu_device_create_for_host,
+    kova_gpu_device_destroy, kova_gpu_texture_create, kova_gpu_texture_encode_png,
+    kova_pty_actor_destroy, kova_pty_actor_dropped_bytes, kova_pty_actor_has_exited,
+    kova_pty_actor_pump, kova_pty_actor_resize, kova_pty_actor_spawn,
+    kova_pty_actor_total_bytes_fed, kova_pty_actor_vt_session, kova_pty_actor_write,
+    kova_pty_pal_calloc, kova_pty_pal_free, kova_pty_platform_backend_kind,
+    kova_terminal_abi_version, kova_terminal_render_to_texture, kova_ui_host_create,
+    kova_ui_host_destroy, kova_vt_session_bell_count, kova_vt_session_create,
+    kova_vt_session_destroy, kova_vt_session_encode_key, kova_vt_session_feed,
+    kova_vt_session_read_row, kova_vt_session_window_title, read_row_cells_buf, snapshot_state,
+    str_to_cbuf,
+}
+
+fn str_contains(hay: String, needle: String) -> bool {
+    let hl = byte_len(hay)
+    let nl = byte_len(needle)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let mut i: i64 = 0
+    while i <= (hl - nl) {
+        let mut ok = true
+        let mut j: i64 = 0
+        while j < nl {
+            if byte_at(hay, i + j) != byte_at(needle, j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn resolve_pty_child_arg() -> String {
+    let args = current_args()
+    let argv0 = if args.len() > 0 { args.get(0) ?? "" } else { "" }
+    let mut child = ""
+    let mut i: i64 = 1
+    while i < args.len() {
+        let a = args.get(i) ?? ""
+        if byte_len(a) > 12 && (a[0..12] + "") == "--pty-child=" {
+            child = a[12..byte_len(a)] + ""
+        }
+        i += 1
+    }
+    args.destroy()
+    if byte_len(child) == 0 {
+        child = resolve_sibling_exe(argv0, "kova_terminal_pty_test_child")
+    }
+    return child
+}
+
+// KOV-996: Streaming VT100/xterm, ANSI/256/TrueColor, Wide CJK, Primary+Alternate & Chunk Splits
+fn test_vt_session_conformance_and_chunk_splits() {
+    check(unsafe { kova_terminal_abi_version() } == KOVA_TERMINAL_ABI_VERSION, "terminal ABI version")
+    check(unsafe { kova_vt_session_create(0, 24) } == 0, "zero cols rejected")
+
+    let payload = "\x1b]2;Kova Terminal MVP\x07\x1b[1;32mOK\x1b[0m \x1b[38;2;255;128;0;48;5;24m你好\x1b[0m\r\nline2\x07"
+    let ref_s = unsafe { kova_vt_session_create(40, 12) }
+    feed_str(ref_s, payload)
+
+    // Feed deterministic 1..3 byte chunks (splitting UTF-8 CJK and CSI/OSC mid-sequence)
+    let chunked = unsafe { kova_vt_session_create(40, 12) }
+    let (pbuf, plen) = str_to_cbuf(payload)
+    let mut rng: u64 = 996
+    let mut pos: usize = 0
+    while pos < plen {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1)
+        let rem = plen - pos
+        let step_cand = (1 + ((rng >> 33) % 3)) as usize
+        let step = if step_cand < rem { step_cand } else { rem }
+        check(unsafe { kova_vt_session_feed(chunked, pbuf.wrapping_add(pos), step) }, "feed split chunk")
+        pos = pos + step
+    }
+    unsafe { kova_pty_pal_free(pbuf) }
+
+    let st_ref = snapshot_state(ref_s)
+    let st_chk = snapshot_state(chunked)
+    check(st_ref.cursor_col == st_chk.cursor_col && st_ref.cursor_row == st_chk.cursor_row, "chunk-split cursor parity")
+
+    let mut r: u32 = 0
+    while r < 12 {
+        let row_ref = read_row_cells_buf(ref_s, r, 40)
+        let row_chk = read_row_cells_buf(chunked, r, 40)
+        let mut c: u32 = 0
+        while c < 40 {
+            let a = cell_at(row_ref, c)
+            let b = cell_at(row_chk, c)
+            check(
+                a.codepoint == b.codepoint && a.fg_rgb == b.fg_rgb && a.bg_rgb == b.bg_rgb && a.width == b.width,
+                "chunk-split cell parity",
+            )
+            c += 1
+        }
+        unsafe {
+            kova_pty_pal_free(row_ref)
+            kova_pty_pal_free(row_chk)
+        }
+        r += 1
+    }
+
+    let row0 = read_row_cells_buf(ref_s, 0, 40)
+    let c0 = cell_at(row0, 0)
+    let c3 = cell_at(row0, 3)
+    let c4 = cell_at(row0, 4)
+    check(c0.codepoint == 79 && (c0.attrs & ATTR_BOLD) != 0, "bold green 'O'")
+    check(c3.codepoint == 0x4f60 && c3.width == 2 && c3.fg_rgb == 0xff8000, "TrueColor wide CJK '你' occupies 2 cells")
+    check((c4.attrs & ATTR_WIDE_CONT) != 0, "wide continuation marker on cell 4")
+    unsafe { kova_pty_pal_free(row0) }
+
+    let title_buf = unsafe { kova_pal_calloc(64, 1) }
+    let tlen = unsafe { kova_vt_session_window_title(ref_s, title_buf, 64) }
+    check(tlen == 17 && cstr_to_string(title_buf) == "Kova Terminal MVP", "OSC 2 window title parsed")
+    unsafe { kova_pal_free(title_buf) }
+    check(unsafe { kova_vt_session_bell_count(ref_s) } == 1, "BEL counted")
+
+    feed_str(ref_s, "\x1b[?1049h\x1b[?1h\x1b[1;1H~ VIM ALT ~")
+    let st_alt = snapshot_state(ref_s)
+    check(st_alt.alternate_screen && st_alt.app_cursor_keys, "alternate screen & DECCKM active")
+
+    let key_buf = unsafe { kova_pal_calloc(8, 1) }
+    let klen = unsafe { kova_vt_session_encode_key(ref_s, 0x11000c, 0, key_buf, 8) }
+    check(klen == 3 && ptr_to_string_len(key_buf, klen) == "\x1bOA", "ArrowUp encodes as SS3 OA in application cursor mode")
+    unsafe { kova_pal_free(key_buf) }
+
+    feed_str(ref_s, "\x1b[?1l\x1b[?1049l")
+    let st_pri = snapshot_state(ref_s)
+    check(!st_pri.alternate_screen, "returned to primary screen")
+    let row0_after = read_row_cells_buf(ref_s, 0, 40)
+    check(cell_at(row0_after, 3).codepoint == 0x4f60, "primary screen buffer preserved intact after alternate screen exit")
+    unsafe {
+        kova_pty_pal_free(row0_after)
+        kova_vt_session_destroy(chunked)
+        kova_vt_session_destroy(ref_s)
+    }
+}
+
+// KOV-1000: Real POSIX PTY / ConPTY Shell Lifecycle, Bounded Backpressure, Resize & Clean Reap
+fn test_real_posix_pty_actor_lifecycle() {
+    let is_win = unsafe { kova_pty_platform_backend_kind() } == PTY_BACKEND_WINDOWS_CONPTY
+    let mut actor: usize = 0
+    let mut input = "kova_v1\n"
+    if is_win {
+        let child = resolve_pty_child_arg()
+        let p_c = alloc_cstr(child)
+        let m_c = alloc_cstr("hello")
+        let argv_b = unsafe { kova_pal_calloc(3, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 0, p_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 1, m_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 2, 0)
+        }
+        actor = unsafe { kova_pty_actor_spawn(p_c, argv_b, 80, 24, 512) }
+        unsafe {
+            kova_pal_free(argv_b)
+            kova_pal_free(m_c)
+            kova_pal_free(p_c)
+        }
+        input = "kova_v1\r"
+    } else {
+        let p_c = alloc_cstr("/bin/sh")
+        let f_c = alloc_cstr("-c")
+        let s_c = alloc_cstr("printf '\\033[32mPTY_HELLO\\033[0m\\n'; read line; printf 'GOT:%s SIZE:%s\\n' \"$line\" \"$(stty size)\"")
+        let argv_b = unsafe { kova_pal_calloc(4, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 0, p_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 1, f_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 2, s_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 3, 0)
+        }
+        actor = unsafe { kova_pty_actor_spawn(p_c, argv_b, 80, 24, 512) }
+        unsafe {
+            kova_pal_free(argv_b)
+            kova_pal_free(s_c)
+            kova_pal_free(f_c)
+            kova_pal_free(p_c)
+        }
+    }
+    check(actor != 0, "spawn real PTY child")
+
+    let deadline = unsafe { kova_pal_monotonic_ns() } + 5000000000
+    let row0 = unsafe { kova_pty_pal_calloc(120, builtin.bitcast[usize](sizeof[VtCellC]())) }
+    let mut saw_hello = false
+    while unsafe { kova_pal_monotonic_ns() } < deadline {
+        let _ = unsafe { kova_pty_actor_pump(actor, 64) }
+        let vt = unsafe { kova_pty_actor_vt_session(actor) }
+        if unsafe { kova_vt_session_read_row(vt, 0, row0, 80) } {
+            if cell_at(row0, 0).codepoint == 80 && cell_at(row0, 4).codepoint == 72 {
+                saw_hello = true
+                break
+            }
+        }
+        unsafe { kova_pal_sleep_ms(10) }
+    }
+    check(saw_hello, "PTY streamed ANSI prompt into VT session")
+
+    check(unsafe { kova_pty_actor_resize(actor, 100, 30) }, "live PTY resize to 100x30")
+    unsafe { kova_pal_sleep_ms(20) }
+    let (in_buf, in_len) = str_to_cbuf(input)
+    check(unsafe { kova_pty_actor_write(actor, in_buf, in_len) }, "write command line to PTY")
+    unsafe { kova_pty_pal_free(in_buf) }
+
+    let ec_box = unsafe { kova_pal_calloc(1, 8) }
+    unsafe { ptr_store[i32](builtin.bitcast[i64](ec_box), 0, -1) }
+    while unsafe { kova_pal_monotonic_ns() } < deadline {
+        let _ = unsafe { kova_pty_actor_pump(actor, 256) }
+        if unsafe { kova_pty_actor_has_exited(actor, ec_box) } {
+            let mut d = 0
+            while d < 4 {
+                let _ = unsafe { kova_pty_actor_pump(actor, 1024) }
+                d += 1
+            }
+            break
+        }
+        unsafe { kova_pal_sleep_ms(10) }
+    }
+    let exit_code = unsafe { ptr_load[i32](builtin.bitcast[i64](ec_box), 0) }
+    unsafe { kova_pal_free(ec_box) }
+    check(exit_code == 0, "child shell exited cleanly with status 0 and was reaped")
+    check(
+        unsafe { kova_pty_actor_dropped_bytes(actor) } == 0 && unsafe { kova_pty_actor_total_bytes_fed(actor) } > 15,
+        "zero PTY bytes dropped under bounded actor ring",
+    )
+
+    let sb = sb_new()
+    let vt = unsafe { kova_pty_actor_vt_session(actor) }
+    let mut rr: u32 = 0
+    while rr < 6 {
+        if unsafe { kova_vt_session_read_row(vt, rr, row0, 100) } {
+            let mut cc: u32 = 0
+            while cc < 100 {
+                let cp = cell_at(row0, cc).codepoint
+                if cp >= 32 && cp < 127 {
+                    sb_byte(sb, builtin.lossy_to[u8](cp))
+                }
+                cc += 1
+            }
+        }
+        rr += 1
+    }
+    let screen_text = sb_finish(sb)
+    unsafe {
+        kova_pty_pal_free(row0)
+        kova_pty_actor_destroy(actor)
+    }
+    check(str_contains(screen_text, "GOT:kova_v1"), "interactive PTY roundtrip captured")
+    check(str_contains(screen_text, "SIZE:30 100"), "TIOCSWINSZ updated kernel PTY dimensions")
+}
+
+// KOV-1001: Two Terminal Components in Same Window Sharing One GPU Device & Glyph Atlas
+fn test_dual_terminal_shared_gpu_device_and_rendering() {
+    let host = unsafe { kova_ui_host_create(800.0, 480.0) }
+    let shared_dev = unsafe { kova_gpu_device_create_for_host(host) }
+    let shared_atlas = unsafe { kova_glyph_atlas_create(512, 512) }
+
+    let tex_box = unsafe { kova_pal_calloc(2, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    let tex_a_p = tex_box
+    let tex_b_p = tex_box.wrapping_add(builtin.bitcast[usize](sizeof[GpuTextureHandleC]()))
+    check(unsafe { kova_gpu_texture_create(shared_dev, 360, 200, tex_a_p) }, "create terminal texture A")
+    check(unsafe { kova_gpu_texture_create(shared_dev, 360, 200, tex_b_p) }, "create terminal texture B")
+    check(unsafe { kova_gpu_device_active_textures(shared_dev) } == 2, "two terminal surfaces share one host GPU device")
+    let term_tex_a = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_a_p), 0) }
+    let term_tex_b = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_b_p), 0) }
+    unsafe { kova_pal_free(tex_box) }
+
+    let s_a = unsafe { kova_vt_session_create(40, 10) }
+    let s_b = unsafe { kova_vt_session_create(40, 10) }
+    feed_str(s_a, "\x1b[44;97m $ kova build \x1b[0m\r\n\x1b[32mPASS\x1b[0m 你好")
+    feed_str(s_b, "\x1b[?1049h\x1b[7m VIM NORMAL \x1b[0m\r\n~")
+
+    let opts_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](
+            builtin.bitcast[i64](opts_p),
+            0,
+            TerminalRenderOptsC {
+                cell_width_px: 8.0,
+                cell_height_px: 17.0,
+                font_size_px: 13.0,
+                padding_px: 6.0,
+                sel_start_col: 0,
+                sel_start_row: 1,
+                sel_end_col: 4,
+                sel_end_row: 1,
+            },
+        )
+    }
+    let stats_a_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderStatsC]())) }
+    let stats_b_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderStatsC]())) }
+    check(
+        unsafe { kova_terminal_render_to_texture(shared_dev, term_tex_a, shared_atlas, s_a, opts_p, stats_a_p) },
+        "render terminal A",
+    )
+    check(
+        unsafe { kova_terminal_render_to_texture(shared_dev, term_tex_b, shared_atlas, s_b, opts_p, stats_b_p) },
+        "render terminal B",
+    )
+    let stats_a = unsafe { ptr_load[TerminalRenderStatsC](builtin.bitcast[i64](stats_a_p), 0) }
+    let stats_b = unsafe { ptr_load[TerminalRenderStatsC](builtin.bitcast[i64](stats_b_p), 0) }
+    unsafe {
+        kova_pal_free(opts_p)
+        kova_pal_free(stats_a_p)
+        kova_pal_free(stats_b_p)
+    }
+
+    check(stats_a.bg_span_draws == 1 && stats_a.glyph_draws >= 16, "14 blue cells coalesced into 1 background span draw")
+    check(stats_b.bg_span_draws == 1 && stats_b.glyph_draws >= 9, "reverse-video status bar coalesced into 1 background span draw")
+
+    let png_a = unsafe { kova_gpu_texture_encode_png(shared_dev, term_tex_a, 0, 0) }
+    let png_b = unsafe { kova_gpu_texture_encode_png(shared_dev, term_tex_b, 0, 0) }
+    check(png_a > 120 && png_b > 120, "both shared-device terminal textures export valid PNG screenshots")
+
+    unsafe {
+        kova_vt_session_destroy(s_b)
+        kova_vt_session_destroy(s_a)
+        kova_glyph_atlas_destroy(shared_atlas)
+        kova_gpu_device_destroy(shared_dev)
+        kova_ui_host_destroy(host)
+    }
+}
+
+fn main() {
+    test_vt_session_conformance_and_chunk_splits()
+    test_real_posix_pty_actor_lifecycle()
+    test_dual_terminal_shared_gpu_device_and_rendering()
+    println("PASS: Kova Terminal Stage 1 (KOV-996..998, 1000..1002) all VT, real PTY & GPU grid tests passed")
+    exit(0)
+}

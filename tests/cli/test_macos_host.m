@@ -2,7 +2,22 @@
 // without adding test hooks to the desktop window C ABI.
 #import "../../cmd/kova_terminal/desktop_host_pal_macos.m"
 
-#include "kova/ffi/kova_terminal_abi.h"
+typedef struct kova_vt_session kova_vt_session_t;
+typedef struct {
+    uint32_t key_code;
+    uint32_t shifted_key;
+    uint32_t base_layout_key;
+    uint32_t associated_text_cp;
+    uint8_t modifiers;
+    uint8_t event_type;
+} kova_kitty_key_event_c_t;
+extern kova_vt_session_t *kova_vt_session_create(uint32_t cols, uint32_t rows);
+extern void kova_vt_session_destroy(kova_vt_session_t *session);
+extern bool kova_vt_session_feed(kova_vt_session_t *session, const uint8_t *bytes, size_t len);
+extern size_t kova_vt_session_encode_kitty_key(const kova_vt_session_t *session,
+                                               const kova_kitty_key_event_c_t *ev,
+                                               uint8_t *out_bytes,
+                                               size_t buf_cap);
 
 #include <stdio.h>
 #include <stdlib.h>
