@@ -254,20 +254,19 @@ foreach ($caseName in $SelectedCases) {
 
     Write-Host "Capturing [$caseName] (${Width}x${Height} @ ${FontSize}px)..."
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $prevPref = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    & $KovaExe `
-        --headless `
-        --no-shell-integration `
-        --width $Width `
-        --height $Height `
-        --font-size $FontSize `
-        --shell cmd.exe `
-        --cmd $dockerRunCmd `
-        --screenshot $shotPath `
-        --auto-exit-ms $AutoExitMs
-    $exitCode = $LASTEXITCODE
-    $ErrorActionPreference = $prevPref
+    $procArgs = @(
+        "--headless",
+        "--no-shell-integration",
+        "--width", "$Width",
+        "--height", "$Height",
+        "--font-size", "$FontSize",
+        "--shell", "cmd.exe",
+        "--cmd", "`"$dockerRunCmd`"",
+        "--screenshot", "`"$shotPath`"",
+        "--auto-exit-ms", "$AutoExitMs"
+    )
+    $proc = Start-Process -FilePath $KovaExe -ArgumentList $procArgs -NoNewWindow -Wait -PassThru
+    $exitCode = if ($null -ne $proc) { $proc.ExitCode } else { 1 }
     $sw.Stop()
 
     $pngInfo = Read-PngDimensions -Path $shotPath
@@ -300,7 +299,7 @@ $Lines.Add("# Kova Terminal — Docker Linux TUI Visual Showcase Report")
 $Lines.Add("")
 $Lines.Add("- **Generated**: $TimestampUtc")
 $Lines.Add("- **Image**: ``$ImageTag``")
-$Lines.Add("- **Viewport**: ``${Width}x${Height}`` @ ``${FontSize}px`` (`TERM=$Term`, `COLORTERM=truecolor`)")
+$Lines.Add("- **Viewport**: ``${Width}x${Height}`` @ ``${FontSize}px`` (``TERM=$Term``, ``COLORTERM=truecolor``)")
 $Lines.Add("- **Summary**: **$PassedCount / $($Results.Count)** screenshots captured")
 $Lines.Add("")
 $Lines.Add("## Checkpoint Summary")
@@ -322,7 +321,7 @@ foreach ($r in $Results) {
     if ($r.Status -eq "PASS") {
         $Lines.Add("![$($r.Case)]($($r.RelShot))")
     } else {
-        $Lines.Add("> Screenshot missing or invalid PNG (`$($r.RelShot)`).")
+        $Lines.Add("> Screenshot missing or invalid PNG (``$($r.RelShot)``).")
     }
     $Lines.Add("")
 }

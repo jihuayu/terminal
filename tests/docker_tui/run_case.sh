@@ -25,22 +25,14 @@ if [[ "${CASE_NAME}" == "--list" ]]; then
     exit 0
 fi
 
-# Run a full-screen alternate-screen TUI as a child process (never PID 1), let it
-# paint cleanly for ALT_HOLD_SECS, then SIGKILL it so it does NOT emit rmcup
+# Run a full-screen alternate-screen TUI in the foreground (preserving its
+# controlling TTY for btop/htop/tmux/nvim), let it paint cleanly for hold secs,
+# then SIGKILL it via `timeout --foreground` so it does NOT emit rmcup
 # (\x1b[?1049l) on teardown — preserving the rendered TUI frame for final capture.
 run_alt_screen_capture() {
     local hold="$1"
     shift
-    "$@" &
-    local child_pid=$!
-    (
-        sleep "${hold}"
-        kill -9 "${child_pid}" 2>/dev/null || true
-    ) &
-    local killer_pid=$!
-    wait "${child_pid}" 2>/dev/null || true
-    kill "${killer_pid}" 2>/dev/null || true
-    wait "${killer_pid}" 2>/dev/null || true
+    timeout --foreground -s KILL "${hold}" "$@" || true
 }
 
 print_banner() {
@@ -99,7 +91,9 @@ case "${CASE_NAME}" in
         tmux -L "${TMUX_SOCK}" split-window -v -t lab:0.0 \
             "printf '\033[1;38;2;97;175;239mKova Terminal + tmux Multi-Pane Lab\033[0m\n'; uname -srm; echo \"TERM=\${TERM} COLORTERM=\${COLORTERM}\"; printf '\033[4:3;58;2;255;85;85mUndercurl Error\033[0m  \033[4:3;58;2;241;250;140mUndercurl Warn\033[0m  中文 · 🚀 ✨ 👨‍👩‍👧‍👦\n'; sleep 20"
         tmux -L "${TMUX_SOCK}" select-pane -t lab:0.0
-        run_alt_screen_capture "${ALT_HOLD_SECS}" tmux -L "${TMUX_SOCK}" attach-session -t lab
+        tmux -L "${TMUX_SOCK}" set-option -g terminal-overrides 'xterm*:smcup@:rmcup@'
+        ( sleep "${ALT_HOLD_SECS}"; pkill -9 tmux 2>/dev/null || true ) &
+        { tmux -L "${TMUX_SOCK}" attach-session -t lab; } 2>/dev/null || true
         tmux -L "${TMUX_SOCK}" kill-server 2>/dev/null || true
         ;;
 
