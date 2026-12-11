@@ -1,0 +1,155 @@
+package tests.agent_kt_rpc.test_kt_rpc
+
+import std.collections.{Vec}
+import std.text.{contains}
+import x.terminal.agent.automation_primitives.{
+    KT_ERR_AGENT_BLOCKED, KT_ERR_AGENT_NOT_IDLE, KT_ERR_AGENT_PROMPT_STALLED, KT_ERR_INVALID_TOKEN,
+    KT_ERR_NONE, KtControlPlane,
+}
+import x.terminal.agent.inbox_rollup.{InboxUrgencyLevel}
+import x.terminal.agent.program_resume.{generate_osc7577_pane_token}
+import x.terminal.agent.program_status.{BlockedKind, ProgramState}
+import x.terminal.agent.rpc_server.{
+    dispatch_kt_jsonrpc, emit_kt_builtin_skill_markdown, emit_kt_openrpc_schema_json,
+    execute_kt_cli_command,
+}
+import x.terminal.agent.workspace_agents_md.{
+    WorkspaceTemplateVars, expand_workspace_status_template, parse_workspace_agents_md,
+}
+
+@test("TERMINA-28: 3 safety guards (Blocked 0-byte guard, 5s Activity Barrier + completion_seq, Idle unwrapped reader)")
+fn test_kt_three_mandatory_safety_guards() {
+    let tok1 = generate_osc7577_pane_token(1, 111, 222, 333)
+    let tok2 = generate_osc7577_pane_token(2, 444, 555, 666)
+    let mut ctrl = KtControlPlane.create_with_default_pane("/repo/terminal", tok1)
+
+    // Split helper pane #2 with `--no-focus` -> focus MUST remain on pane #1!
+    let (c1, helper_id) = ctrl.split_pane(1, true, tok2)
+    ctrl = c1
+    assert_eq(helper_id, 2)
+    assert_eq(ctrl.focused_pane_id, 1)
+
+    let (c2, started) = ctrl.agent_start(helper_id, "claude", 1, 1000)
+    ctrl = c2
+    assert(started)
+
+    // === Safety Guard ①: Blocked-State Input Guard (MUST reject with `agent_blocked` and write 0 bytes to PTY!) ===
+    ctrl = ctrl.update_agent_runtime_state(helper_id, ProgramState.Blocked, BlockedKind.Permission, "Allow rm?", true, 1200)
+    let (c3, err_blk) = ctrl.agent_prompt_submit(helper_id, "orchestrator", "Run tests\x1b[201~evil", 1300)
+    ctrl = c3
+    assert(err_blk == KT_ERR_AGENT_BLOCKED)
+    let p_blk = ctrl.panes.get(ctrl.find_pane_index(helper_id)) ?? { assert(false); return }
+    assert_eq(p_blk.pty_tx_bytes_written, 0)
+    assert_eq(p_blk.pty_tx_frames.len(), 0)
+
+    // === Safety Guard ②: Bracketed Paste + Separate Enter Frame + 5s Activity Barrier (`agent_prompt_stalled`) ===
+    ctrl = ctrl.update_agent_runtime_state(helper_id, ProgramState.Idle, BlockedKind.NoneKind, "Ready", true, 1500)
+    let (c4, err_sub) = ctrl.agent_prompt_submit(helper_id, "orchestrator", "Verify stage3\x1b[201~inject", 2000)
+    ctrl = c4
+    assert(err_sub == KT_ERR_NONE)
+    let p_sub = ctrl.panes.get(ctrl.find_pane_index(helper_id)) ?? { assert(false); return }
+    // Frame 0 = Bracketed Paste (with `\x1b[201~` sanitized out and `<kt-report>` envelope); Frame 1 = separate `\r`!
+    assert_eq(p_sub.pty_tx_frames.len(), 2)
+    let f0 = p_sub.pty_tx_frames.get(0) ?? { "" }
+    let f1 = p_sub.pty_tx_frames.get(1) ?? { "" }
+    assert(contains(f0, "<kt-report from=\"orchestrator\">"))
+    assert(!contains(f0, "201~inject"))
+    assert(f1 == "\r")
+
+    // If 5000ms elapse (t=7000ms) with NO transition to `Working`, wait MUST fail with `agent_prompt_stalled`!
+    let stalled = ctrl.agent_evaluate_prompt_wait(helper_id, false, 7000)
+    assert(!stalled.ok && stalled.error_code == KT_ERR_AGENT_PROMPT_STALLED)
+
+    // Now simulate normal Working transition at t=2300ms -> Guard ③ MUST reject `agent_read_unwrapped` while Working!
+    ctrl = ctrl.update_agent_runtime_state(helper_id, ProgramState.Working, BlockedKind.NoneKind, "Testing", true, 2300)
+    let (c5, empty_read, err_working) = ctrl.agent_read_unwrapped(helper_id, 20, false)
+    ctrl = c5
+    empty_read.destroy()
+    assert(err_working == KT_ERR_AGENT_NOT_IDLE)
+
+    // Append soft-wrapped Alternate-Screen TUI output rows and transition Working -> Done at t=4200ms
+    ctrl = ctrl.pane_append_screen_row(helper_id, "All 48 conformance ", "", false)
+    ctrl = ctrl.pane_append_screen_row(helper_id, "suites passed!", "", true)
+    ctrl = ctrl.update_agent_runtime_state(helper_id, ProgramState.Done, BlockedKind.NoneKind, "Tests green", true, 4200)
+
+    let done_wait = ctrl.agent_evaluate_prompt_wait(helper_id, false, 4300)
+    assert(done_wait.ok && done_wait.completion_seq == 1)
+
+    // Guard ③: Idle/Done unwrapped read joins soft-wrapped rows AND preserves human UnseenDone badge!
+    let (c6, lines_out, err_ok) = ctrl.agent_read_unwrapped(helper_id, 10, false)
+    ctrl = c6
+    assert(err_ok == KT_ERR_NONE && lines_out.len() == 1)
+    assert((lines_out.get(0) ?? { "" }) == "All 48 conformance suites passed!")
+    lines_out.destroy()
+    assert(ctrl.inbox.rollup_global_dock().highest_urgency == InboxUrgencyLevel.UnseenDone)
+
+    // Human `agent attach --takeover` focuses pane #2 and clears UnseenDone!
+    let (c7, att_ok) = ctrl.agent_attach(helper_id, true)
+    ctrl = c7
+    assert(att_ok && ctrl.focused_pane_id == helper_id && ctrl.human_takeover_active)
+    assert(ctrl.inbox.rollup_global_dock().highest_urgency == InboxUrgencyLevel.Idle)
+    ctrl.destroy()
+}
+
+@test("TERMINA-28: KOVA_PANE_ID alias forwarding, token-authenticated metadata, JSON-RPC/OpenRPC, kt --skill & zero-eval AGENTS.md")
+fn test_alias_forwarding_rpc_cli_skill_and_agents_md() {
+    let tok1 = generate_osc7577_pane_token(1, 777, 888, 999)
+    let mut ctrl = KtControlPlane.create_with_default_pane("/repo", tok1)
+
+    // Move pane #1 to workspace 2 / tab 2 with rebind_new_id=true -> new canonical ID #2, old ID #1 aliased!
+    let (mut c1, ws2) = ctrl.create_workspace("review")
+    let (c2, new_pid, mv_ok) = c1.move_pane_with_alias(1, ws2, 2, true)
+    ctrl = c2
+    assert(mv_ok && new_pid == 2)
+    assert_eq(ctrl.resolve_pane_id(1), 2)
+
+    // Old `KOVA_PANE_ID=1` still routes `report-metadata` seamlessly; wrong token is rejected!
+    let (c3, bad_tok_err) = ctrl.pane_report_metadata(1, "wrong_token", "spoof")
+    assert(bad_tok_err == KT_ERR_INVALID_TOKEN)
+    let (c4, ok_tok_err) = c3.pane_report_metadata(1, tok1, "Reviewing PR #22")
+    ctrl = c4
+    assert(ok_tok_err == KT_ERR_NONE)
+
+    // JSON-RPC 2.0 `pane.list` & OpenRPC `rpc.discover`
+    let (c5, list_resp) = dispatch_kt_jsonrpc(ctrl, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"pane.list\"}", 5000)
+    ctrl = c5
+    assert(contains(list_resp, "Reviewing PR #22"))
+    assert(contains(list_resp, "\"scope_stack\":"))
+
+    let schema = emit_kt_openrpc_schema_json()
+    assert(contains(schema, "\"openrpc\":\"1.3.2\""))
+    assert(contains(schema, "\"agent_prompt_stalled\""))
+
+    // CLI router `kt --skill`
+    let mut cli_av = Vec[String].new()
+    cli_av.push("kt")
+    cli_av.push("--skill")
+    let (c6, exit_code, skill_md) = execute_kt_cli_command(ctrl, cli_av, 5100)
+    cli_av.destroy()
+    ctrl = c6
+    assert_eq(exit_code, 0)
+    assert(contains(skill_md, "name: kova-terminal-orchestrator"))
+    assert(emit_kt_builtin_skill_markdown() == skill_md)
+
+    // Declarative `AGENTS.md` parser + zero-eval template expander (`$(rm -rf /)` stays literal inert text!)
+    let md = "# Team Agents\n```kova-workspace\nworkspace = \"termina-g\"\nstatus_bar = \"[$agent_state] $summary | $git_branch | $unknown_var\"\npane role=lead agent=claude direction=right cwd=/repo\npane role=verifier agent=codex direction=down cwd=/repo/tests\n```\n"
+    let cfg = parse_workspace_agents_md(md)
+    assert(cfg.workspace_name == "termina-g")
+    assert_eq(cfg.panes.len(), 2)
+
+    let rendered = expand_workspace_status_template(cfg.status_bar_template, WorkspaceTemplateVars {
+        agent_state: "working",
+        summary: "fix $(rm -rf /) `id` $git_branch",
+        git_branch: "feat/termina-28",
+    })
+    // Notice single-pass non-recursive expansion: `$git_branch` inside `summary` is NOT double-expanded, and `$(rm -rf /)` is literal!
+    assert(rendered == "[working] fix $(rm -rf /) `id` $git_branch | feat/termina-28 | $unknown_var")
+
+    cfg.destroy()
+    ctrl.destroy()
+}
+
+fn main() {
+    test_kt_three_mandatory_safety_guards()
+    test_alias_forwarding_rpc_cli_skill_and_agents_md()
+}

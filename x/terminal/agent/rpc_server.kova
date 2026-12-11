@@ -1,0 +1,415 @@
+//! `kt` JSON-RPC 2.0 / OpenRPC 1.3 Control-Plane Server, CLI Router & Built-in `SKILL.md` Emitter (TERMINA-28).
+//! Exposes the 3-primitive orchestration contract (`Layout / Pane / Agent`) over local IPC JSON-RPC and `kt` CLI.
+
+package x.terminal.agent.rpc_server
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, join, parse_i64, starts_with, trim_ascii}
+import x.terminal.agent.automation_primitives.{
+    KT_ERR_NONE, KtControlPlane, extract_recent_unwrapped_lines,
+}
+import x.terminal.agent.integrations.{plan_tier2_hook_install, uninstall_hook_block_from_config}
+
+pub const KT_CLI_VERSION: String = "0.4.0"
+
+pub fn emit_kt_openrpc_schema_json() -> String {
+    return "{\"openrpc\":\"1.3.2\",\"info\":{\"title\":\"Kova Terminal Orchestration Control Plane\",\"version\":\"" +
+        KT_CLI_VERSION + "\"},\"methods\":[" +
+        "{\"name\":\"layout.workspace.create\",\"summary\":\"Create isolated workspace\"}," +
+        "{\"name\":\"layout.pane.split\",\"summary\":\"Split pane (--direction right|down --no-focus)\"}," +
+        "{\"name\":\"layout.pane.move\",\"summary\":\"Move pane across tabs preserving KOVA_PANE_ID alias\"}," +
+        "{\"name\":\"pane.list\",\"summary\":\"List panes with nested PaneScopeStack JSON\"}," +
+        "{\"name\":\"pane.send_text\",\"summary\":\"Send sanitized Bracketed Paste text\"}," +
+        "{\"name\":\"pane.send_keys\",\"summary\":\"Send named key chord to pane\"}," +
+        "{\"name\":\"pane.read\",\"summary\":\"Read recent-unwrapped logical lines\"}," +
+        "{\"name\":\"pane.report_metadata\",\"summary\":\"Authenticated per-pane token metadata update\"}," +
+        "{\"name\":\"agent.start\",\"summary\":\"Register parent/child helper agent on pane\"}," +
+        "{\"name\":\"agent.prompt\",\"summary\":\"Submit guarded prompt (Blocked guard + 5s Activity Barrier)\"}," +
+        "{\"name\":\"agent.read\",\"summary\":\"Idle-gated recent-unwrapped output reader\"}," +
+        "{\"name\":\"agent.attach\",\"summary\":\"Focus or human-takeover target agent pane\"}" +
+        "],\"errors\":[\"pane_not_found\",\"invalid_pane_token\",\"agent_blocked\",\"agent_prompt_stalled\",\"agent_not_idle\"]}"
+}
+
+pub fn emit_kt_builtin_skill_markdown() -> String {
+    return "---\n" +
+        "name: kova-terminal-orchestrator\n" +
+        "description: Orchestrate parallel coding agents, panes, and SSH sessions inside Kova Terminal via the `kt` 3-primitive CLI (`layout`, `pane`, `agent`).\n" +
+        "---\n" +
+        "# Kova Terminal Multi-Agent Orchestration (`kt`)\n\n" +
+        "## 1. Spawn a Background Helper Agent Without Stealing Focus\n" +
+        "```sh\n" +
+        "HELPER_PANE=$(kt pane split --direction right --no-focus)\n" +
+        "kt agent start \"$HELPER_PANE\" claude --parent \"${KOVA_PANE_ID:-1}\"\n" +
+        "```\n\n" +
+        "## 2. Delegate Work & Wait Safely (`agent_blocked` & 5s Activity Barrier Protected)\n" +
+        "```sh\n" +
+        "kt agent prompt \"$HELPER_PANE\" \"Run cargo test and summarize failures\" --from orchestrator --wait --until idle\n" +
+        "kt agent read \"$HELPER_PANE\" --lines 40\n" +
+        "```\n\n" +
+        "## 3. Report Live Summary Metadata\n" +
+        "```sh\n" +
+        "kt pane report-metadata --token \"$OSC7577_TOKEN\" summary=\"Verifying stage3 gates\"\n" +
+        "```\n"
+}
+
+fn rpc_esc(s: String) -> String {
+    let n = byte_len(s)
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b == 34 { out = out + "\\\"" }
+        else if b == 92 { out = out + "\\\\" }
+        else if b == 10 { out = out + "\\n" }
+        else if b == 13 { out = out + "\\r" }
+        else if b == 9 { out = out + "\\t" }
+        else if b >= 32 { out = out + byte_slice(s, i, i + 1) }
+        i = i + 1
+    }
+    return out
+}
+
+fn extract_json_str_field(json: String, field: String) -> String {
+    let pat = "\"" + field + "\":\""
+    let opt = find_byte_offset(json, pat, 0)
+    if opt == None { return "" }
+    let start = (opt ?? { 0 }) + byte_len(pat)
+    let n = byte_len(json)
+    let mut i = start
+    let mut out = ""
+    while i < n {
+        let b = byte_at(json, i)
+        if b == 34 { break }
+        if b == 92 && (i + 1) < n {
+            let nxt = byte_at(json, i + 1)
+            if nxt == 110 { out = out + "\n" }
+            else if nxt == 114 { out = out + "\r" }
+            else if nxt == 116 { out = out + "\t" }
+            else { out = out + byte_slice(json, i + 1, i + 2) }
+            i = i + 2
+        } else {
+            out = out + byte_slice(json, i, i + 1)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn extract_json_u32_field(json: String, field: String, def_val: u32) -> u32 {
+    let pat = "\"" + field + "\":"
+    let opt = find_byte_offset(json, pat, 0)
+    if opt == None { return def_val }
+    let mut i = (opt ?? { 0 }) + byte_len(pat)
+    let n = byte_len(json)
+    while i < n && byte_at(json, i) == 32 { i = i + 1 }
+    let start = i
+    while i < n {
+        let b = byte_at(json, i)
+        if b >= 48 && b <= 57 { i = i + 1 } else { break }
+    }
+    if i == start { return def_val }
+    let v_opt = parse_i64(byte_slice(json, start, i))
+    if v_opt == None { return def_val }
+    let v = v_opt ?? { 0 }
+    if v < 0 || v > 0xffffffff { return def_val }
+    return builtin.truncate[u32](v)
+}
+
+fn extract_json_bool_field(json: String, field: String, def_val: bool) -> bool {
+    let pat = "\"" + field + "\":"
+    let opt = find_byte_offset(json, pat, 0)
+    if opt == None { return def_val }
+    let mut i = (opt ?? { 0 }) + byte_len(pat)
+    let n = byte_len(json)
+    while i < n && byte_at(json, i) == 32 { i = i + 1 }
+    let rest = byte_slice(json, i, n)
+    if starts_with(rest, "true") { return true }
+    if starts_with(rest, "false") { return false }
+    return def_val
+}
+
+fn jsonrpc_ok(req_id: u32, result_raw_json: String) -> String {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + fmt_u64(req_id as u64) + ",\"result\":" + result_raw_json + "}"
+}
+
+fn jsonrpc_err(req_id: u32, code_name: String) -> String {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + fmt_u64(req_id as u64) +
+        ",\"error\":{\"code\":-32000,\"message\":\"" + rpc_esc(code_name) + "\"}}"
+}
+
+/// Dispatches a JSON-RPC 2.0 request against `KtControlPlane`.
+@io
+pub fn dispatch_kt_jsonrpc(
+    mut ctrl: KtControlPlane,
+    req_json: String,
+    now_ms: u64,
+) -> (KtControlPlane, String) {
+    let req_id = extract_json_u32_field(req_json, "id", 1)
+    let method = extract_json_str_field(req_json, "method")
+
+    if method == "rpc.discover" {
+        return (ctrl, jsonrpc_ok(req_id, emit_kt_openrpc_schema_json()))
+    }
+    if method == "layout.workspace.create" {
+        let name = extract_json_str_field(req_json, "name")
+        let (c2, ws_id) = ctrl.create_workspace(if byte_len(name) > 0 { name } else { "workspace" })
+        return (c2, jsonrpc_ok(req_id, "{\"workspace_id\":" + fmt_u64(ws_id as u64) + "}"))
+    }
+    if method == "layout.pane.split" {
+        let src = extract_json_u32_field(req_json, "pane_id", ctrl.focused_pane_id)
+        let no_focus = extract_json_bool_field(req_json, "no_focus", false)
+        let tok = extract_json_str_field(req_json, "new_token")
+        let (c2, new_id) = ctrl.split_pane(src, no_focus, tok)
+        return (c2, jsonrpc_ok(req_id, "{\"pane_id\":" + fmt_u64(new_id as u64) + "}"))
+    }
+    if method == "layout.pane.move" {
+        let pid = extract_json_u32_field(req_json, "pane_id", 0)
+        let ws = extract_json_u32_field(req_json, "workspace_id", ctrl.focused_workspace_id)
+        let tb = extract_json_u32_field(req_json, "tab_id", ctrl.focused_tab_id)
+        let rebind = extract_json_bool_field(req_json, "rebind_new_id", false)
+        let (c2, final_id, ok) = ctrl.move_pane_with_alias(pid, ws, tb, rebind)
+        if !ok { return (c2, jsonrpc_err(req_id, "pane_not_found")) }
+        return (c2, jsonrpc_ok(req_id, "{\"pane_id\":" + fmt_u64(final_id as u64) + "}"))
+    }
+    if method == "pane.list" {
+        let js = ctrl.list_panes_json()
+        return (ctrl, jsonrpc_ok(req_id, js))
+    }
+    if method == "pane.send_text" {
+        let pid = extract_json_u32_field(req_json, "pane_id", ctrl.focused_pane_id)
+        let txt = extract_json_str_field(req_json, "text")
+        let (c2, ok) = ctrl.pane_send_text(pid, txt)
+        if !ok { return (c2, jsonrpc_err(req_id, "pane_not_found")) }
+        return (c2, jsonrpc_ok(req_id, "{\"ok\":true}"))
+    }
+    if method == "pane.report_metadata" {
+        let pid = extract_json_u32_field(req_json, "pane_id", ctrl.focused_pane_id)
+        let tok = extract_json_str_field(req_json, "token")
+        let sum = extract_json_str_field(req_json, "summary")
+        let (c2, err) = ctrl.pane_report_metadata(pid, tok, sum)
+        if err != KT_ERR_NONE { return (c2, jsonrpc_err(req_id, err)) }
+        return (c2, jsonrpc_ok(req_id, "{\"ok\":true}"))
+    }
+    if method == "agent.start" {
+        let pid = extract_json_u32_field(req_json, "pane_id", 0)
+        let aid = extract_json_str_field(req_json, "agent_id")
+        let parent = extract_json_u32_field(req_json, "parent_pane_id", 0)
+        let (c2, ok) = ctrl.agent_start(pid, aid, parent, now_ms)
+        if !ok { return (c2, jsonrpc_err(req_id, "pane_not_found")) }
+        return (c2, jsonrpc_ok(req_id, "{\"ok\":true}"))
+    }
+    if method == "agent.prompt" {
+        let pid = extract_json_u32_field(req_json, "pane_id", 0)
+        let sender = extract_json_str_field(req_json, "from")
+        let msg = extract_json_str_field(req_json, "prompt")
+        let (c2, err) = ctrl.agent_prompt_submit(pid, sender, msg, now_ms)
+        if err != KT_ERR_NONE { return (c2, jsonrpc_err(req_id, err)) }
+        return (c2, jsonrpc_ok(req_id, "{\"submitted\":true}"))
+    }
+    if method == "agent.read" {
+        let pid = extract_json_u32_field(req_json, "pane_id", 0)
+        let max_l = extract_json_u32_field(req_json, "lines", 50) as i64
+        let ansi = extract_json_bool_field(req_json, "ansi", false)
+        let (c2, ls, err) = ctrl.agent_read_unwrapped(pid, max_l, ansi)
+        if err != KT_ERR_NONE {
+            ls.destroy()
+            return (c2, jsonrpc_err(req_id, err))
+        }
+        let body = join(ls, "\n")
+        ls.destroy()
+        return (c2, jsonrpc_ok(req_id, "{\"text\":\"" + rpc_esc(body) + "\"}"))
+    }
+    if method == "agent.attach" {
+        let pid = extract_json_u32_field(req_json, "pane_id", 0)
+        let takeover = extract_json_bool_field(req_json, "takeover", false)
+        let (c2, ok) = ctrl.agent_attach(pid, takeover)
+        if !ok { return (c2, jsonrpc_err(req_id, "pane_not_found")) }
+        return (c2, jsonrpc_ok(req_id, "{\"focused_pane_id\":" + fmt_u64(c2.focused_pane_id as u64) + "}"))
+    }
+    return (ctrl, jsonrpc_err(req_id, "method_not_found"))
+}
+
+fn parse_cli_u32(s: String, def_v: u32) -> u32 {
+    let opt = parse_i64(trim_ascii(s))
+    if opt == None { return def_v }
+    let v = opt ?? { 0 }
+    if v < 0 || v > 0xffffffff { return def_v }
+    return builtin.truncate[u32](v)
+}
+
+/// Pure-Kova `kt` CLI command router (`argv[0]` is `"kt"`, arguments start at index `1`).
+/// Returns `(updated_ctrl, exit_code, stdout_or_err_text)`.
+@io
+pub fn execute_kt_cli_command(
+    mut ctrl: KtControlPlane,
+    argv: Vec[String],
+    now_ms: u64,
+) -> (KtControlPlane, i32, String) {
+    let argc = argv.len()
+    if argc <= 1 {
+        return (ctrl, 0, "kt " + KT_CLI_VERSION + " — usage: kt [--skill | --version | api schema --json | integration | workspace | pane | agent]")
+    }
+    let a1 = argv.get(1) ?? { "" }
+    if a1 == "--version" || a1 == "version" {
+        return (ctrl, 0, "kt " + KT_CLI_VERSION)
+    }
+    if a1 == "--skill" {
+        return (ctrl, 0, emit_kt_builtin_skill_markdown())
+    }
+    if a1 == "api" && argc >= 3 && (argv.get(2) ?? { "" }) == "schema" {
+        return (ctrl, 0, emit_kt_openrpc_schema_json())
+    }
+    if a1 == "integration" && argc >= 4 {
+        let sub = argv.get(2) ?? { "" }
+        let target = argv.get(3) ?? { "" }
+        if sub == "install" {
+            let plan = plan_tier2_hook_install(target, "~", "")
+            if !plan.supported { return (ctrl, 1, "error: unsupported agent " + target) }
+            return (ctrl, 0, plan.updated_config_content)
+        }
+        if sub == "uninstall" {
+            let cleaned = uninstall_hook_block_from_config("")
+            return (ctrl, 0, "uninstalled " + target + " (" + fmt_i64(byte_len(cleaned)) + "B)")
+        }
+    }
+    if a1 == "workspace" && argc >= 3 {
+        let sub = argv.get(2) ?? { "" }
+        if sub == "create" {
+            let name = if argc >= 4 { argv.get(3) ?? { "workspace" } } else { "workspace" }
+            let (c2, ws_id) = ctrl.create_workspace(name)
+            return (c2, 0, fmt_u64(ws_id as u64))
+        }
+    }
+    if a1 == "pane" && argc >= 3 {
+        let sub = argv.get(2) ?? { "" }
+        if sub == "list" {
+            return (ctrl, 0, ctrl.list_panes_json())
+        }
+        if sub == "split" {
+            let mut no_focus = false
+            let mut k: i64 = 3
+            while k < argc {
+                if (argv.get(k) ?? { "" }) == "--no-focus" { no_focus = true }
+                k = k + 1
+            }
+            let (c2, nid) = ctrl.split_pane(ctrl.focused_pane_id, no_focus, "")
+            return (c2, 0, fmt_u64(nid as u64))
+        }
+        if sub == "read" && argc >= 4 {
+            let pid = parse_cli_u32(argv.get(3) ?? { "1" }, 1)
+            let mut lines_n: i64 = 50
+            let mut ansi = false
+            let mut k: i64 = 4
+            while k < argc {
+                let ak = argv.get(k) ?? { "" }
+                if ak == "--lines" && (k + 1) < argc {
+                    let parsed_l = parse_i64(argv.get(k + 1) ?? { "50" })
+                    lines_n = parsed_l ?? { 50 }
+                    k = k + 1
+                } else if ak == "--ansi" {
+                    ansi = true
+                }
+                k = k + 1
+            }
+            let idx = ctrl.find_pane_index(pid)
+            if idx < 0 { return (ctrl, 1, "error: pane_not_found") }
+            let p = ctrl.panes.get(idx) ?? { return (ctrl, 1, "error: pane_not_found") }
+            let ls = extract_recent_unwrapped_lines(p.screen_rows, lines_n, ansi)
+            let out = join(ls, "\n")
+            ls.destroy()
+            return (ctrl, 0, out)
+        }
+        if sub == "report-metadata" {
+            let mut tok = ""
+            let mut sum = ""
+            let mut pid = ctrl.focused_pane_id
+            let mut k: i64 = 3
+            while k < argc {
+                let ak = argv.get(k) ?? { "" }
+                if ak == "--token" && (k + 1) < argc {
+                    tok = argv.get(k + 1) ?? { "" }
+                    k = k + 1
+                } else if ak == "--pane" && (k + 1) < argc {
+                    pid = parse_cli_u32(argv.get(k + 1) ?? { "1" }, pid)
+                    k = k + 1
+                } else if starts_with(ak, "summary=") {
+                    sum = byte_slice(ak, 8, byte_len(ak))
+                }
+                k = k + 1
+            }
+            let (c2, err) = ctrl.pane_report_metadata(pid, tok, sum)
+            if err != KT_ERR_NONE { return (c2, 1, "error: " + err) }
+            return (c2, 0, "ok")
+        }
+    }
+    if a1 == "agent" && argc >= 4 {
+        let sub = argv.get(2) ?? { "" }
+        let pid = parse_cli_u32(argv.get(3) ?? { "0" }, 0)
+        if sub == "start" && argc >= 5 {
+            let aid = argv.get(4) ?? { "" }
+            let mut parent: u32 = 0
+            let mut k: i64 = 5
+            while k < argc {
+                if (argv.get(k) ?? { "" }) == "--parent" && (k + 1) < argc {
+                    parent = parse_cli_u32(argv.get(k + 1) ?? { "0" }, 0)
+                    k = k + 1
+                }
+                k = k + 1
+            }
+            let (c2, ok) = ctrl.agent_start(pid, aid, parent, now_ms)
+            if !ok { return (c2, 1, "error: pane_not_found") }
+            return (c2, 0, "started " + aid)
+        }
+        if sub == "prompt" && argc >= 5 {
+            let msg = argv.get(4) ?? { "" }
+            let mut sender = ""
+            let mut k: i64 = 5
+            while k < argc {
+                if (argv.get(k) ?? { "" }) == "--from" && (k + 1) < argc {
+                    sender = argv.get(k + 1) ?? { "" }
+                    k = k + 1
+                }
+                k = k + 1
+            }
+            let (c2, err) = ctrl.agent_prompt_submit(pid, sender, msg, now_ms)
+            if err != KT_ERR_NONE { return (c2, 1, "error: " + err) }
+            return (c2, 0, "submitted")
+        }
+        if sub == "read" {
+            let mut lines_n: i64 = 50
+            let mut ansi = false
+            let mut k: i64 = 4
+            while k < argc {
+                let ak = argv.get(k) ?? { "" }
+                if ak == "--lines" && (k + 1) < argc {
+                    lines_n = parse_i64(argv.get(k + 1) ?? { "50" }) ?? { 50 }
+                    k = k + 1
+                } else if ak == "--ansi" {
+                    ansi = true
+                }
+                k = k + 1
+            }
+            let (c2, ls, err) = ctrl.agent_read_unwrapped(pid, lines_n, ansi)
+            if err != KT_ERR_NONE {
+                ls.destroy()
+                return (c2, 1, "error: " + err)
+            }
+            let out = join(ls, "\n")
+            ls.destroy()
+            return (c2, 0, out)
+        }
+        if sub == "attach" {
+            let mut takeover = false
+            let mut k: i64 = 4
+            while k < argc {
+                if (argv.get(k) ?? { "" }) == "--takeover" { takeover = true }
+                k = k + 1
+            }
+            let (c2, ok) = ctrl.agent_attach(pid, takeover)
+            if !ok { return (c2, 1, "error: pane_not_found") }
+            return (c2, 0, "attached")
+        }
+    }
+    return (ctrl, 1, "error: unknown command")
+}
