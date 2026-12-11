@@ -1,0 +1,426 @@
+//! Pure-Kova unit tests for x.terminal.core.png_zlib_codec (RFC 1950/1951 zlib/DEFLATE + PNG -> RGBA8).
+
+package tests.graphics_notifications.test_png_zlib_codec
+
+import std.text.{byte_at, byte_len}
+import x.terminal.core.png_zlib_codec.{
+    adler32_raw, decode_png_rgba_raw, is_safe_transfer_path_raw, paeth_pred, zlib_inflate_raw,
+}
+import x.terminal.core.raw_mem.{RawBuf}
+
+@io
+fn push_be32(mut b: RawBuf, v: u32) -> RawBuf {
+    let _ = b.push_u8(builtin.truncate[u8]((v >> 24) & 255))
+    let _ = b.push_u8(builtin.truncate[u8]((v >> 16) & 255))
+    let _ = b.push_u8(builtin.truncate[u8]((v >> 8) & 255))
+    let _ = b.push_u8(builtin.truncate[u8](v & 255))
+    return b
+}
+
+@io
+fn push_le16(mut b: RawBuf, v: u32) -> RawBuf {
+    let _ = b.push_u8(builtin.truncate[u8](v & 255))
+    let _ = b.push_u8(builtin.truncate[u8]((v >> 8) & 255))
+    return b
+}
+
+@io
+fn push_str_bytes(mut b: RawBuf, s: String) -> RawBuf {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let _ = b.push_u8(builtin.truncate[u8](byte_at(s, i)))
+        i = i + 1
+    }
+    return b
+}
+
+@io
+fn zlib_wrap_stored(raw_ptr: usize, raw_len: usize) -> RawBuf {
+    let mut z = RawBuf.empty()
+    let _ = z.push_u8(0x78)
+    let _ = z.push_u8(0x01)
+    let _ = z.push_u8(0x01) // BFINAL=1, BTYPE=00 (stored)
+    let blen: u32 = builtin.truncate[u32](raw_len)
+    z = push_le16(z, blen)
+    z = push_le16(z, (blen ^ 0xffff) & 0xffff)
+    let _ = z.append_bytes(raw_ptr, raw_len)
+    let ad = adler32_raw(raw_ptr, raw_len)
+    z = push_be32(z, ad)
+    return z
+}
+
+@io
+fn push_png_chunk(mut png: RawBuf, tag: String, data_ptr: usize, data_len: usize) -> RawBuf {
+    png = push_be32(png, builtin.truncate[u32](data_len))
+    png = push_str_bytes(png, tag)
+    if data_len > 0 {
+        let _ = png.append_bytes(data_ptr, data_len)
+    }
+    png = push_be32(png, 0) // CRC placeholder (decoder validates bounds & structure)
+    return png
+}
+
+@io
+fn build_png(
+    w: u32,
+    h: u32,
+    bit_depth: u8,
+    color_type: u8,
+    plte_ptr: usize,
+    plte_len: usize,
+    trns_ptr: usize,
+    trns_len: usize,
+    scan_ptr: usize,
+    scan_len: usize,
+    split_idat: bool,
+) -> RawBuf {
+    let mut png = RawBuf.empty()
+    let _ = png.push_u8(137)
+    let _ = png.push_u8(80)
+    let _ = png.push_u8(78)
+    let _ = png.push_u8(71)
+    let _ = png.push_u8(13)
+    let _ = png.push_u8(10)
+    let _ = png.push_u8(26)
+    let _ = png.push_u8(10)
+
+    let mut ihdr = RawBuf.empty()
+    ihdr = push_be32(ihdr, w)
+    ihdr = push_be32(ihdr, h)
+    let _ = ihdr.push_u8(bit_depth)
+    let _ = ihdr.push_u8(color_type)
+    let _ = ihdr.push_u8(0)
+    let _ = ihdr.push_u8(0)
+    let _ = ihdr.push_u8(0)
+    png = push_png_chunk(png, "IHDR", ihdr.ptr, ihdr.len)
+    ihdr.destroy()
+
+    if plte_len > 0 {
+        png = push_png_chunk(png, "PLTE", plte_ptr, plte_len)
+    }
+    if trns_len > 0 {
+        png = push_png_chunk(png, "tRNS", trns_ptr, trns_len)
+    }
+
+    let mut z = zlib_wrap_stored(scan_ptr, scan_len)
+    if split_idat && z.len > 4 {
+        let half = z.len / 2
+        png = push_png_chunk(png, "IDAT", z.ptr, half)
+        png = push_png_chunk(png, "IDAT", z.ptr.wrapping_add(half), z.len - half)
+    } else {
+        png = push_png_chunk(png, "IDAT", z.ptr, z.len)
+    }
+    z.destroy()
+
+    png = push_png_chunk(png, "IEND", 0, 0)
+    return png
+}
+
+fn byte_at_buf(b: RawBuf, idx: usize) -> u8 {
+    return unsafe { ptr_load[u8](builtin.bitcast[i64](b.ptr), builtin.bitcast[i64](idx)) }
+}
+
+@test("Thin-PAL Wave A: RFC 1950/1951 zlib inflate stored, fixed Huffman LZ77, dynamic Huffman, Adler-32 & bomb guard")
+@io
+fn test_zlib_inflate_modes_and_guards() {
+    // 1. Stored block (btype=0)
+    let mut plain = RawBuf.empty()
+    plain = push_str_bytes(plain, "Hello Pure Kova!")
+    let mut z_stored = zlib_wrap_stored(plain.ptr, plain.len)
+    let mut r_stored = zlib_inflate_raw(z_stored.ptr, z_stored.len, 1024)
+    assert(r_stored.ok)
+    assert_eq(r_stored.buf.len, plain.len)
+    let mut i: usize = 0
+    while i < plain.len {
+        assert_eq(byte_at_buf(r_stored.buf, i), byte_at_buf(plain, i))
+        i = i + 1
+    }
+    r_stored.buf.destroy()
+
+    // 2. Bomb guard rejects when max_out_bytes < inflated size
+    let mut r_bomb = zlib_inflate_raw(z_stored.ptr, z_stored.len, 8)
+    assert(!r_bomb.ok)
+    r_bomb.buf.destroy()
+
+    // 3. Corrupted Adler-32 checksum rejected
+    let last_b = byte_at_buf(z_stored, z_stored.len - 1)
+    unsafe { ptr_store[u8](builtin.bitcast[i64](z_stored.ptr), builtin.bitcast[i64](z_stored.len - 1), last_b ^ 1) }
+    let mut r_bad_adler = zlib_inflate_raw(z_stored.ptr, z_stored.len, 1024)
+    assert(!r_bad_adler.ok)
+    r_bad_adler.buf.destroy()
+    z_stored.destroy()
+    plain.destroy()
+
+    // 4. Fixed Huffman (btype=1) with LZ77 backref: "AAAAAAAAAAAA" (12 x 'A')
+    // Python zlib.compress(b"AAAAAAAAAAAA") -> 78 9c 73 74 44 00 00 13 da 03 0d
+    let mut z_fixed = RawBuf.empty()
+    let _ = z_fixed.push_u8(0x78)
+    let _ = z_fixed.push_u8(0x9c)
+    let _ = z_fixed.push_u8(0x73)
+    let _ = z_fixed.push_u8(0x74)
+    let _ = z_fixed.push_u8(0x44)
+    let _ = z_fixed.push_u8(0x00)
+    let _ = z_fixed.push_u8(0x00)
+    let _ = z_fixed.push_u8(0x13)
+    let _ = z_fixed.push_u8(0xda)
+    let _ = z_fixed.push_u8(0x03)
+    let _ = z_fixed.push_u8(0x0d)
+    let mut r_fixed = zlib_inflate_raw(z_fixed.ptr, z_fixed.len, 64)
+    assert(r_fixed.ok)
+    assert_eq(r_fixed.buf.len, 12)
+    i = 0
+    while i < 12 {
+        assert_eq(byte_at_buf(r_fixed.buf, i), 65) // 'A'
+        i = i + 1
+    }
+    r_fixed.buf.destroy()
+
+    // Fixed Huffman decompression bomb guard (cap=5 < 12)
+    let mut r_fixed_bomb = zlib_inflate_raw(z_fixed.ptr, z_fixed.len, 5)
+    assert(!r_fixed_bomb.ok)
+    r_fixed_bomb.buf.destroy()
+    z_fixed.destroy()
+
+    // 5. Dynamic Huffman (btype=2): 40x'A' + 40x'B' + 40x'C' (120 bytes) compressed with Z_HUFFMAN_ONLY (50 bytes)
+    let mut z_dyn = RawBuf.empty()
+    let _ = z_dyn.push_u8(0x78); let _ = z_dyn.push_u8(0x01); let _ = z_dyn.push_u8(0x05); let _ = z_dyn.push_u8(0xc1)
+    let _ = z_dyn.push_u8(0x01); let _ = z_dyn.push_u8(0x01); let _ = z_dyn.push_u8(0x00); let _ = z_dyn.push_u8(0x00)
+    let _ = z_dyn.push_u8(0x00); let _ = z_dyn.push_u8(0x40); let _ = z_dyn.push_u8(0xa0); let _ = z_dyn.push_u8(0x6d)
+    let _ = z_dyn.push_u8(0xf8); let _ = z_dyn.push_u8(0xff); let _ = z_dyn.push_u8(0x49); let _ = z_dyn.push_u8(0x01)
+    let _ = z_dyn.push_u8(0x00); let _ = z_dyn.push_u8(0x00); let _ = z_dyn.push_u8(0x00); let _ = z_dyn.push_u8(0x00)
+    let _ = z_dyn.push_u8(0x00); let _ = z_dyn.push_u8(0x00); let _ = z_dyn.push_u8(0x00); let _ = z_dyn.push_u8(0x00)
+    let _ = z_dyn.push_u8(0x00); let _ = z_dyn.push_u8(0xa8); let _ = z_dyn.push_u8(0xaa); let _ = z_dyn.push_u8(0xaa)
+    let _ = z_dyn.push_u8(0xaa); let _ = z_dyn.push_u8(0xaa); let _ = z_dyn.push_u8(0xaa); let _ = z_dyn.push_u8(0xaa)
+    let _ = z_dyn.push_u8(0xaa); let _ = z_dyn.push_u8(0xaa); let _ = z_dyn.push_u8(0xaa); let _ = z_dyn.push_u8(0x56)
+    let _ = z_dyn.push_u8(0x55); let _ = z_dyn.push_u8(0x55); let _ = z_dyn.push_u8(0x55); let _ = z_dyn.push_u8(0x55)
+    let _ = z_dyn.push_u8(0x55); let _ = z_dyn.push_u8(0x55); let _ = z_dyn.push_u8(0x55); let _ = z_dyn.push_u8(0x55)
+    let _ = z_dyn.push_u8(0x55); let _ = z_dyn.push_u8(0x0d); let _ = z_dyn.push_u8(0x44); let _ = z_dyn.push_u8(0x19)
+    let _ = z_dyn.push_u8(0x1e); let _ = z_dyn.push_u8(0xf1)
+    let mut r_dyn = zlib_inflate_raw(z_dyn.ptr, z_dyn.len, 256)
+    assert(r_dyn.ok)
+    assert_eq(r_dyn.buf.len, 120)
+    assert_eq(byte_at_buf(r_dyn.buf, 0), 65)
+    assert_eq(byte_at_buf(r_dyn.buf, 39), 65)
+    assert_eq(byte_at_buf(r_dyn.buf, 40), 66)
+    assert_eq(byte_at_buf(r_dyn.buf, 79), 66)
+    assert_eq(byte_at_buf(r_dyn.buf, 80), 67)
+    assert_eq(byte_at_buf(r_dyn.buf, 119), 67)
+    r_dyn.buf.destroy()
+    z_dyn.destroy()
+
+    // Verify bad zlib header (preset dict flag 0x20) is rejected
+    let mut z_bad_hdr = RawBuf.empty()
+    let _ = z_bad_hdr.push_u8(0x78)
+    let _ = z_bad_hdr.push_u8(0xbb) // FCHECK valid (0x78bb % 31 == 0), FDICT=1 unsupported
+    let _ = z_bad_hdr.push_u8(0)
+    let _ = z_bad_hdr.push_u8(0)
+    let _ = z_bad_hdr.push_u8(0)
+    let _ = z_bad_hdr.push_u8(0)
+    let mut r_bad_hdr = zlib_inflate_raw(z_bad_hdr.ptr, z_bad_hdr.len, 64)
+    assert(!r_bad_hdr.ok)
+    r_bad_hdr.buf.destroy()
+    z_bad_hdr.destroy()
+}
+
+@test("Thin-PAL Wave A: PNG all 5 filters, color types 0/2/3/4/6, PLTE+tRNS, 16-bit, multi-IDAT & bomb guards")
+@io
+fn test_png_filters_color_types_and_guards() {
+    // Direct Paeth predictor check
+    assert_eq(paeth_pred(10, 20, 15), 15)
+    assert_eq(paeth_pred(100, 10, 10), 100)
+    assert_eq(paeth_pred(10, 100, 10), 100)
+
+    // 1. All 5 scanline filters on a 2x5 RGBA8 image (width=2, height=5, bpp=4):
+    // Target rows:
+    //   y=0 (None): (10,20,30,255), (40,50,60,255)
+    //   y=1 (Sub):  (10,20,30,255), (50,70,90,255)  -> raw delta px1 = (40,50,60,0)
+    //   y=2 (Up):   (15,25,35,255), (55,75,95,255)  -> raw delta = (5,5,5,0), (5,5,5,0)
+    //   y=3 (Avg):  px0 pred=(0+15)/2=7 -> raw=3 gives 10; px1 pred=(10+55)/2=32 -> raw=8 gives 40
+    //   y=4 (Paeth): raw=(0,0,0,0),(0,0,0,0) -> reproduces y=3 exactly!
+    let mut scan = RawBuf.empty()
+    // y=0: filter 0 (None)
+    let _ = scan.push_u8(0)
+    let _ = scan.push_u8(10); let _ = scan.push_u8(20); let _ = scan.push_u8(30); let _ = scan.push_u8(255)
+    let _ = scan.push_u8(40); let _ = scan.push_u8(50); let _ = scan.push_u8(60); let _ = scan.push_u8(255)
+    // y=1: filter 1 (Sub)
+    let _ = scan.push_u8(1)
+    let _ = scan.push_u8(10); let _ = scan.push_u8(20); let _ = scan.push_u8(30); let _ = scan.push_u8(255)
+    let _ = scan.push_u8(40); let _ = scan.push_u8(50); let _ = scan.push_u8(60); let _ = scan.push_u8(0)
+    // y=2: filter 2 (Up)
+    let _ = scan.push_u8(2)
+    let _ = scan.push_u8(5); let _ = scan.push_u8(5); let _ = scan.push_u8(5); let _ = scan.push_u8(0)
+    let _ = scan.push_u8(5); let _ = scan.push_u8(5); let _ = scan.push_u8(5); let _ = scan.push_u8(0)
+    // y=3: filter 3 (Average)
+    // px0: a=0, b=(15,25,35,255) -> avg=(7,12,17,127). Add (3,8,13,128) -> (10,20,30,255)
+    // px1: a=(10,20,30,255), b=(55,75,95,255) -> avg=(32,47,62,255). Add (8,3,8,0) -> (40,50,70,255)
+    let _ = scan.push_u8(3)
+    let _ = scan.push_u8(3); let _ = scan.push_u8(8); let _ = scan.push_u8(13); let _ = scan.push_u8(128)
+    let _ = scan.push_u8(8); let _ = scan.push_u8(3); let _ = scan.push_u8(8); let _ = scan.push_u8(0)
+    // y=4: filter 4 (Paeth)
+    // px0: a=0, b=(10,20,30,255), c=0 -> paeth=b=(10,20,30,255). Add (1,2,3,0) -> (11,22,33,255)
+    // px1: a=(11,22,33,255), b=(40,50,70,255), c=(10,20,30,255) -> p=(41,52,73,255) closest to b=(40,50,70,255). Add (2,3,4,0) -> (42,53,74,255)
+    let _ = scan.push_u8(4)
+    let _ = scan.push_u8(1); let _ = scan.push_u8(2); let _ = scan.push_u8(3); let _ = scan.push_u8(0)
+    let _ = scan.push_u8(2); let _ = scan.push_u8(3); let _ = scan.push_u8(4); let _ = scan.push_u8(0)
+
+    let mut png_all = build_png(2, 5, 8, 6, 0, 0, 0, 0, scan.ptr, scan.len, true) // multi-IDAT split!
+    let mut dec = decode_png_rgba_raw(png_all.ptr, png_all.len, 4096, 16384)
+    assert(dec.ok)
+    assert_eq(dec.width, 2)
+    assert_eq(dec.height, 5)
+    assert_eq(dec.rgba.len, 40)
+    // Verify y=1 px1 (Sub): (50,70,90,255)
+    assert_eq(byte_at_buf(dec.rgba, 12), 50)
+    assert_eq(byte_at_buf(dec.rgba, 13), 70)
+    assert_eq(byte_at_buf(dec.rgba, 14), 90)
+    assert_eq(byte_at_buf(dec.rgba, 15), 255)
+    // Verify y=2 px0 (Up): (15,25,35,255)
+    assert_eq(byte_at_buf(dec.rgba, 16), 15)
+    assert_eq(byte_at_buf(dec.rgba, 17), 25)
+    assert_eq(byte_at_buf(dec.rgba, 18), 35)
+    assert_eq(byte_at_buf(dec.rgba, 19), 255)
+    // Verify y=3 px1 (Average): (40,50,70,255)
+    assert_eq(byte_at_buf(dec.rgba, 28), 40)
+    assert_eq(byte_at_buf(dec.rgba, 29), 50)
+    assert_eq(byte_at_buf(dec.rgba, 30), 70)
+    assert_eq(byte_at_buf(dec.rgba, 31), 255)
+    // Verify y=4 px0 (Paeth): (11,22,33,255), px1: (42,53,74,255)
+    assert_eq(byte_at_buf(dec.rgba, 32), 11)
+    assert_eq(byte_at_buf(dec.rgba, 33), 22)
+    assert_eq(byte_at_buf(dec.rgba, 34), 33)
+    assert_eq(byte_at_buf(dec.rgba, 36), 42)
+    assert_eq(byte_at_buf(dec.rgba, 37), 53)
+    assert_eq(byte_at_buf(dec.rgba, 38), 74)
+    dec.rgba.destroy()
+
+    // Bomb guards on valid PNG: dim cap and byte-budget cap
+    let mut dec_dim_bomb = decode_png_rgba_raw(png_all.ptr, png_all.len, 4, 16384)
+    assert(!dec_dim_bomb.ok)
+    dec_dim_bomb.rgba.destroy()
+    let mut dec_mem_bomb = decode_png_rgba_raw(png_all.ptr, png_all.len, 4096, 32)
+    assert(!dec_mem_bomb.ok)
+    dec_mem_bomb.rgba.destroy()
+    png_all.destroy()
+    scan.destroy()
+
+    // 2. Indexed Color Type 3 (PLTE + tRNS) 2x1
+    let mut plte = RawBuf.empty()
+    let _ = plte.push_u8(200); let _ = plte.push_u8(10); let _ = plte.push_u8(20) // idx 0
+    let _ = plte.push_u8(30); let _ = plte.push_u8(210); let _ = plte.push_u8(40) // idx 1
+    let mut trns = RawBuf.empty()
+    let _ = trns.push_u8(128) // idx 0 alpha=128, idx 1 defaults to 255
+    let mut idx_scan = RawBuf.empty()
+    let _ = idx_scan.push_u8(0); let _ = idx_scan.push_u8(0); let _ = idx_scan.push_u8(1)
+    let mut png_idx = build_png(2, 1, 8, 3, plte.ptr, plte.len, trns.ptr, trns.len, idx_scan.ptr, idx_scan.len, false)
+    let mut dec_idx = decode_png_rgba_raw(png_idx.ptr, png_idx.len, 64, 1024)
+    assert(dec_idx.ok)
+    assert_eq(byte_at_buf(dec_idx.rgba, 0), 200)
+    assert_eq(byte_at_buf(dec_idx.rgba, 3), 128)
+    assert_eq(byte_at_buf(dec_idx.rgba, 5), 210)
+    assert_eq(byte_at_buf(dec_idx.rgba, 7), 255)
+    dec_idx.rgba.destroy()
+    png_idx.destroy()
+
+    // Out-of-range palette index rejected
+    let mut bad_idx_scan = RawBuf.empty()
+    let _ = bad_idx_scan.push_u8(0); let _ = bad_idx_scan.push_u8(5)
+    let mut png_bad_idx = build_png(1, 1, 8, 3, plte.ptr, plte.len, 0, 0, bad_idx_scan.ptr, bad_idx_scan.len, false)
+    let mut dec_bad_idx = decode_png_rgba_raw(png_bad_idx.ptr, png_bad_idx.len, 64, 1024)
+    assert(!dec_bad_idx.ok)
+    dec_bad_idx.rgba.destroy()
+    png_bad_idx.destroy()
+    bad_idx_scan.destroy()
+    idx_scan.destroy()
+    trns.destroy()
+    plte.destroy()
+
+    // 3. Color Type 2 (RGB8) + tRNS color key (10,20,30 -> transparent)
+    let mut rgb_trns = RawBuf.empty()
+    let _ = rgb_trns.push_u8(0); let _ = rgb_trns.push_u8(10)
+    let _ = rgb_trns.push_u8(0); let _ = rgb_trns.push_u8(20)
+    let _ = rgb_trns.push_u8(0); let _ = rgb_trns.push_u8(30)
+    let mut rgb_scan = RawBuf.empty()
+    let _ = rgb_scan.push_u8(0)
+    let _ = rgb_scan.push_u8(10); let _ = rgb_scan.push_u8(20); let _ = rgb_scan.push_u8(30)
+    let _ = rgb_scan.push_u8(11); let _ = rgb_scan.push_u8(20); let _ = rgb_scan.push_u8(30)
+    let mut png_rgb = build_png(2, 1, 8, 2, 0, 0, rgb_trns.ptr, rgb_trns.len, rgb_scan.ptr, rgb_scan.len, false)
+    let mut dec_rgb = decode_png_rgba_raw(png_rgb.ptr, png_rgb.len, 64, 1024)
+    assert(dec_rgb.ok)
+    assert_eq(byte_at_buf(dec_rgb.rgba, 3), 0)
+    assert_eq(byte_at_buf(dec_rgb.rgba, 7), 255)
+    dec_rgb.rgba.destroy()
+    png_rgb.destroy()
+    rgb_scan.destroy()
+    rgb_trns.destroy()
+
+    // 4. Color Type 0 (Grayscale) + Color Type 4 (Gray+Alpha) + 16-bit RGBA
+    let mut g_scan = RawBuf.empty()
+    let _ = g_scan.push_u8(0); let _ = g_scan.push_u8(77)
+    let mut png_g = build_png(1, 1, 8, 0, 0, 0, 0, 0, g_scan.ptr, g_scan.len, false)
+    let mut dec_g = decode_png_rgba_raw(png_g.ptr, png_g.len, 64, 1024)
+    assert(dec_g.ok)
+    assert_eq(byte_at_buf(dec_g.rgba, 0), 77)
+    assert_eq(byte_at_buf(dec_g.rgba, 1), 77)
+    assert_eq(byte_at_buf(dec_g.rgba, 2), 77)
+    assert_eq(byte_at_buf(dec_g.rgba, 3), 255)
+    dec_g.rgba.destroy()
+    png_g.destroy()
+    g_scan.destroy()
+
+    let mut ga_scan = RawBuf.empty()
+    let _ = ga_scan.push_u8(0); let _ = ga_scan.push_u8(99); let _ = ga_scan.push_u8(42)
+    let mut png_ga = build_png(1, 1, 8, 4, 0, 0, 0, 0, ga_scan.ptr, ga_scan.len, false)
+    let mut dec_ga = decode_png_rgba_raw(png_ga.ptr, png_ga.len, 64, 1024)
+    assert(dec_ga.ok)
+    assert_eq(byte_at_buf(dec_ga.rgba, 0), 99)
+    assert_eq(byte_at_buf(dec_ga.rgba, 3), 42)
+    dec_ga.rgba.destroy()
+    png_ga.destroy()
+    ga_scan.destroy()
+
+    let mut b16_scan = RawBuf.empty()
+    let _ = b16_scan.push_u8(0)
+    let _ = b16_scan.push_u8(0xaa); let _ = b16_scan.push_u8(0x11)
+    let _ = b16_scan.push_u8(0xbb); let _ = b16_scan.push_u8(0x22)
+    let _ = b16_scan.push_u8(0xcc); let _ = b16_scan.push_u8(0x33)
+    let _ = b16_scan.push_u8(0xdd); let _ = b16_scan.push_u8(0x44)
+    let mut png_16 = build_png(1, 1, 16, 6, 0, 0, 0, 0, b16_scan.ptr, b16_scan.len, false)
+    let mut dec_16 = decode_png_rgba_raw(png_16.ptr, png_16.len, 64, 1024)
+    assert(dec_16.ok)
+    assert_eq(byte_at_buf(dec_16.rgba, 0), 0xaa)
+    assert_eq(byte_at_buf(dec_16.rgba, 1), 0xbb)
+    assert_eq(byte_at_buf(dec_16.rgba, 2), 0xcc)
+    assert_eq(byte_at_buf(dec_16.rgba, 3), 0xdd)
+    dec_16.rgba.destroy()
+    png_16.destroy()
+    b16_scan.destroy()
+}
+
+@test("Thin-PAL Wave A: sandbox transfer path traversal validator")
+@io
+fn test_transfer_path_validator() {
+    let mut good = RawBuf.empty()
+    good = push_str_bytes(good, "/tmp/tty-graphics-protocol-42.png")
+    assert(is_safe_transfer_path_raw(good.ptr, good.len))
+    good.destroy()
+
+    let mut trav1 = RawBuf.empty()
+    trav1 = push_str_bytes(trav1, "/tmp/../etc/passwd")
+    assert(!is_safe_transfer_path_raw(trav1.ptr, trav1.len))
+    trav1.destroy()
+
+    let mut trav2 = RawBuf.empty()
+    trav2 = push_str_bytes(trav2, "..\\secret.bin")
+    assert(!is_safe_transfer_path_raw(trav2.ptr, trav2.len))
+    trav2.destroy()
+
+    let mut nul_p = RawBuf.empty()
+    nul_p = push_str_bytes(nul_p, "/tmp/ok")
+    let _ = nul_p.push_u8(0)
+    nul_p = push_str_bytes(nul_p, "tail")
+    assert(!is_safe_transfer_path_raw(nul_p.ptr, nul_p.len))
+    nul_p.destroy()
+
+    assert(!is_safe_transfer_path_raw(0, 0))
+}
