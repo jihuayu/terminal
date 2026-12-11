@@ -1,0 +1,598 @@
+//! Pure-Kova Adversarial VT Fuzz & Memory-Defense Suite (migrated from test_vt_fuzz_defense.cpp).
+//! Preserves --iterations=N & --seed=N CLI flags, 6 MiB unclosed OSC/DCS/APC bombs, malformed UTF-8 storm,
+//! Kitty dimension/byte/cache bombs + 500x OSC 52 flood, extreme 1x1<->1000x500 resize thrashing,
+//! and deterministic 100k+ fuzz loop with strict < 64 MiB RSS delta gate.
+
+package tests.fuzz.test_vt_fuzz_defense
+
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len}
+
+@repr(c)
+struct VtCellC {
+    codepoint: u32,
+    fg_rgb: u32,
+    bg_rgb: u32,
+    width: u8,
+    attrs: u8,
+    reserved: u16,
+}
+
+@repr(c)
+struct VtStateSnapshotC {
+    cols: u32,
+    rows: u32,
+    cursor_col: u32,
+    cursor_row: u32,
+    cursor_visible: bool,
+    alternate_screen: bool,
+    app_cursor_keys: bool,
+    bracketed_paste: bool,
+    focus_reporting: bool,
+    mouse_sgr_1006: bool,
+    sync_output_2026: bool,
+    frame_generation: u64,
+}
+
+@repr(c)
+struct ScrollbackStatsC {
+    active_lines: u32,
+    compressed_lines: u32,
+    active_bytes: u64,
+    evicted_lines: u64,
+    saved_compressed_bytes: u64,
+}
+
+@repr(c)
+struct KittyBudgetC {
+    max_dim_px: u32,
+    max_single_image_bytes: u64,
+    max_total_cache_bytes: u64,
+}
+
+struct ByteBuf {
+    ptr: usize = 0,
+    len: usize = 0,
+    cap: usize = 0,
+}
+
+extern "c" fn kova_pty_pal_calloc(nmemb: usize, size: usize) -> usize
+extern "c" fn kova_pty_pal_free(ptr: usize) -> void
+extern "c" fn realloc(ptr: usize, size: usize) -> usize
+extern "c" fn memset(dst: usize, c: i32, n: usize) -> usize
+extern "c" fn kova_test_current_rss_bytes() -> u64
+extern "c" fn kova_pal_monotonic_ns() -> i64
+
+extern "c" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
+extern "c" fn kova_vt_session_destroy(vt: usize) -> void
+extern "c" fn kova_vt_session_feed(vt: usize, data: usize, len: usize) -> bool
+extern "c" fn kova_vt_session_resize(vt: usize, cols: u32, rows: u32) -> bool
+extern "c" fn kova_vt_session_snapshot_state(vt: usize, out_state: usize) -> bool
+extern "c" fn kova_vt_session_read_row(vt: usize, row: u32, out_cells: usize, cap: u32) -> bool
+extern "c" fn kova_vt_session_set_scrollback_budget(vt: usize, max_lines: u32, max_bytes: u64) -> bool
+extern "c" fn kova_vt_session_scrollback_stats(vt: usize, out_stats: usize) -> bool
+extern "c" fn kova_vt_session_set_kitty_budget(vt: usize, budget: usize) -> void
+extern "c" fn kova_vt_session_kitty_image_count(vt: usize) -> usize
+extern "c" fn kova_vt_session_kitty_resident_bytes(vt: usize) -> u64
+extern "c" fn kova_vt_session_last_authorized_clipboard(vt: usize, out_buf: usize, cap: usize) -> usize
+extern "c" fn kova_vt_session_blocked_effects_count(vt: usize) -> u32
+
+@io
+fn buf_push(mut b: ByteBuf, v: u8) -> ByteBuf {
+    if b.len + 1 >= b.cap {
+        let ncap: usize = if b.cap == 0 { 128 } else { b.cap * 2 }
+        let p = unsafe { if b.ptr == 0 { kova_pty_pal_calloc(1, ncap) } else { realloc(b.ptr, ncap) } }
+        b.ptr = p
+        b.cap = ncap
+    }
+    unsafe {
+        ptr_store[u8](builtin.bitcast[i64](b.ptr), builtin.bitcast[i64](b.len), v)
+        ptr_store[u8](builtin.bitcast[i64](b.ptr), builtin.bitcast[i64](b.len + 1), 0)
+    }
+    b.len = b.len + 1
+    return b
+}
+
+@io
+fn buf_append_str(mut b: ByteBuf, s: String) -> ByteBuf {
+    let ni: i64 = byte_len(s)
+    let mut i: i64 = 0
+    while i < ni {
+        b = buf_push(b, builtin.truncate[u8](byte_at(s, i)))
+        i = i + 1
+    }
+    return b
+}
+
+@io
+fn buf_free(b: ByteBuf) -> void {
+    if b.ptr != 0 { unsafe { kova_pty_pal_free(b.ptr) } }
+}
+
+@io
+fn feed_lit(vt: usize, s: String) -> bool {
+    let b = buf_append_str(ByteBuf {}, s)
+    let ok = unsafe { kova_vt_session_feed(vt, b.ptr, b.len) }
+    buf_free(b)
+    return ok
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn xorshift_next(st: u64) -> (u64, u64) {
+    let mut x: u64 = if st == 0 { 0x5445524d494e4132 } else { st }
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    let out: u64 = x.wrapping_mul(0x2545f4914f6cdd1d)
+    return (x, out)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn rng_u32(st: u64, bound: u32) -> (u64, u32) {
+    let (nst, v) = xorshift_next(st)
+    return (nst, builtin.truncate[u32](v % (bound as u64)))
+}
+
+@io
+fn check_invariants(vt: usize, st_box: usize) -> bool {
+    if !(unsafe { kova_vt_session_snapshot_state(vt, st_box) }) { return false }
+    let st = unsafe { ptr_load[VtStateSnapshotC](builtin.bitcast[i64](st_box), 0) }
+    return st.cols > 0 && st.rows > 0 && st.cursor_row < st.rows && st.cursor_col <= st.cols
+}
+
+@io
+fn test_gigantic_unclosed_osc_dcs_apc() -> bool {
+    let vt = unsafe { kova_vt_session_create(80, 24) }
+    if vt == 0 { return false }
+    let bomb_len: usize = 2 * 1024 * 1024
+    let slab_len: usize = 65536
+    let slab = unsafe { kova_pty_pal_calloc(1, slab_len) }
+    unsafe { let _ = memset(slab, 65, slab_len) }
+    let st_box = unsafe { kova_pty_pal_calloc(1, 64) }
+    let row0 = unsafe { kova_pty_pal_calloc(80, 16) }
+
+    let mut ok = true
+    let mut k: u32 = 0
+    while k < 3 && ok {
+        let pfx = if k == 0 { "\x1b]0;" } else if k == 1 { "\x1bP" } else { "\x1b_G" }
+        ok = ok && feed_lit(vt, pfx)
+        let mut off: usize = 0
+        while off < bomb_len && ok {
+            let n: usize = if (bomb_len - off) < slab_len { bomb_len - off } else { slab_len }
+            ok = ok && unsafe { kova_vt_session_feed(vt, slab, n) }
+            off = off + n
+        }
+        ok = ok && feed_lit(vt, "\x1b\\\x1b[2J\x1b[HRECOVERED")
+        ok = ok && check_invariants(vt, st_box)
+        ok = ok && unsafe { kova_vt_session_read_row(vt, 0, row0, 80) }
+        let c0 = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row0), 0) }
+        let c1 = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row0), 1) }
+        let c8 = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row0), 8) }
+        ok = ok && c0.codepoint == 82 && c1.codepoint == 69 && c8.codepoint == 68
+        k = k + 1
+    }
+
+    unsafe {
+        kova_pty_pal_free(slab)
+        kova_pty_pal_free(st_box)
+        kova_pty_pal_free(row0)
+        kova_vt_session_destroy(vt)
+    }
+    return ok
+}
+
+@io
+fn test_malformed_utf8_storm() -> bool {
+    let vt = unsafe { kova_vt_session_create(80, 24) }
+    if vt == 0 { return false }
+    let mut storm = ByteBuf {}
+    storm = buf_push(storm, 0x80); storm = buf_push(storm, 0x81); storm = buf_push(storm, 0xbf)
+    storm = buf_push(storm, 0xc0); storm = buf_push(storm, 0xaf)
+    storm = buf_push(storm, 0xc1); storm = buf_push(storm, 0xbf)
+    storm = buf_push(storm, 0xe0); storm = buf_push(storm, 0x80); storm = buf_push(storm, 0xaf)
+    storm = buf_push(storm, 0xed); storm = buf_push(storm, 0xa0); storm = buf_push(storm, 0x80)
+    storm = buf_push(storm, 0xed); storm = buf_push(storm, 0xbf); storm = buf_push(storm, 0xbf)
+    storm = buf_push(storm, 0xf0); storm = buf_push(storm, 0x80); storm = buf_push(storm, 0x80); storm = buf_push(storm, 0xaf)
+    storm = buf_push(storm, 0xf4); storm = buf_push(storm, 0x90); storm = buf_push(storm, 0x80); storm = buf_push(storm, 0x80)
+    storm = buf_push(storm, 0xf5); storm = buf_push(storm, 0x80); storm = buf_push(storm, 0x80); storm = buf_push(storm, 0x80)
+    storm = buf_push(storm, 0xfe); storm = buf_push(storm, 0xff)
+    storm = buf_push(storm, 0xe2); storm = buf_push(storm, 0x82); storm = buf_push(storm, 0x1b)
+    storm = buf_append_str(storm, "[31mOK\r\n")
+
+    let st_box = unsafe { kova_pty_pal_calloc(1, 64) }
+    let mut ok = unsafe { kova_vt_session_feed(vt, storm.ptr, storm.len) }
+    let mut i: usize = 0
+    while i < storm.len && ok {
+        ok = unsafe { kova_vt_session_feed(vt, storm.ptr.wrapping_add(i), 1) }
+        i = i + 1
+    }
+    ok = ok && check_invariants(vt, st_box)
+    buf_free(storm)
+    unsafe {
+        kova_pty_pal_free(st_box)
+        kova_vt_session_destroy(vt)
+    }
+    return ok
+}
+
+@io
+fn test_kitty_image_bombs_and_osc52_flood() -> bool {
+    let vt = unsafe { kova_vt_session_create(80, 24) }
+    if vt == 0 { return false }
+    let bgt_box = unsafe { kova_pty_pal_calloc(1, 32) }
+    unsafe {
+        ptr_store[KittyBudgetC](builtin.bitcast[i64](bgt_box), 0, KittyBudgetC {
+            max_dim_px: 512,
+            max_single_image_bytes: 65536,
+            max_total_cache_bytes: 131072,
+        })
+        kova_vt_session_set_kitty_budget(vt, bgt_box)
+        kova_pty_pal_free(bgt_box)
+    }
+
+    let mut ok = feed_lit(vt, "\x1b_Ga=T,f=32,s=1000000,v=1000000,i=1;AAAA\x1b\\")
+    ok = ok && unsafe { kova_vt_session_kitty_image_count(vt) } == 0
+    ok = ok && feed_lit(vt, "\x1b_Ga=T,f=32,s=512,v=512,i=2;AAAA\x1b\\")
+    ok = ok && unsafe { kova_vt_session_kitty_image_count(vt) } == 0
+
+    let mut id: i64 = 10
+    while id < 50 && ok {
+        let mut cmd = buf_append_str(ByteBuf {}, "\x1b_Ga=T,f=32,s=64,v=64,i=")
+        cmd = buf_append_str(cmd, fmt_i64(id))
+        cmd = buf_append_str(cmd, ";")
+        let mut k: i64 = 0
+        while k < 256 { cmd = buf_push(cmd, 65); k = k + 1 }
+        cmd = buf_append_str(cmd, "\x1b\\")
+        ok = ok && unsafe { kova_vt_session_feed(vt, cmd.ptr, cmd.len) }
+        buf_free(cmd)
+        id = id + 1
+    }
+    ok = ok && unsafe { kova_vt_session_kitty_resident_bytes(vt) } <= 131072
+
+    ok = ok && feed_lit(vt, "\x1b_Ga=T,f=32,s=4,v=4,i=99,m=1;!!!NOT_B64!!!\x1b\\\x1b_Gm=0;***\x1b\\")
+
+    let mut osc = buf_append_str(ByteBuf {}, "\x1b]52;c;")
+    let mut oi: i64 = 0
+    while oi < 1024 { osc = buf_push(osc, 65); oi = oi + 1 }
+    osc = buf_push(osc, 7)
+    osc = buf_append_str(osc, "\x1b]52;c;?")
+    osc = buf_push(osc, 7)
+    let mut rep: i64 = 0
+    while rep < 250 && ok {
+        ok = ok && unsafe { kova_vt_session_feed(vt, osc.ptr, osc.len) }
+        rep = rep + 1
+    }
+    buf_free(osc)
+
+    let clip = unsafe { kova_pty_pal_calloc(1, 32) }
+    ok = ok && unsafe { kova_vt_session_last_authorized_clipboard(vt, clip, 32) } == 0
+    ok = ok && unsafe { kova_vt_session_blocked_effects_count(vt) } >= 500
+    let st_box = unsafe { kova_pty_pal_calloc(1, 64) }
+    ok = ok && check_invariants(vt, st_box)
+    unsafe {
+        kova_pty_pal_free(clip)
+        kova_pty_pal_free(st_box)
+        kova_vt_session_destroy(vt)
+    }
+    return ok
+}
+
+@io
+fn test_extreme_resize_thrashing() -> bool {
+    let vt = unsafe { kova_vt_session_create(80, 24) }
+    if vt == 0 { return false }
+    let mut ok = unsafe { kova_vt_session_set_scrollback_budget(vt, 500, 1048576) }
+    let mut seed = ByteBuf {}
+    let mut i: i64 = 0
+    while i < 80 {
+        seed = buf_append_str(seed, "\x1b[38;2;100;200;250mResizeRow ")
+        seed = buf_append_str(seed, fmt_i64(i))
+        seed = buf_append_str(seed, " 终端🚀\x1b[0m\r\n")
+        i = i + 1
+    }
+    ok = ok && unsafe { kova_vt_session_feed(vt, seed.ptr, seed.len) }
+    buf_free(seed)
+
+    let tick = buf_append_str(ByteBuf {}, "A中\x1b[31m!\x1b[0m\r\n")
+    let st_box = unsafe { kova_pty_pal_calloc(1, 64) }
+    let mut cyc: i64 = 0
+    while cyc < 16 && ok {
+        let mut d: u32 = 0
+        while d < 8 && ok {
+            let cw: u32 = if d == 0 { 1 } else if d == 1 { 1000 } else if d == 2 { 2 } else if d == 3 { 500 } else if d == 4 { 1 } else if d == 5 { 1000 } else if d == 6 { 80 } else { 13 }
+            let ch: u32 = if d == 0 { 1 } else if d == 1 { 500 } else if d == 2 { 1 } else if d == 3 { 250 } else if d == 4 { 500 } else if d == 5 { 1 } else if d == 6 { 24 } else { 7 }
+            ok = ok && unsafe { kova_vt_session_resize(vt, cw, ch) }
+            ok = ok && unsafe { kova_vt_session_feed(vt, tick.ptr, tick.len) }
+            ok = ok && check_invariants(vt, st_box)
+            d = d + 1
+        }
+        cyc = cyc + 1
+    }
+    buf_free(tick)
+    unsafe {
+        kova_pty_pal_free(st_box)
+        kova_vt_session_destroy(vt)
+    }
+    return ok
+}
+
+fn push_b(buf: usize, cap: usize, mut n: usize, v: u8) -> usize {
+    if n < cap {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](n), v) }
+        n = n + 1
+    }
+    return n
+}
+
+fn push_lit(buf: usize, cap: usize, mut n: usize, s: String) -> usize {
+    let ni: i64 = byte_len(s)
+    let mut i: i64 = 0
+    while i < ni {
+        n = push_b(buf, cap, n, builtin.truncate[u8](byte_at(s, i)))
+        i = i + 1
+    }
+    return n
+}
+
+fn push_u32_dec(buf: usize, cap: usize, mut n: usize, mut v: u32) -> usize {
+    if v == 0 { return push_b(buf, cap, n, 48) }
+    let mut tmp: u64 = 0
+    let mut digits: u32 = 0
+    while v > 0 {
+        tmp = (tmp << 4) | ((v % 10) as u64)
+        v = v / 10
+        digits = digits + 1
+    }
+    while digits > 0 {
+        n = push_b(buf, cap, n, builtin.truncate[u8](48 + (tmp & 15)))
+        tmp = tmp >> 4
+        digits = digits - 1
+    }
+    return n
+}
+
+fn generate_fuzz_sequence(mut rng: u64, buf: usize, cap: usize) -> (u64, usize) {
+    let (r1, kind) = rng_u32(rng, 8)
+    rng = r1
+    let mut n: usize = 0
+    if kind == 0 {
+        n = push_b(buf, cap, n, 0x1b)
+        n = push_b(buf, cap, n, 91)
+        let (r2, q) = rng_u32(rng, 3); rng = r2
+        if q == 0 { n = push_b(buf, cap, n, 63) }
+        let (r3, params) = rng_u32(rng, 7); rng = r3
+        let mut p: u32 = 0
+        while p < params {
+            if p > 0 {
+                let (r4, sep) = rng_u32(rng, 4); rng = r4
+                n = push_b(buf, cap, n, if sep == 0 { 58 } else { 59 })
+            }
+            let (r5, d0) = rng_u32(rng, 10); rng = r5
+            let digits = 1 + d0
+            let mut d: u32 = 0
+            while d < digits {
+                let (r6, dv) = rng_u32(rng, 10); rng = r6
+                n = push_b(buf, cap, n, builtin.truncate[u8](48 + dv))
+                d = d + 1
+            }
+            p = p + 1
+        }
+        let (r7, im) = rng_u32(rng, 3); rng = r7
+        if im == 0 {
+            let (r8, iv) = rng_u32(rng, 16); rng = r8
+            n = push_b(buf, cap, n, builtin.truncate[u8](0x20 + iv))
+        }
+        let (r9, fv) = rng_u32(rng, 63); rng = r9
+        n = push_b(buf, cap, n, builtin.truncate[u8](0x40 + fv))
+    } else if kind == 1 {
+        n = push_b(buf, cap, n, 0x1b)
+        n = push_b(buf, cap, n, 93)
+        let (r2, ci) = rng_u32(rng, 5); rng = r2
+        if ci == 0 { n = push_lit(buf, cap, n, "0;") }
+        else if ci == 1 { n = push_lit(buf, cap, n, "8;;javascript:") }
+        else if ci == 2 { n = push_lit(buf, cap, n, "52;c;") }
+        else if ci == 3 { n = push_lit(buf, cap, n, "133;") }
+        else { n = push_lit(buf, cap, n, "99999;") }
+        let (r3, len) = rng_u32(rng, 48); rng = r3
+        let mut i: u32 = 0
+        while i < len {
+            let (r4, ch) = rng_u32(rng, 95); rng = r4
+            n = push_b(buf, cap, n, builtin.truncate[u8](0x20 + ch))
+            i = i + 1
+        }
+        let (r5, term) = rng_u32(rng, 3); rng = r5
+        if term == 0 { n = push_b(buf, cap, n, 7) }
+        else if term == 1 { n = push_b(buf, cap, n, 0x1b); n = push_b(buf, cap, n, 92) }
+    } else if kind == 2 {
+        n = push_b(buf, cap, n, 0x1b)
+        let (r2, ap) = rng_u32(rng, 2); rng = r2
+        n = push_b(buf, cap, n, if ap == 0 { 95 } else { 80 })
+        let (r3, kh) = rng_u32(rng, 2); rng = r3
+        if kh == 0 { n = push_lit(buf, cap, n, "Ga=T,f=32,s=99999,v=99999;") }
+        let (r4, len) = rng_u32(rng, 32); rng = r4
+        let mut i: u32 = 0
+        while i < len {
+            let (r5, bv) = rng_u32(rng, 256); rng = r5
+            n = push_b(buf, cap, n, builtin.truncate[u8](bv))
+            i = i + 1
+        }
+        let (r6, st) = rng_u32(rng, 2); rng = r6
+        if st == 0 { n = push_b(buf, cap, n, 0x1b); n = push_b(buf, cap, n, 92) }
+    } else if kind == 3 {
+        let (r2, l0) = rng_u32(rng, 32); rng = r2
+        let len = 1 + l0
+        let mut i: u32 = 0
+        while i < len {
+            let (r3, bv) = rng_u32(rng, 256); rng = r3
+            n = push_b(buf, cap, n, builtin.truncate[u8](bv))
+            i = i + 1
+        }
+    } else if kind == 4 {
+        n = push_lit(buf, cap, n, "\x1b[38;2;")
+        let (r2, rr) = rng_u32(rng, 300); rng = r2
+        let (r3, gg) = rng_u32(rng, 300); rng = r3
+        let (r4, bb) = rng_u32(rng, 300); rng = r4
+        n = push_u32_dec(buf, cap, n, rr)
+        n = push_b(buf, cap, n, 59)
+        n = push_u32_dec(buf, cap, n, gg)
+        n = push_b(buf, cap, n, 59)
+        n = push_u32_dec(buf, cap, n, bb)
+        n = push_lit(buf, cap, n, "m终🚀\r\n")
+    } else if kind == 5 {
+        let (r2, si) = rng_u32(rng, 6); rng = r2
+        if si == 0 { n = push_lit(buf, cap, n, "\x1b[?1049h") }
+        else if si == 1 { n = push_lit(buf, cap, n, "\x1b[?1049l") }
+        else if si == 2 { n = push_lit(buf, cap, n, "\x1b[1;5r") }
+        else if si == 3 { n = push_lit(buf, cap, n, "\x1b[r") }
+        else if si == 4 { n = push_lit(buf, cap, n, "\x1b7") }
+        else { n = push_lit(buf, cap, n, "\x1b8") }
+    } else if kind == 6 {
+        n = push_b(buf, cap, n, 0x1b)
+        n = push_b(buf, cap, n, 91)
+        let (r2, cnt) = rng_u32(rng, 1000); rng = r2
+        n = push_u32_dec(buf, cap, n, cnt)
+        let (r3, opi) = rng_u32(rng, 8); rng = r3
+        let op: u8 = if opi == 0 { 64 } else if opi == 1 { 80 } else if opi == 2 { 76 } else if opi == 3 { 77 } else if opi == 4 { 74 } else if opi == 5 { 75 } else if opi == 6 { 83 } else { 84 }
+        n = push_b(buf, cap, n, op)
+    } else {
+        n = push_b(buf, cap, n, 0x1b)
+        let (r2, l0) = rng_u32(rng, 3); rng = r2
+        let len = 1 + l0
+        let mut i: u32 = 0
+        while i < len {
+            let (r3, bv) = rng_u32(rng, 256); rng = r3
+            n = push_b(buf, cap, n, builtin.truncate[u8](bv))
+            i = i + 1
+        }
+    }
+    return (rng, n)
+}
+
+@io
+fn test_deterministic_fuzz_loop(iterations: u64, seed: u64) -> bool {
+    let vt = unsafe { kova_vt_session_create(80, 24) }
+    if vt == 0 { return false }
+    let max_sb_lines: u32 = 256
+    let max_sb_bytes: u64 = 262144
+    let mut ok = unsafe { kova_vt_session_set_scrollback_budget(vt, max_sb_lines, max_sb_bytes) }
+
+    let bgt_box = unsafe { kova_pty_pal_calloc(1, 32) }
+    unsafe {
+        ptr_store[KittyBudgetC](builtin.bitcast[i64](bgt_box), 0, KittyBudgetC {
+            max_dim_px: 256,
+            max_single_image_bytes: 32768,
+            max_total_cache_bytes: 65536,
+        })
+        kova_vt_session_set_kitty_budget(vt, bgt_box)
+        kova_pty_pal_free(bgt_box)
+    }
+
+    let mut rng = seed
+    let buf = unsafe { kova_pty_pal_calloc(1, 128) }
+    let st_box = unsafe { kova_pty_pal_calloc(1, 64) }
+    let sb_box = unsafe { kova_pty_pal_calloc(1, 64) }
+
+    // Warm up session memory before baseline RSS
+    let mut wi: u64 = 0
+    while wi < 2000 {
+        let (nr, n) = generate_fuzz_sequence(rng, buf, 128)
+        rng = nr
+        let _ = unsafe { kova_vt_session_feed(vt, buf, n) }
+        wi = wi + 1
+    }
+
+    let rss_start = unsafe { kova_test_current_rss_bytes() }
+    let t0 = unsafe { kova_pal_monotonic_ns() }
+
+    let mut iter: u64 = 0
+    while iter < iterations && ok {
+        let (nr, n) = generate_fuzz_sequence(rng, buf, 128)
+        rng = nr
+        ok = ok && unsafe { kova_vt_session_feed(vt, buf, n) }
+
+        if (iter & 0x3fff) == 0x3fff {
+            let (r1, c0) = rng_u32(rng, 160); rng = r1
+            let (r2, r0) = rng_u32(rng, 64); rng = r2
+            ok = ok && unsafe { kova_vt_session_resize(vt, 1 + c0, 1 + r0) }
+            ok = ok && check_invariants(vt, st_box)
+            ok = ok && unsafe { kova_vt_session_scrollback_stats(vt, sb_box) }
+            let sb = unsafe { ptr_load[ScrollbackStatsC](builtin.bitcast[i64](sb_box), 0) }
+            ok = ok && sb.active_lines <= max_sb_lines && sb.active_bytes <= (max_sb_bytes + 65536)
+            ok = ok && unsafe { kova_vt_session_kitty_resident_bytes(vt) } <= 65536
+        }
+        iter = iter + 1
+    }
+
+    let elapsed_ms = (unsafe { kova_pal_monotonic_ns() } - t0) / 1000000
+    let rss_end = unsafe { kova_test_current_rss_bytes() }
+    let rss_delta: u64 = if rss_end > rss_start { rss_end - rss_start } else { 0 }
+    ok = ok && rss_delta < (64 * 1024 * 1024)
+    ok = ok && check_invariants(vt, st_box)
+
+    unsafe {
+        kova_pty_pal_free(buf)
+        kova_pty_pal_free(st_box)
+        kova_pty_pal_free(sb_box)
+        kova_vt_session_destroy(vt)
+    }
+    println("kova_terminal_fuzz_defense_tests: " + fmt_u64(iterations) + " iterations in " + fmt_i64(elapsed_ms) + " ms (rss_delta_kb=" + fmt_u64(rss_delta / 1024) + ")")
+    return ok
+}
+
+fn cstr_starts_with(p: usize, lit: String) -> bool {
+    let ni: i64 = byte_len(lit)
+    let mut i: i64 = 0
+    unsafe {
+        while i < ni {
+            let c = ptr_load[u8](builtin.bitcast[i64](p), i)
+            if c != builtin.truncate[u8](byte_at(lit, i)) { return false }
+            i = i + 1
+        }
+    }
+    return true
+}
+
+fn parse_cstr_u64(p: usize, start: usize) -> u64 {
+    let mut v: u64 = 0
+    let mut i = start
+    unsafe {
+        while true {
+            let c = ptr_load[u8](builtin.bitcast[i64](p), builtin.bitcast[i64](i))
+            if c < 48 || c > 57 { break }
+            v = v * 10 + ((c - 48) as u64)
+            i = i + 1
+        }
+    }
+    return v
+}
+
+@export
+@io
+pub fn kova_test_main(argc: i32, argv: usize) -> i32 {
+    let mut iterations: u64 = 100000
+    let mut seed: u64 = 0x5445524d494e4132
+    let mut ai: i32 = 1
+    while ai < argc {
+        let argp = unsafe { ptr_load[usize](builtin.bitcast[i64](argv), ai as i64) }
+        if argp != 0 {
+            if cstr_starts_with(argp, "--iterations=") {
+                iterations = parse_cstr_u64(argp, 13)
+            } else if cstr_starts_with(argp, "--seed=") {
+                seed = parse_cstr_u64(argp, 7)
+            }
+        }
+        ai = ai + 1
+    }
+
+    if !test_gigantic_unclosed_osc_dcs_apc() { println("FAIL: gigantic_unclosed_osc_dcs_apc"); return 1 }
+    if !test_malformed_utf8_storm() { println("FAIL: malformed_utf8_storm"); return 1 }
+    if !test_kitty_image_bombs_and_osc52_flood() { println("FAIL: kitty_bombs_and_osc52_flood"); return 1 }
+    if !test_extreme_resize_thrashing() { println("FAIL: extreme_resize_thrashing"); return 1 }
+    if !test_deterministic_fuzz_loop(iterations, seed) { println("FAIL: deterministic_fuzz_loop"); return 1 }
+    println("kova_terminal_fuzz_defense_tests: ALL PASS")
+    return 0
+}
