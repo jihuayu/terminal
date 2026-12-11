@@ -1,13 +1,23 @@
-//! Pluggable PtyTransport abstraction across local PTY, system OpenSSH connector, and remote session broker (KOV-1012).
+//! Pluggable PtyTransport abstraction across local PTY, system OpenSSH connector, and remote session broker (KOV-1012, TERMINA-18).
 //! Keeps VT state independent of transport I/O, delegates SSH cryptography to the system `ssh` binary,
-//! enforces explicit disconnect vs broker-resume semantics, and falls back to RawFallback when remote
+//! builds injection-safe interactive argv (SSH_ASKPASS=require without forced BatchMode=yes),
+//! classifies interactive auth/HostKey prompts with hard-blocking on HostKey mismatch tampering,
+//! parses read-only `~/.ssh/config` host entries safely, and falls back to RawFallback when remote
 //! shell markers are absent.
 
 package x.terminal.core.remote_ssh_broker
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.text.{byte_len}
+import std.internal.rt.{byte_slice_raw}
+import std.text.{byte_at, byte_len}
+
+pub const SSH_PROMPT_KIND_UNKNOWN: u32 = 0
+pub const SSH_PROMPT_KIND_HOST_KEY_FIRST_TIME: u32 = 1
+pub const SSH_PROMPT_KIND_HOST_KEY_TAMPERING: u32 = 2
+pub const SSH_PROMPT_KIND_PASSWORD: u32 = 3
+pub const SSH_PROMPT_KIND_PASSPHRASE: u32 = 4
+pub const SSH_PROMPT_KIND_OTP_2FA: u32 = 5
 
 pub enum TransportBackendKind {
     LocalPosixOrConPty,
@@ -38,6 +48,23 @@ pub enum TransportError {
     HostKeyVerificationFailed,
     TxBackpressureLimitExceeded,
     BrokerResumeTokenMissingOrExpired,
+    UnsafeArgumentRejected,
+    HostKeyTamperingBlocked,
+}
+
+pub enum SshStrictHostKeyMode {
+    StrictYes,
+    AcceptNew,
+    Ask,
+}
+
+pub enum SshAuthPromptKind {
+    UnknownPrompt,
+    HostKeyFirstTime,
+    HostKeyMismatchTampering,
+    Password,
+    PrivateKeyPassphrase,
+    Otp2faChallenge,
 }
 
 pub struct SshConnectorSpec {
@@ -48,11 +75,118 @@ pub struct SshConnectorSpec {
     pub connect_timeout_sec: u16 = 10,
 }
 
+pub struct SshLaunchSpec {
+    pub host: String,
+    pub user: String = "",
+    pub port: u16 = 0,
+    pub identity_file: String = "",
+    pub proxy_jump: String = "",
+    pub strict_host_key_mode: SshStrictHostKeyMode = SshStrictHostKeyMode.AcceptNew,
+    pub interactive_auth: bool = true,
+    pub forward_agent: bool = false,
+    pub server_alive_interval_sec: u16 = 30,
+    pub connect_timeout_sec: u16 = 15,
+}
+
+pub struct SshConfigHostEntry {
+    pub alias: String,
+    pub hostname: String = "",
+    pub user: String = "",
+    pub port: u16 = 0,
+    pub identity_file: String = "",
+    pub proxy_jump: String = "",
+    pub forward_agent: bool = false,
+}
+
+fn ssh_ascii_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+fn ssh_str_contains_ci(haystack: String, needle: String) -> bool {
+    let hlen = byte_len(haystack)
+    let nlen = byte_len(needle)
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    let limit = hlen - nlen
+    let mut i: i64 = 0
+    while i <= limit {
+        let mut j: i64 = 0
+        let mut matched = true
+        while j < nlen {
+            if ssh_ascii_lower_byte(byte_at(haystack, i + j)) != ssh_ascii_lower_byte(byte_at(needle, j)) {
+                matched = false
+                break
+            }
+            j = j + 1
+        }
+        if matched { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn ssh_str_eq_ci(a: String, b: String) -> bool {
+    let alen = byte_len(a)
+    let blen = byte_len(b)
+    if alen != blen { return false }
+    let mut i: i64 = 0
+    while i < alen {
+        if ssh_ascii_lower_byte(byte_at(a, i)) != ssh_ascii_lower_byte(byte_at(b, i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn ssh_is_shell_meta_byte(b: i64) -> bool {
+    return b == 59 || b == 124 || b == 96 || b == 36 || b == 38 || b == 60 || b == 62
+}
+
+pub fn validate_ssh_token_safe(val: String, allow_at: bool) -> bool {
+    let n = byte_len(val)
+    if n <= 0 { return false }
+    // Reject leading '-' to prevent OpenSSH option injection (e.g. -oProxyCommand=...).
+    if byte_at(val, 0) == 45 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(val, i)
+        // Reject ASCII control characters, whitespace, DEL, quotes, and shell metacharacters.
+        if b <= 32 || b == 127 || b == 34 || b == 39 || ssh_is_shell_meta_byte(b) {
+            return false
+        }
+        if !allow_at && b == 64 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn validate_ssh_path_safe(path: String) -> bool {
+    let n = byte_len(path)
+    if n <= 0 { return false }
+    if byte_at(path, 0) == 45 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(path, i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Legacy Stage 3 batch connector argv builder (preserved for backward compatibility).
 pub fn build_system_ssh_command_args(spec: SshConnectorSpec) -> Result[Vec[String], TransportError] {
-    if byte_len(spec.host) == 0 || byte_len(spec.user) == 0 {
+    if !validate_ssh_token_safe(spec.host, false) || !validate_ssh_token_safe(spec.user, false) {
         return Err(TransportError.InvalidHostOrUser)
     }
-    let args = Vec[String].with_capacity(10)
+    let args = Vec[String].with_capacity(11)
     args.push("ssh")
     args.push("-tt")
     args.push("-o")
@@ -69,6 +203,467 @@ pub fn build_system_ssh_command_args(spec: SshConnectorSpec) -> Result[Vec[Strin
     args.push(fmt_i64(spec.port as i64))
     args.push(spec.user + "@" + spec.host)
     return Ok(args)
+}
+
+// TERMINA-18: Injection-safe interactive OpenSSH argv builder.
+// When `interactive_auth == true`, `-o BatchMode=yes` is omitted so OpenSSH triggers SSH_ASKPASS.
+pub fn build_interactive_ssh_argv(spec: SshLaunchSpec) -> Result[Vec[String], TransportError] {
+    if !validate_ssh_token_safe(spec.host, false) {
+        return Err(TransportError.InvalidHostOrUser)
+    }
+    if byte_len(spec.user) > 0 && !validate_ssh_token_safe(spec.user, false) {
+        return Err(TransportError.InvalidHostOrUser)
+    }
+    if byte_len(spec.proxy_jump) > 0 && !validate_ssh_token_safe(spec.proxy_jump, true) {
+        return Err(TransportError.UnsafeArgumentRejected)
+    }
+    if byte_len(spec.identity_file) > 0 && !validate_ssh_path_safe(spec.identity_file) {
+        return Err(TransportError.UnsafeArgumentRejected)
+    }
+
+    let args = Vec[String].with_capacity(18)
+    args.push("ssh")
+    args.push("-tt")
+    if !spec.interactive_auth {
+        args.push("-o")
+        args.push("BatchMode=yes")
+    }
+    args.push("-o")
+    if spec.strict_host_key_mode == SshStrictHostKeyMode.StrictYes {
+        args.push("StrictHostKeyChecking=yes")
+    } else if spec.strict_host_key_mode == SshStrictHostKeyMode.Ask {
+        args.push("StrictHostKeyChecking=ask")
+    } else {
+        args.push("StrictHostKeyChecking=accept-new")
+    }
+    if spec.server_alive_interval_sec > 0 {
+        args.push("-o")
+        args.push("ServerAliveInterval=" + fmt_i64(spec.server_alive_interval_sec as i64))
+    }
+    if spec.connect_timeout_sec > 0 {
+        args.push("-o")
+        args.push("ConnectTimeout=" + fmt_i64(spec.connect_timeout_sec as i64))
+    }
+    if spec.forward_agent {
+        args.push("-o")
+        args.push("ForwardAgent=yes")
+    }
+    if spec.port > 0 {
+        args.push("-p")
+        args.push(fmt_i64(spec.port as i64))
+    }
+    if byte_len(spec.identity_file) > 0 {
+        args.push("-i")
+        args.push(spec.identity_file)
+    }
+    if byte_len(spec.proxy_jump) > 0 {
+        args.push("-J")
+        args.push(spec.proxy_jump)
+    }
+    args.push("--")
+    if byte_len(spec.user) > 0 {
+        args.push(spec.user + "@" + spec.host)
+    } else {
+        args.push(spec.host)
+    }
+    return Ok(args)
+}
+
+// TERMINA-18: Classify OpenSSH interactive prompts.
+// HostKey mismatch / tampering is checked FIRST and is unconditionally hard-blocked.
+pub fn classify_ssh_askpass_prompt(prompt: String) -> SshAuthPromptKind {
+    if byte_len(prompt) == 0 {
+        return SshAuthPromptKind.UnknownPrompt
+    }
+    if ssh_str_contains_ci(prompt, "remote host identification has changed") ||
+        ssh_str_contains_ci(prompt, "man-in-the-middle") ||
+        ssh_str_contains_ci(prompt, "possible dns spoofing") ||
+        ssh_str_contains_ci(prompt, "offending") ||
+        ssh_str_contains_ci(prompt, "host key verification failed") ||
+        ssh_str_contains_ci(prompt, "host key has changed") ||
+        ssh_str_contains_ci(prompt, "it is possible that someone is doing something nasty") {
+        return SshAuthPromptKind.HostKeyMismatchTampering
+    }
+    if ssh_str_contains_ci(prompt, "are you sure you want to continue connecting") ||
+        ssh_str_contains_ci(prompt, "authenticity of host") ||
+        ssh_str_contains_ci(prompt, "can't be established") ||
+        ssh_str_contains_ci(prompt, "fingerprint") {
+        return SshAuthPromptKind.HostKeyFirstTime
+    }
+    if ssh_str_contains_ci(prompt, "passphrase") {
+        return SshAuthPromptKind.PrivateKeyPassphrase
+    }
+    if ssh_str_contains_ci(prompt, "verification code") ||
+        ssh_str_contains_ci(prompt, "one-time") ||
+        ssh_str_contains_ci(prompt, "authenticator") ||
+        ssh_str_contains_ci(prompt, "security code") ||
+        ssh_str_contains_ci(prompt, "token code") ||
+        ssh_str_contains_ci(prompt, "2fa") ||
+        ssh_str_contains_ci(prompt, "otp") ||
+        ssh_str_contains_ci(prompt, "duo") {
+        return SshAuthPromptKind.Otp2faChallenge
+    }
+    if ssh_str_contains_ci(prompt, "password") {
+        return SshAuthPromptKind.Password
+    }
+    return SshAuthPromptKind.UnknownPrompt
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn ssh_auth_prompt_kind_code(kind: SshAuthPromptKind) -> u32 {
+    if kind == SshAuthPromptKind.HostKeyFirstTime { return SSH_PROMPT_KIND_HOST_KEY_FIRST_TIME }
+    if kind == SshAuthPromptKind.HostKeyMismatchTampering { return SSH_PROMPT_KIND_HOST_KEY_TAMPERING }
+    if kind == SshAuthPromptKind.Password { return SSH_PROMPT_KIND_PASSWORD }
+    if kind == SshAuthPromptKind.PrivateKeyPassphrase { return SSH_PROMPT_KIND_PASSPHRASE }
+    if kind == SshAuthPromptKind.Otp2faChallenge { return SSH_PROMPT_KIND_OTP_2FA }
+    return SSH_PROMPT_KIND_UNKNOWN
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_host_key_tampering_blocked(kind: SshAuthPromptKind) -> bool {
+    return kind == SshAuthPromptKind.HostKeyMismatchTampering
+}
+
+// ============================================================================
+// TERMINA-18: Read-Only `~/.ssh/config` Host Discovery Parser
+// ============================================================================
+
+fn ssh_cfg_is_ws(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 13
+}
+
+fn ssh_cfg_slice(s: String, start: i64, end: i64) -> String {
+    if end <= start { return "" }
+    return byte_slice_raw(s, start, end)
+}
+
+fn ssh_cfg_trim(s: String) -> String {
+    let n = byte_len(s)
+    let mut start: i64 = 0
+    while start < n && ssh_cfg_is_ws(byte_at(s, start)) {
+        start = start + 1
+    }
+    let mut end: i64 = n
+    while end > start && ssh_cfg_is_ws(byte_at(s, end - 1)) {
+        end = end - 1
+    }
+    return ssh_cfg_slice(s, start, end)
+}
+
+fn ssh_cfg_strip_comment(line: String) -> String {
+    let n = byte_len(line)
+    let mut in_dq = false
+    let mut in_sq = false
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(line, i)
+        if b == 34 && !in_sq {
+            in_dq = !in_dq
+        } else if b == 39 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 35 && !in_dq && !in_sq {
+            return ssh_cfg_trim(ssh_cfg_slice(line, 0, i))
+        }
+        i = i + 1
+    }
+    return ssh_cfg_trim(line)
+}
+
+fn ssh_cfg_unquote(val: String) -> String {
+    let t = ssh_cfg_trim(val)
+    let n = byte_len(t)
+    if n >= 2 {
+        let first = byte_at(t, 0)
+        let last = byte_at(t, n - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return ssh_cfg_slice(t, 1, n - 1)
+        }
+    }
+    return t
+}
+
+fn ssh_cfg_split_tokens(val: String) -> Vec[String] {
+    let out = Vec[String].new()
+    let n = byte_len(val)
+    let mut i: i64 = 0
+    while i < n {
+        while i < n && ssh_cfg_is_ws(byte_at(val, i)) {
+            i = i + 1
+        }
+        if i >= n { break }
+        let b0 = byte_at(val, i)
+        if b0 == 34 || b0 == 39 {
+            let quote = b0
+            i = i + 1
+            let start = i
+            while i < n && byte_at(val, i) != quote {
+                i = i + 1
+            }
+            out.push(ssh_cfg_slice(val, start, i))
+            if i < n && byte_at(val, i) == quote {
+                i = i + 1
+            }
+        } else {
+            let start = i
+            while i < n && !ssh_cfg_is_ws(byte_at(val, i)) {
+                i = i + 1
+            }
+            out.push(ssh_cfg_slice(val, start, i))
+        }
+    }
+    return out
+}
+
+fn ssh_cfg_is_wildcard_or_negated(pattern: String) -> bool {
+    let n = byte_len(pattern)
+    if n <= 0 { return true }
+    if byte_at(pattern, 0) == 33 { return true }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(pattern, i)
+        if b == 42 || b == 63 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn ssh_cfg_parse_port(val: String) -> u16 {
+    let t = ssh_cfg_unquote(val)
+    let n = byte_len(t)
+    if n <= 0 || n > 5 { return 0 }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(t, i)
+        if b < 48 || b > 57 { return 0 }
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    }
+    if acc <= 0 || acc > 65535 { return 0 }
+    return builtin.truncate[u16](acc)
+}
+
+fn ssh_cfg_parse_bool(val: String) -> bool {
+    let t = ssh_cfg_unquote(val)
+    return ssh_str_eq_ci(t, "yes") || ssh_str_eq_ci(t, "true") || t == "1"
+}
+
+fn ssh_cfg_find_or_add_host(entries: Vec[SshConfigHostEntry], alias: String) -> i64 {
+    let mut i: i64 = 0
+    while i < entries.len() {
+        let e = entries.get(i) ?? { break }
+        if e.alias == alias {
+            return i
+        }
+        i = i + 1
+    }
+    entries.push(SshConfigHostEntry { alias: alias })
+    return entries.len() - 1
+}
+
+fn ssh_cfg_split_key_value(clean: String) -> (String, String) {
+    let n = byte_len(clean)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(clean, i)
+        if ssh_cfg_is_ws(b) || b == 61 {
+            break
+        }
+        i = i + 1
+    }
+    let key = ssh_cfg_slice(clean, 0, i)
+    while i < n && ssh_cfg_is_ws(byte_at(clean, i)) {
+        i = i + 1
+    }
+    if i < n && byte_at(clean, i) == 61 {
+        i = i + 1
+        while i < n && ssh_cfg_is_ws(byte_at(clean, i)) {
+            i = i + 1
+        }
+    }
+    let val = ssh_cfg_trim(ssh_cfg_slice(clean, i, n))
+    return (key, val)
+}
+
+pub fn extract_ssh_config_includes(content: String) -> Vec[String] {
+    let includes = Vec[String].new()
+    let n = byte_len(content)
+    let mut pos: i64 = 0
+    while pos < n {
+        let line_start = pos
+        while pos < n && byte_at(content, pos) != 10 {
+            pos = pos + 1
+        }
+        let line = ssh_cfg_slice(content, line_start, pos)
+        if pos < n && byte_at(content, pos) == 10 {
+            pos = pos + 1
+        }
+        let clean = ssh_cfg_strip_comment(line)
+        if byte_len(clean) == 0 { continue }
+        let (key, val) = ssh_cfg_split_key_value(clean)
+        if ssh_str_eq_ci(key, "include") && byte_len(val) > 0 {
+            let toks = ssh_cfg_split_tokens(val)
+            let mut k: i64 = 0
+            while k < toks.len() {
+                let p = toks.get(k) ?? { break }
+                if byte_len(p) > 0 {
+                    includes.push(p)
+                }
+                k = k + 1
+            }
+            toks.destroy()
+        }
+    }
+    return includes
+}
+
+pub fn parse_ssh_config_text(content: String) -> Vec[SshConfigHostEntry] {
+    let entries = Vec[SshConfigHostEntry].new()
+    let active_indices = Vec[i64].new()
+    let mut active_global_wildcard = false
+    let mut default_user: String = ""
+    let mut default_port: u16 = 0
+    let mut default_identity: String = ""
+    let mut default_proxy_jump: String = ""
+    let mut default_forward_agent = false
+
+    let n = byte_len(content)
+    let mut pos: i64 = 0
+    while pos < n {
+        let line_start = pos
+        while pos < n && byte_at(content, pos) != 10 {
+            pos = pos + 1
+        }
+        let line = ssh_cfg_slice(content, line_start, pos)
+        if pos < n && byte_at(content, pos) == 10 {
+            pos = pos + 1
+        }
+        let clean = ssh_cfg_strip_comment(line)
+        if byte_len(clean) == 0 { continue }
+
+        let (key, raw_val) = ssh_cfg_split_key_value(clean)
+        if byte_len(key) == 0 || byte_len(raw_val) == 0 { continue }
+
+        if ssh_str_eq_ci(key, "host") {
+            while active_indices.len() > 0 {
+                let _ = active_indices.pop()
+            }
+            active_global_wildcard = false
+            let toks = ssh_cfg_split_tokens(raw_val)
+            let mut k: i64 = 0
+            while k < toks.len() {
+                let pat = toks.get(k) ?? { break }
+                if pat == "*" {
+                    active_global_wildcard = true
+                } else if !ssh_cfg_is_wildcard_or_negated(pat) {
+                    if validate_ssh_token_safe(pat, false) {
+                        let idx = ssh_cfg_find_or_add_host(entries, pat)
+                        active_indices.push(idx)
+                    }
+                }
+                k = k + 1
+            }
+            toks.destroy()
+            continue
+        }
+
+        if ssh_str_eq_ci(key, "match") {
+            while active_indices.len() > 0 {
+                let _ = active_indices.pop()
+            }
+            active_global_wildcard = false
+            continue
+        }
+
+        let val = ssh_cfg_unquote(raw_val)
+        if byte_len(val) == 0 { continue }
+
+        if active_global_wildcard {
+            if ssh_str_eq_ci(key, "user") && byte_len(default_user) == 0 {
+                default_user = val
+            } else if ssh_str_eq_ci(key, "port") && default_port == 0 {
+                default_port = ssh_cfg_parse_port(val)
+            } else if ssh_str_eq_ci(key, "identityfile") && byte_len(default_identity) == 0 {
+                default_identity = val
+            } else if ssh_str_eq_ci(key, "proxyjump") && byte_len(default_proxy_jump) == 0 {
+                default_proxy_jump = val
+            } else if ssh_str_eq_ci(key, "forwardagent") {
+                default_forward_agent = ssh_cfg_parse_bool(val)
+            }
+        }
+
+        let mut ai: i64 = 0
+        while ai < active_indices.len() {
+            let idx = active_indices.get(ai) ?? { break }
+            let cur = entries.get(idx) ?? { break }
+            let mut next = cur
+            if ssh_str_eq_ci(key, "hostname") && byte_len(next.hostname) == 0 {
+                next.hostname = val
+            } else if ssh_str_eq_ci(key, "user") && byte_len(next.user) == 0 {
+                next.user = val
+            } else if ssh_str_eq_ci(key, "port") && next.port == 0 {
+                next.port = ssh_cfg_parse_port(val)
+            } else if ssh_str_eq_ci(key, "identityfile") && byte_len(next.identity_file) == 0 {
+                next.identity_file = val
+            } else if ssh_str_eq_ci(key, "proxyjump") && byte_len(next.proxy_jump) == 0 {
+                next.proxy_jump = val
+            } else if ssh_str_eq_ci(key, "forwardagent") {
+                next.forward_agent = ssh_cfg_parse_bool(val)
+            }
+            entries.set(idx, next)
+            ai = ai + 1
+        }
+    }
+
+    // Apply `Host *` fallback defaults only to unset fields (OpenSSH first-match-wins semantics).
+    let mut ei: i64 = 0
+    while ei < entries.len() {
+        let cur = entries.get(ei) ?? { break }
+        let mut next = cur
+        if byte_len(next.hostname) == 0 {
+            next.hostname = next.alias
+        }
+        if byte_len(next.user) == 0 && byte_len(default_user) > 0 {
+            next.user = default_user
+        }
+        if next.port == 0 {
+            next.port = if default_port > 0 { default_port } else { 22 }
+        }
+        if byte_len(next.identity_file) == 0 && byte_len(default_identity) > 0 {
+            next.identity_file = default_identity
+        }
+        if byte_len(next.proxy_jump) == 0 && byte_len(default_proxy_jump) > 0 {
+            next.proxy_jump = default_proxy_jump
+        }
+        if !next.forward_agent && default_forward_agent {
+            next.forward_agent = true
+        }
+        entries.set(ei, next)
+        ei = ei + 1
+    }
+
+    active_indices.destroy()
+    return entries
+}
+
+pub fn ssh_config_entry_to_launch_spec(entry: SshConfigHostEntry) -> SshLaunchSpec {
+    let target_host = if byte_len(entry.alias) > 0 { entry.alias } else { entry.hostname }
+    return SshLaunchSpec {
+        host: target_host,
+        user: entry.user,
+        port: entry.port,
+        identity_file: entry.identity_file,
+        proxy_jump: entry.proxy_jump,
+        strict_host_key_mode: SshStrictHostKeyMode.AcceptNew,
+        interactive_auth: true,
+        forward_agent: entry.forward_agent,
+        server_alive_interval_sec: 30,
+        connect_timeout_sec: 15,
+    }
 }
 
 pub struct PtyTransportSession {
