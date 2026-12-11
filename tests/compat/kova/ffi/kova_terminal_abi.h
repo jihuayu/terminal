@@ -607,6 +607,31 @@ size_t kova_vt_session_build_explicit_block_rerun(const kova_vt_session_t* sessi
                                                   char* out_buf,
                                                   size_t buf_cap);
 
+/* TERMINA-2: Key Encoder, Native OS Clipboard PAL, Selection Copy & OSC 52 Sync */
+size_t kova_terminal_encode_key(bool app_cursor_keys,
+                                uint32_t key_code,
+                                bool shift,
+                                bool ctrl,
+                                bool alt,
+                                char* out_buf,
+                                size_t buf_cap);
+size_t kova_terminal_encode_paste(const uint8_t* utf8_ptr,
+                                  size_t utf8_len,
+                                  bool bracketed_paste,
+                                  char* out_buf,
+                                  size_t buf_cap);
+uint32_t kova_terminal_clipboard_backend_kind(void);
+bool kova_terminal_clipboard_set_utf8(const uint8_t* utf8_ptr, size_t utf8_len);
+int64_t kova_terminal_clipboard_get_utf8(uint8_t* out_buf, size_t buf_cap);
+size_t kova_vt_session_extract_selection_utf8(const kova_vt_session_t* session,
+                                              char* out_buf,
+                                              size_t buf_cap);
+bool kova_vt_session_copy_selection_to_clipboard(const kova_vt_session_t* session);
+size_t kova_vt_session_paste_clipboard_encoded(const kova_vt_session_t* session,
+                                               char* out_buf,
+                                               size_t buf_cap);
+bool kova_vt_session_sync_osc52_to_clipboard(const kova_vt_session_t* session);
+
 #ifdef __cplusplus
 }
 #endif
