@@ -4,7 +4,7 @@
 package x.terminal.view.batch_renderer
 
 import x.terminal.core.raw_mem.{
-    ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE, ATTR_WIDE_CONT,
+    ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_ITALIC, ATTR_REVERSE, ATTR_STRIKETHROUGH, ATTR_UNDERLINE, ATTR_WIDE_CONT,
     DEFAULT_BG_RGB, DEFAULT_FG_RGB,
     GpuTextureHandleC, HostRectC, HostRgbaC, MonoBgSpanC, MonoGlyphInstC, MonoGridBatchC, MonoImageQuadC,
     TerminalRenderOptsC, TerminalRenderStatsC, TerminalRenderV2StatsC, TerminalV3LayerStatsC, VtCellC,
@@ -17,6 +17,7 @@ import x.terminal.view.custom_glyphs.{match_ligature_run_cells}
 import x.terminal.view.ime_overlay.{emit_ime_preedit_overlay, hash_ime_preedit_bytes}
 import x.terminal.view.vi_hints_overlay.{emit_quick_hints_overlay, quick_hints_overlay_gen}
 import x.terminal.view.sticky_header.{compute_sticky_header_hash, emit_sticky_header_overlay}
+import x.terminal.view.rich_sgr_decorations.{blend_dim_rgb, draw_row_rich_sgr_decorations}
 
 extern "c" fn kova_render_2d_fill_rounded_rect(
     dev: usize,
@@ -66,6 +67,7 @@ pub struct RendererV2Obj {
     pub quick_hints_ptr: usize,
     pub prev_hints_gen: u64,
     pub prev_sticky_hash: u64,
+    pub prev_dyn_color_gen: u64,
 }
 
 @io
@@ -183,8 +185,8 @@ fn map_style_flags(attrs: u8) -> u8 {
     let mut f: u8 = 0
     if (attrs & ATTR_BOLD) != 0 { f = f | 1 }
     if (attrs & ATTR_ITALIC) != 0 { f = f | 2 }
-    if (attrs & ATTR_UNDERLINE) != 0 { f = f | 4 }
-    if (attrs & ATTR_DIM) != 0 { f = f | 8 }
+    // Underline styles (4:1..4:5) & SGR 58 color are drawn by rich_sgr_decorations;
+    // Dim (SGR 2) is alpha-blended into fg_rgba8 via blend_dim_rgb for consistent cross-platform rendering.
     return f
 }
 
@@ -425,6 +427,7 @@ fn emit_row_spans_and_glyphs(
     row_ptr: usize,
     r: u32,
     hist_row: i64,
+    default_bg_rgb: u32,
     sel_sr: i32,
     sel_sc: i32,
     sel_er: i32,
@@ -434,18 +437,22 @@ fn emit_row_spans_and_glyphs(
     mut bg_cell_draws: u32,
     mut sel_draws: u32,
     mut glyph_count: u32,
-) -> (VtSessionObj, u32, u32, u32, u32) {
+) -> (VtSessionObj, u32, u32, u32, u32, bool) {
     let mut span_start: u32 = 0
     let mut span_len: u32 = 0
-    let mut span_rgb: u32 = DEFAULT_BG_RGB
+    let mut span_rgb: u32 = default_bg_rgb
+    let mut row_has_decor = false
 
     let mut c: u32 = 0
     unsafe {
         while c < s.cols {
             let cell = ptr_load[VtCellC](builtin.bitcast[i64](row_ptr), c as i64)
+            if (cell.attrs & (ATTR_UNDERLINE | ATTR_STRIKETHROUGH)) != 0 {
+                row_has_decor = true
+            }
             let rev = (cell.attrs & ATTR_REVERSE) != 0
             let eff_bg = if rev { cell.fg_rgb } else { cell.bg_rgb }
-            if eff_bg != DEFAULT_BG_RGB {
+            if eff_bg != default_bg_rgb {
                 if span_len > 0 && eff_bg == span_rgb {
                     span_len = span_len + 1
                 } else {
@@ -566,12 +573,14 @@ fn emit_row_spans_and_glyphs(
         c = 0
         while c < s.cols {
             let cell = ptr_load[VtCellC](builtin.bitcast[i64](row_ptr), c as i64)
-            if (cell.attrs & ATTR_WIDE_CONT) != 0 || cell.codepoint <= 32 {
+            if (cell.attrs & ATTR_WIDE_CONT) != 0 || (cell.attrs & ATTR_HIDDEN) != 0 || cell.codepoint <= 32 {
                 c = c + 1
                 continue
             }
             let rev = (cell.attrs & ATTR_REVERSE) != 0
-            let eff_fg = if rev { cell.bg_rgb } else { cell.fg_rgb }
+            let raw_fg = if rev { cell.bg_rgb } else { cell.fg_rgb }
+            let raw_bg = if rev { cell.fg_rgb } else { cell.bg_rgb }
+            let eff_fg = if (cell.attrs & ATTR_DIM) != 0 { blend_dim_rgb(raw_fg, raw_bg) } else { raw_fg }
             let fg_rgba8 = (eff_fg << 8) | 0xff
             let sflags = map_style_flags(cell.attrs)
 
@@ -621,7 +630,7 @@ fn emit_row_spans_and_glyphs(
             c = c + 1
         }
     }
-    return (s, bg_total, bg_cell_draws, sel_draws, glyph_count)
+    return (s, bg_total, bg_cell_draws, sel_draws, glyph_count, row_has_decor)
 }
 
 @io
@@ -670,20 +679,23 @@ pub fn render_full_to_texture(
     let crow = active_plane.cursor_row
     let eff_offset = effective_scroll_offset(s)
     let cur_shape = resolve_cursor_shape(s.cursor_style, 0)
+    let eff_bg_rgb = s.dyn_bg_rgb
+    let eff_cursor_rgb = s.dyn_cursor_rgb
 
     let mut bg_total: u32 = 0
     let mut bg_draws: u32 = 0
     let mut sel_draws: u32 = 0
     let mut glyph_draws: u32 = 0
     let mut dirty_painted: u32 = 0
+    let mut any_decor = active_plane.ext_decor_ptr != 0
 
     let mut r: u32 = 0
     while r < s.rows {
         let is_d = unsafe { ptr_load[u8](builtin.bitcast[i64](s.dirty_rows_ptr), r as i64) != 0 }
         if is_d || eff_offset > 0 { dirty_painted = dirty_painted + 1 }
         let (s0, row_ptr, hist_row) = materialize_viewport_row_ptr(s, active_plane, r, eff_offset)
-        let (s1, bt, bd, sd, gd) = emit_row_spans_and_glyphs(
-            s0, row_ptr, r, hist_row, sel_sr, sel_sc, sel_er, sel_ec, false,
+        let (s1, bt, bd, sd, gd, rd) = emit_row_spans_and_glyphs(
+            s0, row_ptr, r, hist_row, eff_bg_rgb, sel_sr, sel_sc, sel_er, sel_ec, false,
             bg_total, bg_draws, sel_draws, glyph_draws,
         )
         s = s1
@@ -691,6 +703,7 @@ pub fn render_full_to_texture(
         bg_draws = bd
         sel_draws = sd
         glyph_draws = gd
+        if rd { any_decor = true }
         r = r + 1
     }
 
@@ -698,11 +711,11 @@ pub fn render_full_to_texture(
     let cursor_visible_in_view = s.cursor_visible && cursor_vrow_i64 >= 0 && cursor_vrow_i64 < (s.rows as i64)
     if cursor_visible_in_view && cur_shape == 0 {
         bg_total = emit_block_cursor_and_invert(
-            s, builtin.truncate[u32](cursor_vrow_i64), ccol, bg_total, glyph_draws, 0xf1fa8c, DEFAULT_BG_RGB,
+            s, builtin.truncate[u32](cursor_vrow_i64), ccol, bg_total, glyph_draws, eff_cursor_rgb, eff_bg_rgb,
         )
     }
     let (s_ime, bt_ime, gd_ime) = emit_ime_preedit_overlay(
-        s, ccol, crow, bg_total, glyph_draws, DEFAULT_FG_RGB, DEFAULT_BG_RGB, 0x58a6ff,
+        s, ccol, crow, bg_total, glyph_draws, s.dyn_fg_rgb, eff_bg_rgb, 0x58a6ff,
     )
     s = s_ime
     bg_total = bt_ime
@@ -715,7 +728,7 @@ pub fn render_full_to_texture(
         cell_w_px: cw,
         cell_h_px: ch,
         baseline_px: ch * 0.78,
-        default_bg_rgba8: (DEFAULT_BG_RGB << 8) | 0xff,
+        default_bg_rgba8: (eff_bg_rgb << 8) | 0xff,
         full_clear: true,
         dirty_row_bitset: 0,
         dirty_bitset_words: 0,
@@ -742,11 +755,20 @@ pub fn render_full_to_texture(
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
     }
+    if any_decor {
+        let mut dr: u32 = 0
+        while dr < s.rows {
+            let (s0, row_ptr, hist_row) = materialize_viewport_row_ptr(s, active_plane, dr, eff_offset)
+            s = s0
+            draw_row_rich_sgr_decorations(dev, target_tex, s, active_plane, row_ptr, dr, hist_row, pad, cw, ch)
+            dr = dr + 1
+        }
+    }
     if cursor_visible_in_view && cur_shape != 0 {
-        draw_cursor_bar_overlay(dev, target_tex, cur_shape, builtin.truncate[u32](cursor_vrow_i64), ccol, pad, cw, ch, 0xf1fa8c)
+        draw_cursor_bar_overlay(dev, target_tex, cur_shape, builtin.truncate[u32](cursor_vrow_i64), ccol, pad, cw, ch, eff_cursor_rgb)
     }
     if !s.use_alternate && s.sb.lines_len > 0 {
-        draw_scrollbar_overlay(dev, target_tex, s, eff_offset, DEFAULT_BG_RGB, false)
+        draw_scrollbar_overlay(dev, target_tex, s, eff_offset, eff_bg_rgb, false)
     }
 
     unsafe {
@@ -881,6 +903,7 @@ pub fn render_v2_incremental(
         r2.cached_tex_h != target_tex.height ||
         r2.theme_generation != r2.prev_theme_generation ||
         cur_hints_gen != r2.prev_hints_gen ||
+        r2.prev_dyn_color_gen != s.dyn_color_gen ||
         r2.prev_use_alternate != s.use_alternate ||
         scroll_view_changed ||
         r2.prev_hist_sel_hash != hist_sel_hash ||
@@ -995,10 +1018,14 @@ pub fn render_v2_incremental(
     }
 
     let active_plane = if s.use_alternate { s.alternate } else { s.primary }
+    let eff_bg_rgb = if s.dyn_bg_overridden { s.dyn_bg_rgb } else { r2.theme_bg_rgb }
+    let eff_fg_rgb = if s.dyn_fg_overridden { s.dyn_fg_rgb } else { r2.theme_fg_rgb }
+    let eff_cursor_rgb = if s.dyn_cursor_overridden { s.dyn_cursor_rgb } else { r2.theme_cursor_rgb }
     let mut bg_total: u32 = 0
     let mut bg_draws: u32 = 0
     let mut sel_draws: u32 = 0
     let mut glyph_draws: u32 = 0
+    let mut any_decor = active_plane.ext_decor_ptr != 0
 
     r = 0
     while r < s.rows {
@@ -1007,8 +1034,8 @@ pub fn render_v2_incremental(
         let is_dirty = (unsafe { ptr_load[u64](builtin.bitcast[i64](s.render_bitset_ptr), w_idx) } & bit) != 0
         if is_dirty {
             let (s0, row_ptr, hist_row) = materialize_viewport_row_ptr(s, active_plane, r, eff_offset)
-            let (s1, bt, bd, sd, gd) = emit_row_spans_and_glyphs(
-                s0, row_ptr, r, hist_row, sel_sr, sel_sc, sel_er, sel_ec, r2.ligatures_enabled,
+            let (s1, bt, bd, sd, gd, rd) = emit_row_spans_and_glyphs(
+                s0, row_ptr, r, hist_row, eff_bg_rgb, sel_sr, sel_sc, sel_er, sel_ec, r2.ligatures_enabled,
                 bg_total, bg_draws, sel_draws, glyph_draws,
             )
             s = s1
@@ -1016,16 +1043,17 @@ pub fn render_v2_incremental(
             bg_draws = bd
             sel_draws = sd
             glyph_draws = gd
+            if rd { any_decor = true }
 
             if cursor_in_view && r == cursor_vrow && cur_shape == 0 {
                 bg_total = emit_block_cursor_and_invert(
-                    s, cursor_vrow, ccol, bg_total, glyph_draws, r2.theme_cursor_rgb, r2.theme_bg_rgb,
+                    s, cursor_vrow, ccol, bg_total, glyph_draws, eff_cursor_rgb, eff_bg_rgb,
                 )
             }
             if cur_ime_hash != 0 && r == crow {
                 let (s_ime, bt_ime, gd_ime) = emit_ime_preedit_overlay(
                     s, ccol, crow, bg_total, glyph_draws,
-                    r2.theme_fg_rgb, r2.theme_bg_rgb, r2.theme_cursor_rgb,
+                    eff_fg_rgb, eff_bg_rgb, eff_cursor_rgb,
                 )
                 s = s_ime
                 bg_total = bt_ime
@@ -1058,7 +1086,7 @@ pub fn render_v2_incremental(
         cell_w_px: cw,
         cell_h_px: ch,
         baseline_px: ch * 0.78,
-        default_bg_rgba8: (r2.theme_bg_rgb << 8) | 0xff,
+        default_bg_rgba8: (eff_bg_rgb << 8) | 0xff,
         full_clear: full_invalidate,
         dirty_row_bitset: if full_invalidate { 0 } else { s.render_bitset_ptr },
         dirty_bitset_words: if full_invalidate { 0 } else { words },
@@ -1090,19 +1118,33 @@ pub fn render_v2_incremental(
         }
         return false
     }
+    if any_decor {
+        let mut dr: u32 = 0
+        while dr < s.rows {
+            let dw_idx = (dr >> 6) as i64
+            let dbit = (builtin.bitcast[u64](1)) << ((dr & 63) as u64)
+            let painted_row = full_invalidate || (unsafe { ptr_load[u64](builtin.bitcast[i64](s.render_bitset_ptr), dw_idx) } & dbit) != 0
+            if painted_row {
+                let (s0, row_ptr, hist_row) = materialize_viewport_row_ptr(s, active_plane, dr, eff_offset)
+                s = s0
+                draw_row_rich_sgr_decorations(dev, target_tex, s, active_plane, row_ptr, dr, hist_row, pad, cw, ch)
+            }
+            dr = dr + 1
+        }
+    }
     if cursor_in_view && cur_shape != 0 {
         let cw_idx = (cursor_vrow >> 6) as i64
         let cbit = (builtin.bitcast[u64](1)) << ((cursor_vrow & 63) as u64)
         let cursor_row_painted = full_invalidate || (unsafe { ptr_load[u64](builtin.bitcast[i64](s.render_bitset_ptr), cw_idx) } & cbit) != 0
         if cursor_row_painted {
-            draw_cursor_bar_overlay(dev, target_tex, cur_shape, cursor_vrow, ccol, pad, cw, ch, r2.theme_cursor_rgb)
+            draw_cursor_bar_overlay(dev, target_tex, cur_shape, cursor_vrow, ccol, pad, cw, ch, eff_cursor_rgb)
         }
     }
     let tex_w_f = builtin.lossy_to[f32](target_tex.width)
     let text_overlaps_gutter = (pad + (builtin.lossy_to[f32](s.cols)) * cw) > (tex_w_f - 10.0)
     if !s.use_alternate && (s.sb.lines_len > 0 || r2.prev_scrollback_len > 0) &&
        (full_invalidate || scrollbar_changed || text_overlaps_gutter) {
-        draw_scrollbar_overlay(dev, target_tex, s, eff_offset, r2.theme_bg_rgb, s.sb.lines_len == 0)
+        draw_scrollbar_overlay(dev, target_tex, s, eff_offset, eff_bg_rgb, s.sb.lines_len == 0)
     }
 
     if chosen_slot == 0 { r2.fence0 = submit_gpu_fence }
@@ -1140,6 +1182,7 @@ pub fn render_v2_incremental(
     r2.prev_sel_ec = sel_ec
     r2.prev_theme_generation = r2.theme_generation
     r2.prev_hints_gen = cur_hints_gen
+    r2.prev_dyn_color_gen = s.dyn_color_gen
     r2.prev_ime_hash = cur_ime_hash
     r2.prev_ime_row = crow
     r2.prev_sticky_hash = cur_sticky_hash
@@ -1224,10 +1267,13 @@ pub fn render_v3_layers_to_texture(
     let mut cursor_draws: u32 = 0
 
     let mut r: u32 = 0
+    let eff_bg3 = s.dyn_bg_rgb
+    let eff_cursor3 = s.dyn_cursor_rgb
+    let mut any_decor3 = active_plane.ext_decor_ptr != 0
     while r < s.rows {
         let (s0, row_ptr, hist_row) = materialize_viewport_row_ptr(s, active_plane, r, eff_offset)
-        let (s1, bt, bd, sd, gd) = emit_row_spans_and_glyphs(
-            s0, row_ptr, r, hist_row, sel_sr, sel_sc, sel_er, sel_ec, opt_in_ligatures,
+        let (s1, bt, bd, sd, gd, rd) = emit_row_spans_and_glyphs(
+            s0, row_ptr, r, hist_row, eff_bg3, sel_sr, sel_sc, sel_er, sel_ec, opt_in_ligatures,
             bg_total, bg_draws, sel_draws, glyph_draws,
         )
         s = s1
@@ -1235,6 +1281,7 @@ pub fn render_v3_layers_to_texture(
         bg_draws = bd
         sel_draws = sd
         glyph_draws = gd
+        if rd { any_decor3 = true }
         r = r + 1
     }
 
@@ -1316,11 +1363,20 @@ pub fn render_v3_layers_to_texture(
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
     }
+    if any_decor3 {
+        let mut dr: u32 = 0
+        while dr < s.rows {
+            let (s0, row_ptr, hist_row) = materialize_viewport_row_ptr(s, active_plane, dr, eff_offset)
+            s = s0
+            draw_row_rich_sgr_decorations(dev, target_tex, s, active_plane, row_ptr, dr, hist_row, pad, cw, ch)
+            dr = dr + 1
+        }
+    }
     if cursor_visible3 && cur_shape3 != 0 {
-        draw_cursor_bar_overlay(dev, target_tex, cur_shape3, builtin.truncate[u32](cursor_vrow_i64), ccol, pad, cw, ch, 0xf1fa8c)
+        draw_cursor_bar_overlay(dev, target_tex, cur_shape3, builtin.truncate[u32](cursor_vrow_i64), ccol, pad, cw, ch, eff_cursor3)
     }
     if !s.use_alternate && s.sb.lines_len > 0 {
-        draw_scrollbar_overlay(dev, target_tex, s, eff_offset, DEFAULT_BG_RGB, false)
+        draw_scrollbar_overlay(dev, target_tex, s, eff_offset, eff_bg3, false)
     }
 
     unsafe {

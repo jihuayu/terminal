@@ -4,20 +4,23 @@
 package x.terminal.core.vt_engine
 
 import x.terminal.core.raw_mem.{
-    ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE, ATTR_WIDE_CONT,
-    DEFAULT_BG_RGB, DEFAULT_FG_RGB,
+    ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_ITALIC, ATTR_REVERSE, ATTR_STRIKETHROUGH, ATTR_UNDERLINE, ATTR_WIDE_CONT,
+    DEFAULT_BG_RGB, DEFAULT_CURSOR_RGB, DEFAULT_FG_RGB,
+    EXT_DECOR_HAS_UL_COLOR, EXT_DECOR_OVERLINE,
     KVTS_MAGIC, KVTS_VERSION,
     SHELL_PHASE_COMMAND_IDLE, SHELL_PHASE_EXECUTING, SHELL_PHASE_FINISHED,
     SHELL_PHASE_PROMPT_ACTIVE, SHELL_PHASE_RAW_FALLBACK,
     SNAPSHOT_ERR_BAD_MAGIC, SNAPSHOT_ERR_CHECKSUM, SNAPSHOT_ERR_INCOMPATIBLE_VERSION,
     SNAPSHOT_ERR_INVALID_ARG, SNAPSHOT_ERR_PERMISSION_UID, SNAPSHOT_ERR_TRUNCATED, SNAPSHOT_OK,
+    UL_STYLE_CURLY, UL_STYLE_DASHED, UL_STYLE_DOTTED, UL_STYLE_DOUBLE, UL_STYLE_NONE, UL_STYLE_SINGLE,
     KittyBudgetC, KittyImageInfoC, OscSecurityPolicyC, RawBuf, SnapshotRestoreInfoC, VtCellC,
     VtSearchMatchC,
     ansi16_palette, ansi256_to_rgb, base64_decode_strict_raw,
     bytes_eq_lit, bytes_starts_with_lit, copy_to_cbuf_ret_full, copy_to_cbuf_ret_written,
-    crc32_bytes_raw, cstr_len, encode_utf8_to_ptr, find_byte_in_range, is_default_blank,
+    crc32_bytes_raw, cstr_len, encode_utf8_to_ptr, ext_decor_has_ul_color, ext_decor_overline,
+    ext_decor_ul_rgb, ext_decor_ul_style, find_byte_in_range, is_default_blank,
     kova_pty_pal_calloc, kova_pty_pal_free, kova_pal_mono_font_destroy,
-    make_blank_cell, memcpy, memset, parse_signed_i32_bytes,
+    make_blank_cell, memcpy, memset, pack_ext_decor, parse_signed_i32_bytes,
     read_u32_le_ptr, realloc, unicode_cell_width, write_u32_le_ptr,
 }
 import x.terminal.core.scrollback_arena.{ScrollbackStore, SparseStyleSpan}
@@ -46,6 +49,7 @@ pub struct ScreenPlaneRaw {
     pub row_line_ids_ptr: usize = 0,
     pub row_wrapped_prev_ptr: usize = 0,
     pub row_used_cols_ptr: usize = 0,
+    pub ext_decor_ptr: usize = 0,
 }
 
 @pure
@@ -154,17 +158,46 @@ pub struct VtSessionObj {
     pub cur_bg: u32,
     pub cur_attrs: u8,
     pub cur_hyperlink_slot: u16,
+    pub cur_ul_style: u8,
+    pub cur_overline: bool,
+    pub cur_has_ul_color: bool,
+    pub cur_ul_rgb: u32,
+    pub cur_ext_decor: u32,
+    pub cur_fg_is_default: bool,
+    pub cur_bg_is_default: bool,
+
+    pub theme_fg_rgb: u32,
+    pub theme_bg_rgb: u32,
+    pub theme_cursor_rgb: u32,
+    pub dyn_fg_rgb: u32,
+    pub dyn_bg_rgb: u32,
+    pub dyn_cursor_rgb: u32,
+    pub dyn_fg_overridden: bool,
+    pub dyn_bg_overridden: bool,
+    pub dyn_cursor_overridden: bool,
+    pub dyn_colors_dirty: bool,
+    pub dyn_color_gen: u64,
+    pub palette_ptr: usize,
+    pub palette_customized: bool,
 
     pub parse_state: u8,
     pub csi_private_q: bool,
     pub csi_has_any: bool,
+    pub csi_has_colon: bool,
     pub osc_overflowed: bool,
+    pub osc_terminated_by_bel: bool,
     pub apc_overflowed: bool,
     pub csi_count: u32,
     pub csi_cur: u32,
     pub csi_params_ptr: usize, // fixed 16 * u32 inline-owned array (0 allocs during CSI/SGR!)
+    pub csi_raw_ptr: usize,    // fixed 128-byte raw CSI buffer for colon sub-params (0 allocs!)
+    pub csi_raw_len: u32,
     pub osc_buf: RawBuf,
     pub apc_buf: RawBuf,
+    pub osc_query_feed_id: u64,
+    pub osc_query_last_key: u64,
+    pub osc_query_last_color_gen: u64,
+    pub osc_query_count_in_feed: u32,
 
     pub utf8_acc: u32,
     pub utf8_expected: u8,
@@ -261,8 +294,53 @@ pub fn plane_free(mut p: ScreenPlaneRaw) -> ScreenPlaneRaw {
         if p.row_line_ids_ptr != 0 { kova_pty_pal_free(p.row_line_ids_ptr); p.row_line_ids_ptr = 0 }
         if p.row_wrapped_prev_ptr != 0 { kova_pty_pal_free(p.row_wrapped_prev_ptr); p.row_wrapped_prev_ptr = 0 }
         if p.row_used_cols_ptr != 0 { kova_pty_pal_free(p.row_used_cols_ptr); p.row_used_cols_ptr = 0 }
+        if p.ext_decor_ptr != 0 { kova_pty_pal_free(p.ext_decor_ptr); p.ext_decor_ptr = 0 }
     }
     return p
+}
+
+@io
+fn ensure_plane_ext_decor(mut p: ScreenPlaneRaw) -> ScreenPlaneRaw {
+    if p.ext_decor_ptr == 0 && p.cols > 0 && p.rows > 0 {
+        let total = (p.cols as usize) * (p.rows as usize)
+        p.ext_decor_ptr = unsafe { kova_pty_pal_calloc(total, 4) }
+    }
+    return p
+}
+
+@no_alloc
+@no_suspend
+pub fn session_palette_rgb(s: VtSessionObj, idx: u32) -> u32 {
+    let clamped: u32 = if idx > 255 { 255 } else { idx }
+    if s.palette_ptr != 0 {
+        return unsafe { ptr_load[u32](builtin.bitcast[i64](s.palette_ptr), clamped as i64) }
+    }
+    return ansi256_to_rgb(clamped)
+}
+
+@io
+fn ensure_session_palette(mut s: VtSessionObj) -> VtSessionObj {
+    if s.palette_ptr == 0 {
+        let p = unsafe { kova_pty_pal_calloc(256, 4) }
+        if p != 0 {
+            let mut i: u32 = 0
+            unsafe {
+                while i < 256 {
+                    ptr_store[u32](builtin.bitcast[i64](p), i as i64, ansi256_to_rgb(i))
+                    i = i + 1
+                }
+            }
+            s.palette_ptr = p
+        }
+    }
+    return s
+}
+
+@no_alloc
+@no_suspend
+fn update_dyn_colors_dirty(mut s: VtSessionObj) -> VtSessionObj {
+    s.dyn_colors_dirty = s.dyn_fg_rgb != DEFAULT_FG_RGB || s.dyn_bg_rgb != DEFAULT_BG_RGB || s.palette_customized
+    return s
 }
 
 fn mark_plane_all_rows_full_used(p: ScreenPlaneRaw) -> void {
@@ -383,8 +461,23 @@ pub fn vt_session_create_obj(cols: u32, rows: u32) -> usize {
     }
     s.cur_fg = DEFAULT_FG_RGB
     s.cur_bg = DEFAULT_BG_RGB
+    s.cur_fg_is_default = true
+    s.cur_bg_is_default = true
+    s.cur_ul_style = UL_STYLE_NONE
+    s.cur_overline = false
+    s.cur_has_ul_color = false
+    s.cur_ul_rgb = 0
+    s.cur_ext_decor = 0
+    s.theme_fg_rgb = DEFAULT_FG_RGB
+    s.theme_bg_rgb = DEFAULT_BG_RGB
+    s.theme_cursor_rgb = DEFAULT_CURSOR_RGB
+    s.dyn_fg_rgb = DEFAULT_FG_RGB
+    s.dyn_bg_rgb = DEFAULT_BG_RGB
+    s.dyn_cursor_rgb = DEFAULT_CURSOR_RGB
+    s.dyn_color_gen = 1
     s.parse_state = PARSE_GROUND
     s.csi_params_ptr = unsafe { kova_pty_pal_calloc(16, 4) }
+    s.csi_raw_ptr = unsafe { kova_pty_pal_calloc(128, 1) }
 
     s.dirty_rows_ptr = unsafe { kova_pty_pal_calloc(rows as usize, 1) }
     s.row_generations_ptr = unsafe { kova_pty_pal_calloc(rows as usize, 8) }
@@ -428,6 +521,8 @@ pub fn vt_session_destroy_obj(ptr: usize) -> void {
     s.alternate = plane_free(s.alternate)
     unsafe {
         if s.csi_params_ptr != 0 { kova_pty_pal_free(s.csi_params_ptr) }
+        if s.csi_raw_ptr != 0 { kova_pty_pal_free(s.csi_raw_ptr) }
+        if s.palette_ptr != 0 { kova_pty_pal_free(s.palette_ptr) }
         if s.tab_stops_ptr != 0 { kova_pty_pal_free(s.tab_stops_ptr) }
         if s.dirty_rows_ptr != 0 { kova_pty_pal_free(s.dirty_rows_ptr) }
         if s.row_generations_ptr != 0 { kova_pty_pal_free(s.row_generations_ptr) }
@@ -615,6 +710,14 @@ fn scroll_region_up_impl(
                 let dst = p.cells_ptr.wrapping_add((dst_py as usize) * row_bytes)
                 let src = p.cells_ptr.wrapping_add((src_py as usize) * row_bytes)
                 let _ = memcpy(dst, src, row_bytes)
+                if p.ext_decor_ptr != 0 {
+                    let dec_row_bytes = (p.cols as usize) * 4
+                    let _ = memcpy(
+                        p.ext_decor_ptr.wrapping_add((dst_py as usize) * dec_row_bytes),
+                        p.ext_decor_ptr.wrapping_add((src_py as usize) * dec_row_bytes),
+                        dec_row_bytes,
+                    )
+                }
                 let lid = ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), src_py as i64)
                 let wp = ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), src_py as i64)
                 ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), dst_py as i64, lid)
@@ -640,6 +743,9 @@ fn scroll_region_up_impl(
             while x < (p.cols as usize) {
                 ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](base_idx + x), blank)
                 x = x + 1
+            }
+            if p.ext_decor_ptr != 0 {
+                let _ = memset(p.ext_decor_ptr.wrapping_add(base_idx * 4), 0, (p.cols as usize) * 4)
             }
             if p.row_used_cols_ptr != 0 {
                 ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), pcy as i64, clear_used)
@@ -690,6 +796,14 @@ fn scroll_region_down_impl(
                 let dst = p.cells_ptr.wrapping_add((dst_py as usize) * row_bytes)
                 let src = p.cells_ptr.wrapping_add((src_py as usize) * row_bytes)
                 let _ = memcpy(dst, src, row_bytes)
+                if p.ext_decor_ptr != 0 {
+                    let dec_row_bytes = (p.cols as usize) * 4
+                    let _ = memcpy(
+                        p.ext_decor_ptr.wrapping_add((dst_py as usize) * dec_row_bytes),
+                        p.ext_decor_ptr.wrapping_add((src_py as usize) * dec_row_bytes),
+                        dec_row_bytes,
+                    )
+                }
                 let lid = ptr_load[u64](builtin.bitcast[i64](p.row_line_ids_ptr), src_py as i64)
                 let wp = ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), src_py as i64)
                 ptr_store[u64](builtin.bitcast[i64](p.row_line_ids_ptr), dst_py as i64, lid)
@@ -715,6 +829,9 @@ fn scroll_region_down_impl(
             while x < (p.cols as usize) {
                 ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](base_idx + x), blank)
                 x = x + 1
+            }
+            if p.ext_decor_ptr != 0 {
+                let _ = memset(p.ext_decor_ptr.wrapping_add(base_idx * 4), 0, (p.cols as usize) * 4)
             }
             if p.row_used_cols_ptr != 0 {
                 ptr_store[u32](builtin.bitcast[i64](p.row_used_cols_ptr), pcy as i64, clear_used)
@@ -872,7 +989,7 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
     let phys_r = plane_phys_row(p, p.cursor_row)
     let row_base = (phys_r * s.cols) as usize
     if s.irm {
-        let blank_irm = make_blank_cell(DEFAULT_FG_RGB, s.cur_bg)
+        let blank_irm = make_blank_cell(s.dyn_fg_rgb, s.cur_bg)
         sanitize_split_wide_at(p, phys_r, p.cursor_col, blank_irm)
         if (p.cursor_col + w32) < s.cols {
             unsafe {
@@ -880,6 +997,10 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
                 while c >= (p.cursor_col + w32) {
                     let src = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + ((c - w32) as usize)))
                     ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + (c as usize)), src)
+                    if p.ext_decor_ptr != 0 {
+                        let dsrc = ptr_load[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](row_base + ((c - w32) as usize)))
+                        ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](row_base + (c as usize)), dsrc)
+                    }
                     if c == (p.cursor_col + w32) { break }
                     c = c - 1
                 }
@@ -887,12 +1008,18 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
             sanitize_right_margin_wide(p, phys_r, blank_irm)
         }
     }
+    if s.cur_ext_decor != 0 && p.ext_decor_ptr == 0 {
+        p = ensure_plane_ext_decor(p)
+    }
     let idx = ((phys_r * s.cols) + p.cursor_col) as i64
     unsafe {
         let blank = make_blank_cell(s.cur_fg, s.cur_bg)
         let old = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx)
         if (old.attrs & ATTR_WIDE_CONT) != 0 && p.cursor_col > 0 {
             ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx - 1, blank)
+            if p.ext_decor_ptr != 0 {
+                ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), idx - 1, 0)
+            }
         }
         ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx, VtCellC {
             codepoint: cp,
@@ -902,6 +1029,9 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
             attrs: s.cur_attrs,
             reserved: s.cur_hyperlink_slot,
         })
+        if p.ext_decor_ptr != 0 {
+            ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), idx, s.cur_ext_decor)
+        }
         if w == 2 && (p.cursor_col + 1) < s.cols {
             ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx + 1, VtCellC {
                 codepoint: 0,
@@ -911,16 +1041,25 @@ fn put_scalar_on_plane(mut s: VtSessionObj, mut p: ScreenPlaneRaw, cp: u32, is_p
                 attrs: s.cur_attrs | ATTR_WIDE_CONT,
                 reserved: s.cur_hyperlink_slot,
             })
+            if p.ext_decor_ptr != 0 {
+                ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), idx + 1, s.cur_ext_decor)
+            }
             if (p.cursor_col + 2) < s.cols {
                 let after = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx + 2)
                 if (after.attrs & ATTR_WIDE_CONT) != 0 {
                     ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx + 2, blank)
+                    if p.ext_decor_ptr != 0 {
+                        ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), idx + 2, 0)
+                    }
                 }
             }
         } else if (p.cursor_col + 1) < s.cols {
             let after = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx + 1)
             if (after.attrs & ATTR_WIDE_CONT) != 0 {
                 ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx + 1, blank)
+                if p.ext_decor_ptr != 0 {
+                    ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), idx + 1, 0)
+                }
             }
         }
     }
@@ -956,22 +1095,252 @@ fn clamp_u32_255(v: u32) -> u32 {
 
 @no_alloc
 @no_suspend
+fn apply_sgr_reset(mut s: VtSessionObj) -> VtSessionObj {
+    s.cur_fg = s.dyn_fg_rgb
+    s.cur_bg = s.dyn_bg_rgb
+    s.cur_fg_is_default = true
+    s.cur_bg_is_default = true
+    s.cur_attrs = 0
+    s.cur_ul_style = UL_STYLE_NONE
+    s.cur_overline = false
+    s.cur_has_ul_color = false
+    s.cur_ul_rgb = 0
+    s.cur_ext_decor = 0
+    return s
+}
+
+@no_alloc
+@no_suspend
+fn apply_sgr_refresh_decor(mut s: VtSessionObj) -> VtSessionObj {
+    s.cur_ext_decor = pack_ext_decor(s.cur_ul_style, s.cur_overline, s.cur_has_ul_color, s.cur_ul_rgb)
+    return s
+}
+
+@no_alloc
+@no_suspend
+fn apply_sgr_underline_style(mut s: VtSessionObj, st: u32) -> VtSessionObj {
+    if st == 0 {
+        s.cur_attrs = s.cur_attrs & (255 - ATTR_UNDERLINE)
+        s.cur_ul_style = UL_STYLE_NONE
+    } else if st <= 5 {
+        s.cur_attrs = s.cur_attrs | ATTR_UNDERLINE
+        s.cur_ul_style = builtin.truncate[u8](st)
+    }
+    return s
+}
+
+@no_alloc
+@no_suspend
+fn apply_sgr_color_target(mut s: VtSessionObj, code: u32, rgb: u32) -> VtSessionObj {
+    if code == 38 {
+        s.cur_fg = rgb
+        s.cur_fg_is_default = false
+    } else if code == 48 {
+        s.cur_bg = rgb
+        s.cur_bg_is_default = false
+    } else if code == 58 {
+        s.cur_has_ul_color = true
+        s.cur_ul_rgb = rgb & 0x00ffffff
+    }
+    return s
+}
+
+@no_alloc
+@no_suspend
+fn parse_dec_slice(ptr: usize, start: usize, end: usize) -> (bool, u32) {
+    if start >= end { return (false, 0) }
+    let mut v: u32 = 0
+    let mut i = start
+    unsafe {
+        while i < end {
+            let ch = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i))
+            if ch < 48 || ch > 57 { return (false, 0) }
+            v = v.wrapping_mul(10).wrapping_add((ch - 48) as u32)
+            i = i + 1
+        }
+    }
+    return (true, v)
+}
+
+fn apply_sgr_colon_raw(mut s: VtSessionObj) -> VtSessionObj {
+    let raw = s.csi_raw_ptr
+    let rlen = s.csi_raw_len as usize
+    if raw == 0 || rlen == 0 {
+        return apply_sgr_reset(s)
+    }
+    // Single-pass zero-array parser over ';' tokens with optional ':' sub-params.
+    let mut pos: usize = 0
+    while pos <= rlen {
+        let te = find_byte_in_range(raw, pos, rlen, 59) // ';'
+        let ts = pos
+        let first_colon = find_byte_in_range(raw, ts, te, 58) // ':'
+        if first_colon < te {
+            let mut s0: u32 = 0
+            let mut s1: u32 = 0
+            let mut s2: u32 = 0
+            let mut s3: u32 = 0
+            let mut s4: u32 = 0
+            let mut s5: u32 = 0
+            let mut has1 = false
+            let mut scnt: u32 = 0
+            let mut sp = ts
+            while sp <= te && scnt < 6 {
+                let cpos = find_byte_in_range(raw, sp, te, 58)
+                let (ok_n, val_n) = parse_dec_slice(raw, sp, cpos)
+                if scnt == 0 { s0 = val_n }
+                else if scnt == 1 { s1 = val_n; has1 = ok_n }
+                else if scnt == 2 { s2 = val_n }
+                else if scnt == 3 { s3 = val_n }
+                else if scnt == 4 { s4 = val_n }
+                else if scnt == 5 { s5 = val_n }
+                scnt = scnt + 1
+                if cpos >= te { break }
+                sp = cpos + 1
+            }
+            if s0 == 4 {
+                let st: u32 = if scnt >= 2 && has1 { s1 } else { 1 }
+                s = apply_sgr_underline_style(s, st)
+            } else if s0 == 38 || s0 == 48 || s0 == 58 {
+                if scnt >= 3 && s1 == 5 {
+                    let rgb = session_palette_rgb(s, clamp_u32_255(s2))
+                    s = apply_sgr_color_target(s, s0, rgb)
+                } else if s1 == 2 {
+                    if scnt >= 6 {
+                        let rgb = (clamp_u32_255(s3) << 16) | (clamp_u32_255(s4) << 8) | clamp_u32_255(s5)
+                        s = apply_sgr_color_target(s, s0, rgb)
+                    } else if scnt == 5 {
+                        let rgb = (clamp_u32_255(s2) << 16) | (clamp_u32_255(s3) << 8) | clamp_u32_255(s4)
+                        s = apply_sgr_color_target(s, s0, rgb)
+                    }
+                }
+            }
+            if te >= rlen { break }
+            pos = te + 1
+            continue
+        }
+
+        let (ok_c, code_raw) = parse_dec_slice(raw, ts, te)
+        let code: u32 = if ok_c { code_raw } else { 0 }
+        if code == 0 {
+            s = apply_sgr_reset(s)
+        } else if code == 1 {
+            s.cur_attrs = s.cur_attrs | ATTR_BOLD
+        } else if code == 2 {
+            s.cur_attrs = s.cur_attrs | ATTR_DIM
+        } else if code == 3 {
+            s.cur_attrs = s.cur_attrs | ATTR_ITALIC
+        } else if code == 4 {
+            s = apply_sgr_underline_style(s, 1)
+        } else if code == 7 {
+            s.cur_attrs = s.cur_attrs | ATTR_REVERSE
+        } else if code == 8 {
+            s.cur_attrs = s.cur_attrs | ATTR_HIDDEN
+        } else if code == 9 {
+            s.cur_attrs = s.cur_attrs | ATTR_STRIKETHROUGH
+        } else if code == 21 {
+            s = apply_sgr_underline_style(s, 2)
+        } else if code == 22 {
+            s.cur_attrs = s.cur_attrs & (255 - (ATTR_BOLD | ATTR_DIM))
+        } else if code == 23 {
+            s.cur_attrs = s.cur_attrs & (255 - ATTR_ITALIC)
+        } else if code == 24 {
+            s = apply_sgr_underline_style(s, 0)
+        } else if code == 27 {
+            s.cur_attrs = s.cur_attrs & (255 - ATTR_REVERSE)
+        } else if code == 28 {
+            s.cur_attrs = s.cur_attrs & (255 - ATTR_HIDDEN)
+        } else if code == 29 {
+            s.cur_attrs = s.cur_attrs & (255 - ATTR_STRIKETHROUGH)
+        } else if code >= 30 && code <= 37 {
+            s.cur_fg = session_palette_rgb(s, code - 30)
+            s.cur_fg_is_default = false
+        } else if code == 39 {
+            s.cur_fg = s.dyn_fg_rgb
+            s.cur_fg_is_default = true
+        } else if code >= 40 && code <= 47 {
+            s.cur_bg = session_palette_rgb(s, code - 40)
+            s.cur_bg_is_default = false
+        } else if code == 49 {
+            s.cur_bg = s.dyn_bg_rgb
+            s.cur_bg_is_default = true
+        } else if code == 53 {
+            s.cur_overline = true
+        } else if code == 55 {
+            s.cur_overline = false
+        } else if code == 59 {
+            s.cur_has_ul_color = false
+            s.cur_ul_rgb = 0
+        } else if code >= 90 && code <= 97 {
+            s.cur_fg = session_palette_rgb(s, 8 + (code - 90))
+            s.cur_fg_is_default = false
+        } else if code >= 100 && code <= 107 {
+            s.cur_bg = session_palette_rgb(s, 8 + (code - 100))
+            s.cur_bg_is_default = false
+        } else if (code == 38 || code == 48 || code == 58) && te < rlen {
+            let p1 = te + 1
+            let e1 = find_byte_in_range(raw, p1, rlen, 59)
+            let (_, sub) = parse_dec_slice(raw, p1, e1)
+            if sub == 5 && e1 < rlen {
+                let p2 = e1 + 1
+                let e2 = find_byte_in_range(raw, p2, rlen, 59)
+                let (_, idx) = parse_dec_slice(raw, p2, e2)
+                let rgb = session_palette_rgb(s, clamp_u32_255(idx))
+                s = apply_sgr_color_target(s, code, rgb)
+                if e2 >= rlen { break }
+                pos = e2 + 1
+                continue
+            } else if sub == 2 && e1 < rlen {
+                let p2 = e1 + 1
+                let e2 = find_byte_in_range(raw, p2, rlen, 59)
+                let (ok2, v2) = parse_dec_slice(raw, p2, e2)
+                if e2 < rlen {
+                    let p3 = e2 + 1
+                    let e3 = find_byte_in_range(raw, p3, rlen, 59)
+                    let (_, v3) = parse_dec_slice(raw, p3, e3)
+                    if e3 < rlen {
+                        let p4 = e3 + 1
+                        let e4 = find_byte_in_range(raw, p4, rlen, 59)
+                        let (_, v4) = parse_dec_slice(raw, p4, e4)
+                        if !ok2 && e4 < rlen {
+                            let p5 = e4 + 1
+                            let e5 = find_byte_in_range(raw, p5, rlen, 59)
+                            let (_, v5) = parse_dec_slice(raw, p5, e5)
+                            let rgb = (clamp_u32_255(v3) << 16) | (clamp_u32_255(v4) << 8) | clamp_u32_255(v5)
+                            s = apply_sgr_color_target(s, code, rgb)
+                            if e5 >= rlen { break }
+                            pos = e5 + 1
+                            continue
+                        } else {
+                            let rgb = (clamp_u32_255(v2) << 16) | (clamp_u32_255(v3) << 8) | clamp_u32_255(v4)
+                            s = apply_sgr_color_target(s, code, rgb)
+                            if e4 >= rlen { break }
+                            pos = e4 + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if te >= rlen { break }
+        pos = te + 1
+    }
+    return apply_sgr_refresh_decor(s)
+}
+
 fn apply_sgr_fast(mut s: VtSessionObj) -> VtSessionObj {
+    if s.csi_has_colon {
+        return apply_sgr_colon_raw(s)
+    }
     let n = s.csi_count as usize
     if n == 0 {
-        s.cur_fg = DEFAULT_FG_RGB
-        s.cur_bg = DEFAULT_BG_RGB
-        s.cur_attrs = 0
-        return s
+        return apply_sgr_reset(s)
     }
     let mut i: usize = 0
     unsafe {
         while i < n {
             let code = ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), builtin.bitcast[i64](i))
             if code == 0 {
-                s.cur_fg = DEFAULT_FG_RGB
-                s.cur_bg = DEFAULT_BG_RGB
-                s.cur_attrs = 0
+                s = apply_sgr_reset(s)
             } else if code == 1 {
                 s.cur_attrs = s.cur_attrs | ATTR_BOLD
             } else if code == 2 {
@@ -979,50 +1348,72 @@ fn apply_sgr_fast(mut s: VtSessionObj) -> VtSessionObj {
             } else if code == 3 {
                 s.cur_attrs = s.cur_attrs | ATTR_ITALIC
             } else if code == 4 {
-                s.cur_attrs = s.cur_attrs | ATTR_UNDERLINE
+                s = apply_sgr_underline_style(s, 1)
             } else if code == 7 {
                 s.cur_attrs = s.cur_attrs | ATTR_REVERSE
+            } else if code == 8 {
+                s.cur_attrs = s.cur_attrs | ATTR_HIDDEN
+            } else if code == 9 {
+                s.cur_attrs = s.cur_attrs | ATTR_STRIKETHROUGH
+            } else if code == 21 {
+                s = apply_sgr_underline_style(s, 2)
             } else if code == 22 {
                 s.cur_attrs = s.cur_attrs & (255 - (ATTR_BOLD | ATTR_DIM))
             } else if code == 23 {
                 s.cur_attrs = s.cur_attrs & (255 - ATTR_ITALIC)
             } else if code == 24 {
-                s.cur_attrs = s.cur_attrs & (255 - ATTR_UNDERLINE)
+                s = apply_sgr_underline_style(s, 0)
             } else if code == 27 {
                 s.cur_attrs = s.cur_attrs & (255 - ATTR_REVERSE)
+            } else if code == 28 {
+                s.cur_attrs = s.cur_attrs & (255 - ATTR_HIDDEN)
+            } else if code == 29 {
+                s.cur_attrs = s.cur_attrs & (255 - ATTR_STRIKETHROUGH)
             } else if code >= 30 && code <= 37 {
-                s.cur_fg = ansi16_palette(code - 30)
+                s.cur_fg = session_palette_rgb(s, code - 30)
+                s.cur_fg_is_default = false
             } else if code == 39 {
-                s.cur_fg = DEFAULT_FG_RGB
+                s.cur_fg = s.dyn_fg_rgb
+                s.cur_fg_is_default = true
             } else if code >= 40 && code <= 47 {
-                s.cur_bg = ansi16_palette(code - 40)
+                s.cur_bg = session_palette_rgb(s, code - 40)
+                s.cur_bg_is_default = false
             } else if code == 49 {
-                s.cur_bg = DEFAULT_BG_RGB
+                s.cur_bg = s.dyn_bg_rgb
+                s.cur_bg_is_default = true
+            } else if code == 53 {
+                s.cur_overline = true
+            } else if code == 55 {
+                s.cur_overline = false
+            } else if code == 59 {
+                s.cur_has_ul_color = false
+                s.cur_ul_rgb = 0
             } else if code >= 90 && code <= 97 {
-                s.cur_fg = ansi16_palette(8 + (code - 90))
+                s.cur_fg = session_palette_rgb(s, 8 + (code - 90))
+                s.cur_fg_is_default = false
             } else if code >= 100 && code <= 107 {
-                s.cur_bg = ansi16_palette(8 + (code - 100))
-            } else if (code == 38 || code == 48) && (i + 1) < n {
-                let is_fg = code == 38
+                s.cur_bg = session_palette_rgb(s, 8 + (code - 100))
+                s.cur_bg_is_default = false
+            } else if (code == 38 || code == 48 || code == 58) && (i + 1) < n {
                 let sub = ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), builtin.bitcast[i64](i + 1))
                 if sub == 5 && (i + 2) < n {
                     let idx = clamp_u32_255(ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), builtin.bitcast[i64](i + 2)))
-                    let rgb = ansi256_to_rgb(idx)
-                    if is_fg { s.cur_fg = rgb } else { s.cur_bg = rgb }
+                    let rgb = session_palette_rgb(s, idx)
+                    s = apply_sgr_color_target(s, code, rgb)
                     i = i + 2
                 } else if sub == 2 && (i + 4) < n {
                     let r = clamp_u32_255(ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), builtin.bitcast[i64](i + 2)))
                     let g = clamp_u32_255(ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), builtin.bitcast[i64](i + 3)))
                     let b = clamp_u32_255(ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), builtin.bitcast[i64](i + 4)))
                     let rgb = (r << 16) | (g << 8) | b
-                    if is_fg { s.cur_fg = rgb } else { s.cur_bg = rgb }
+                    s = apply_sgr_color_target(s, code, rgb)
                     i = i + 4
                 }
             }
             i = i + 1
         }
     }
-    return s
+    return apply_sgr_refresh_decor(s)
 }
 
 @no_alloc
@@ -1191,12 +1582,19 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
                 while c >= (p.cursor_col + n) {
                     let src = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + ((c - n) as usize)))
                     ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + (c as usize)), src)
+                    if p.ext_decor_ptr != 0 {
+                        let dsrc = ptr_load[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](row_base + ((c - n) as usize)))
+                        ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](row_base + (c as usize)), dsrc)
+                    }
                     if c == (p.cursor_col + n) { break }
                     c = c - 1
                 }
                 let mut k: u32 = 0
                 while k < n {
                     ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + ((p.cursor_col + k) as usize)), blank)
+                    if p.ext_decor_ptr != 0 {
+                        ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](row_base + ((p.cursor_col + k) as usize)), 0)
+                    }
                     k = k + 1
                 }
                 if p.row_used_cols_ptr != 0 {
@@ -1272,6 +1670,9 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
                     let mut x: u32 = if r == p.cursor_row { p.cursor_col } else { 0 }
                     while x < s.cols {
                         ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](base + (x as usize)), blank)
+                        if p.ext_decor_ptr != 0 {
+                            ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](base + (x as usize)), 0)
+                        }
                         x = x + 1
                     }
                     r = r + 1
@@ -1287,6 +1688,9 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
                     let mut x: u32 = 0
                     while x < end_x {
                         ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](base + (x as usize)), blank)
+                        if p.ext_decor_ptr != 0 {
+                            ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](base + (x as usize)), 0)
+                        }
                         x = x + 1
                     }
                     r = r + 1
@@ -1294,6 +1698,9 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
             } else if mode == 2 || mode == 3 {
                 let mut i: usize = 0
                 while i < total { ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](i), blank); i = i + 1 }
+                if p.ext_decor_ptr != 0 {
+                    let _ = memset(p.ext_decor_ptr, 0, total * 4)
+                }
                 p.ring_top = 0
                 if mode == 3 && !s.use_alternate {
                     let mut sb = s.sb
@@ -1326,6 +1733,9 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
         unsafe {
             while x < end {
                 ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + (x as usize)), blank)
+                if p.ext_decor_ptr != 0 {
+                    ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](row_base + (x as usize)), 0)
+                }
                 x = x + 1
             }
         }
@@ -1366,10 +1776,17 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
                 while (c + n) < s.cols {
                     let src = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + ((c + n) as usize)))
                     ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + (c as usize)), src)
+                    if p.ext_decor_ptr != 0 {
+                        let dsrc = ptr_load[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](row_base + ((c + n) as usize)))
+                        ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](row_base + (c as usize)), dsrc)
+                    }
                     c = c + 1
                 }
                 while c < s.cols {
                     ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + (c as usize)), blank)
+                    if p.ext_decor_ptr != 0 {
+                        ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](row_base + (c as usize)), 0)
+                    }
                     c = c + 1
                 }
                 if p.row_used_cols_ptr != 0 {
@@ -1409,6 +1826,9 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
                 let mut k: u32 = 0
                 while k < n {
                     ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](row_base + ((p.cursor_col + k) as usize)), blank)
+                    if p.ext_decor_ptr != 0 {
+                        ptr_store[u32](builtin.bitcast[i64](p.ext_decor_ptr), builtin.bitcast[i64](row_base + ((p.cursor_col + k) as usize)), 0)
+                    }
                     k = k + 1
                 }
                 if p.row_used_cols_ptr != 0 {
@@ -1635,6 +2055,311 @@ fn push_command_block(mut s: VtSessionObj) -> VtSessionObj {
     return s
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn lower_hex_char(nib: u8) -> u8 {
+    let n = nib & 0x0f
+    return if n < 10 { 48 + n } else { 87 + n }
+}
+
+@io
+fn append_hex16_from_u8(mut q: RawBuf, ch: u8) -> RawBuf {
+    let hi = lower_hex_char((ch >> 4) & 0x0f)
+    let lo = lower_hex_char(ch & 0x0f)
+    let _ = q.push_u8(hi)
+    let _ = q.push_u8(lo)
+    let _ = q.push_u8(hi)
+    let _ = q.push_u8(lo)
+    return q
+}
+
+@no_alloc
+@no_suspend
+fn parse_hex_component_to_u8(ptr: usize, start: usize, end: usize) -> (bool, u32) {
+    if end <= start { return (false, 0) }
+    let n = end - start
+    if n > 4 { return (false, 0) }
+    let mut v: u32 = 0
+    let mut i = start
+    unsafe {
+        while i < end {
+            let b = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i))
+            let nib = hex_nibble(b)
+            if nib < 0 { return (false, 0) }
+            v = (v << 4) | builtin.bitcast[u32](nib)
+            i = i + 1
+        }
+    }
+    if n == 1 { return (true, (v << 4) | v) }
+    if n == 2 { return (true, v) }
+    if n == 3 { return (true, v >> 4) }
+    return (true, v >> 8)
+}
+
+fn parse_osc_color_spec(ptr: usize, len: usize) -> (bool, u32) {
+    if ptr == 0 || len < 4 { return (false, 0) }
+    let b0 = unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), 0) }
+    if b0 == 35 { // '#'
+        let dlen = len - 1
+        if dlen == 3 || dlen == 6 || dlen == 9 || dlen == 12 {
+            let csz = dlen / 3
+            let (ok_r, r) = parse_hex_component_to_u8(ptr, 1, 1 + csz)
+            let (ok_g, g) = parse_hex_component_to_u8(ptr, 1 + csz, 1 + csz * 2)
+            let (ok_b, b) = parse_hex_component_to_u8(ptr, 1 + csz * 2, 1 + csz * 3)
+            if ok_r && ok_g && ok_b {
+                return (true, (r << 16) | (g << 8) | b)
+            }
+        }
+        return (false, 0)
+    }
+    if len >= 9 && (bytes_starts_with_lit(ptr, len, "rgb:") || bytes_starts_with_lit(ptr, len, "RGB:")) {
+        let s1 = find_byte_in_range(ptr, 4, len, 47) // '/'
+        if s1 >= len { return (false, 0) }
+        let s2 = find_byte_in_range(ptr, s1 + 1, len, 47)
+        if s2 >= len { return (false, 0) }
+        let (ok_r, r) = parse_hex_component_to_u8(ptr, 4, s1)
+        let (ok_g, g) = parse_hex_component_to_u8(ptr, s1 + 1, s2)
+        let (ok_b, b) = parse_hex_component_to_u8(ptr, s2 + 1, len)
+        if ok_r && ok_g && ok_b {
+            return (true, (r << 16) | (g << 8) | b)
+        }
+    }
+    return (false, 0)
+}
+
+@no_alloc
+@no_suspend
+fn recolor_plane_cells(p: ScreenPlaneRaw, old_rgb: u32, new_rgb: u32, match_fg: bool, match_bg: bool) -> bool {
+    if old_rgb == new_rgb || p.cells_ptr == 0 { return false }
+    let total = (p.cols as usize) * (p.rows as usize)
+    let mut changed = false
+    let mut i: usize = 0
+    unsafe {
+        while i < total {
+            let mut c = ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](i))
+            let mut mod_c = false
+            if match_fg && c.fg_rgb == old_rgb { c.fg_rgb = new_rgb; mod_c = true }
+            if match_bg && c.bg_rgb == old_rgb { c.bg_rgb = new_rgb; mod_c = true }
+            if mod_c {
+                ptr_store[VtCellC](builtin.bitcast[i64](p.cells_ptr), builtin.bitcast[i64](i), c)
+                changed = true
+            }
+            i = i + 1
+        }
+    }
+    return changed
+}
+
+@io
+fn append_osc_color_reply(mut s: VtSessionObj, osc_code: u32, has_idx: bool, idx: u32, rgb: u32) -> VtSessionObj {
+    if s.osc_query_count_in_feed >= 64 {
+        return s
+    }
+    let key: u64 = ((osc_code as u64) << 16) | (if has_idx { (idx as u64) + 1 } else { 0 })
+    if s.osc_query_count_in_feed > 0 && s.osc_query_last_key == key && s.osc_query_last_color_gen == s.dyn_color_gen {
+        return s
+    }
+    s.osc_query_last_key = key
+    s.osc_query_last_color_gen = s.dyn_color_gen
+    s.osc_query_count_in_feed = s.osc_query_count_in_feed + 1
+
+    let mut q = s.pty_reply_queue
+    let _ = q.append_lit("\x1b]")
+    q.append_u64_dec(osc_code as u64)
+    if has_idx {
+        let _ = q.push_u8(59)
+        q.append_u64_dec(idx as u64)
+    }
+    let _ = q.append_lit(";rgb:")
+    q = append_hex16_from_u8(q, builtin.truncate[u8]((rgb >> 16) & 0xff))
+    let _ = q.push_u8(47)
+    q = append_hex16_from_u8(q, builtin.truncate[u8]((rgb >> 8) & 0xff))
+    let _ = q.push_u8(47)
+    q = append_hex16_from_u8(q, builtin.truncate[u8](rgb & 0xff))
+    if s.osc_terminated_by_bel {
+        let _ = q.push_u8(0x07)
+    } else {
+        let _ = q.append_lit("\x1b\\")
+    }
+    s.pty_reply_queue = q
+    return s
+}
+
+@io
+fn apply_dynamic_theme_color(mut s: VtSessionObj, target: u32, new_rgb: u32, overridden: bool) -> VtSessionObj {
+    if target == 0 {
+        let old = s.dyn_fg_rgb
+        s.dyn_fg_rgb = new_rgb & 0x00ffffff
+        s.dyn_fg_overridden = overridden
+        if s.cur_fg_is_default || s.cur_fg == old { s.cur_fg = s.dyn_fg_rgb }
+        let c1 = recolor_plane_cells(s.primary, old, s.dyn_fg_rgb, true, false)
+        let c2 = recolor_plane_cells(s.alternate, old, s.dyn_fg_rgb, true, false)
+        if c1 || c2 || old != s.dyn_fg_rgb {
+            mark_all_dirty_raw(s)
+        }
+    } else if target == 1 {
+        let old = s.dyn_bg_rgb
+        s.dyn_bg_rgb = new_rgb & 0x00ffffff
+        s.dyn_bg_overridden = overridden
+        if s.cur_bg_is_default || s.cur_bg == old { s.cur_bg = s.dyn_bg_rgb }
+        let c1 = recolor_plane_cells(s.primary, old, s.dyn_bg_rgb, false, true)
+        let c2 = recolor_plane_cells(s.alternate, old, s.dyn_bg_rgb, false, true)
+        if c1 || c2 || old != s.dyn_bg_rgb {
+            mark_all_dirty_raw(s)
+        }
+    } else if target == 2 {
+        let old = s.dyn_cursor_rgb
+        s.dyn_cursor_rgb = new_rgb & 0x00ffffff
+        s.dyn_cursor_overridden = overridden
+        if old != s.dyn_cursor_rgb {
+            let crow = if s.use_alternate { s.alternate.cursor_row } else { s.primary.cursor_row }
+            mark_row_dirty_raw(s, crow)
+        }
+    }
+    s.dyn_color_gen = s.dyn_color_gen.wrapping_add(1)
+    s = update_dyn_colors_dirty(s)
+    return s
+}
+
+@io
+fn handle_osc_dynamic_colors(
+    mut s: VtSessionObj,
+    code_ptr: usize,
+    code_len: usize,
+    has_pay: bool,
+    pay_ptr: usize,
+    pay_len: usize,
+) -> (bool, VtSessionObj) {
+    if bytes_eq_lit(code_ptr, code_len, "10") || bytes_eq_lit(code_ptr, code_len, "11") || bytes_eq_lit(code_ptr, code_len, "12") {
+        if !has_pay || pay_len == 0 { return (true, s) }
+        let mut target: u32 = if bytes_eq_lit(code_ptr, code_len, "10") { 0 } else if bytes_eq_lit(code_ptr, code_len, "11") { 1 } else { 2 }
+        let mut pos: usize = 0
+        while pos <= pay_len && target <= 2 {
+            let semi = find_byte_in_range(pay_ptr, pos, pay_len, 59)
+            let tptr = pay_ptr.wrapping_add(pos)
+            let tlen = semi - pos
+            if tlen > 0 {
+                if bytes_eq_lit(tptr, tlen, "?") {
+                    let cur_rgb = if target == 0 { s.dyn_fg_rgb } else if target == 1 { s.dyn_bg_rgb } else { s.dyn_cursor_rgb }
+                    s = append_osc_color_reply(s, 10 + target, false, 0, cur_rgb)
+                } else {
+                    let (ok_c, rgb) = parse_osc_color_spec(tptr, tlen)
+                    if ok_c {
+                        s = apply_dynamic_theme_color(s, target, rgb, true)
+                    }
+                }
+            }
+            if semi >= pay_len { break }
+            pos = semi + 1
+            target = target + 1
+        }
+        return (true, s)
+    }
+    if bytes_eq_lit(code_ptr, code_len, "4") {
+        if !has_pay || pay_len == 0 { return (true, s) }
+        let mut pos: usize = 0
+        while pos < pay_len {
+            let s1 = find_byte_in_range(pay_ptr, pos, pay_len, 59)
+            if s1 >= pay_len { break }
+            let s2 = find_byte_in_range(pay_ptr, s1 + 1, pay_len, 59)
+            let (ok_idx, idx) = parse_dec_slice(pay_ptr, pos, s1)
+            let spec_ptr = pay_ptr.wrapping_add(s1 + 1)
+            let spec_len = s2 - (s1 + 1)
+            if ok_idx && idx < 256 && spec_len > 0 {
+                if bytes_eq_lit(spec_ptr, spec_len, "?") {
+                    let cur_rgb = session_palette_rgb(s, idx)
+                    s = append_osc_color_reply(s, 4, true, idx, cur_rgb)
+                } else {
+                    let (ok_c, rgb) = parse_osc_color_spec(spec_ptr, spec_len)
+                    if ok_c {
+                        let old_rgb = session_palette_rgb(s, idx)
+                        s = ensure_session_palette(s)
+                        if s.palette_ptr != 0 {
+                            unsafe { ptr_store[u32](builtin.bitcast[i64](s.palette_ptr), idx as i64, rgb) }
+                            s.palette_customized = true
+                            if !s.cur_fg_is_default && s.cur_fg == old_rgb { s.cur_fg = rgb }
+                            if !s.cur_bg_is_default && s.cur_bg == old_rgb { s.cur_bg = rgb }
+                            let c1 = recolor_plane_cells(s.primary, old_rgb, rgb, true, true)
+                            let c2 = recolor_plane_cells(s.alternate, old_rgb, rgb, true, true)
+                            if c1 || c2 || old_rgb != rgb {
+                                mark_all_dirty_raw(s)
+                            }
+                            s.dyn_color_gen = s.dyn_color_gen.wrapping_add(1)
+                            s = update_dyn_colors_dirty(s)
+                        }
+                    }
+                }
+            }
+            if s2 >= pay_len { break }
+            pos = s2 + 1
+        }
+        return (true, s)
+    }
+    if bytes_eq_lit(code_ptr, code_len, "104") {
+        if !has_pay || pay_len == 0 {
+            // Reset all 256 palette entries
+            if s.palette_ptr != 0 {
+                let mut idx: u32 = 0
+                let mut any_changed = false
+                while idx < 256 {
+                    let old_rgb = unsafe { ptr_load[u32](builtin.bitcast[i64](s.palette_ptr), idx as i64) }
+                    let def_rgb = ansi256_to_rgb(idx)
+                    if old_rgb != def_rgb {
+                        unsafe { ptr_store[u32](builtin.bitcast[i64](s.palette_ptr), idx as i64, def_rgb) }
+                        if !s.cur_fg_is_default && s.cur_fg == old_rgb { s.cur_fg = def_rgb }
+                        if !s.cur_bg_is_default && s.cur_bg == old_rgb { s.cur_bg = def_rgb }
+                        let _ = recolor_plane_cells(s.primary, old_rgb, def_rgb, true, true)
+                        let _ = recolor_plane_cells(s.alternate, old_rgb, def_rgb, true, true)
+                        any_changed = true
+                    }
+                    idx = idx + 1
+                }
+                if any_changed { mark_all_dirty_raw(s) }
+            }
+            s.palette_customized = false
+            s.dyn_color_gen = s.dyn_color_gen.wrapping_add(1)
+            s = update_dyn_colors_dirty(s)
+        } else {
+            let mut pos: usize = 0
+            while pos <= pay_len {
+                let semi = find_byte_in_range(pay_ptr, pos, pay_len, 59)
+                let (ok_idx, idx) = parse_dec_slice(pay_ptr, pos, semi)
+                if ok_idx && idx < 256 && s.palette_ptr != 0 {
+                    let old_rgb = unsafe { ptr_load[u32](builtin.bitcast[i64](s.palette_ptr), idx as i64) }
+                    let def_rgb = ansi256_to_rgb(idx)
+                    unsafe { ptr_store[u32](builtin.bitcast[i64](s.palette_ptr), idx as i64, def_rgb) }
+                    if old_rgb != def_rgb {
+                        if !s.cur_fg_is_default && s.cur_fg == old_rgb { s.cur_fg = def_rgb }
+                        if !s.cur_bg_is_default && s.cur_bg == old_rgb { s.cur_bg = def_rgb }
+                        let _ = recolor_plane_cells(s.primary, old_rgb, def_rgb, true, true)
+                        let _ = recolor_plane_cells(s.alternate, old_rgb, def_rgb, true, true)
+                        mark_all_dirty_raw(s)
+                    }
+                }
+                if semi >= pay_len { break }
+                pos = semi + 1
+            }
+            s.dyn_color_gen = s.dyn_color_gen.wrapping_add(1)
+            s = update_dyn_colors_dirty(s)
+        }
+        return (true, s)
+    }
+    if bytes_eq_lit(code_ptr, code_len, "110") {
+        s = apply_dynamic_theme_color(s, 0, s.theme_fg_rgb, false)
+        return (true, s)
+    }
+    if bytes_eq_lit(code_ptr, code_len, "111") {
+        s = apply_dynamic_theme_color(s, 1, s.theme_bg_rgb, false)
+        return (true, s)
+    }
+    if bytes_eq_lit(code_ptr, code_len, "112") {
+        s = apply_dynamic_theme_color(s, 2, s.theme_cursor_rgb, false)
+        return (true, s)
+    }
+    return (false, s)
+}
+
 fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
     if s.osc_overflowed {
         s.osc_overflowed = false
@@ -1644,11 +2369,21 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
     let ptr = s.osc_buf.ptr
     let len = s.osc_buf.len
     let sep = find_byte_in_range(ptr, 0, len, 59) // ';'
-    if sep < len {
-        let code_ptr = ptr
-        let code_len = sep
-        let pay_ptr = ptr.wrapping_add(sep + 1)
-        let pay_len = len - (sep + 1)
+    let code_ptr = ptr
+    let code_len = if sep < len { sep } else { len }
+    let has_pay = sep < len
+    let pay_ptr = if has_pay { ptr.wrapping_add(sep + 1) } else { 0 }
+    let pay_len = if has_pay { len - (sep + 1) } else { 0 }
+
+    let (handled_dyn, s_dyn) = handle_osc_dynamic_colors(s, code_ptr, code_len, has_pay, pay_ptr, pay_len)
+    if handled_dyn {
+        let mut s_out = s_dyn
+        s_out.osc_buf.len = 0
+        return s_out
+    }
+    s = s_dyn
+
+    if has_pay {
 
         if bytes_eq_lit(code_ptr, code_len, "0") || bytes_eq_lit(code_ptr, code_len, "2") {
             let take: usize = if pay_len < 256 { pay_len } else { 256 }
@@ -2170,6 +2905,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
     }
     if s.parse_state == PARSE_OSC {
         if b == 0x07 {
+            s.osc_terminated_by_bel = true
             s = finish_osc(s)
             s.parse_state = PARSE_GROUND
         } else if b == 0x1b {
@@ -2189,9 +2925,11 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
     }
     if s.parse_state == PARSE_OSC_ESC {
         if b == 92 { // '\\'
+            s.osc_terminated_by_bel = false
             s = finish_osc(s)
             s.parse_state = PARSE_GROUND
         } else {
+            s.osc_terminated_by_bel = false
             s = finish_osc(s)
             s.parse_state = PARSE_ESCAPE
             s.total_rx_bytes = s.total_rx_bytes - 1
@@ -2221,6 +2959,8 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             s.csi_prefix = 0
             s.csi_inter = 0
             s.csi_has_any = false
+            s.csi_has_colon = false
+            s.csi_raw_len = 0
             s.csi_count = 0
             s.csi_cur = 0
         } else if b == 72 { // 'H' HTS (Horizontal Tab Set at current column)
@@ -2315,9 +3055,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             s.active_gl = 0
             s.esc_intermediate = 0
             s.tab_stops_ptr = reset_default_tab_stops(s, s.cols)
-            s.cur_fg = DEFAULT_FG_RGB
-            s.cur_bg = DEFAULT_BG_RGB
-            s.cur_attrs = 0
+            s = apply_sgr_reset(s)
             s.cur_hyperlink_slot = 0
             s.last_printed_cp = 0
             mark_all_dirty_raw(s)
@@ -2332,9 +3070,24 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             s.csi_prefix = b
             s.csi_private_q = b == 63
         } else if b >= 48 && b <= 57 {
+            if s.csi_raw_ptr != 0 && s.csi_raw_len < 128 {
+                unsafe { ptr_store[u8](builtin.bitcast[i64](s.csi_raw_ptr), s.csi_raw_len as i64, b) }
+                s.csi_raw_len = s.csi_raw_len + 1
+            }
             s.csi_cur = s.csi_cur.wrapping_mul(10).wrapping_add((b - 48) as u32)
             s.csi_has_any = true
+        } else if b == 58 { // ':' sub-parameter separator
+            if s.csi_raw_ptr != 0 && s.csi_raw_len < 128 {
+                unsafe { ptr_store[u8](builtin.bitcast[i64](s.csi_raw_ptr), s.csi_raw_len as i64, b) }
+                s.csi_raw_len = s.csi_raw_len + 1
+            }
+            s.csi_has_colon = true
+            s.csi_has_any = true
         } else if b == 59 { // ';'
+            if s.csi_raw_ptr != 0 && s.csi_raw_len < 128 {
+                unsafe { ptr_store[u8](builtin.bitcast[i64](s.csi_raw_ptr), s.csi_raw_len as i64, b) }
+                s.csi_raw_len = s.csi_raw_len + 1
+            }
             if s.csi_count < 16 {
                 unsafe { ptr_store[u32](builtin.bitcast[i64](s.csi_params_ptr), s.csi_count as i64, s.csi_cur) }
                 s.csi_count = s.csi_count + 1
@@ -2510,6 +3263,9 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     if session_ptr == 0 || (bytes == 0 && len > 0) { return false }
     if len == 0 { return true }
     let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    s.osc_query_feed_id = s.osc_query_feed_id.wrapping_add(1)
+    s.osc_query_count_in_feed = 0
+    s.osc_query_last_key = 0
 
     let mut cols = s.cols
     let mut rows = s.rows
@@ -2540,7 +3296,11 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
     let mut scrolled_all_dirty = false
     let mut fast_sb_pushed: usize = 0
     let mut sb = s.sb
-    let mut simple_text = s.decawm && !s.irm && ((s.active_gl == 0 && s.g0_charset == 0) || (s.active_gl == 1 && s.g1_charset == 0))
+    let mut simple_text = s.decawm && !s.irm &&
+        ((s.active_gl == 0 && s.g0_charset == 0) || (s.active_gl == 1 && s.g1_charset == 0)) &&
+        s.cur_ext_decor == 0 &&
+        ((use_alt && s.alternate.ext_decor_ptr == 0) || (!use_alt && s.primary.ext_decor_ptr == 0)) &&
+        !s.dyn_colors_dirty
 
     let mut i: usize = 0
     unsafe {
@@ -2962,7 +3722,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                         total_rx = total_rx.wrapping_add(1)
                         i = i.wrapping_add(1)
                         continue
-                    } else if cur_row == scroll_bot && scroll_top == 0 && scroll_bot == (rows - 1) && rows > 1 {
+                    } else if simple_text && cur_row == scroll_bot && scroll_top == 0 && scroll_bot == (rows - 1) && rows > 1 {
                         pwrap = false
                         let old_top = ring_top
                         let row_bytes = (cols as usize).wrapping_mul(16)
@@ -3006,7 +3766,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                 }
 
                 // 4. Zero-copy In-Register 2-byte & 3-byte UTF-8 / CJK Fast Path
-                if s.decawm && !s.irm && b0 >= 0xc2 && b0 <= 0xef && !pwrap && cur_col < cols {
+                if simple_text && b0 >= 0xc2 && b0 <= 0xef && !pwrap && cur_col < cols {
                     let psum = ring_top + cur_row
                     let phys_row = if psum >= rows { psum - rows } else { psum }
                     let row_base_addr = cells_ptr.wrapping_add(((phys_row.wrapping_mul(cols)) as usize).wrapping_mul(16))
@@ -3099,7 +3859,7 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                 }
 
                 // 5. Zero-copy In-Register CSI Fast Path for full SGR (incl. 38;5;n, 48;5;n, 38;2;r;g;b, 48;2;r;g;b) & CUP ('H'/'f')
-                if b0 == 0x1b && i.wrapping_add(2) < len && ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i.wrapping_add(1))) == 91 {
+                if !s.dyn_colors_dirty && s.cur_ext_decor == 0 && b0 == 0x1b && i.wrapping_add(2) < len && ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i.wrapping_add(1))) == 91 {
                     let b2 = ptr_load[u8](builtin.bitcast[i64](bytes), builtin.bitcast[i64](i.wrapping_add(2)))
                     if b2 == 109 { // ESC [ m (SGR reset)
                         fg = DEFAULT_FG_RGB; bg = DEFAULT_BG_RGB; attrs = 0
@@ -3152,41 +3912,54 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
                         }
 
                         if simple_ok && final_ch == 109 { // 'm' (0..16 SGR params incl. 256-color & 24-bit TrueColor!)
-                            if pcnt == 0 {
-                                fg = DEFAULT_FG_RGB; bg = DEFAULT_BG_RGB; attrs = 0
-                            } else {
-                                let mut k: u32 = 0
-                                while k < pcnt {
-                                    let code = ptr_load[u32](builtin.bitcast[i64](csi_params), k as i64)
-                                    if (code == 38 || code == 48) && (k + 1) < pcnt {
-                                        let mode = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 1) as i64)
-                                        if mode == 5 && (k + 2) < pcnt {
-                                            let cidx = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 2) as i64)
-                                            let rgb = ansi256_to_rgb(cidx)
-                                            if code == 38 { fg = rgb } else { bg = rgb }
-                                            k = k + 3
-                                            continue
-                                        } else if mode == 2 && (k + 4) < pcnt {
-                                            let cr = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 2) as i64) & 0xff
-                                            let cg = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 3) as i64) & 0xff
-                                            let cb_v = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 4) as i64) & 0xff
-                                            let rgb = (cr << 16) | (cg << 8) | cb_v
-                                            if code == 38 { fg = rgb } else { bg = rgb }
-                                            k = k + 5
-                                            continue
-                                        }
-                                    }
-                                    let (ok_c, nf, nb, na) = apply_sgr_single_code(code, fg, bg, attrs)
-                                    if ok_c { fg = nf; bg = nb; attrs = na }
-                                    k = k + 1
+                            let mut fast_sgr_ok = true
+                            let mut ck: u32 = 0
+                            while ck < pcnt {
+                                let ccode = ptr_load[u32](builtin.bitcast[i64](csi_params), ck as i64)
+                                if ccode == 8 || ccode == 9 || ccode == 21 || ccode == 28 || ccode == 29 ||
+                                   ccode == 53 || ccode == 55 || ccode == 58 || ccode == 59 {
+                                    fast_sgr_ok = false
+                                    break
                                 }
+                                ck = ck + 1
                             }
-                            fg_hi = (fg as u64) << 32
-                            hi64 = pack_cell_hi64(bg, attrs, hlink)
-                            let consumed = (j.wrapping_sub(i)).wrapping_add(1)
-                            total_rx = total_rx.wrapping_add(consumed as u64)
-                            i = j.wrapping_add(1)
-                            continue
+                            if fast_sgr_ok {
+                                if pcnt == 0 {
+                                    fg = DEFAULT_FG_RGB; bg = DEFAULT_BG_RGB; attrs = 0
+                                } else {
+                                    let mut k: u32 = 0
+                                    while k < pcnt {
+                                        let code = ptr_load[u32](builtin.bitcast[i64](csi_params), k as i64)
+                                        if (code == 38 || code == 48) && (k + 1) < pcnt {
+                                            let mode = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 1) as i64)
+                                            if mode == 5 && (k + 2) < pcnt {
+                                                let cidx = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 2) as i64)
+                                                let rgb = ansi256_to_rgb(cidx)
+                                                if code == 38 { fg = rgb } else { bg = rgb }
+                                                k = k + 3
+                                                continue
+                                            } else if mode == 2 && (k + 4) < pcnt {
+                                                let cr = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 2) as i64) & 0xff
+                                                let cg = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 3) as i64) & 0xff
+                                                let cb_v = ptr_load[u32](builtin.bitcast[i64](csi_params), (k + 4) as i64) & 0xff
+                                                let rgb = (cr << 16) | (cg << 8) | cb_v
+                                                if code == 38 { fg = rgb } else { bg = rgb }
+                                                k = k + 5
+                                                continue
+                                            }
+                                        }
+                                        let (ok_c, nf, nb, na) = apply_sgr_single_code(code, fg, bg, attrs)
+                                        if ok_c { fg = nf; bg = nb; attrs = na }
+                                        k = k + 1
+                                    }
+                                }
+                                fg_hi = (fg as u64) << 32
+                                hi64 = pack_cell_hi64(bg, attrs, hlink)
+                                let consumed = (j.wrapping_sub(i)).wrapping_add(1)
+                                total_rx = total_rx.wrapping_add(consumed as u64)
+                                i = j.wrapping_add(1)
+                                continue
+                            }
                         } else if simple_ok && !s.decom && (final_ch == 72 || final_ch == 102) { // 'H' or 'f'
                             let p0: u32 = if pcnt >= 1 { ptr_load[u32](builtin.bitcast[i64](csi_params), 0) } else { 0 }
                             let p1: u32 = if pcnt >= 2 { ptr_load[u32](builtin.bitcast[i64](csi_params), 1) } else { 0 }
@@ -3220,6 +3993,13 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
             s.cur_bg = bg
             s.cur_attrs = attrs
             s.cur_hyperlink_slot = hlink
+            if (attrs & ATTR_UNDERLINE) != 0 && s.cur_ul_style == UL_STYLE_NONE {
+                s.cur_ul_style = UL_STYLE_SINGLE
+            } else if (attrs & ATTR_UNDERLINE) == 0 && s.cur_ul_style != UL_STYLE_NONE {
+                s.cur_ul_style = UL_STYLE_NONE
+            }
+            s.cur_fg_is_default = fg == s.dyn_fg_rgb
+            s.cur_bg_is_default = bg == s.dyn_bg_rgb
             s.total_rx_bytes = total_rx
             s.last_printed_cp = last_cp
             s.sb = sb
@@ -3259,7 +4039,11 @@ pub fn vt_session_feed_fast(session_ptr: usize, bytes: usize, len: usize) -> boo
             fg_hi = (fg as u64) << 32
             hi64 = pack_cell_hi64(bg, attrs, hlink)
             total_rx = s.total_rx_bytes
-            simple_text = s.decawm && !s.irm && ((s.active_gl == 0 && s.g0_charset == 0) || (s.active_gl == 1 && s.g1_charset == 0))
+            simple_text = s.decawm && !s.irm &&
+                ((s.active_gl == 0 && s.g0_charset == 0) || (s.active_gl == 1 && s.g1_charset == 0)) &&
+                s.cur_ext_decor == 0 &&
+                ((use_alt && s.alternate.ext_decor_ptr == 0) || (!use_alt && s.primary.ext_decor_ptr == 0)) &&
+                !s.dyn_colors_dirty
 
             i = i.wrapping_add(1)
         }
@@ -3377,9 +4161,11 @@ fn resize_alternate_plane_raw(mut p: ScreenPlaneRaw, new_c: u32, new_r: u32, nex
     let old_cells = p.cells_ptr
     let old_lids = p.row_line_ids_ptr
     let old_wraps = p.row_wrapped_prev_ptr
+    let old_decor = p.ext_decor_ptr
     p.cells_ptr = 0
     p.row_line_ids_ptr = 0
     p.row_wrapped_prev_ptr = 0
+    p.ext_decor_ptr = 0
 
     let saved_cc = p.cursor_col
     let saved_cr = p.cursor_row
@@ -3387,6 +4173,9 @@ fn resize_alternate_plane_raw(mut p: ScreenPlaneRaw, new_c: u32, new_r: u32, nex
     let copy_r = if old_r < new_r { old_r } else { new_r }
     let copy_c = if old_c < new_c { old_c } else { new_c }
     let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+    if old_decor != 0 {
+        np = ensure_plane_ext_decor(np)
+    }
     unsafe {
         if old_cells != 0 {
             let mut y: u32 = 0
@@ -3396,10 +4185,16 @@ fn resize_alternate_plane_raw(mut p: ScreenPlaneRaw, new_c: u32, new_r: u32, nex
                 let dst = np.cells_ptr.wrapping_add(((y * new_c) as usize) * cell_sz)
                 let src = old_cells.wrapping_add(((src_py * old_c) as usize) * cell_sz)
                 let _ = memcpy(dst, src, (copy_c as usize) * cell_sz)
+                if old_decor != 0 && np.ext_decor_ptr != 0 {
+                    let d_dst = np.ext_decor_ptr.wrapping_add(((y * new_c) as usize) * 4)
+                    let d_src = old_decor.wrapping_add(((src_py * old_c) as usize) * 4)
+                    let _ = memcpy(d_dst, d_src, (copy_c as usize) * 4)
+                }
                 y = y + 1
             }
             kova_pty_pal_free(old_cells)
         }
+        if old_decor != 0 { kova_pty_pal_free(old_decor) }
         if old_lids != 0 { kova_pty_pal_free(old_lids) }
         if old_wraps != 0 { kova_pty_pal_free(old_wraps) }
     }
