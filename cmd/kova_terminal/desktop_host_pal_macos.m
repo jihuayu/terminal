@@ -187,15 +187,22 @@ static NSColor *frame_background(uint32_t rgb) {
 - (void)windowDidMove:(NSNotification *)notification {
     [self.inputContext invalidateCharacterCoordinates];
 }
-- (void)clearHeldKeys {
+- (void)releaseHeldKeys {
     if (_heldKeys.count == 0) return;
+    // The desktop loop needs the saved key IDs to match releases before the reset.
+    for (NSValue *press in _heldKeys.objectEnumerator) {
+        kova_term_event_t release;
+        [press getValue:&release size:sizeof(release)];
+        release.b = KEY_RELEASE;
+        [self enqueue:release];
+    }
     [_heldKeys removeAllObjects];
     [self enqueue:(kova_term_event_t){.kind = KEYS_RESET}];
 }
-- (void)windowDidResignKey:(NSNotification *)notification { [self clearHeldKeys]; }
+- (void)windowDidResignKey:(NSNotification *)notification { [self releaseHeldKeys]; }
 - (BOOL)resignFirstResponder {
     if (![super resignFirstResponder]) return NO;
-    [self clearHeldKeys];
+    [self releaseHeldKeys];
     return YES;
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {

@@ -2,6 +2,8 @@
 // without adding test hooks to the desktop window C ABI.
 #import "../../cmd/kova_terminal/desktop_host_pal_macos.m"
 
+#include "kova/ffi/kova_terminal_abi.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -88,14 +90,37 @@ static void test_key_releases(void) {
     [view keyUp:key_event(NSEventTypeKeyUp, 8, @"c", NSEventModifierFlagCommand, NO)];
     CHECK(next_event(view).c == MOD_SUPER);
     CHECK(view->eventHead == view->eventTail);
+}
 
-    view.consumeKey = NO;
-    [view keyDown:down];
+static void test_focus_loss_key_release(void) {
+    TestTerminalView *view = [[TestTerminalView alloc] initWithFrame:NSMakeRect(0, 0, 160, 100)];
+    [view keyDown:key_event(NSEventTypeKeyDown, 0, @"a", 0, NO)];
+    kova_term_event_t press = next_event(view);
+    CHECK(press.kind == KEYDOWN && press.a == 'a' && press.b == KEY_PRESS);
+
     [view windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:nil]];
-    [view keyDown:repeat];
-    [view keyUp:up];
-    CHECK(next_event(view).b == 1);
+    kova_term_event_t release = next_event(view);
+    CHECK(release.kind == KEYDOWN && release.a == press.a && release.b == KEY_RELEASE);
+    CHECK(release.c == press.c && release.d == press.d);
     CHECK(next_event(view).kind == KEYS_RESET);
+
+    kova_vt_session_t *vt = kova_vt_session_create(80, 24);
+    CHECK(vt != NULL);
+    const uint8_t kitty_mode[] = "\x1b[>15u";
+    CHECK(kova_vt_session_feed(vt, kitty_mode, sizeof(kitty_mode) - 1));
+    kova_kitty_key_event_c_t key = {
+        .key_code = (uint32_t)release.a,
+        .shifted_key = release.d,
+        .event_type = (uint8_t)release.b,
+    };
+    uint8_t output[64];
+    const char expected[] = "\x1b[97;1:3u";
+    size_t written = kova_vt_session_encode_kitty_key(vt, &key, output, sizeof(output));
+    CHECK(written == sizeof(expected) - 1 && memcmp(output, expected, written) == 0);
+    kova_vt_session_destroy(vt);
+
+    [view keyDown:key_event(NSEventTypeKeyDown, 0, @"a", 0, YES)];
+    [view keyUp:key_event(NSEventTypeKeyUp, 0, @"a", 0, NO)];
     CHECK(view->eventHead == view->eventTail);
 }
 
@@ -183,6 +208,7 @@ static void test_inline_preedit(CGFloat scale, NSString *composition) {
 int main(void) {
     @autoreleasepool {
         test_key_releases();
+        test_focus_loss_key_release();
         test_shifted_punctuation();
         test_inline_preedit(1.0, @"中文");
         test_inline_preedit(2.0, @"日本語");
