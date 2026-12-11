@@ -88,6 +88,8 @@ bool kova_pty_actor_resize(kova_pty_actor_t* actor, uint16_t cols, uint16_t rows
 
 /* Polls non-blocking PTY master FD into bounded ring and feeds up to max_batch_bytes into VT session */
 size_t kova_pty_actor_pump(kova_pty_actor_t* actor, size_t max_batch_bytes);
+/* Flushes any pending VT DSR/DA automatic replies directly to the PTY master */
+size_t kova_pty_actor_flush_vt_replies(kova_pty_actor_t* actor);
 
 kova_vt_session_t* kova_pty_actor_vt_session(kova_pty_actor_t* actor);
 bool kova_pty_actor_has_exited(kova_pty_actor_t* actor, int* out_exit_code);
@@ -565,6 +567,9 @@ bool kova_terminal_workbench_v3_open_pane(kova_terminal_workbench_v3_t* wb,
                                           uint32_t tab_id,
                                           kova_vt_session_t* session,
                                           uint32_t mirror_of_pane_id);
+bool kova_terminal_workbench_v3_bind_pane_pty(kova_terminal_workbench_v3_t* wb,
+                                              uint32_t pane_id,
+                                              kova_pty_actor_t* pty_actor);
 bool kova_terminal_workbench_v3_focus_pane(kova_terminal_workbench_v3_t* wb, uint32_t pane_id);
 bool kova_terminal_workbench_v3_switch_tab(kova_terminal_workbench_v3_t* wb, uint32_t tab_id);
 uint32_t kova_terminal_workbench_v3_input_owner_pane(const kova_terminal_workbench_v3_t* wb);

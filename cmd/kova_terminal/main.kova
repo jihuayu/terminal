@@ -1,31 +1,844 @@
-//! Standalone Pure-Kova Terminal CLI & Headless Smoke Entrypoint (KOV-1455).
+//! Pure-Kova Native Desktop Host & Real Shell/PTY Terminal Entrypoint (TERMINA-1).
+//! Mounts TerminalView (DrawSurface / KOVA_UI_PRIM_CANVAS), spawns the platform default shell
+//! over PTY/ConPTY with TERM=xterm-256color & COLORTERM=truecolor, and drives a zero-busy-wait
+//! frame-synced VT/PTY event loop with coalesced resize, DEC 2026 hold, and graceful exit.
 
 package cmd.kova_terminal
 
 import std.fmt.{fmt_u64}
-import std.process.{current_args}
-import x.terminal.core.raw_mem.{KOVA_TERMINAL_ABI_VER, RawBuf, kova_pal_pty_backend_kind}
-import x.terminal.core.vt_engine.{vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast}
+import std.text.{byte_at, byte_len}
+import x.infra.render.{RectF}
+import x.terminal.core.pty_actor.{
+    DEFAULT_COLORTERM_ENV, DEFAULT_PTY_RING_CAPACITY_BYTES, DEFAULT_TERM_ENV,
+    PTY_BACKEND_WINDOWS_CONPTY, ShellProbeHints, resolve_default_shell,
+}
+import x.terminal.view.terminal_view.{
+    MonospaceCellMetrics, TerminalFrameSyncState, TerminalView, TerminalViewProps,
+    frame_sync_create, frame_sync_plan_resize, frame_sync_wait_timeout_ms,
+}
+import x.ui.{PrimitiveKind}
 
-fn main() {
-    let args = current_args()
-    defer args.destroy()
-    let mut i: i64 = 1
-    while i < args.len() {
-        let a = args.get(i) ?? ""
-        if a == "--version" {
-            println("kova-terminal 0.1.0 (pure-kova ABI v" + fmt_u64(KOVA_TERMINAL_ABI_VER as u64) + ")")
-            return
+const KOVA_UI_PRIM_CANVAS: u32 = 6
+const KOVA_UI_DIR_COLUMN: u32 = 1
+const KOVA_UI_ROLE_GROUP: u32 = 0
+const DEFAULT_PADDING_PX: f32 = 8.0
+
+@repr(c)
+struct HostNodeDescC {
+    primitive: u32,
+    direction: u32,
+    role: u32,
+    width: f32,
+    height: f32,
+    flex_grow: f32,
+    gap: f32,
+    padding: f32,
+    focusable: bool,
+    name: usize,
+    text: usize,
+}
+
+@repr(c)
+struct GpuTextureHandleC {
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    width: u32,
+    height: u32,
+}
+
+@repr(c)
+struct TerminalRenderOptsC {
+    cell_width_px: f32,
+    cell_height_px: f32,
+    font_size_px: f32,
+    padding_px: f32,
+    sel_start_col: i32,
+    sel_start_row: i32,
+    sel_end_col: i32,
+    sel_end_row: i32,
+}
+
+@repr(c)
+struct TerminalRenderV2StatsC {
+    bg_span_draws: u32,
+    glyph_draws: u32,
+    dirty_rows_painted: u32,
+    staging_slot_used: u32,
+    skipped_idle: bool,
+    held_by_sync_2026: bool,
+}
+
+// Pure-Kova Terminal Engine C ABI (linked from kova_terminal_pure)
+extern "c" fn kova_pty_pal_calloc(nmemb: usize, size: usize) -> usize
+extern "c" fn kova_pty_pal_free(ptr: usize) -> void
+extern "c" fn kova_terminal_abi_version() -> u32
+extern "c" fn kova_pty_platform_backend_kind() -> u32
+extern "c" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
+extern "c" fn kova_vt_session_destroy(session: usize) -> void
+extern "c" fn kova_vt_session_feed(session: usize, bytes: usize, len: usize) -> bool
+extern "c" fn kova_vt_session_window_title(session: usize, out_buf: usize, buf_cap: usize) -> usize
+extern "c" fn kova_vt_session_encode_key(
+    session: usize,
+    key_code: u32,
+    modifiers: u8,
+    out_bytes: usize,
+    buf_cap: usize,
+) -> usize
+extern "c" fn kova_pty_actor_spawn(
+    prog: usize,
+    argv: usize,
+    cols: u16,
+    rows: u16,
+    ring_capacity_bytes: usize,
+) -> usize
+extern "c" fn kova_pty_actor_destroy(actor: usize) -> void
+extern "c" fn kova_pty_actor_resize(actor: usize, cols: u16, rows: u16) -> bool
+extern "c" fn kova_pty_actor_pump(actor: usize, max_batch_bytes: usize) -> usize
+extern "c" fn kova_pty_actor_vt_session(actor: usize) -> usize
+extern "c" fn kova_pty_actor_has_exited(actor: usize, out_exit_code: usize) -> bool
+extern "c" fn kova_pty_actor_total_bytes_fed(actor: usize) -> u64
+extern "c" fn kova_terminal_renderer_v2_create() -> usize
+extern "c" fn kova_terminal_renderer_v2_destroy(renderer: usize) -> void
+extern "c" fn kova_terminal_renderer_v2_render_incremental(
+    renderer: usize,
+    dev: usize,
+    target_tex: GpuTextureHandleC,
+    shared_atlas: usize,
+    session: usize,
+    opts: usize,
+    now_ms: u64,
+    sync_timeout_ms: u64,
+    completed_gpu_fence: u64,
+    submit_gpu_fence: u64,
+    out_stats: usize,
+) -> bool
+extern "c" fn kova_terminal_workbench_v3_create() -> usize
+extern "c" fn kova_terminal_workbench_v3_destroy(wb: usize) -> void
+extern "c" fn kova_terminal_workbench_v3_open_pane(
+    wb: usize,
+    pane_id: u32,
+    tab_id: u32,
+    session: usize,
+    mirror_of_pane_id: u32,
+) -> bool
+extern "c" fn kova_terminal_workbench_v3_bind_pane_pty(
+    wb: usize,
+    pane_id: u32,
+    pty_actor: usize,
+) -> bool
+extern "c" fn kova_terminal_workbench_v3_send_input_to_owner(
+    wb: usize,
+    bytes: usize,
+    len: usize,
+) -> bool
+
+// kova-pl/ui Public C11 Host & GPU ABI
+extern "c" fn kova_ui_host_create(viewport_w: f32, viewport_h: f32) -> usize
+extern "c" fn kova_ui_host_destroy(host: usize) -> void
+extern "c" fn kova_ui_host_mount_node(host: usize, parent_id: u32, desc: usize) -> u32
+extern "c" fn kova_ui_host_commit(host: usize) -> u64
+extern "c" fn kova_ui_host_focus_node(host: usize, node_id: u32) -> bool
+extern "c" fn kova_gpu_device_create_for_host(host: usize) -> usize
+extern "c" fn kova_gpu_device_destroy(dev: usize) -> void
+extern "c" fn kova_gpu_texture_create(dev: usize, width: u32, height: u32, out_tex: usize) -> bool
+extern "c" fn kova_gpu_texture_resize(dev: usize, inout_tex: usize, new_width: u32, new_height: u32) -> bool
+extern "c" fn kova_gpu_texture_release(dev: usize, tex: GpuTextureHandleC) -> bool
+extern "c" fn kova_gpu_texture_readback_rgba(dev: usize, tex: GpuTextureHandleC, out_rgba: usize, buf_len: usize) -> bool
+extern "c" fn kova_gpu_texture_encode_png(dev: usize, tex: GpuTextureHandleC, out_png: usize, buf_cap: usize) -> usize
+extern "c" fn kova_glyph_atlas_create(width: u32, height: u32) -> usize
+extern "c" fn kova_glyph_atlas_destroy(atlas: usize) -> void
+extern "c" fn kova_pal_mono_font_create(family_utf8: usize, font_px: f32, dpi_scale: f32) -> usize
+extern "c" fn kova_pal_mono_font_destroy(font: usize) -> void
+extern "c" fn kova_pal_mono_font_metrics(
+    font: usize,
+    out_cell_w: usize,
+    out_cell_h: usize,
+    out_baseline: usize,
+) -> void
+
+// Ultra-thin Desktop Host & Process PAL (cmd/kova_terminal/desktop_host_pal.c)
+extern "c" fn kova_term_host_arg_cstr(argv: usize, index: i32) -> usize
+extern "c" fn kova_term_host_cstr_len(s: usize) -> usize
+extern "c" fn kova_term_host_cstr_eq(a: usize, b: usize) -> bool
+extern "c" fn kova_term_host_parse_u32(s: usize, fallback: u32) -> u32
+extern "c" fn kova_term_host_setenv(name: usize, value: usize) -> bool
+extern "c" fn kova_term_host_getenv_copy(name: usize, out_buf: usize, buf_cap: usize) -> usize
+extern "c" fn kova_term_host_program_exists(prog: usize) -> bool
+extern "c" fn kova_term_host_monotonic_ms() -> u64
+extern "c" fn kova_term_host_sleep_ms(ms: u32) -> void
+extern "c" fn kova_term_host_write_file(path: usize, data: usize, len: usize) -> bool
+extern "c" fn kova_term_host_build_shell_argv(
+    shell: usize,
+    cmd: usize,
+    backend_kind: u32,
+    out_argv: usize,
+    max_ptrs: usize,
+) -> bool
+extern "c" fn kova_term_window_create(title_utf8: usize, width_px: u32, height_px: u32) -> usize
+extern "c" fn kova_term_window_destroy(win: usize) -> void
+extern "c" fn kova_term_window_set_title(win: usize, title_utf8: usize) -> void
+extern "c" fn kova_term_window_should_close(win: usize) -> bool
+extern "c" fn kova_term_window_wait_events(win: usize, timeout_ms: u32) -> bool
+extern "c" fn kova_term_window_poll_resize(
+    win: usize,
+    out_w_px: usize,
+    out_h_px: usize,
+    out_dpi_scale: usize,
+) -> bool
+extern "c" fn kova_term_window_poll_key(win: usize, out_key_code: usize, out_modifiers: usize) -> bool
+extern "c" fn kova_term_window_present_rgba(
+    win: usize,
+    rgba_pixels: usize,
+    width_px: u32,
+    height_px: u32,
+) -> bool
+
+@io
+fn alloc_cstr(s: String) -> usize {
+    let n = byte_len(s)
+    let buf = unsafe { kova_pty_pal_calloc(builtin.bitcast[usize](n) + 1, 1) }
+    if buf == 0 { return 0 }
+    let mut i: i64 = 0
+    while i < n {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf), i, builtin.truncate[u8](byte_at(s, i))) }
+        i = i + 1
+    }
+    unsafe { ptr_store[u8](builtin.bitcast[i64](buf), n, 0) }
+    return buf
+}
+
+@io
+fn arg_matches(arg_ptr: usize, lit: String) -> bool {
+    if arg_ptr == 0 { return false }
+    let lit_c = alloc_cstr(lit)
+    if lit_c == 0 { return false }
+    let eq = unsafe { kova_term_host_cstr_eq(arg_ptr, lit_c) }
+    unsafe { kova_pty_pal_free(lit_c) }
+    return eq
+}
+
+@io
+fn probe_program(name: String) -> bool {
+    let p = alloc_cstr(name)
+    if p == 0 { return false }
+    let ok = unsafe { kova_term_host_program_exists(p) }
+    unsafe { kova_pty_pal_free(p) }
+    return ok
+}
+
+@io
+fn set_env_lit(name: String, value: String) -> void {
+    let n = alloc_cstr(name)
+    let v = alloc_cstr(value)
+    if n != 0 && v != 0 {
+        let _ = unsafe { kova_term_host_setenv(n, v) }
+    }
+    unsafe {
+        if n != 0 { kova_pty_pal_free(n) }
+        if v != 0 { kova_pty_pal_free(v) }
+    }
+}
+
+@io
+fn measure_mono_metrics(font_px: f32) -> MonospaceCellMetrics {
+    let mut out = MonospaceCellMetrics {}
+    let font = unsafe { kova_pal_mono_font_create(0, font_px, 1.0) }
+    if font == 0 { return out }
+    let buf = unsafe { kova_pty_pal_calloc(3, 4) }
+    if buf != 0 {
+        unsafe {
+            kova_pal_mono_font_metrics(font, buf, buf.wrapping_add(4), buf.wrapping_add(8))
+            let cw = ptr_load[f32](builtin.bitcast[i64](buf), 0)
+            let ch = ptr_load[f32](builtin.bitcast[i64](buf), 1)
+            let bl = ptr_load[f32](builtin.bitcast[i64](buf), 2)
+            if cw > 1.0 { out.cell_width_px = cw }
+            if ch > 1.0 { out.cell_height_px = ch }
+            if bl > 1.0 { out.baseline_px = bl }
+            kova_pty_pal_free(buf)
+        }
+    }
+    unsafe { kova_pal_mono_font_destroy(font) }
+    return out
+}
+
+@io
+fn save_screenshot_png(gpu_dev: usize, tex: GpuTextureHandleC, path_cstr: usize) -> bool {
+    if gpu_dev == 0 || path_cstr == 0 || tex.width == 0 || tex.height == 0 { return false }
+    let need = unsafe { kova_gpu_texture_encode_png(gpu_dev, tex, 0, 0) }
+    if need == 0 { return false }
+    let png_buf = unsafe { kova_pty_pal_calloc(need, 1) }
+    if png_buf == 0 { return false }
+    let written = unsafe { kova_gpu_texture_encode_png(gpu_dev, tex, png_buf, need) }
+    let mut ok = false
+    if written > 0 && written <= need {
+        ok = unsafe { kova_term_host_write_file(path_cstr, png_buf, written) }
+    }
+    unsafe { kova_pty_pal_free(png_buf) }
+    return ok
+}
+
+@io
+fn run_headless_smoke() -> i32 {
+    let tv_node = TerminalView(TerminalViewProps {
+        session_id: 1,
+        font_size: 14.0,
+        padding_px: DEFAULT_PADDING_PX,
+    })
+    assert(tv_node.kind == PrimitiveKind.Canvas)
+
+    let ui_host = unsafe { kova_ui_host_create(960.0, 600.0) }
+    assert(ui_host != 0)
+    let desc_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[HostNodeDescC]())) }
+    let name_c = alloc_cstr("TerminalView")
+    unsafe {
+        ptr_store[HostNodeDescC](builtin.bitcast[i64](desc_ptr), 0, HostNodeDescC {
+            primitive: KOVA_UI_PRIM_CANVAS,
+            direction: KOVA_UI_DIR_COLUMN,
+            role: KOVA_UI_ROLE_GROUP,
+            width: 960.0,
+            height: 600.0,
+            flex_grow: 1.0,
+            gap: 0.0,
+            padding: DEFAULT_PADDING_PX,
+            focusable: true,
+            name: name_c,
+            text: 0,
+        })
+    }
+    let node_id = unsafe { kova_ui_host_mount_node(ui_host, 0, desc_ptr) }
+    assert(node_id != 0)
+    let _ = unsafe { kova_ui_host_commit(ui_host) }
+
+    let vt = unsafe { kova_vt_session_create(120, 40) }
+    assert(vt != 0)
+    let sample = alloc_cstr("\x1b[1;32mKova Pure-Kova Terminal Ready\x1b[0m\r\n")
+    let slen = unsafe { kova_term_host_cstr_len(sample) }
+    assert(unsafe { kova_vt_session_feed(vt, sample, slen) })
+
+    unsafe {
+        kova_pty_pal_free(sample)
+        kova_pty_pal_free(name_c)
+        kova_pty_pal_free(desc_ptr)
+        kova_vt_session_destroy(vt)
+        kova_ui_host_destroy(ui_host)
+    }
+    let backend = unsafe { kova_pty_platform_backend_kind() }
+    println("kova-terminal ready (pal_backend=" + fmt_u64(backend as u64) + ")")
+    return 0
+}
+
+@io
+fn send_input_line_to_workbench(wb: usize, text_cstr: usize) -> bool {
+    if wb == 0 || text_cstr == 0 { return false }
+    let len = unsafe { kova_term_host_cstr_len(text_cstr) }
+    let buf = unsafe { kova_pty_pal_calloc(len + 1, 1) }
+    if buf == 0 { return false }
+    let mut i: usize = 0
+    while i < len {
+        unsafe {
+            let b = ptr_load[u8](builtin.bitcast[i64](text_cstr), builtin.bitcast[i64](i))
+            ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i), b)
         }
         i = i + 1
     }
+    // Append CR ('\r') as real terminal Enter key
+    unsafe { ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](len), 13) }
+    let ok = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, buf, len + 1) }
+    unsafe { kova_pty_pal_free(buf) }
+    return ok
+}
 
-    let vt = vt_session_create_obj(120, 40)
-    assert(vt != 0)
-    let mut sample = RawBuf.empty()
-    let _ = sample.set_lit("\x1b[1;32mKova Pure-Kova Terminal Ready\x1b[0m\r\n")
-    assert(vt_session_feed_fast(vt, sample.ptr, sample.len))
-    sample.destroy()
-    vt_session_destroy_obj(vt)
-    println("kova-terminal ready (pal_backend=" + fmt_u64(unsafe { kova_pal_pty_backend_kind() } as u64) + ")")
+@export
+@io
+pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
+    let mut want_version = false
+    let mut want_smoke = false
+    let mut headless = false
+    let mut shell_override_cstr: usize = 0
+    let mut cmd_cstr: usize = 0
+    let mut title_cstr: usize = 0
+    let mut send_input_cstr: usize = 0
+    let mut screenshot_cstr: usize = 0
+    let mut width_px: u32 = 1024
+    let mut height_px: u32 = 640
+    let mut font_size_u32: u32 = 15
+    let mut auto_exit_ms: u32 = 0
+
+    let mut argi: i32 = 1
+    while argi < argc {
+        let a = unsafe { kova_term_host_arg_cstr(argv, argi) }
+        if arg_matches(a, "--version") {
+            want_version = true
+        } else if arg_matches(a, "--smoke") {
+            want_smoke = true
+        } else if arg_matches(a, "--headless") {
+            headless = true
+        } else if arg_matches(a, "--shell") && (argi + 1) < argc {
+            argi = argi + 1
+            shell_override_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+        } else if (arg_matches(a, "--cmd") || arg_matches(a, "-c")) && (argi + 1) < argc {
+            argi = argi + 1
+            cmd_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+        } else if arg_matches(a, "--title") && (argi + 1) < argc {
+            argi = argi + 1
+            title_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+        } else if arg_matches(a, "--send-input") && (argi + 1) < argc {
+            argi = argi + 1
+            send_input_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+        } else if arg_matches(a, "--screenshot") && (argi + 1) < argc {
+            argi = argi + 1
+            screenshot_cstr = unsafe { kova_term_host_arg_cstr(argv, argi) }
+        } else if arg_matches(a, "--width") && (argi + 1) < argc {
+            argi = argi + 1
+            width_px = unsafe { kova_term_host_parse_u32(kova_term_host_arg_cstr(argv, argi), 1024) }
+        } else if arg_matches(a, "--height") && (argi + 1) < argc {
+            argi = argi + 1
+            height_px = unsafe { kova_term_host_parse_u32(kova_term_host_arg_cstr(argv, argi), 640) }
+        } else if arg_matches(a, "--font-size") && (argi + 1) < argc {
+            argi = argi + 1
+            font_size_u32 = unsafe { kova_term_host_parse_u32(kova_term_host_arg_cstr(argv, argi), 15) }
+        } else if arg_matches(a, "--auto-exit-ms") && (argi + 1) < argc {
+            argi = argi + 1
+            auto_exit_ms = unsafe { kova_term_host_parse_u32(kova_term_host_arg_cstr(argv, argi), 0) }
+        }
+        argi = argi + 1
+    }
+
+    if want_version {
+        let ver = unsafe { kova_terminal_abi_version() }
+        println("kova-terminal 0.2.0 (pure-kova ABI v" + fmt_u64(ver as u64) + ")")
+        return 0
+    }
+    if want_smoke {
+        return run_headless_smoke()
+    }
+
+    // 1. Inject standard terminal environment variables before spawning PTY/ConPTY shell.
+    set_env_lit("TERM", DEFAULT_TERM_ENV)
+    set_env_lit("COLORTERM", DEFAULT_COLORTERM_ENV)
+
+    // 2. Resolve platform default shell via Pure-Kova shell resolution contract.
+    let backend_kind = unsafe { kova_pty_platform_backend_kind() }
+    let env_shell_buf = unsafe { kova_pty_pal_calloc(512, 1) }
+    let shell_env_name = alloc_cstr("SHELL")
+    let env_shell_len = if env_shell_buf != 0 && shell_env_name != 0 {
+        unsafe { kova_term_host_getenv_copy(shell_env_name, env_shell_buf, 512) }
+    } else {
+        0
+    }
+    if shell_env_name != 0 { unsafe { kova_pty_pal_free(shell_env_name) } }
+
+    let mut owned_shell_cstr: usize = 0
+    let mut shell_cstr: usize = shell_override_cstr
+    if shell_cstr == 0 {
+        if backend_kind != PTY_BACKEND_WINDOWS_CONPTY && env_shell_len > 0 &&
+            unsafe { kova_term_host_program_exists(env_shell_buf) } {
+            shell_cstr = env_shell_buf
+        } else {
+            let hints = ShellProbeHints {
+                has_pwsh: backend_kind == PTY_BACKEND_WINDOWS_CONPTY && probe_program("pwsh.exe"),
+                has_powershell: backend_kind == PTY_BACKEND_WINDOWS_CONPTY && probe_program("powershell.exe"),
+                has_zsh: backend_kind != PTY_BACKEND_WINDOWS_CONPTY && probe_program("/bin/zsh"),
+                has_bash: backend_kind != PTY_BACKEND_WINDOWS_CONPTY && probe_program("/bin/bash"),
+            }
+            let resolved_shell = resolve_default_shell(backend_kind, hints)
+            owned_shell_cstr = alloc_cstr(resolved_shell)
+            shell_cstr = owned_shell_cstr
+        }
+    }
+
+    // 3. Validate TerminalView self-drawn Canvas UiNode & mount on kova-pl/ui host.
+    let base_font_px: f32 = if font_size_u32 >= 8 && font_size_u32 <= 48 {
+        builtin.lossy_to[f32](font_size_u32)
+    } else {
+        15.0
+    }
+    let tv_node = TerminalView(TerminalViewProps {
+        session_id: 1,
+        font_size: base_font_px,
+        padding_px: DEFAULT_PADDING_PX,
+    })
+    assert(tv_node.kind == PrimitiveKind.Canvas)
+
+    let mut cur_w: u32 = if width_px >= 160 { width_px } else { 1024 }
+    let mut cur_h: u32 = if height_px >= 120 { height_px } else { 640 }
+
+    let default_title_c = alloc_cstr("Kova Terminal")
+    let initial_title = if title_cstr != 0 { title_cstr } else { default_title_c }
+    let win: usize = if headless {
+        0
+    } else {
+        unsafe { kova_term_window_create(initial_title, cur_w, cur_h) }
+    }
+    let mut dpi_scale: f32 = 1.0
+    let resize_out = unsafe { kova_pty_pal_calloc(16, 1) }
+    if win != 0 && resize_out != 0 {
+        let _ = unsafe {
+            kova_term_window_poll_resize(
+                win,
+                resize_out,
+                resize_out.wrapping_add(4),
+                resize_out.wrapping_add(8),
+            )
+        }
+        let ww = unsafe { ptr_load[u32](builtin.bitcast[i64](resize_out), 0) }
+        let wh = unsafe { ptr_load[u32](builtin.bitcast[i64](resize_out), 1) }
+        let wd = unsafe { ptr_load[f32](builtin.bitcast[i64](resize_out), 2) }
+        if ww >= 160 { cur_w = ww }
+        if wh >= 120 { cur_h = wh }
+        if wd >= 0.5 && wd <= 4.0 { dpi_scale = wd }
+    }
+
+    let ui_host = unsafe {
+        kova_ui_host_create(builtin.lossy_to[f32](cur_w), builtin.lossy_to[f32](cur_h))
+    }
+    let desc_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[HostNodeDescC]())) }
+    let node_name_c = alloc_cstr("TerminalView")
+    if ui_host != 0 && desc_ptr != 0 {
+        unsafe {
+            ptr_store[HostNodeDescC](builtin.bitcast[i64](desc_ptr), 0, HostNodeDescC {
+                primitive: KOVA_UI_PRIM_CANVAS,
+                direction: KOVA_UI_DIR_COLUMN,
+                role: KOVA_UI_ROLE_GROUP,
+                width: builtin.lossy_to[f32](cur_w),
+                height: builtin.lossy_to[f32](cur_h),
+                flex_grow: 1.0,
+                gap: 0.0,
+                padding: DEFAULT_PADDING_PX,
+                focusable: true,
+                name: node_name_c,
+                text: 0,
+            })
+        }
+        let canvas_id = unsafe { kova_ui_host_mount_node(ui_host, 0, desc_ptr) }
+        let _ = unsafe { kova_ui_host_focus_node(ui_host, canvas_id) }
+        let _ = unsafe { kova_ui_host_commit(ui_host) }
+    }
+
+    let gpu_dev = unsafe { kova_gpu_device_create_for_host(ui_host) }
+    let atlas = unsafe { kova_glyph_atlas_create(512, 512) }
+    let renderer = unsafe { kova_terminal_renderer_v2_create() }
+
+    let mut effective_font_px: f32 = base_font_px * dpi_scale
+    let mut metrics = measure_mono_metrics(effective_font_px)
+    let mut sync_state: TerminalFrameSyncState = frame_sync_create(
+        RectF {
+            x: 0.0,
+            y: 0.0,
+            w: builtin.lossy_to[f32](cur_w),
+            h: builtin.lossy_to[f32](cur_h),
+        },
+        metrics,
+        DEFAULT_PADDING_PX,
+    )
+
+    let tex_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    let tex_ok = unsafe { kova_gpu_texture_create(gpu_dev, cur_w, cur_h, tex_ptr) }
+    if !tex_ok || gpu_dev == 0 || atlas == 0 || renderer == 0 {
+        println("kova-terminal: failed to initialize GPU surface")
+        if win != 0 { unsafe { kova_term_window_destroy(win) } }
+        return 1
+    }
+    let mut tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_ptr), 0) }
+
+    // 4. Spawn real shell over PTY/ConPTY and bind to WorkbenchV3 input owner.
+    let argv_ptrs = unsafe { kova_pty_pal_calloc(8, builtin.bitcast[usize](sizeof[usize]())) }
+    let argv_ok = unsafe { kova_term_host_build_shell_argv(shell_cstr, cmd_cstr, backend_kind, argv_ptrs, 8) }
+    let init_cols = builtin.truncate[u16](sync_state.cols)
+    let init_rows = builtin.truncate[u16](sync_state.rows)
+    let actor = if argv_ok {
+        unsafe {
+            kova_pty_actor_spawn(
+                shell_cstr,
+                argv_ptrs,
+                init_cols,
+                init_rows,
+                DEFAULT_PTY_RING_CAPACITY_BYTES as usize,
+            )
+        }
+    } else {
+        0
+    }
+    if actor == 0 {
+        println("kova-terminal: failed to spawn shell PTY")
+        if win != 0 { unsafe { kova_term_window_destroy(win) } }
+        return 2
+    }
+
+    let vt = unsafe { kova_pty_actor_vt_session(actor) }
+    let wb = unsafe { kova_terminal_workbench_v3_create() }
+    let _ = unsafe { kova_terminal_workbench_v3_open_pane(wb, 1, 1, vt, 0) }
+    let _ = unsafe { kova_terminal_workbench_v3_bind_pane_pty(wb, 1, actor) }
+
+    // 5. Allocate reusable frame scratch buffers (zero per-frame heap churn when idle).
+    let opts_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    let stats_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+    let key_out_buf = unsafe { kova_pty_pal_calloc(32, 1) }
+    let key_code_box = unsafe { kova_pty_pal_calloc(8, 1) }
+    let title_buf = unsafe { kova_pty_pal_calloc(256, 1) }
+    let prev_title_buf = unsafe { kova_pty_pal_calloc(256, 1) }
+    let exit_code_box = unsafe { kova_pty_pal_calloc(4, 1) }
+
+    let mut rgba_cap: usize = (cur_w as usize) * (cur_h as usize) * 4
+    let mut rgba_buf: usize = unsafe { kova_pty_pal_calloc(rgba_cap, 1) }
+
+    let start_ms = unsafe { kova_term_host_monotonic_ms() }
+    let mut fence: u64 = 1
+    let mut sent_initial_input = (send_input_cstr == 0)
+    let mut saved_screenshot = false
+    let mut child_exit_code: i32 = 0
+    let mut running = true
+
+    // 6. Frame-synced event loop: Input -> Coalesced Resize -> PTY Drain -> Render -> Idle Wait
+    while running {
+        // 6a. Drain OS keyboard input -> encode via VT mode -> route through WorkbenchV3 -> PTY write
+        if win != 0 && key_code_box != 0 && key_out_buf != 0 {
+            while unsafe {
+                kova_term_window_poll_key(win, key_code_box, key_code_box.wrapping_add(4))
+            } {
+                let kc = unsafe { ptr_load[u32](builtin.bitcast[i64](key_code_box), 0) }
+                let mods = unsafe { ptr_load[u8](builtin.bitcast[i64](key_code_box), 4) }
+                let enc_n = unsafe { kova_vt_session_encode_key(vt, kc, mods, key_out_buf, 32) }
+                if enc_n > 0 {
+                    let _ = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, key_out_buf, enc_n) }
+                }
+            }
+        }
+
+        // 6b. Optional automated input injection (--send-input) after shell prompt settles
+        let now_before = unsafe { kova_term_host_monotonic_ms() }
+        if !sent_initial_input {
+            let fed_so_far = unsafe { kova_pty_actor_total_bytes_fed(actor) }
+            if (fed_so_far > 0 && now_before >= start_ms + 250) || now_before >= start_ms + 1200 {
+                let _ = send_input_line_to_workbench(wb, send_input_cstr)
+                sent_initial_input = true
+            }
+        }
+
+        // 6c. Coalesced window resize -> TIOCSWINSZ / ResizePseudoConsole + VT reflow + GPU texture resize
+        if win != 0 && resize_out != 0 && unsafe {
+            kova_term_window_poll_resize(
+                win,
+                resize_out,
+                resize_out.wrapping_add(4),
+                resize_out.wrapping_add(8),
+            )
+        } {
+            let nw = unsafe { ptr_load[u32](builtin.bitcast[i64](resize_out), 0) }
+            let nh = unsafe { ptr_load[u32](builtin.bitcast[i64](resize_out), 1) }
+            let ndpi = unsafe { ptr_load[f32](builtin.bitcast[i64](resize_out), 2) }
+            if nw >= 160 && nh >= 120 {
+                if ndpi >= 0.5 && ndpi <= 4.0 && ndpi != dpi_scale {
+                    dpi_scale = ndpi
+                    effective_font_px = base_font_px * dpi_scale
+                    metrics = measure_mono_metrics(effective_font_px)
+                }
+                let plan = frame_sync_plan_resize(
+                    sync_state,
+                    RectF {
+                        x: 0.0,
+                        y: 0.0,
+                        w: builtin.lossy_to[f32](nw),
+                        h: builtin.lossy_to[f32](nh),
+                    },
+                    metrics,
+                )
+                if plan.should_apply {
+                    let new_cols = builtin.truncate[u16](plan.geometry.cols)
+                    let new_rows = builtin.truncate[u16](plan.geometry.rows)
+                    if unsafe { kova_pty_actor_resize(actor, new_cols, new_rows) } {
+                        sync_state.cols = plan.geometry.cols
+                        sync_state.rows = plan.geometry.rows
+                    }
+                }
+                if nw != cur_w || nh != cur_h {
+                    cur_w = nw
+                    cur_h = nh
+                    unsafe { ptr_store[GpuTextureHandleC](builtin.bitcast[i64](tex_ptr), 0, tex) }
+                    if unsafe { kova_gpu_texture_resize(gpu_dev, tex_ptr, cur_w, cur_h) } {
+                        tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_ptr), 0) }
+                        let need_rgba = (cur_w as usize) * (cur_h as usize) * 4
+                        if need_rgba > rgba_cap {
+                            if rgba_buf != 0 { unsafe { kova_pty_pal_free(rgba_buf) } }
+                            rgba_buf = unsafe { kova_pty_pal_calloc(need_rgba, 1) }
+                            rgba_cap = need_rgba
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6d. Non-blocking PTY SPSC ring drain (capped to 4 * 64 KiB per frame + DSR/DA auto-reply)
+        let mut frame_fed: usize = 0
+        let mut batch_i: u32 = 0
+        while batch_i < 4 {
+            let got = unsafe { kova_pty_actor_pump(actor, 65536) }
+            if got == 0 { break }
+            frame_fed = frame_fed + got
+            batch_i = batch_i + 1
+        }
+
+        // 6e. Sync OSC 0/2 window title to native desktop titlebar
+        if win != 0 && title_buf != 0 && prev_title_buf != 0 {
+            let tlen = unsafe { kova_vt_session_window_title(vt, title_buf, 256) }
+            if tlen > 0 && !unsafe { kova_term_host_cstr_eq(title_buf, prev_title_buf) } {
+                unsafe { kova_term_window_set_title(win, title_buf) }
+                let mut ti: usize = 0
+                let copy_n = if tlen < 255 { tlen } else { 255 }
+                while ti <= copy_n {
+                    unsafe {
+                        let ch = ptr_load[u8](builtin.bitcast[i64](title_buf), builtin.bitcast[i64](ti))
+                        ptr_store[u8](builtin.bitcast[i64](prev_title_buf), builtin.bitcast[i64](ti), ch)
+                    }
+                    ti = ti + 1
+                }
+            }
+        }
+
+        // 6f. Dirty-row incremental render with DEC 2026 synchronized output hold + timeout fallback
+        let now_ms = unsafe { kova_term_host_monotonic_ms() }
+        unsafe {
+            ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_ptr), 0, TerminalRenderOptsC {
+                cell_width_px: metrics.cell_width_px,
+                cell_height_px: metrics.cell_height_px,
+                font_size_px: effective_font_px,
+                padding_px: sync_state.padding_px,
+                sel_start_col: -1,
+                sel_start_row: -1,
+                sel_end_col: -1,
+                sel_end_row: -1,
+            })
+        }
+        let rendered = unsafe {
+            kova_terminal_renderer_v2_render_incremental(
+                renderer,
+                gpu_dev,
+                tex,
+                atlas,
+                vt,
+                opts_ptr,
+                now_ms,
+                sync_state.sync_timeout_ms,
+                fence,
+                fence + 1,
+                stats_ptr,
+            )
+        }
+        let mut skipped_idle = true
+        let mut held_sync = false
+        if rendered {
+            let st = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](stats_ptr), 0) }
+            skipped_idle = st.skipped_idle
+            held_sync = st.held_by_sync_2026
+            if held_sync {
+                sync_state.sync_2026_holds = sync_state.sync_2026_holds + 1
+            } else if skipped_idle {
+                sync_state.idle_skips = sync_state.idle_skips + 1
+            } else {
+                fence = fence + 1
+                sync_state.frames_presented = sync_state.frames_presented + 1
+                let need_rgba = (cur_w as usize) * (cur_h as usize) * 4
+                if win != 0 && rgba_buf != 0 && need_rgba <= rgba_cap {
+                    if unsafe { kova_gpu_texture_readback_rgba(gpu_dev, tex, rgba_buf, need_rgba) } {
+                        let _ = unsafe { kova_term_window_present_rgba(win, rgba_buf, cur_w, cur_h) }
+                    }
+                }
+                if screenshot_cstr != 0 && unsafe { kova_pty_actor_total_bytes_fed(actor) } > 0 {
+                    saved_screenshot = save_screenshot_png(gpu_dev, tex, screenshot_cstr)
+                }
+            }
+        }
+
+        // 6g. Graceful exit: drain remaining child output, present final frame, then close cleanly
+        if unsafe { kova_pty_actor_has_exited(actor, exit_code_box) } {
+            child_exit_code = unsafe { ptr_load[i32](builtin.bitcast[i64](exit_code_box), 0) }
+            let mut drain_rounds: u32 = 0
+            while drain_rounds < 64 {
+                let extra = unsafe { kova_pty_actor_pump(actor, 65536) }
+                if extra == 0 { break }
+                drain_rounds = drain_rounds + 1
+            }
+            let final_ms = unsafe { kova_term_host_monotonic_ms() }
+            let _ = unsafe {
+                kova_terminal_renderer_v2_render_incremental(
+                    renderer,
+                    gpu_dev,
+                    tex,
+                    atlas,
+                    vt,
+                    opts_ptr,
+                    final_ms + sync_state.sync_timeout_ms + 1,
+                    sync_state.sync_timeout_ms,
+                    fence,
+                    fence + 1,
+                    stats_ptr,
+                )
+            }
+            let need_rgba = (cur_w as usize) * (cur_h as usize) * 4
+            if win != 0 && rgba_buf != 0 && need_rgba <= rgba_cap {
+                if unsafe { kova_gpu_texture_readback_rgba(gpu_dev, tex, rgba_buf, need_rgba) } {
+                    let _ = unsafe { kova_term_window_present_rgba(win, rgba_buf, cur_w, cur_h) }
+                }
+            }
+            if screenshot_cstr != 0 {
+                saved_screenshot = save_screenshot_png(gpu_dev, tex, screenshot_cstr)
+            }
+            running = false
+            break
+        }
+
+        if auto_exit_ms > 0 && now_ms >= start_ms + (auto_exit_ms as u64) {
+            if screenshot_cstr != 0 && !saved_screenshot {
+                saved_screenshot = save_screenshot_png(gpu_dev, tex, screenshot_cstr)
+            }
+            running = false
+            break
+        }
+
+        // 6h. Zero-busy-wait event pump / VSync sleep
+        let wait_ms = frame_sync_wait_timeout_ms(frame_fed > 0, held_sync, skipped_idle)
+        if win != 0 {
+            if !unsafe { kova_term_window_wait_events(win, wait_ms) } ||
+                unsafe { kova_term_window_should_close(win) } {
+                running = false
+            }
+        } else {
+            unsafe { kova_term_host_sleep_ms(wait_ms) }
+        }
+    }
+
+    // 7. Clean teardown: reap/close PTY child (zero zombies) & release UI/GPU resources
+    unsafe {
+        if win != 0 { kova_term_window_destroy(win) }
+        kova_terminal_workbench_v3_destroy(wb)
+        kova_pty_actor_destroy(actor)
+        kova_terminal_renderer_v2_destroy(renderer)
+        let _ = kova_gpu_texture_release(gpu_dev, tex)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(gpu_dev)
+        kova_ui_host_destroy(ui_host)
+        if rgba_buf != 0 { kova_pty_pal_free(rgba_buf) }
+        if exit_code_box != 0 { kova_pty_pal_free(exit_code_box) }
+        if prev_title_buf != 0 { kova_pty_pal_free(prev_title_buf) }
+        if title_buf != 0 { kova_pty_pal_free(title_buf) }
+        if key_code_box != 0 { kova_pty_pal_free(key_code_box) }
+        if key_out_buf != 0 { kova_pty_pal_free(key_out_buf) }
+        if stats_ptr != 0 { kova_pty_pal_free(stats_ptr) }
+        if opts_ptr != 0 { kova_pty_pal_free(opts_ptr) }
+        if argv_ptrs != 0 { kova_pty_pal_free(argv_ptrs) }
+        if tex_ptr != 0 { kova_pty_pal_free(tex_ptr) }
+        if node_name_c != 0 { kova_pty_pal_free(node_name_c) }
+        if desc_ptr != 0 { kova_pty_pal_free(desc_ptr) }
+        if resize_out != 0 { kova_pty_pal_free(resize_out) }
+        if default_title_c != 0 { kova_pty_pal_free(default_title_c) }
+        if owned_shell_cstr != 0 { kova_pty_pal_free(owned_shell_cstr) }
+        if env_shell_buf != 0 { kova_pty_pal_free(env_shell_buf) }
+    }
+    return child_exit_code
+}
+
+// Preserved for standalone `kova check cmd/kova_terminal/main.kova`.
+fn main() {
+    let _ = run_headless_smoke()
 }
