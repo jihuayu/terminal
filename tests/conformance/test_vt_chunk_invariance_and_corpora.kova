@@ -1,0 +1,884 @@
+//! Pure-Kova VT Chunk-Split Invariance & 6 Golden Curated Corpora Suite
+//! (migrated from test_vt_chunk_invariance_and_corpora.cpp).
+//! Verifies 100% grid/scrollback/state FNV-64 identity across Whole, 1-Byte, and 3 Random-Chunk
+//! feeds for 5 protocol corpora and all 6 golden `.vt.esc` fixtures against `manifest.txt`.
+
+package tests.conformance.test_vt_chunk_invariance_and_corpora
+
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len}
+
+@repr(c)
+struct VtCellC {
+    codepoint: u32,
+    fg_rgb: u32,
+    bg_rgb: u32,
+    width: u8,
+    attrs: u8,
+    reserved: u16,
+}
+
+@repr(c)
+struct VtStateSnapshotC {
+    cols: u32,
+    rows: u32,
+    cursor_col: u32,
+    cursor_row: u32,
+    cursor_visible: bool,
+    alternate_screen: bool,
+    app_cursor_keys: bool,
+    bracketed_paste: bool,
+    focus_reporting: bool,
+    mouse_sgr_1006: bool,
+    sync_output_2026: bool,
+    frame_generation: u64,
+}
+
+@repr(c)
+struct ScrollbackStatsC {
+    active_lines: u32,
+    compressed_lines: u32,
+    active_bytes: u64,
+    evicted_lines: u64,
+    saved_compressed_bytes: u64,
+}
+
+@repr(c)
+struct OscSecurityPolicyC {
+    allow_osc52_write: bool,
+    allow_osc52_read: bool,
+    max_osc52_bytes: u32,
+    max_osc8_uri_bytes: u32,
+}
+
+struct ByteBuf {
+    ptr: usize = 0,
+    len: usize = 0,
+    cap: usize = 0,
+}
+
+struct CapturedSession {
+    state: VtStateSnapshotC = VtStateSnapshotC {
+        cols: 0, rows: 0, cursor_col: 0, cursor_row: 0,
+        cursor_visible: false, alternate_screen: false, app_cursor_keys: false,
+        bracketed_paste: false, focus_reporting: false, mouse_sgr_1006: false,
+        sync_output_2026: false, frame_generation: 0,
+    },
+    cells_ptr: usize = 0,
+    cells_len: usize = 0,
+    sb_active_lines: u32 = 0,
+    screen_hash: u64 = 0,
+    scrollback_hash: u64 = 0,
+    state_hash: u64 = 0,
+    title: ByteBuf = ByteBuf {},
+    bell_count: u32 = 0,
+    blocked_effects: u32 = 0,
+    authorized_clip: ByteBuf = ByteBuf {},
+    kitty_count: usize = 0,
+    kitty_resident: u64 = 0,
+}
+
+extern "c" fn kova_pty_pal_calloc(nmemb: usize, size: usize) -> usize
+extern "c" fn kova_pty_pal_free(ptr: usize) -> void
+extern "c" fn kova_pal_free(ptr: usize) -> void
+extern "c" fn kova_pal_fs_read_file(path_utf8: usize, out_len: usize) -> usize
+extern "c" fn realloc(ptr: usize, size: usize) -> usize
+extern "c" fn memset(dst: usize, c: i32, n: usize) -> usize
+extern "c" fn memcmp(a: usize, b: usize, n: usize) -> i32
+
+extern "c" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
+extern "c" fn kova_vt_session_destroy(vt: usize) -> void
+extern "c" fn kova_vt_session_set_osc_policy(vt: usize, pol: usize) -> void
+extern "c" fn kova_vt_session_feed(vt: usize, data: usize, len: usize) -> bool
+extern "c" fn kova_vt_session_snapshot_state(vt: usize, out_state: usize) -> bool
+extern "c" fn kova_vt_session_read_row(vt: usize, row: u32, out_cells: usize, cap: u32) -> bool
+extern "c" fn kova_vt_session_scrollback_stats(vt: usize, out_stats: usize) -> bool
+extern "c" fn kova_vt_session_read_scrollback_row(vt: usize, idx: u32, out_cells: usize, cap: u32) -> bool
+extern "c" fn kova_vt_session_window_title(vt: usize, out_buf: usize, cap: usize) -> usize
+extern "c" fn kova_vt_session_bell_count(vt: usize) -> u32
+extern "c" fn kova_vt_session_blocked_effects_count(vt: usize) -> u32
+extern "c" fn kova_vt_session_last_authorized_clipboard(vt: usize, out_buf: usize, cap: usize) -> usize
+extern "c" fn kova_vt_session_kitty_image_count(vt: usize) -> usize
+extern "c" fn kova_vt_session_kitty_resident_bytes(vt: usize) -> u64
+
+@io
+fn buf_push(mut b: ByteBuf, v: u8) -> ByteBuf {
+    if b.len + 1 >= b.cap {
+        let ncap: usize = if b.cap == 0 { 128 } else { b.cap * 2 }
+        let p = unsafe { if b.ptr == 0 { kova_pty_pal_calloc(1, ncap) } else { realloc(b.ptr, ncap) } }
+        b.ptr = p
+        b.cap = ncap
+    }
+    unsafe {
+        ptr_store[u8](builtin.bitcast[i64](b.ptr), builtin.bitcast[i64](b.len), v)
+        ptr_store[u8](builtin.bitcast[i64](b.ptr), builtin.bitcast[i64](b.len + 1), 0)
+    }
+    b.len = b.len + 1
+    return b
+}
+
+@io
+fn buf_append_str(mut b: ByteBuf, s: String) -> ByteBuf {
+    let ni: i64 = byte_len(s)
+    let mut i: i64 = 0
+    while i < ni {
+        b = buf_push(b, builtin.truncate[u8](byte_at(s, i)))
+        i = i + 1
+    }
+    return b
+}
+
+@io
+fn buf_free(b: ByteBuf) -> void {
+    if b.ptr != 0 { unsafe { kova_pty_pal_free(b.ptr) } }
+}
+
+@io
+fn cap_free(c: CapturedSession) -> void {
+    if c.cells_ptr != 0 { unsafe { kova_pty_pal_free(c.cells_ptr) } }
+    buf_free(c.title)
+    buf_free(c.authorized_clip)
+}
+
+fn buf_eq_buf(a: ByteBuf, b: ByteBuf) -> bool {
+    if a.len != b.len { return false }
+    if a.len == 0 { return true }
+    return unsafe { memcmp(a.ptr, b.ptr, a.len) } == 0
+}
+
+fn buf_eq_lit(a: ByteBuf, lit: String) -> bool {
+    let ln: usize = builtin.bitcast[usize](byte_len(lit))
+    if a.len != ln { return false }
+    let mut i: usize = 0
+    unsafe {
+        while i < ln {
+            if ptr_load[u8](builtin.bitcast[i64](a.ptr), builtin.bitcast[i64](i)) !=
+                builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](i))) {
+                return false
+            }
+            i = i + 1
+        }
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv_u8(h: u64, v: u8) -> u64 {
+    return (h ^ (v as u64)).wrapping_mul(1099511628211)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv_u16(h: u64, v: u16) -> u64 {
+    let h1 = fnv_u8(h, builtin.truncate[u8](v & 255))
+    return fnv_u8(h1, builtin.truncate[u8]((v >> 8) & 255))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv_u32(h: u64, v: u32) -> u64 {
+    let h1 = fnv_u16(h, builtin.truncate[u16](v & 0xffff))
+    return fnv_u16(h1, builtin.truncate[u16]((v >> 16) & 0xffff))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv_u64(h: u64, v: u64) -> u64 {
+    let h1 = fnv_u32(h, builtin.truncate[u32](v & 0xffffffff))
+    return fnv_u32(h1, builtin.truncate[u32]((v >> 32) & 0xffffffff))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv_bool(h: u64, b: bool) -> u64 {
+    return fnv_u8(h, if b { 1 } else { 0 })
+}
+
+fn fnv_bytes(mut h: u64, ptr: usize, n: usize) -> u64 {
+    let mut i: usize = 0
+    unsafe {
+        while i < n {
+            h = fnv_u8(h, ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i)))
+            i = i + 1
+        }
+    }
+    return h
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv_cell(mut h: u64, c: VtCellC) -> u64 {
+    h = fnv_u32(h, c.codepoint)
+    h = fnv_u32(h, c.fg_rgb)
+    h = fnv_u32(h, c.bg_rgb)
+    h = fnv_u8(h, c.width)
+    h = fnv_u8(h, c.attrs)
+    h = fnv_u16(h, c.reserved)
+    return h
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn xorshift_step(st: u64) -> (u64, u64) {
+    let mut x: u64 = if st == 0 { 0x9e3779b97f4a7c15 } else { st }
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    let out: u64 = x.wrapping_mul(0x2545f4914f6cdd1d)
+    return (x, out)
+}
+
+@io
+fn capture_session(vt: usize) -> (CapturedSession, bool) {
+    let st_box = unsafe { kova_pty_pal_calloc(1, 64) }
+    let ok_st = unsafe { kova_vt_session_snapshot_state(vt, st_box) }
+    let state = unsafe { ptr_load[VtStateSnapshotC](builtin.bitcast[i64](st_box), 0) }
+    unsafe { kova_pty_pal_free(st_box) }
+    if !ok_st { return (CapturedSession {}, false) }
+
+    let total: usize = (state.cols as usize) * (state.rows as usize)
+    let cells_ptr = unsafe { kova_pty_pal_calloc(total, 16) }
+    let mut sh: u64 = 14695981039346656037
+    let mut r: u32 = 0
+    while r < state.rows {
+        let row_ptr = cells_ptr.wrapping_add(((r as usize) * (state.cols as usize)) * 16)
+        if !(unsafe { kova_vt_session_read_row(vt, r, row_ptr, state.cols) }) {
+            unsafe { kova_pty_pal_free(cells_ptr) }
+            return (CapturedSession {}, false)
+        }
+        let mut c: u32 = 0
+        while c < state.cols {
+            let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row_ptr), c as i64) }
+            sh = fnv_cell(sh, cell)
+            c = c + 1
+        }
+        r = r + 1
+    }
+
+    let sb_box = unsafe { kova_pty_pal_calloc(1, 64) }
+    let ok_sb = unsafe { kova_vt_session_scrollback_stats(vt, sb_box) }
+    let sb = unsafe { ptr_load[ScrollbackStatsC](builtin.bitcast[i64](sb_box), 0) }
+    unsafe { kova_pty_pal_free(sb_box) }
+    if !ok_sb {
+        unsafe { kova_pty_pal_free(cells_ptr) }
+        return (CapturedSession {}, false)
+    }
+
+    let mut sbh: u64 = 14695981039346656037
+    sbh = fnv_u32(sbh, sb.active_lines)
+    sbh = fnv_u64(sbh, sb.evicted_lines)
+    let sb_row_ptr = unsafe { kova_pty_pal_calloc(state.cols as usize, 16) }
+    let mut si: u32 = 0
+    while si < sb.active_lines {
+        unsafe { let _ = memset(sb_row_ptr, 0, (state.cols as usize) * 16) }
+        if unsafe { kova_vt_session_read_scrollback_row(vt, si, sb_row_ptr, state.cols) } {
+            let mut c: u32 = 0
+            while c < state.cols {
+                let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sb_row_ptr), c as i64) }
+                sbh = fnv_cell(sbh, cell)
+                c = c + 1
+            }
+        }
+        si = si + 1
+    }
+    unsafe { kova_pty_pal_free(sb_row_ptr) }
+
+    let tbuf = unsafe { kova_pty_pal_calloc(1, 512) }
+    let tlen_raw = unsafe { kova_vt_session_window_title(vt, tbuf, 512) }
+    let tlen: usize = if tlen_raw < 512 { tlen_raw } else { 511 }
+    let title = ByteBuf { ptr: tbuf, len: tlen, cap: 512 }
+
+    let bell_count = unsafe { kova_vt_session_bell_count(vt) }
+    let blocked_effects = unsafe { kova_vt_session_blocked_effects_count(vt) }
+
+    let cbuf = unsafe { kova_pty_pal_calloc(1, 512) }
+    let clen_raw = unsafe { kova_vt_session_last_authorized_clipboard(vt, cbuf, 512) }
+    let clen: usize = if clen_raw < 512 { clen_raw } else { 511 }
+    let auth_clip = ByteBuf { ptr: cbuf, len: clen, cap: 512 }
+
+    let kitty_count = unsafe { kova_vt_session_kitty_image_count(vt) }
+    let kitty_resident = unsafe { kova_vt_session_kitty_resident_bytes(vt) }
+
+    let mut sth: u64 = 14695981039346656037
+    sth = fnv_u32(sth, state.cols)
+    sth = fnv_u32(sth, state.rows)
+    sth = fnv_u32(sth, state.cursor_col)
+    sth = fnv_u32(sth, state.cursor_row)
+    sth = fnv_bool(sth, state.cursor_visible)
+    sth = fnv_bool(sth, state.alternate_screen)
+    sth = fnv_bool(sth, state.app_cursor_keys)
+    sth = fnv_bool(sth, state.bracketed_paste)
+    sth = fnv_bool(sth, state.focus_reporting)
+    sth = fnv_bool(sth, state.mouse_sgr_1006)
+    sth = fnv_bool(sth, state.sync_output_2026)
+    sth = fnv_u32(sth, bell_count)
+    sth = fnv_u32(sth, blocked_effects)
+    sth = fnv_bytes(sth, title.ptr, title.len)
+    sth = fnv_bytes(sth, auth_clip.ptr, auth_clip.len)
+    sth = fnv_u64(sth, kitty_count as u64)
+    sth = fnv_u64(sth, kitty_resident)
+
+    return (CapturedSession {
+        state: state,
+        cells_ptr: cells_ptr,
+        cells_len: total,
+        sb_active_lines: sb.active_lines,
+        screen_hash: sh,
+        scrollback_hash: sbh,
+        state_hash: sth,
+        title: title,
+        bell_count: bell_count,
+        blocked_effects: blocked_effects,
+        authorized_clip: auth_clip,
+        kitty_count: kitty_count,
+        kitty_resident: kitty_resident,
+    }, true)
+}
+
+@io
+fn run_corpus(
+    cols: u32,
+    rows: u32,
+    allow_w: bool,
+    allow_r: bool,
+    data_ptr: usize,
+    data_len: usize,
+    mode: u32,
+    seed: u64,
+) -> (CapturedSession, bool) {
+    let vt = unsafe { kova_vt_session_create(cols, rows) }
+    if vt == 0 { return (CapturedSession {}, false) }
+    if allow_w || allow_r {
+        let pol_box = unsafe { kova_pty_pal_calloc(1, 32) }
+        unsafe {
+            ptr_store[OscSecurityPolicyC](builtin.bitcast[i64](pol_box), 0, OscSecurityPolicyC {
+                allow_osc52_write: allow_w,
+                allow_osc52_read: allow_r,
+                max_osc52_bytes: 65536,
+                max_osc8_uri_bytes: 2048,
+            })
+            kova_vt_session_set_osc_policy(vt, pol_box)
+            kova_pty_pal_free(pol_box)
+        }
+    }
+    let mut ok = true
+    if mode == 0 {
+        ok = unsafe { kova_vt_session_feed(vt, data_ptr, data_len) }
+    } else if mode == 1 {
+        let mut i: usize = 0
+        while i < data_len && ok {
+            ok = unsafe { kova_vt_session_feed(vt, data_ptr.wrapping_add(i), 1) }
+            i = i + 1
+        }
+    } else {
+        let mut rng = seed
+        let mut pos: usize = 0
+        while pos < data_len && ok {
+            let (rng2, rv) = xorshift_step(rng)
+            rng = rng2
+            let mut chunk: usize = 1 + builtin.bitcast[usize](rv % 67)
+            if pos + chunk > data_len { chunk = data_len - pos }
+            ok = unsafe { kova_vt_session_feed(vt, data_ptr.wrapping_add(pos), chunk) }
+            pos = pos + chunk
+        }
+    }
+    if !ok {
+        unsafe { kova_vt_session_destroy(vt) }
+        return (CapturedSession {}, false)
+    }
+    let (cap, cap_ok) = capture_session(vt)
+    unsafe { kova_vt_session_destroy(vt) }
+    return (cap, cap_ok)
+}
+
+fn sessions_identical(a: CapturedSession, b: CapturedSession) -> bool {
+    if a.state.cols != b.state.cols || a.state.rows != b.state.rows { return false }
+    if a.state.cursor_row != b.state.cursor_row || a.state.cursor_col != b.state.cursor_col ||
+        a.state.cursor_visible != b.state.cursor_visible { return false }
+    if a.state.alternate_screen != b.state.alternate_screen ||
+        a.state.app_cursor_keys != b.state.app_cursor_keys ||
+        a.state.bracketed_paste != b.state.bracketed_paste ||
+        a.state.focus_reporting != b.state.focus_reporting ||
+        a.state.mouse_sgr_1006 != b.state.mouse_sgr_1006 ||
+        a.state.sync_output_2026 != b.state.sync_output_2026 { return false }
+    if a.cells_len != b.cells_len { return false }
+    let mut i: usize = 0
+    unsafe {
+        while i < a.cells_len {
+            let ca = ptr_load[VtCellC](builtin.bitcast[i64](a.cells_ptr), builtin.bitcast[i64](i))
+            let cb = ptr_load[VtCellC](builtin.bitcast[i64](b.cells_ptr), builtin.bitcast[i64](i))
+            if ca.codepoint != cb.codepoint || ca.fg_rgb != cb.fg_rgb || ca.bg_rgb != cb.bg_rgb ||
+                ca.width != cb.width || ca.attrs != cb.attrs || ca.reserved != cb.reserved {
+                return false
+            }
+            i = i + 1
+        }
+    }
+    if a.screen_hash != b.screen_hash || a.scrollback_hash != b.scrollback_hash ||
+        a.sb_active_lines != b.sb_active_lines { return false }
+    if !buf_eq_buf(a.title, b.title) || a.bell_count != b.bell_count ||
+        a.blocked_effects != b.blocked_effects || !buf_eq_buf(a.authorized_clip, b.authorized_clip) {
+        return false
+    }
+    if a.kitty_count != b.kitty_count || a.kitty_resident != b.kitty_resident ||
+        a.state_hash != b.state_hash { return false }
+    return true
+}
+
+@io
+fn verify_chunk_invariance(
+    cols: u32,
+    rows: u32,
+    allow_w: bool,
+    allow_r: bool,
+    data_ptr: usize,
+    data_len: usize,
+) -> (CapturedSession, bool) {
+    let (ref_cap, ok_ref) = run_corpus(cols, rows, allow_w, allow_r, data_ptr, data_len, 0, 0)
+    if !ok_ref { return (ref_cap, false) }
+
+    let (one_b, ok_1b) = run_corpus(cols, rows, allow_w, allow_r, data_ptr, data_len, 1, 0)
+    let id_1b = ok_1b && sessions_identical(ref_cap, one_b)
+    cap_free(one_b)
+    if !id_1b { cap_free(ref_cap); return (CapturedSession {}, false) }
+
+    let mut si: u32 = 0
+    while si < 3 {
+        let seed: u64 = if si == 0 {
+            0x1111222233334444
+        } else if si == 1 {
+            0xabcdef0123456789
+        } else {
+            0xfedcba9876543210
+        }
+        let (rnd, ok_r) = run_corpus(cols, rows, allow_w, allow_r, data_ptr, data_len, 2, seed)
+        let id_r = ok_r && sessions_identical(ref_cap, rnd)
+        cap_free(rnd)
+        if !id_r { cap_free(ref_cap); return (CapturedSession {}, false) }
+        si = si + 1
+    }
+    return (ref_cap, true)
+}
+
+@io
+fn test_protocol_corpora_invariance() -> bool {
+    // 1. UTF-8 / CJK / Emoji ZWJ / Combining marks + 30 scroll rows
+    let mut b1 = buf_append_str(ByteBuf {}, "\x1b[2J\x1b[HASCII + 中文终端 + 日本語 + 한국어\r\nEmoji: 🚀🔥✨ ZWJ: 👨‍👩‍👧‍👦 👩‍💻\r\nCombining: e\xcc\x81 a\xcc\x88 n\xcc\x83 EndLine!\r\n")
+    let mut i: i64 = 0
+    while i < 30 {
+        b1 = buf_append_str(b1, "ScrollRow ")
+        b1 = buf_append_str(b1, fmt_i64(i))
+        b1 = buf_append_str(b1, " 测试🚀\r\n")
+        i = i + 1
+    }
+    let (c1, ok1) = verify_chunk_invariance(60, 12, false, false, b1.ptr, b1.len)
+    cap_free(c1)
+    buf_free(b1)
+    if !ok1 { println("FAIL: proto_utf8_cjk_emoji_zwj"); return false }
+
+    // 2. 24-bit TrueColor SGR + 256-color + attributes
+    let mut b2 = buf_append_str(ByteBuf {}, "\x1b[2J\x1b[H")
+    let mut r: i64 = 0
+    while r < 16 {
+        let mut c: i64 = 0
+        while c < 10 {
+            let rr = (r * 16 + c * 7) & 255
+            let gg = (c * 25 + r * 5) & 255
+            let bb = (255 - r * 12) & 255
+            b2 = buf_append_str(b2, "\x1b[1;3;4;38;2;")
+            b2 = buf_append_str(b2, fmt_i64(rr))
+            b2 = buf_append_str(b2, ";")
+            b2 = buf_append_str(b2, fmt_i64(gg))
+            b2 = buf_append_str(b2, ";")
+            b2 = buf_append_str(b2, fmt_i64(bb))
+            b2 = buf_append_str(b2, ";48;5;")
+            b2 = buf_append_str(b2, fmt_i64((r * 10 + c) % 256))
+            b2 = buf_append_str(b2, "mX")
+            c = c + 1
+        }
+        b2 = buf_append_str(b2, "\x1b[0m\r\n")
+        r = r + 1
+    }
+    let (c2, ok2) = verify_chunk_invariance(80, 24, false, false, b2.ptr, b2.len)
+    cap_free(c2)
+    buf_free(b2)
+    if !ok2 { println("FAIL: proto_truecolor_sgr"); return false }
+
+    // 3. DEC modes, margins, alt-screen roundtrip
+    let b3 = buf_append_str(ByteBuf {}, "\x1b[2J\x1b[HPrimaryTop\r\n\x1b[?1h\x1b[?2004h\x1b[?1004h\x1b[?1006h\x1b[?2026h\x1b[?1049h\x1b[2;10r\x1b[2;1HAltRow2\r\nAltRow3\x1b[r\x1b[?1049l\x1b[?25l\x1b[?2026lPrimaryAfterAlt\r\n")
+    let (c3, ok3) = verify_chunk_invariance(80, 24, false, false, b3.ptr, b3.len)
+    cap_free(c3)
+    buf_free(b3)
+    if !ok3 { println("FAIL: proto_dec_modes_margins_alt"); return false }
+
+    // 4. Kitty Graphics Base64 chunked payload (m=1 -> m=0)
+    let mut b4 = buf_append_str(ByteBuf {}, "\x1b[2J\x1b[HBeforeKitty\r\n\x1b_Ga=T,f=32,s=4,v=2,c=2,r=1,i=7,m=1;////////////////////////\x1b\\")
+    b4 = buf_append_str(b4, "\x1b_Gm=0;AAAAAAAAAAAAAAAAAAA=\x1b\\AfterKitty")
+    let (c4, ok4) = verify_chunk_invariance(80, 24, false, false, b4.ptr, b4.len)
+    let ok4_k = ok4 && c4.kitty_count == 1 && c4.kitty_resident == 32
+    cap_free(c4)
+    buf_free(b4)
+    if !ok4_k { println("FAIL: proto_kitty_chunked"); return false }
+
+    // 5. OSC 0/2/7/8/52/133 + CSI DSR
+    let mut b5 = buf_append_str(ByteBuf {}, "\x1b]0;Kova Invariance Title")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "\x1b]7;file://localhost/tmp/project")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "\x1b]133;A")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "$ \x1b]133;B")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "echo ok\r\n\x1b]133;C")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "\x1b]8;;https://kova.dev/spec")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "LINK\x1b]8;;")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, " \x1b]8;;javascript:alert(1)")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "BAD\x1b]8;;")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "\r\n\x1b]52;c;SGVsbG8gT1NDNTI=")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "\x1b]52;c;?")
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "\x1b]133;D;0")
+    b5 = buf_push(b5, 7)
+    b5 = buf_push(b5, 7)
+    b5 = buf_append_str(b5, "\x1b[6n")
+    let (c5, ok5) = verify_chunk_invariance(80, 24, true, false, b5.ptr, b5.len)
+    let ok5_all = ok5 && buf_eq_lit(c5.title, "Kova Invariance Title") &&
+        buf_eq_lit(c5.authorized_clip, "SGVsbG8gT1NDNTI=") &&
+        c5.blocked_effects >= 2
+    cap_free(c5)
+    buf_free(b5)
+    if !ok5_all { println("FAIL: proto_osc_52_7_8_133_csi"); return false }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn hex_val(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48) as i32 }
+    if c >= 97 && c <= 102 { return 10 + ((c - 97) as i32) }
+    if c >= 65 && c <= 70 { return 10 + ((c - 65) as i32) }
+    return -1
+}
+
+@io
+fn load_escaped_fixture(path_ptr: usize) -> (ByteBuf, bool) {
+    let lbox = unsafe { kova_pty_pal_calloc(1, 8) }
+    let raw = unsafe { kova_pal_fs_read_file(path_ptr, lbox) }
+    let raw_len = unsafe { ptr_load[usize](builtin.bitcast[i64](lbox), 0) }
+    unsafe { kova_pty_pal_free(lbox) }
+    if raw == 0 { return (ByteBuf {}, false) }
+
+    let mut out = ByteBuf {}
+    let mut pos: usize = 0
+    unsafe {
+        while pos < raw_len {
+            let line_start = pos
+            while pos < raw_len && ptr_load[u8](builtin.bitcast[i64](raw), builtin.bitcast[i64](pos)) != 10 {
+                pos = pos + 1
+            }
+            let mut line_end = pos
+            if pos < raw_len { pos = pos + 1 }
+            if line_end > line_start && ptr_load[u8](builtin.bitcast[i64](raw), builtin.bitcast[i64](line_end - 1)) == 13 {
+                line_end = line_end - 1
+            }
+            if line_end == line_start || ptr_load[u8](builtin.bitcast[i64](raw), builtin.bitcast[i64](line_start)) == 35 {
+                continue
+            }
+            let mut i = line_start
+            while i < line_end {
+                let ch = ptr_load[u8](builtin.bitcast[i64](raw), builtin.bitcast[i64](i))
+                if ch == 92 && (i + 1) < line_end {
+                    let nxt = ptr_load[u8](builtin.bitcast[i64](raw), builtin.bitcast[i64](i + 1))
+                    if nxt == 120 && (i + 3) < line_end { // \xHH
+                        let hi = hex_val(ptr_load[u8](builtin.bitcast[i64](raw), builtin.bitcast[i64](i + 2)))
+                        let lo = hex_val(ptr_load[u8](builtin.bitcast[i64](raw), builtin.bitcast[i64](i + 3)))
+                        if hi >= 0 && lo >= 0 {
+                            out = buf_push(out, builtin.truncate[u8]((hi << 4) | lo))
+                            i = i + 4
+                            continue
+                        }
+                    } else if nxt == 114 { // \r
+                        out = buf_push(out, 13)
+                        i = i + 2
+                        continue
+                    } else if nxt == 110 { // \n
+                        out = buf_push(out, 10)
+                        i = i + 2
+                        continue
+                    } else if nxt == 116 { // \t
+                        out = buf_push(out, 9)
+                        i = i + 2
+                        continue
+                    } else if nxt == 92 { // \\
+                        out = buf_push(out, 92)
+                        i = i + 2
+                        continue
+                    }
+                }
+                out = buf_push(out, ch)
+                i = i + 1
+            }
+        }
+        kova_pal_free(raw)
+    }
+    return (out, true)
+}
+
+fn skip_ws(p: usize, mut i: usize, end: usize) -> usize {
+    unsafe {
+        while i < end {
+            let c = ptr_load[u8](builtin.bitcast[i64](p), builtin.bitcast[i64](i))
+            if c != 32 && c != 9 { break }
+            i = i + 1
+        }
+    }
+    return i
+}
+
+fn next_tok_end(p: usize, mut i: usize, end: usize) -> usize {
+    unsafe {
+        while i < end {
+            let c = ptr_load[u8](builtin.bitcast[i64](p), builtin.bitcast[i64](i))
+            if c == 32 || c == 9 { break }
+            i = i + 1
+        }
+    }
+    return i
+}
+
+fn parse_dec_u64(p: usize, start: usize, end: usize) -> u64 {
+    let mut v: u64 = 0
+    let mut i = start
+    unsafe {
+        while i < end {
+            let c = ptr_load[u8](builtin.bitcast[i64](p), builtin.bitcast[i64](i))
+            if c < 48 || c > 57 { break }
+            v = v * 10 + ((c - 48) as u64)
+            i = i + 1
+        }
+    }
+    return v
+}
+
+fn parse_hex_u64(p: usize, start: usize, end: usize) -> u64 {
+    let mut v: u64 = 0
+    let mut i = start
+    unsafe {
+        while i < end {
+            let hv = hex_val(ptr_load[u8](builtin.bitcast[i64](p), builtin.bitcast[i64](i)))
+            if hv < 0 { break }
+            v = (v << 4) | builtin.bitcast[u64](hv as i64)
+            i = i + 1
+        }
+    }
+    return v
+}
+
+fn semantic_check_fixture(name: ByteBuf, cap: CapturedSession) -> bool {
+    if buf_eq_lit(name, "neovim_tui.vt.esc") {
+        return cap.state.alternate_screen && cap.state.app_cursor_keys &&
+            cap.state.mouse_sgr_1006 && cap.state.bracketed_paste && !cap.state.sync_output_2026
+    } else if buf_eq_lit(name, "less_pager.vt.esc") {
+        if cap.state.alternate_screen || cap.state.app_cursor_keys { return false }
+        let c0 = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](cap.cells_ptr), 0) }
+        let c1 = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](cap.cells_ptr), 1) }
+        return c0.codepoint == 80 && c1.codepoint == 82 // 'P', 'R'
+    } else if buf_eq_lit(name, "btop_dashboard.vt.esc") {
+        if !cap.state.alternate_screen || cap.state.cursor_visible { return false }
+        let mut i: usize = 0
+        unsafe {
+            while i < cap.cells_len {
+                let cp = ptr_load[VtCellC](builtin.bitcast[i64](cap.cells_ptr), builtin.bitcast[i64](i)).codepoint
+                if cp >= 0x2800 && cp <= 0x28ff { return true }
+                i = i + 1
+            }
+        }
+        return false
+    } else if buf_eq_lit(name, "tmux_multipane.vt.esc") {
+        let c39 = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](cap.cells_ptr), 39) }
+        return c39.codepoint == 0x2502
+    } else if buf_eq_lit(name, "vttest_core.vt.esc") {
+        let c0 = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](cap.cells_ptr), 0) }
+        return !cap.state.alternate_screen && c0.codepoint == 61 // '='
+    } else if buf_eq_lit(name, "zsh_line_edit.vt.esc") {
+        return !cap.state.alternate_screen
+    }
+    return true
+}
+
+@io
+fn test_golden_fixtures(fixtures_dir: ByteBuf) -> bool {
+    let mut mpath = ByteBuf {}
+    let mut j: usize = 0
+    unsafe {
+        while j < fixtures_dir.len {
+            mpath = buf_push(mpath, ptr_load[u8](builtin.bitcast[i64](fixtures_dir.ptr), builtin.bitcast[i64](j)))
+            j = j + 1
+        }
+    }
+    mpath = buf_append_str(mpath, "/manifest.txt")
+    let lbox = unsafe { kova_pty_pal_calloc(1, 8) }
+    let mraw = unsafe { kova_pal_fs_read_file(mpath.ptr, lbox) }
+    let mlen = unsafe { ptr_load[usize](builtin.bitcast[i64](lbox), 0) }
+    unsafe { kova_pty_pal_free(lbox) }
+    buf_free(mpath)
+    if mraw == 0 {
+        println("FAIL: could not load manifest.txt")
+        return false
+    }
+
+    let mut pos: usize = 0
+    let mut entry_count: u32 = 0
+    let mut ok = true
+    unsafe {
+        while pos < mlen && ok {
+            let ls = pos
+            while pos < mlen && ptr_load[u8](builtin.bitcast[i64](mraw), builtin.bitcast[i64](pos)) != 10 {
+                pos = pos + 1
+            }
+            let mut le = pos
+            if pos < mlen { pos = pos + 1 }
+            if le > ls && ptr_load[u8](builtin.bitcast[i64](mraw), builtin.bitcast[i64](le - 1)) == 13 {
+                le = le - 1
+            }
+            if le == ls || ptr_load[u8](builtin.bitcast[i64](mraw), builtin.bitcast[i64](ls)) == 35 {
+                continue
+            }
+
+            // Parse 10 space-separated tokens:
+            // name cols rows byte_len cursor_row cursor_col alt screen_hash scrollback_hash state_hash
+            let t0s = skip_ws(mraw, ls, le); let t0e = next_tok_end(mraw, t0s, le)
+            let t1s = skip_ws(mraw, t0e, le); let t1e = next_tok_end(mraw, t1s, le)
+            let t2s = skip_ws(mraw, t1e, le); let t2e = next_tok_end(mraw, t2s, le)
+            let t3s = skip_ws(mraw, t2e, le); let t3e = next_tok_end(mraw, t3s, le)
+            let t4s = skip_ws(mraw, t3e, le); let t4e = next_tok_end(mraw, t4s, le)
+            let t5s = skip_ws(mraw, t4e, le); let t5e = next_tok_end(mraw, t5s, le)
+            let t6s = skip_ws(mraw, t5e, le); let t6e = next_tok_end(mraw, t6s, le)
+            let t7s = skip_ws(mraw, t6e, le); let t7e = next_tok_end(mraw, t7s, le)
+            let t8s = skip_ws(mraw, t7e, le); let t8e = next_tok_end(mraw, t8s, le)
+            let t9s = skip_ws(mraw, t8e, le); let t9e = next_tok_end(mraw, t9s, le)
+            if t9s >= t9e { ok = false; break }
+
+            let mut name = ByteBuf {}
+            let mut k = t0s
+            while k < t0e {
+                name = buf_push(name, ptr_load[u8](builtin.bitcast[i64](mraw), builtin.bitcast[i64](k)))
+                k = k + 1
+            }
+            let cols = builtin.truncate[u32](parse_dec_u64(mraw, t1s, t1e))
+            let rows = builtin.truncate[u32](parse_dec_u64(mraw, t2s, t2e))
+            let exp_bytes = builtin.bitcast[usize](parse_dec_u64(mraw, t3s, t3e))
+            let exp_crow = builtin.truncate[u32](parse_dec_u64(mraw, t4s, t4e))
+            let exp_ccol = builtin.truncate[u32](parse_dec_u64(mraw, t5s, t5e))
+            let exp_alt = parse_dec_u64(mraw, t6s, t6e) != 0
+            let exp_sh = parse_hex_u64(mraw, t7s, t7e)
+            let exp_sbh = parse_hex_u64(mraw, t8s, t8e)
+            let exp_sth = parse_hex_u64(mraw, t9s, t9e)
+
+            let mut fpath = ByteBuf {}
+            let mut di: usize = 0
+            while di < fixtures_dir.len {
+                fpath = buf_push(fpath, ptr_load[u8](builtin.bitcast[i64](fixtures_dir.ptr), builtin.bitcast[i64](di)))
+                di = di + 1
+            }
+            fpath = buf_push(fpath, 47)
+            let mut ni: usize = 0
+            while ni < name.len {
+                fpath = buf_push(fpath, ptr_load[u8](builtin.bitcast[i64](name.ptr), builtin.bitcast[i64](ni)))
+                ni = ni + 1
+            }
+
+            let (bytes, loaded) = load_escaped_fixture(fpath.ptr)
+            buf_free(fpath)
+            if !loaded || bytes.len != exp_bytes {
+                buf_free(bytes)
+                buf_free(name)
+                ok = false
+                break
+            }
+
+            let (cap, inv_ok) = verify_chunk_invariance(cols, rows, false, false, bytes.ptr, bytes.len)
+            buf_free(bytes)
+            let match_ok = inv_ok &&
+                semantic_check_fixture(name, cap) &&
+                cap.state.cursor_row == exp_crow &&
+                cap.state.cursor_col == exp_ccol &&
+                cap.state.alternate_screen == exp_alt &&
+                cap.screen_hash == exp_sh &&
+                cap.scrollback_hash == exp_sbh &&
+                cap.state_hash == exp_sth
+            cap_free(cap)
+            buf_free(name)
+            if !match_ok {
+                ok = false
+                break
+            }
+            entry_count = entry_count + 1
+        }
+        kova_pal_free(mraw)
+    }
+    return ok && entry_count == 6
+}
+
+fn cstr_starts_with(p: usize, lit: String) -> bool {
+    let ni: i64 = byte_len(lit)
+    let mut i: i64 = 0
+    unsafe {
+        while i < ni {
+            let c = ptr_load[u8](builtin.bitcast[i64](p), i)
+            if c != builtin.truncate[u8](byte_at(lit, i)) { return false }
+            i = i + 1
+        }
+    }
+    return true
+}
+
+@export
+@io
+pub fn kova_test_main(argc: i32, argv: usize) -> i32 {
+    let mut fixtures_dir = buf_append_str(ByteBuf {}, "tests/fixtures")
+    let mut ai: i32 = 1
+    while ai < argc {
+        let argp = unsafe { ptr_load[usize](builtin.bitcast[i64](argv), ai as i64) }
+        if argp != 0 && cstr_starts_with(argp, "--fixtures=") {
+            buf_free(fixtures_dir)
+            fixtures_dir = ByteBuf {}
+            let mut k: usize = 11
+            unsafe {
+                while true {
+                    let c = ptr_load[u8](builtin.bitcast[i64](argp), builtin.bitcast[i64](k))
+                    if c == 0 { break }
+                    fixtures_dir = buf_push(fixtures_dir, c)
+                    k = k + 1
+                }
+            }
+        }
+        ai = ai + 1
+    }
+
+    let ok_proto = test_protocol_corpora_invariance()
+    let ok_golden = test_golden_fixtures(fixtures_dir)
+    buf_free(fixtures_dir)
+
+    if !ok_proto || !ok_golden {
+        println("kova_terminal_chunk_invariance_tests: FAILED")
+        return 1
+    }
+    println("kova_terminal_chunk_invariance_tests: ALL PASS (5 protocol corpora + 6 golden fixtures x 5 chunk modes)")
+    return 0
+}

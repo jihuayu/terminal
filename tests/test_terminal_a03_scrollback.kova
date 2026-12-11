@@ -1,0 +1,678 @@
+//! Pure-Kova Scrollback, Anti-Jump Pinning & Composite Viewport Suite (migrated from test_terminal_a03_scrollback.cpp).
+//! Preserves 100% of assertions across all 5 test scenarios:
+//!   1. Composite scrollback+primary stitching, clamping, GPU render diff & proportional scrollbar
+//!   2. Anti-jump pinning under 20,000+ streaming lines + arena compression + styled bulk bypass + capacity clamp
+//!   3. Cross-boundary selection & search highlight mapping across scrollback + primary stitch (v3 layers)
+//!   4. Alternate Screen immunity & snap-to-bottom on typing (ignoring SGR mouse reports)
+//!   5. Narrow resize while scrolled up with zero OOB
+
+import std.fmt.{println}
+import std.text.{byte_at, byte_len}
+
+const KOVA_SEARCH_RUNNING: u32 = 0
+
+@repr(c)
+struct VtCellC {
+    codepoint: u32,
+    fg_rgb: u32,
+    bg_rgb: u32,
+    width: u8,
+    attrs: u8,
+    reserved: u16,
+}
+
+@repr(c)
+struct ScrollbackStatsC {
+    active_lines: u32,
+    compressed_lines: u32,
+    active_bytes: u64,
+    evicted_lines: u64,
+    saved_compressed_bytes: u64,
+}
+
+@repr(c)
+struct VtSearchMatchC {
+    row_index: i32,
+    col_start: u32,
+    col_end: u32,
+}
+
+@repr(c)
+struct GpuTextureHandleC {
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    width: u32,
+    height: u32,
+}
+
+@repr(c)
+struct TerminalRenderOptsC {
+    cell_width_px: f32,
+    cell_height_px: f32,
+    font_size_px: f32,
+    padding_px: f32,
+    sel_start_col: i32,
+    sel_start_row: i32,
+    sel_end_col: i32,
+    sel_end_row: i32,
+}
+
+@repr(c)
+struct TerminalRenderV2StatsC {
+    bg_span_draws: u32,
+    glyph_draws: u32,
+    dirty_rows_painted: u32,
+    staging_slot_used: u32,
+    skipped_idle: bool,
+    held_by_sync_2026: bool,
+}
+
+@repr(c)
+struct TerminalV3LayerStatsC {
+    bg_draws: u32,
+    under_text_image_draws: u32,
+    glyph_draws: u32,
+    above_text_image_draws: u32,
+    selection_draws: u32,
+    cursor_draws: u32,
+}
+
+extern "c" fn exit(code: i32) -> void
+extern "c" fn memcmp(a: usize, b: usize, n: usize) -> i32
+extern "c" fn kova_pty_pal_calloc(n: usize, sz: usize) -> usize
+extern "c" fn kova_pty_pal_free(ptr: usize) -> void
+
+extern "c" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
+extern "c" fn kova_vt_session_destroy(session: usize) -> void
+extern "c" fn kova_vt_session_feed(session: usize, bytes: usize, len: usize) -> bool
+extern "c" fn kova_vt_session_resize(session: usize, cols: u32, rows: u32) -> bool
+extern "c" fn kova_vt_session_set_scrollback_budget(session: usize, max_lines: u32, max_bytes: u64) -> bool
+extern "c" fn kova_vt_session_scrollback_stats(session: usize, out_stats: usize) -> bool
+extern "c" fn kova_vt_session_idle_compress_scrollback(session: usize) -> u64
+extern "c" fn kova_vt_session_scroll_offset(session: usize) -> u32
+extern "c" fn kova_vt_session_set_scroll_offset(session: usize, offset: u32) -> u32
+extern "c" fn kova_vt_session_scroll_viewport(session: usize, delta_lines: i32) -> u32
+extern "c" fn kova_vt_session_snap_to_bottom(session: usize) -> bool
+extern "c" fn kova_vt_session_read_viewport_row(session: usize, vrow: u32, out_cells: usize, max_cells: usize) -> bool
+extern "c" fn kova_vt_session_scrollbar_metrics(
+        session: usize, vp_w: f32, vp_h: f32,
+        out_vis: usize, out_ty: usize, out_th: usize, out_ratio: usize,
+    ) -> bool
+extern "c" fn kova_vt_session_set_viewport_selection(session: usize, sr: i32, sc: u32, er: i32, ec: u32) -> bool
+extern "c" fn kova_vt_session_get_viewport_selection(session: usize, sr: usize, sc: usize, er: usize, ec: usize) -> bool
+extern "c" fn kova_vt_session_clear_viewport_selection(session: usize) -> void
+extern "c" fn kova_vt_session_set_search_highlights(session: usize, matches: usize, count: usize, active_idx: usize) -> bool
+extern "c" fn kova_vt_session_clear_search_highlights(session: usize) -> void
+
+extern "c" fn kova_vt_search_create(session: usize, needle: usize, len: usize) -> usize
+extern "c" fn kova_vt_search_destroy(q: usize) -> void
+extern "c" fn kova_vt_search_status(q: usize) -> u32
+extern "c" fn kova_vt_search_tick(q: usize, max_rows: u32) -> u32
+extern "c" fn kova_vt_search_match_count(q: usize) -> usize
+extern "c" fn kova_vt_search_get_match(q: usize, idx: usize, out_match: usize) -> bool
+
+extern "c" fn kova_ui_host_create(w: f32, h: f32) -> usize
+extern "c" fn kova_ui_host_destroy(host: usize) -> void
+extern "c" fn kova_gpu_device_create_for_host(host: usize) -> usize
+extern "c" fn kova_gpu_device_destroy(dev: usize) -> void
+extern "c" fn kova_glyph_atlas_create(w: u32, h: u32) -> usize
+extern "c" fn kova_glyph_atlas_destroy(atlas: usize) -> void
+extern "c" fn kova_gpu_texture_create(dev: usize, w: u32, h: u32, out_tex: usize) -> bool
+extern "c" fn kova_gpu_texture_release(dev: usize, tex: GpuTextureHandleC) -> void
+extern "c" fn kova_gpu_texture_readback_rgba(dev: usize, tex: GpuTextureHandleC, out_rgba: usize, len: usize) -> bool
+
+extern "c" fn kova_terminal_renderer_v2_create() -> usize
+extern "c" fn kova_terminal_renderer_v2_destroy(r2: usize) -> void
+extern "c" fn kova_terminal_renderer_v2_render_incremental(
+        r2: usize, dev: usize, tex: GpuTextureHandleC, atlas: usize, vt: usize, opts: usize,
+        now_ms: u64, sync_timeout_ms: u64, completed_fence: u64, submit_fence: u64, out_stats: usize,
+    ) -> bool
+extern "c" fn kova_terminal_render_v3_layers_to_texture(
+        dev: usize, tex: GpuTextureHandleC, atlas: usize, vt: usize, opts: usize,
+        blink_on: bool, out_stats: usize,
+    ) -> bool
+
+extern "c" fn kova_terminal_workbench_v3_create() -> usize
+extern "c" fn kova_terminal_workbench_v3_destroy(wb: usize) -> void
+extern "c" fn kova_terminal_workbench_v3_open_pane(wb: usize, pane_id: u64, tab_id: u64, vt: usize, role: u32) -> bool
+extern "c" fn kova_terminal_workbench_v3_send_input_to_owner(wb: usize, bytes: usize, len: usize) -> bool
+
+@io
+fn check(cond: bool, msg: String) -> void {
+    if !cond {
+        println("FAIL [terminal_a03_scrollback]: " + msg)
+        unsafe { exit(1) }
+    }
+}
+
+fn abs_f32(v: f32) -> f32 {
+    return if v < 0.0 { 0.0 - v } else { v }
+}
+
+fn buf_append_lit(dst: usize, cap: usize, mut pos: usize, lit: String) -> usize {
+    let n = builtin.bitcast[usize](byte_len(lit))
+    let mut i: usize = 0
+    while i < n && pos < cap {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](dst), builtin.bitcast[i64](pos), builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](i)))) }
+        pos = pos + 1
+        i = i + 1
+    }
+    return pos
+}
+
+fn buf_append_padded_dec(dst: usize, cap: usize, mut pos: usize, val: u32, width: u32) -> usize {
+    let mut div: u32 = 1
+    let mut w: u32 = 1
+    while w < width {
+        div = div * 10
+        w = w + 1
+    }
+    let mut rem = val
+    while div > 0 && pos < cap {
+        let d = (rem / div) % 10
+        unsafe { ptr_store[u8](builtin.bitcast[i64](dst), builtin.bitcast[i64](pos), builtin.truncate[u8](48 + d)) }
+        pos = pos + 1
+        div = div / 10
+    }
+    return pos
+}
+
+@io
+fn feed_lit(vt: usize, s: String) -> void {
+    let n = builtin.bitcast[usize](byte_len(s))
+    let p = unsafe { kova_pty_pal_calloc(n + 1, 1) }
+    let _ = buf_append_lit(p, n, 0, s)
+    let ok = unsafe { kova_vt_session_feed(vt, p, n) }
+    unsafe { kova_pty_pal_free(p) }
+    check(ok, "vt_session_feed succeeded")
+}
+
+@io
+fn feed_numbered_lines(vt: usize, start_idx: u32, count: u32, prefix: String) -> void {
+    let cap = (count as usize) * 24 + 64
+    let buf = unsafe { kova_pty_pal_calloc(cap, 1) }
+    let mut pos: usize = 0
+    let mut i: u32 = 0
+    while i < count {
+        pos = buf_append_lit(buf, cap, pos, prefix)
+        pos = buf_append_padded_dec(buf, cap, pos, start_idx + i, 5)
+        if (i + 1) < count {
+            pos = buf_append_lit(buf, cap, pos, "\r\n")
+        }
+        i = i + 1
+    }
+    let ok = unsafe { kova_vt_session_feed(vt, buf, pos) }
+    unsafe { kova_pty_pal_free(buf) }
+    check(ok, "feed_numbered_lines succeeded")
+}
+
+@io
+fn read_viewport_row_into(vt: usize, vrow: u32, cols: u32, out_buf: usize) -> usize {
+    let cells = unsafe { kova_pty_pal_calloc(cols as usize, builtin.bitcast[usize](sizeof[VtCellC]())) }
+    check(unsafe { kova_vt_session_read_viewport_row(vt, vrow, cells, cols as usize) }, "read_viewport_row succeeded")
+    let mut len: usize = 0
+    let mut c: u32 = 0
+    while c < cols {
+        let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](cells), c as i64) }
+        let ch: u8 = if cell.codepoint >= 32 && cell.codepoint < 127 { builtin.truncate[u8](cell.codepoint) } else { 32 }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out_buf), c as i64, ch) }
+        len = (c + 1) as usize
+        c = c + 1
+    }
+    while len > 0 && unsafe { ptr_load[u8](builtin.bitcast[i64](out_buf), builtin.bitcast[i64](len - 1)) } == 32 {
+        len = len - 1
+    }
+    unsafe { kova_pty_pal_free(cells) }
+    return len
+}
+
+fn buf_eq_lit(buf: usize, len: usize, lit: String) -> bool {
+    let n = builtin.bitcast[usize](byte_len(lit))
+    if len != n { return false }
+    let mut i: usize = 0
+    while i < n {
+        if unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i)) } != builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](i))) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn buf_starts_with_lit(buf: usize, len: usize, lit: String) -> bool {
+    let n = builtin.bitcast[usize](byte_len(lit))
+    if len < n { return false }
+    let mut i: usize = 0
+    while i < n {
+        if unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i)) } != builtin.truncate[u8](byte_at(lit, builtin.bitcast[i64](i))) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn buf_contains_lit(buf: usize, len: usize, needle: String) -> bool {
+    let n = builtin.bitcast[usize](byte_len(needle))
+    if n == 0 { return true }
+    if len < n { return false }
+    let limit = len - n
+    let mut i: usize = 0
+    while i <= limit {
+        let mut j: usize = 0
+        let mut ok = true
+        while j < n {
+            if unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i + j)) } != builtin.truncate[u8](byte_at(needle, builtin.bitcast[i64](j))) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// 1. Composite scrollback+primary stitching, clamping, GPU render diff & proportional scrollbar
+@io
+fn test_composite_stitch_and_scrollbar_render() -> void {
+    let cols: u32 = 60
+    let rows: u32 = 10
+    let vt = unsafe { kova_vt_session_create(cols, rows) }
+    check(vt != 0, "create vt session")
+
+    feed_numbered_lines(vt, 0, 50, "LINE-")
+
+    let sb_stats_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[ScrollbackStatsC]())) }
+    check(unsafe { kova_vt_session_scrollback_stats(vt, sb_stats_p) }, "scrollback stats")
+    let sb_stats = unsafe { ptr_load[ScrollbackStatsC](builtin.bitcast[i64](sb_stats_p), 0) }
+    check(sb_stats.active_lines == 40, "40 lines pushed to scrollback")
+    check(unsafe { kova_vt_session_scroll_offset(vt) } == 0, "initial scroll offset is 0")
+
+    let rbuf = unsafe { kova_pty_pal_calloc(128, 1) }
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 0, cols, rbuf), "LINE-00040"), "offset=0 row 0 is LINE-00040")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 9, cols, rbuf), "LINE-00049"), "offset=0 row 9 is LINE-00049")
+
+    check(unsafe { kova_vt_session_scroll_viewport(vt, 5) } == 5, "scroll up 5 lines")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 0, cols, rbuf), "LINE-00035"), "offset=5 row 0 is LINE-00035")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 4, cols, rbuf), "LINE-00039"), "offset=5 row 4 is LINE-00039")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 5, cols, rbuf), "LINE-00040"), "offset=5 row 5 is LINE-00040")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 9, cols, rbuf), "LINE-00044"), "offset=5 row 9 is LINE-00044")
+
+    check(unsafe { kova_vt_session_set_scroll_offset(vt, 999999) } == 40, "clamp scroll offset to 40")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 0, cols, rbuf), "LINE-00000"), "offset=40 row 0 is LINE-00000")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 9, cols, rbuf), "LINE-00009"), "offset=40 row 9 is LINE-00009")
+
+    let vis_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    let ty_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    let th_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    let ratio_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    check(unsafe { kova_vt_session_scrollbar_metrics(vt, 640.0, 240.0, vis_p, ty_p, th_p, ratio_p) },
+        "scrollbar metrics at top")
+    let vis_top = unsafe { ptr_load[bool](builtin.bitcast[i64](vis_p), 0) }
+    let ty_top = unsafe { ptr_load[f32](builtin.bitcast[i64](ty_p), 0) }
+    let th_top = unsafe { ptr_load[f32](builtin.bitcast[i64](th_p), 0) }
+    let ratio_top = unsafe { ptr_load[f32](builtin.bitcast[i64](ratio_p), 0) }
+    check(vis_top && abs_f32(ratio_top - 0.0) < 0.001 && th_top >= 20.0, "scrollbar at top")
+
+    let host = unsafe { kova_ui_host_create(640.0, 240.0) }
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    let atlas = unsafe { kova_glyph_atlas_create(512, 512) }
+    let tex_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    check(unsafe { kova_gpu_texture_create(dev, 640, 240, tex_ptr) }, "create texture")
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_ptr), 0) }
+    let r2 = unsafe { kova_terminal_renderer_v2_create() }
+
+    let opts_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_ptr), 0, TerminalRenderOptsC {
+            cell_width_px: 9.0,
+            cell_height_px: 20.0,
+            font_size_px: 14.0,
+            padding_px: 6.0,
+            sel_start_col: -1,
+            sel_start_row: -1,
+            sel_end_col: -1,
+            sel_end_row: -1,
+        })
+    }
+    let st_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_ptr, 100, 50, 1, 2, st_p) },
+        "render at offset=40")
+    let st1 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }
+    check(!st1.skipped_idle && st1.dirty_rows_painted == rows, "painted all rows at offset=40")
+
+    let frame_sz: usize = 640 * 240 * 4
+    let frame_top = unsafe { kova_pty_pal_calloc(frame_sz, 1) }
+    check(unsafe { kova_gpu_texture_readback_rgba(dev, tex, frame_top, frame_sz) }, "readback top frame")
+
+    let sample_y_top = builtin.lossy_to[u32](ty_top + 4.0)
+    let sb_off_top: usize = ((sample_y_top as usize) * 640 + 635) * 4
+    let blue_px = unsafe { ptr_load[u8](builtin.bitcast[i64](frame_top), builtin.bitcast[i64](sb_off_top + 2)) }
+    check(blue_px > 0x20, "scrollbar thumb accent blue visible on right edge at top")
+
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_ptr, 120, 50, 2, 3, st_p) },
+        "idle re-render at offset=40")
+    let st2 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }
+    check(st2.skipped_idle && st2.dirty_rows_painted == 0, "idle frame skipped when scrolled & unchanged")
+
+    check(unsafe { kova_vt_session_snap_to_bottom(vt) }, "snap to bottom returns true")
+    check(unsafe { kova_vt_session_scroll_offset(vt) } == 0, "offset is 0 after snap")
+    check(unsafe { kova_vt_session_scrollbar_metrics(vt, 640.0, 240.0, vis_p, ty_p, th_p, ratio_p) },
+        "scrollbar metrics at bottom")
+    let vis_bot = unsafe { ptr_load[bool](builtin.bitcast[i64](vis_p), 0) }
+    let ty_bot = unsafe { ptr_load[f32](builtin.bitcast[i64](ty_p), 0) }
+    let ratio_bot = unsafe { ptr_load[f32](builtin.bitcast[i64](ratio_p), 0) }
+    check(vis_bot && abs_f32(ratio_bot - 1.0) < 0.001 && ty_bot > ty_top, "scrollbar moved to bottom")
+
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, vt, opts_ptr, 140, 50, 3, 4, st_p) },
+        "render at offset=0")
+    let st3 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }
+    check(!st3.skipped_idle && st3.dirty_rows_painted == rows, "repainted after snap to bottom")
+
+    let frame_bot = unsafe { kova_pty_pal_calloc(frame_sz, 1) }
+    check(unsafe { kova_gpu_texture_readback_rgba(dev, tex, frame_bot, frame_sz) }, "readback bottom frame")
+    check(unsafe { memcmp(frame_top, frame_bot, frame_sz) } != 0, "scrolled frame and live frame pixels differ")
+
+    unsafe {
+        kova_pty_pal_free(frame_bot); kova_pty_pal_free(frame_top)
+        kova_pty_pal_free(st_p); kova_pty_pal_free(opts_ptr); kova_pty_pal_free(tex_ptr)
+        kova_pty_pal_free(vis_p); kova_pty_pal_free(ty_p); kova_pty_pal_free(th_p); kova_pty_pal_free(ratio_p)
+        kova_pty_pal_free(rbuf); kova_pty_pal_free(sb_stats_p)
+        kova_terminal_renderer_v2_destroy(r2)
+        kova_gpu_texture_release(dev, tex)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+        kova_vt_session_destroy(vt)
+    }
+}
+
+// 2. Anti-jump pinning under 20,000+ streaming lines + arena compression + capacity clamping
+@io
+fn test_anti_jump_pinning_streaming_and_capacity() -> void {
+    let cols: u32 = 60
+    let rows: u32 = 10
+    let vt = unsafe { kova_vt_session_create(cols, rows) }
+    check(vt != 0, "create vt session")
+    check(unsafe { kova_vt_session_set_scrollback_budget(vt, 15000, 33554432) }, "set scrollback budget 15k lines")
+
+    feed_numbered_lines(vt, 0, 2000, "STRM-")
+    check(unsafe { kova_vt_session_set_scroll_offset(vt, 500) } == 500, "pin offset=500")
+    let rbuf = unsafe { kova_pty_pal_calloc(128, 1) }
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 0, cols, rbuf), "STRM-01490"), "pinned row 0 is STRM-01490")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 9, cols, rbuf), "STRM-01499"), "pinned row 9 is STRM-01499")
+
+    let _ = unsafe { kova_vt_session_idle_compress_scrollback(vt) }
+    feed_lit(vt, "\r\n")
+    feed_numbered_lines(vt, 2000, 10000, "STRM-")
+
+    check(unsafe { kova_vt_session_scroll_offset(vt) } == 10500, "anti-jump offset advanced in lockstep to 10500")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 0, cols, rbuf), "STRM-01490"),
+        "pinned viewport row 0 unchanged after 10,000 streamed lines")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 9, cols, rbuf), "STRM-01499"),
+        "pinned viewport row 9 unchanged after 10,000 streamed lines")
+
+    // Stream 500 styled TrueColor lines while pinned
+    let cap: usize = 500 * 48 + 64
+    let sbuf = unsafe { kova_pty_pal_calloc(cap, 1) }
+    let mut pos: usize = buf_append_lit(sbuf, cap, 0, "\r\n")
+    let mut i: u32 = 0
+    while i < 500 {
+        pos = buf_append_lit(sbuf, cap, pos, "\x1b[38;2;88;166;255mSTYLED-")
+        pos = buf_append_padded_dec(sbuf, cap, pos, i, 4)
+        pos = buf_append_lit(sbuf, cap, pos, "\x1b[0m")
+        if (i + 1) < 500 { pos = buf_append_lit(sbuf, cap, pos, "\r\n") }
+        i = i + 1
+    }
+    check(unsafe { kova_vt_session_feed(vt, sbuf, pos) }, "feed styled TrueColor batch")
+    unsafe { kova_pty_pal_free(sbuf) }
+
+    check(unsafe { kova_vt_session_scroll_offset(vt) } == 11000,
+        "anti-jump offset advanced in lockstep to 11000 across styled bulk bypass")
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 0, cols, rbuf), "STRM-01490"),
+        "pinned viewport row 0 unchanged after styled TrueColor bulk bypass")
+
+    // Stream 10,000 MORE lines (exceeds 15k cap -> eviction active)
+    feed_lit(vt, "\r\n")
+    feed_numbered_lines(vt, 12000, 10000, "STRM-")
+    let st_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[ScrollbackStatsC]())) }
+    check(unsafe { kova_vt_session_scrollback_stats(vt, st_p) }, "stats after eviction")
+    let stats = unsafe { ptr_load[ScrollbackStatsC](builtin.bitcast[i64](st_p), 0) }
+    check(stats.active_lines <= 15000 && stats.evicted_lines > 0, "eviction enforced at 15k cap")
+    check(unsafe { kova_vt_session_scroll_offset(vt) } == stats.active_lines,
+        "offset clamped cleanly to active scrollback capacity")
+
+    let mut r: u32 = 0
+    while r < rows {
+        let rlen = read_viewport_row_into(vt, r, cols, rbuf)
+        check(buf_starts_with_lit(rbuf, rlen, "STRM-"), "clamped top row is valid materialized scrollback line")
+        r = r + 1
+    }
+
+    unsafe {
+        kova_pty_pal_free(st_p)
+        kova_pty_pal_free(rbuf)
+        kova_vt_session_destroy(vt)
+    }
+}
+
+// 3. Cross-boundary selection & search highlight mapping across scrollback + primary stitch
+@io
+fn test_cross_boundary_selection_and_search_highlights() -> void {
+    let cols: u32 = 60
+    let rows: u32 = 10
+    let vt = unsafe { kova_vt_session_create(cols, rows) }
+    check(vt != 0, "create vt session")
+
+    let lbuf = unsafe { kova_pty_pal_calloc(128, 1) }
+    let mut i: u32 = 0
+    while i < 30 {
+        let mut pos: usize = buf_append_lit(lbuf, 128, 0, "ROW-")
+        pos = buf_append_padded_dec(lbuf, 128, pos, i, 2)
+        if i == 17 || i == 22 {
+            pos = buf_append_lit(lbuf, 128, pos, " FOUND_NEEDLE_HERE")
+        } else {
+            pos = buf_append_lit(lbuf, 128, pos, " plain content")
+        }
+        check(unsafe { kova_vt_session_feed(vt, lbuf, pos) }, "feed row")
+        if (i + 1) < 30 { feed_lit(vt, "\r\n") }
+        i = i + 1
+    }
+    unsafe { kova_pty_pal_free(lbuf) }
+
+    check(unsafe { kova_vt_session_set_scroll_offset(vt, 5) } == 5, "scroll up 5 to straddle scrollback+primary")
+    let rbuf = unsafe { kova_pty_pal_calloc(128, 1) }
+    check(buf_contains_lit(rbuf, read_viewport_row_into(vt, 2, cols, rbuf), "FOUND_NEEDLE_HERE"),
+        "scrollback match row -3 mapped to viewport row 2")
+    check(buf_contains_lit(rbuf, read_viewport_row_into(vt, 7, cols, rbuf), "FOUND_NEEDLE_HERE"),
+        "primary match row +2 mapped to viewport row 7")
+
+    check(unsafe { kova_vt_session_set_viewport_selection(vt, 2, 12, -3, 4) }, "set reversed cross-boundary selection")
+    let sr_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    let sc_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    let er_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    let ec_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    check(unsafe { kova_vt_session_get_viewport_selection(vt, sr_p, sc_p, er_p, ec_p) }, "get normalized selection")
+    check(unsafe { ptr_load[i32](builtin.bitcast[i64](sr_p), 0) } == -3 &&
+          unsafe { ptr_load[u32](builtin.bitcast[i64](sc_p), 0) } == 4 &&
+          unsafe { ptr_load[i32](builtin.bitcast[i64](er_p), 0) } == 2 &&
+          unsafe { ptr_load[u32](builtin.bitcast[i64](ec_p), 0) } == 12,
+        "cross-boundary selection normalized")
+
+    let ndl = unsafe { kova_pty_pal_calloc(16, 1) }
+    let _ = buf_append_lit(ndl, 16, 0, "NEEDLE")
+    let q = unsafe { kova_vt_search_create(vt, ndl, 6) }
+    unsafe { kova_pty_pal_free(ndl) }
+    check(q != 0, "create search")
+    while unsafe { kova_vt_search_status(q) } == KOVA_SEARCH_RUNNING {
+        let _ = unsafe { kova_vt_search_tick(q, 64) }
+    }
+    let mcount = unsafe { kova_vt_search_match_count(q) }
+    check(mcount == 2, "found 2 matches across scrollback and primary")
+
+    let matches_p = unsafe { kova_pty_pal_calloc(mcount, builtin.bitcast[usize](sizeof[VtSearchMatchC]())) }
+    let mut mi: usize = 0
+    while mi < mcount {
+        let dst = matches_p.wrapping_add(mi * builtin.bitcast[usize](sizeof[VtSearchMatchC]()))
+        check(unsafe { kova_vt_search_get_match(q, mi, dst) }, "get search match")
+        mi = mi + 1
+    }
+    let m0 = unsafe { ptr_load[VtSearchMatchC](builtin.bitcast[i64](matches_p), 0) }
+    let m1 = unsafe { ptr_load[VtSearchMatchC](builtin.bitcast[i64](matches_p), 1) }
+    check(m0.row_index == -3 && m1.row_index == 2, "search matches at history rows -3 and +2")
+    check(unsafe { kova_vt_session_set_search_highlights(vt, matches_p, mcount, 0) }, "attach search highlights")
+
+    let host = unsafe { kova_ui_host_create(600.0, 240.0) }
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    let atlas = unsafe { kova_glyph_atlas_create(512, 512) }
+    let tex_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    check(unsafe { kova_gpu_texture_create(dev, 600, 240, tex_ptr) }, "create texture")
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_ptr), 0) }
+
+    let opts_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_ptr), 0, TerminalRenderOptsC {
+            cell_width_px: 9.0,
+            cell_height_px: 20.0,
+            font_size_px: 14.0,
+            padding_px: 6.0,
+            sel_start_col: -1,
+            sel_start_row: -1,
+            sel_end_col: -1,
+            sel_end_row: -1,
+        })
+    }
+    let v3_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalV3LayerStatsC]())) }
+    check(unsafe { kova_terminal_render_v3_layers_to_texture(dev, tex, atlas, vt, opts_ptr, false, v3_p) },
+        "render v3 layers with cross-boundary selection & search highlights")
+    let v3st = unsafe { ptr_load[TerminalV3LayerStatsC](builtin.bitcast[i64](v3_p), 0) }
+    check(v3st.selection_draws == 8, "6 cross-boundary selection rows + 2 search highlight spans rendered")
+
+    feed_lit(vt, "\r\nNEW-1\r\nNEW-2")
+    check(unsafe { kova_vt_session_scroll_offset(vt) } == 7, "offset advanced 5 -> 7")
+    check(unsafe { kova_vt_session_get_viewport_selection(vt, sr_p, sc_p, er_p, ec_p) }, "selection still active")
+    check(unsafe { ptr_load[i32](builtin.bitcast[i64](sr_p), 0) } == -5 &&
+          unsafe { ptr_load[i32](builtin.bitcast[i64](er_p), 0) } == 0,
+        "cross-boundary selection pinned in lockstep")
+
+    unsafe {
+        kova_vt_session_clear_viewport_selection(vt)
+        kova_vt_session_clear_search_highlights(vt)
+    }
+    check(!unsafe { kova_vt_session_get_viewport_selection(vt, sr_p, sc_p, er_p, ec_p) }, "selection cleared")
+
+    unsafe {
+        kova_pty_pal_free(v3_p); kova_pty_pal_free(opts_ptr); kova_pty_pal_free(tex_ptr)
+        kova_pty_pal_free(matches_p)
+        kova_pty_pal_free(sr_p); kova_pty_pal_free(sc_p); kova_pty_pal_free(er_p); kova_pty_pal_free(ec_p)
+        kova_pty_pal_free(rbuf)
+        kova_vt_search_destroy(q)
+        kova_gpu_texture_release(dev, tex)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+        kova_vt_session_destroy(vt)
+    }
+}
+
+// 4. Alternate Screen immunity (always offset=0, no scrollbar) & snap-to-bottom on typing
+@io
+fn test_alt_screen_immunity_and_snap_to_bottom() -> void {
+    let cols: u32 = 60
+    let rows: u32 = 10
+    let vt = unsafe { kova_vt_session_create(cols, rows) }
+    check(vt != 0, "create vt session")
+
+    feed_numbered_lines(vt, 0, 40, "LINE-")
+    check(unsafe { kova_vt_session_set_scroll_offset(vt, 15) } == 15, "primary offset=15")
+
+    feed_lit(vt, "\x1b[?1049h\x1b[1;1HALT_SCREEN_TOP")
+    check(unsafe { kova_vt_session_scroll_offset(vt) } == 0, "alt screen always reports offset=0")
+    check(unsafe { kova_vt_session_scroll_viewport(vt, 10) } == 0, "alt screen ignores scroll_viewport")
+    check(unsafe { kova_vt_session_set_scroll_offset(vt, 10) } == 0, "alt screen ignores set_scroll_offset")
+
+    let vis_p = unsafe { kova_pty_pal_calloc(1, 4) }
+    unsafe { ptr_store[bool](builtin.bitcast[i64](vis_p), 0, true) }
+    check(unsafe { kova_vt_session_scrollbar_metrics(vt, 600.0, 240.0, vis_p, 0, 0, 0) }, "scrollbar metrics on alt screen")
+    check(!unsafe { ptr_load[bool](builtin.bitcast[i64](vis_p), 0) }, "scrollbar hidden on alternate screen")
+
+    let rbuf = unsafe { kova_pty_pal_calloc(128, 1) }
+    check(buf_eq_lit(rbuf, read_viewport_row_into(vt, 0, cols, rbuf), "ALT_SCREEN_TOP"),
+        "alt screen row 0 ignores primary scrollback")
+
+    feed_lit(vt, "\x1b[?1049l")
+    check(unsafe { kova_vt_session_scroll_offset(vt) } == 15, "primary offset preserved after alt screen exit")
+
+    let wb = unsafe { kova_terminal_workbench_v3_create() }
+    check(unsafe { kova_terminal_workbench_v3_open_pane(wb, 1, 1, vt, 0) }, "open workbench pane")
+    let mseq = "\x1b[<35;1;1M"
+    let m_p = unsafe { kova_pty_pal_calloc(32, 1) }
+    let m_n = buf_append_lit(m_p, 32, 0, mseq)
+    check(unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, m_p, m_n) }, "send SGR mouse report")
+    check(unsafe { kova_vt_session_scroll_offset(vt) } == 15, "SGR mouse report does not snap scrollback")
+
+    let k_n = buf_append_lit(m_p, 32, 0, "a")
+    check(unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, m_p, k_n) }, "type normal key into owner pane")
+    check(unsafe { kova_vt_session_scroll_offset(vt) } == 0, "typing normal input snaps scrollback to live bottom")
+
+    unsafe {
+        kova_pty_pal_free(m_p); kova_pty_pal_free(rbuf); kova_pty_pal_free(vis_p)
+        kova_terminal_workbench_v3_destroy(wb)
+        kova_vt_session_destroy(vt)
+    }
+}
+
+// 5. Narrow resize while scrolled up: zero OOB on scrollback materialization & render
+@io
+fn test_narrow_resize_while_scrolled() -> void {
+    let vt = unsafe { kova_vt_session_create(120, 10) }
+    check(vt != 0, "create 120x10 session")
+    let wbuf = unsafe { kova_pty_pal_calloc(128, 1) }
+    let mut i: u32 = 0
+    while i < 40 {
+        let ch: u8 = builtin.truncate[u8](65 + (i % 26))
+        let mut c: usize = 0
+        while c < 100 {
+            unsafe { ptr_store[u8](builtin.bitcast[i64](wbuf), builtin.bitcast[i64](c), ch) }
+            c = c + 1
+        }
+        check(unsafe { kova_vt_session_feed(vt, wbuf, 100) }, "feed wide row")
+        if (i + 1) < 40 { feed_lit(vt, "\r\n") }
+        i = i + 1
+    }
+    check(unsafe { kova_vt_session_set_scroll_offset(vt, 20) } == 20, "scroll up 20")
+    check(unsafe { kova_vt_session_resize(vt, 50, 10) }, "resize narrower to 50x10")
+
+    let st_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[ScrollbackStatsC]())) }
+    check(unsafe { kova_vt_session_scrollback_stats(vt, st_p) }, "stats after narrow resize")
+    let stats = unsafe { ptr_load[ScrollbackStatsC](builtin.bitcast[i64](st_p), 0) }
+    check(unsafe { kova_vt_session_scroll_offset(vt) } <= stats.active_lines, "offset clamped after resize")
+    let mut r: u32 = 0
+    while r < 10 {
+        let _ = read_viewport_row_into(vt, r, 50, wbuf)
+        r = r + 1
+    }
+
+    unsafe {
+        kova_pty_pal_free(st_p); kova_pty_pal_free(wbuf)
+        kova_vt_session_destroy(vt)
+    }
+}
+
+@export
+@io
+pub fn kova_test_main(argc: i32, argv: usize) -> i32 {
+    let _ = argc
+    let _ = argv
+    test_composite_stitch_and_scrollbar_render()
+    test_anti_jump_pinning_streaming_and_capacity()
+    test_cross_boundary_selection_and_search_highlights()
+    test_alt_screen_immunity_and_snap_to_bottom()
+    test_narrow_resize_while_scrolled()
+    println("[PASS] kova_terminal_a03_scrollback_tests: 5/5 passed")
+    return 0
+}

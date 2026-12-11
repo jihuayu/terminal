@@ -356,7 +356,7 @@ kova_term_window_t* kova_term_window_create(const char* title_utf8, uint32_t wid
         win->client_w = (uint32_t)(rc.right - rc.left); win->client_h = (uint32_t)(rc.bottom - rc.top);
     }
     ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd);
-#elif !defined(__APPLE__)
+#else
     (void)title_utf8;
 #endif
     return win;
