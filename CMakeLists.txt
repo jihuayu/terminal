@@ -103,6 +103,7 @@ endif()
 set(KOVA_TERMINAL_PURE_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_pure${CMAKE_C_OUTPUT_EXTENSION}")
 file(GLOB_RECURSE KOVA_TERMINAL_PURE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/*.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/config.kova"
 )
 add_custom_command(
     OUTPUT "${KOVA_TERMINAL_PURE_OBJ}"
@@ -160,7 +161,7 @@ add_executable(kova_terminal_cli
 set_target_properties(kova_terminal_cli PROPERTIES OUTPUT_NAME "kova-terminal")
 target_link_libraries(kova_terminal_cli PRIVATE kova_terminal)
 if(WIN32)
-    target_link_libraries(kova_terminal_cli PRIVATE user32 gdi32 dwmapi)
+    target_link_libraries(kova_terminal_cli PRIVATE user32 gdi32 dwmapi imm32)
 endif()
 
 include(CTest)
@@ -189,6 +190,11 @@ if(BUILD_TESTING)
     target_include_directories(kova_terminal_input_encoder_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
     target_link_libraries(kova_terminal_input_encoder_tests PRIVATE kova_terminal)
     add_test(NAME kova_terminal_input_encoder_tests COMMAND kova_terminal_input_encoder_tests)
+
+    add_executable(kova_terminal_a04_config_ime_tests tests/test_terminal_a04_config_ime.cpp)
+    target_include_directories(kova_terminal_a04_config_ime_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
+    target_link_libraries(kova_terminal_a04_config_ime_tests PRIVATE kova_terminal)
+    add_test(NAME kova_terminal_a04_config_ime_tests COMMAND kova_terminal_a04_config_ime_tests)
 
     if(WIN32)
         # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
