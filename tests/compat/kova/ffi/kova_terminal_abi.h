@@ -1558,6 +1558,70 @@ bool kova_vt_session_image_viewport_rect(const kova_vt_session_t* session,
                                          uint32_t* out_rows_span,
                                          bool* out_visible);
 
+/* TERMINA-9: Kitty Keyboard Protocol (`CSI u`), xterm `modifyOtherKeys` & Fine Mouse (`1000/1002/1003/1016`) */
+typedef enum {
+    KOVA_KITTY_KBD_DISAMBIGUATE = 1u << 0,
+    KOVA_KITTY_KBD_REPORT_EVENTS = 1u << 1,
+    KOVA_KITTY_KBD_REPORT_ALTERNATES = 1u << 2,
+    KOVA_KITTY_KBD_REPORT_ALL_KEYS = 1u << 3,
+    KOVA_KITTY_KBD_REPORT_TEXT = 1u << 4,
+} kova_kitty_kbd_flags_c_t;
+
+typedef enum {
+    KOVA_KITTY_MOD_SHIFT = 1u << 0,
+    KOVA_KITTY_MOD_ALT = 1u << 1,
+    KOVA_KITTY_MOD_CTRL = 1u << 2,
+    KOVA_KITTY_MOD_SUPER = 1u << 3,
+    KOVA_KITTY_MOD_HYPER = 1u << 4,
+    KOVA_KITTY_MOD_META = 1u << 5,
+    KOVA_KITTY_MOD_CAPS_LOCK = 1u << 6,
+    KOVA_KITTY_MOD_NUM_LOCK = 1u << 7,
+} kova_kitty_mod_flags_c_t;
+
+typedef enum {
+    KOVA_KEY_EVENT_PRESS = 1,
+    KOVA_KEY_EVENT_REPEAT = 2,
+    KOVA_KEY_EVENT_RELEASE = 3,
+} kova_key_event_type_c_t;
+
+typedef enum {
+    KOVA_MOUSE_TRACK_OFF = 0,
+    KOVA_MOUSE_TRACK_NORMAL_1000 = 1,
+    KOVA_MOUSE_TRACK_BUTTON_1002 = 2,
+    KOVA_MOUSE_TRACK_ANY_1003 = 3,
+} kova_mouse_track_mode_c_t;
+
+#define KOVA_MOUSE_ACT_HOVER_MOVE 5u
+
+typedef struct {
+    uint32_t key_code;
+    uint32_t shifted_key;
+    uint32_t base_layout_key;
+    uint32_t associated_text_cp;
+    uint8_t modifiers;
+    uint8_t event_type;
+} kova_kitty_key_event_c_t;
+
+uint32_t kova_vt_session_kitty_kbd_flags(const kova_vt_session_t* session);
+uint32_t kova_vt_session_kitty_kbd_stack_depth(const kova_vt_session_t* session);
+uint8_t kova_vt_session_modify_other_keys_mode(const kova_vt_session_t* session);
+uint8_t kova_vt_session_mouse_track_mode(const kova_vt_session_t* session);
+bool kova_vt_session_mouse_sgr_pixels_1016(const kova_vt_session_t* session);
+size_t kova_vt_session_encode_kitty_key(const kova_vt_session_t* session,
+                                        const kova_kitty_key_event_c_t* ev,
+                                        uint8_t* out_bytes,
+                                        size_t buf_cap);
+size_t kova_vt_session_encode_mouse_event(const kova_vt_session_t* session,
+                                          uint8_t button,
+                                          uint8_t action,
+                                          uint32_t col_zero_based,
+                                          uint32_t row_zero_based,
+                                          uint32_t px_x,
+                                          uint32_t px_y,
+                                          uint8_t modifiers,
+                                          uint8_t* out_bytes,
+                                          size_t buf_cap);
+
 #ifdef __cplusplus
 }
 #endif
