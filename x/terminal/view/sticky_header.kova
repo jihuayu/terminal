@@ -1,0 +1,328 @@
+//! Modular Sticky Command Header Overlay for Long Command Output (TERMINA-14).
+//! Displays the active scrolled-past command, running/exit-code badge, and duration pinned
+//! to viewport row 0; auto-hides in Alternate Screen (vim/tmux) or when no block covers row 0.
+
+package x.terminal.view.sticky_header
+
+import x.terminal.core.raw_mem.{
+    MonoBgSpanC, MonoGlyphInstC,
+    kova_pty_pal_calloc, realloc,
+}
+import x.terminal.core.vt_engine.{CommandBlockRaw, VtSessionObj}
+
+@repr(c)
+pub struct StickyHeaderStateC {
+    pub visible: bool,
+    pub block_id: u64,
+    pub prompt_row: i32,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub finished: bool,
+    pub collapsed: bool,
+}
+
+@no_alloc
+@no_suspend
+pub fn resolve_active_sticky_block(
+    s: VtSessionObj,
+    eff_offset: u32,
+) -> (bool, usize, CommandBlockRaw) {
+    let empty = CommandBlockRaw {
+        block_id: 0,
+        prompt_start_byte_seq: 0,
+        input_start_byte_seq: 0,
+        exec_start_byte_seq: 0,
+        finish_byte_seq: 0,
+        exec_started_ms: 0,
+        duration_ms: 0,
+        exit_code: 0,
+        finished: false,
+        collapsed: false,
+        prompt_row: 0,
+        output_start_row: -1,
+        output_start_col: 0,
+        output_end_row: -1,
+        has_output_rows: false,
+        cwd_buf: s.current_cwd,
+        cmd_buf: s.current_cwd,
+        note_buf: s.current_cwd,
+    }
+    if s.use_alternate || !s.shell_integration_opt_in || s.blocks_len == 0 || s.blocks_ptr == 0 || s.rows < 2 {
+        return (false, 0, empty)
+    }
+
+    let top_hist_row: i32 = -(builtin.bitcast[i32](eff_offset))
+    let active_cur_row: i32 = builtin.bitcast[i32](s.primary.cursor_row)
+    let mut i: i64 = builtin.bitcast[i64](s.blocks_len) - 1
+    while i >= 0 {
+        let b = unsafe { ptr_load[CommandBlockRaw](builtin.bitcast[i64](s.blocks_ptr), i) }
+        let end_r: i32 = if b.finished {
+            if b.has_output_rows && b.output_end_row >= b.prompt_row { b.output_end_row } else { b.prompt_row }
+        } else {
+            if active_cur_row >= b.prompt_row { active_cur_row } else { b.prompt_row }
+        }
+        if b.prompt_row < top_hist_row && end_r >= top_hist_row {
+            return (true, builtin.bitcast[usize](i), b)
+        }
+        i = i - 1
+    }
+    return (false, 0, empty)
+}
+
+@no_alloc
+@no_suspend
+pub fn compute_sticky_header_hash(s: VtSessionObj, eff_offset: u32) -> u64 {
+    let (vis, _, b) = resolve_active_sticky_block(s, eff_offset)
+    if !vis { return 0 }
+    let mut h: u64 = 0xcbf29ce484222325
+    h = (h ^ b.block_id).wrapping_mul(0x100000001b3)
+    h = (h ^ (if b.finished { 1 } else { 0 })).wrapping_mul(0x100000001b3)
+    h = (h ^ (builtin.bitcast[u32](b.exit_code) as u64)).wrapping_mul(0x100000001b3)
+    h = (h ^ b.duration_ms).wrapping_mul(0x100000001b3)
+    h = (h ^ (if b.collapsed { 1 } else { 0 })).wrapping_mul(0x100000001b3)
+    h = (h ^ (b.cmd_buf.len as u64)).wrapping_mul(0x100000001b3)
+    return if h == 0 { 1 } else { h }
+}
+
+@no_alloc
+@no_suspend
+fn compute_header_surface_rgb(bg_rgb: u32) -> u32 {
+    let r = (bg_rgb >> 16) & 0xff
+    let g = (bg_rgb >> 8) & 0xff
+    let b = bg_rgb & 0xff
+    let luma = (r * 299 + g * 587 + b * 114) / 1000
+    if luma < 128 {
+        let nr = if r + 24 < 255 { r + 24 } else { 255 }
+        let ng = if g + 28 < 255 { g + 28 } else { 255 }
+        let nb = if b + 36 < 255 { b + 36 } else { 255 }
+        return (nr << 16) | (ng << 8) | nb
+    }
+    let nr = if r > 18 { r - 18 } else { 0 }
+    let ng = if g > 18 { g - 18 } else { 0 }
+    let nb = if b > 14 { b - 14 } else { 0 }
+    return (nr << 16) | (ng << 8) | nb
+}
+
+@no_alloc
+@no_suspend
+fn push_sticky_glyph(
+    gl_ptr: usize,
+    gl_cap: usize,
+    glyph_count: u32,
+    col: u32,
+    cp: u32,
+    fg_rgba8: u32,
+    style_flags: u8,
+) -> u32 {
+    if gl_ptr == 0 || (glyph_count as usize) >= gl_cap { return glyph_count }
+    if cp <= 32 { return glyph_count }
+    unsafe {
+        ptr_store[MonoGlyphInstC](builtin.bitcast[i64](gl_ptr), glyph_count as i64, MonoGlyphInstC {
+            codepoint: cp,
+            col: builtin.truncate[u16](col),
+            row: 0,
+            fg_rgba8: fg_rgba8,
+            cell_span: 1,
+            style_flags: style_flags,
+            ext_cluster_id: 0,
+        })
+    }
+    return glyph_count + 1
+}
+
+@no_alloc
+@no_suspend
+fn emit_ascii_u64(
+    gl_ptr: usize,
+    gl_cap: usize,
+    mut glyph_count: u32,
+    mut col: u32,
+    max_col: u32,
+    val: u64,
+    fg_rgba8: u32,
+    style_flags: u8,
+) -> (u32, u32) {
+    if val == 0 {
+        if col < max_col {
+            glyph_count = push_sticky_glyph(gl_ptr, gl_cap, glyph_count, col, 48, fg_rgba8, style_flags)
+            col = col + 1
+        }
+        return (glyph_count, col)
+    }
+    let mut div: u64 = 1
+    while (val / div) >= 10 {
+        div = div * 10
+    }
+    while div > 0 && col < max_col {
+        let digit = builtin.truncate[u32]((val / div) % 10)
+        glyph_count = push_sticky_glyph(gl_ptr, gl_cap, glyph_count, col, 48 + digit, fg_rgba8, style_flags)
+        col = col + 1
+        div = div / 10
+    }
+    return (glyph_count, col)
+}
+
+@io
+pub fn emit_sticky_header_overlay(
+    mut s: VtSessionObj,
+    eff_offset: u32,
+    mut bg_total: u32,
+    mut glyph_count: u32,
+    theme_fg_rgb: u32,
+    theme_bg_rgb: u32,
+    theme_accent_rgb: u32,
+) -> (VtSessionObj, u32, u32) {
+    let (vis, _, b) = resolve_active_sticky_block(s, eff_offset)
+    if !vis || s.cols < 8 {
+        return (s, bg_total, glyph_count)
+    }
+
+    // Ensure scratch capacity for header bar + row-0 header glyphs
+    let need_bg = (bg_total as usize) + 4
+    if s.render_bg_cap < need_bg {
+        let elem = builtin.bitcast[usize](sizeof[MonoBgSpanC]())
+        let np = unsafe {
+            if s.render_bg_ptr == 0 { kova_pty_pal_calloc(need_bg + 16, elem) }
+            else { realloc(s.render_bg_ptr, (need_bg + 16) * elem) }
+        }
+        if np != 0 { s.render_bg_ptr = np; s.render_bg_cap = need_bg + 16 }
+    }
+    let need_gl = (glyph_count as usize) + (s.cols as usize) + 8
+    if s.render_gl_cap < need_gl {
+        let elem = builtin.bitcast[usize](sizeof[MonoGlyphInstC]())
+        let np = unsafe {
+            if s.render_gl_ptr == 0 { kova_pty_pal_calloc(need_gl + 16, elem) }
+            else { realloc(s.render_gl_ptr, (need_gl + 16) * elem) }
+        }
+        if np != 0 { s.render_gl_ptr = np; s.render_gl_cap = need_gl + 16 }
+    }
+    if s.render_bg_ptr == 0 || s.render_gl_ptr == 0 {
+        return (s, bg_total, glyph_count)
+    }
+
+    // Filter out underlying row-0 glyphs in-place so terminal content never bleeds through the header
+    let mut write_g: u32 = 0
+    let mut read_g: u32 = 0
+    unsafe {
+        while read_g < glyph_count {
+            let g = ptr_load[MonoGlyphInstC](builtin.bitcast[i64](s.render_gl_ptr), read_g as i64)
+            if g.row != 0 {
+                if write_g != read_g {
+                    ptr_store[MonoGlyphInstC](builtin.bitcast[i64](s.render_gl_ptr), write_g as i64, g)
+                }
+                write_g = write_g + 1
+            }
+            read_g = read_g + 1
+        }
+    }
+    glyph_count = write_g
+
+    // Opaque full-width header background bar on row 0 (layer 2)
+    let hdr_bg = compute_header_surface_rgb(theme_bg_rgb)
+    unsafe {
+        ptr_store[MonoBgSpanC](builtin.bitcast[i64](s.render_bg_ptr), bg_total as i64, MonoBgSpanC {
+            row: 0,
+            start_col: 0,
+            span_cols: builtin.truncate[u16](s.cols),
+            layer: 2,
+            rgba8: (hdr_bg << 8) | 0xff,
+            radius_px: 0.0,
+        })
+    }
+    bg_total = bg_total + 1
+
+    let fg_rgba = (theme_fg_rgb << 8) | 0xff
+    let accent_rgba = (theme_accent_rgb << 8) | 0xff
+    let badge_rgba: u32 = if !b.finished {
+        0x58a6ffff
+    } else if b.exit_code == 0 {
+        0x3fb950ff
+    } else {
+        0xf85149ff
+    }
+
+    // Reserve right-side badge area (14 cols) when width permits
+    let badge_reserve: u32 = if s.cols > 24 { 14 } else { 0 }
+    let cmd_max_col: u32 = s.cols - badge_reserve
+    let mut col: u32 = 1
+
+    // Prefix "$ "
+    if col + 2 < cmd_max_col {
+        glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, 36, accent_rgba, 1)
+        col = col + 2
+    }
+
+    // Command text (ASCII fast render; non-ASCII replaced safely or decoded)
+    if b.cmd_buf.len > 0 && b.cmd_buf.ptr != 0 {
+        let mut bi: usize = 0
+        while bi < b.cmd_buf.len && col < cmd_max_col {
+            let ch = unsafe { ptr_load[u8](builtin.bitcast[i64](b.cmd_buf.ptr), builtin.bitcast[i64](bi)) } as u32
+            if ch >= 32 && ch < 127 {
+                glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, ch, fg_rgba, 1)
+                col = col + 1
+            } else if ch >= 0x80 {
+                // Skip UTF-8 continuation bytes so col stays aligned
+                if (ch & 0xc0) != 0x80 {
+                    glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, 63, fg_rgba, 1)
+                    col = col + 1
+                }
+            }
+            bi = bi + 1
+        }
+    } else {
+        // Fallback label "#<block_id>"
+        glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, 35, fg_rgba, 1)
+        col = col + 1
+        let (g1, c1) = emit_ascii_u64(s.render_gl_ptr, s.render_gl_cap, glyph_count, col, cmd_max_col, b.block_id, fg_rgba, 1)
+        glyph_count = g1
+        col = c1
+    }
+
+    // Right-side status badge + duration
+    if badge_reserve > 0 {
+        let mut bc: u32 = s.cols - badge_reserve + 1
+        let lim: u32 = s.cols - 1
+        if !b.finished {
+            // "RUN"
+            glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc, 82, badge_rgba, 1)
+            glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc + 1, 85, badge_rgba, 1)
+            glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc + 2, 78, badge_rgba, 1)
+        } else if b.exit_code == 0 {
+            // "OK " + duration
+            glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc, 79, badge_rgba, 1)
+            glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc + 1, 75, badge_rgba, 1)
+            bc = bc + 3
+            let (g2, c2) = emit_ascii_u64(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc, lim, b.duration_ms, fg_rgba, 0)
+            glyph_count = g2
+            bc = c2
+            if bc + 1 < lim {
+                glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc, 109, fg_rgba, 0)
+                glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc + 1, 115, fg_rgba, 0)
+            }
+        } else {
+            // "E" + exit_code
+            glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc, 69, badge_rgba, 1)
+            bc = bc + 1
+            let abs_ec: u64 = if b.exit_code < 0 {
+                builtin.bitcast[u64]((-(b.exit_code as i64)))
+            } else {
+                builtin.bitcast[u64](b.exit_code as i64)
+            }
+            let (g3, c3) = emit_ascii_u64(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc, lim, abs_ec, badge_rgba, 1)
+            glyph_count = g3
+            bc = c3
+            if bc + 2 < lim {
+                bc = bc + 1
+                let (g4, c4) = emit_ascii_u64(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc, lim, b.duration_ms, fg_rgba, 0)
+                glyph_count = g4
+                bc = c4
+                if bc + 1 < lim {
+                    glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc, 109, fg_rgba, 0)
+                    glyph_count = push_sticky_glyph(s.render_gl_ptr, s.render_gl_cap, glyph_count, bc + 1, 115, fg_rgba, 0)
+                }
+            }
+        }
+    }
+
+    return (s, bg_total, glyph_count)
+}

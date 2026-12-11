@@ -15,7 +15,8 @@ import std.text.{byte_at, byte_len}
 import x.infra.render.{RectF}
 import x.terminal.core.pty_actor.{
     DEFAULT_COLORTERM_ENV, DEFAULT_PTY_RING_CAPACITY_BYTES, DEFAULT_TERM_ENV,
-    PTY_BACKEND_WINDOWS_CONPTY, ShellProbeHints, resolve_default_shell,
+    PTY_BACKEND_WINDOWS_CONPTY, ShellProbeHints, plan_shell_integration_injection,
+    resolve_default_shell,
 }
 import x.terminal.view.interaction_a11y.{compute_terminal_ime_caret_rect}
 import x.terminal.view.terminal_view.{
@@ -137,6 +138,9 @@ extern "c" fn kova_vt_session_scroll_offset(session: usize) -> u32
 extern "c" fn kova_vt_session_set_scroll_offset(session: usize, offset_lines: u32) -> u32
 extern "c" fn kova_vt_session_scroll_viewport(session: usize, delta_lines: i32) -> u32
 extern "c" fn kova_vt_session_snap_to_bottom(session: usize) -> bool
+extern "c" fn kova_vt_session_set_shell_integration(session: usize, opt_in_enabled: bool) -> void
+extern "c" fn kova_vt_session_click_sticky_header(session: usize) -> u64
+extern "c" fn kova_vt_session_jump_prompt(session: usize, direction: i32) -> u64
 extern "c" fn kova_pty_actor_spawn(
     prog: usize,
     argv: usize,
@@ -226,6 +230,18 @@ extern "c" fn kova_term_host_build_shell_argv(
     shell: usize,
     cmd: usize,
     backend_kind: u32,
+    out_argv: usize,
+    max_ptrs: usize,
+) -> bool
+extern "c" fn kova_term_host_locate_shell_integration_dir(out_buf: usize, buf_cap: usize) -> usize
+extern "c" fn kova_term_host_build_shell_argv_with_integration(
+    shell: usize,
+    cmd: usize,
+    backend_kind: u32,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+    arg4: usize,
     out_argv: usize,
     max_ptrs: usize,
 ) -> bool
@@ -499,6 +515,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     let mut height_px: u32 = 640
     let mut font_size_u32: u32 = 0
     let mut auto_exit_ms: u32 = 0
+    let mut disable_shell_integration = false
 
     let mut argi: i32 = 1
     while argi < argc {
@@ -542,6 +559,8 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
         } else if arg_matches(a, "--auto-exit-ms") && (argi + 1) < argc {
             argi = argi + 1
             auto_exit_ms = unsafe { kova_term_host_parse_u32(kova_term_host_arg_cstr(argv, argi), 0) }
+        } else if arg_matches(a, "--no-shell-integration") {
+            disable_shell_integration = true
         }
         argi = argi + 1
     }
@@ -607,6 +626,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
                     scrollback_limit: active_cfg.scrollback_limit,
                     custom_glyphs: active_cfg.custom_glyphs,
                     ligatures: active_cfg.ligatures,
+                    shell_integration: active_cfg.shell_integration,
                     shell: active_cfg.shell,
                     shell_args: active_cfg.shell_args,
                     keybindings: active_cfg.keybindings,
@@ -770,9 +790,58 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     }
     let mut tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_ptr), 0) }
 
-    // 4. Spawn real shell over PTY/ConPTY and bind to WorkbenchV3 input owner.
+    // 4. Plan zero-config shell integration hook injection, spawn real shell over PTY/ConPTY, and bind WorkbenchV3.
+    let shell_integration_enabled = active_cfg.shell_integration && !disable_shell_integration
+    let si_dir_buf = unsafe { kova_pty_pal_calloc(512, 1) }
+    let si_dir_len = if shell_integration_enabled && si_dir_buf != 0 {
+        unsafe { kova_term_host_locate_shell_integration_dir(si_dir_buf, 512) }
+    } else {
+        0
+    }
+    let si_dir_str = if si_dir_len > 0 {
+        let capped = if si_dir_len < 511 { si_dir_len } else { 511 }
+        read_cbytes_as_string(si_dir_buf, capped)
+    } else {
+        ""
+    }
+    let shell_str = read_cbytes_as_string(shell_cstr, unsafe { kova_term_host_cstr_len(shell_cstr) })
+    let zdot_env = getenv_string("ZDOTDIR")
+    let xdg_data_env = getenv_string("XDG_DATA_DIRS")
+    let si_plan = plan_shell_integration_injection(
+        shell_str,
+        si_dir_str,
+        shell_integration_enabled && cmd_cstr == 0,
+        zdot_env,
+        xdg_data_env,
+    )
+    set_env_lit(si_plan.env_name, si_plan.env_value)
+    if si_plan.injected {
+        if si_plan.backup_env_name != "" {
+            set_env_lit(si_plan.backup_env_name, si_plan.backup_env_value)
+        }
+        if si_plan.extra_env_name != "" {
+            set_env_lit(si_plan.extra_env_name, si_plan.extra_env_value)
+        }
+    }
+    let si_arg1 = if si_plan.injected && si_plan.arg1 != "" { alloc_cstr(si_plan.arg1) } else { 0 }
+    let si_arg2 = if si_plan.injected && si_plan.arg2 != "" { alloc_cstr(si_plan.arg2) } else { 0 }
+    let si_arg3 = if si_plan.injected && si_plan.arg3 != "" { alloc_cstr(si_plan.arg3) } else { 0 }
+    let si_arg4 = if si_plan.injected && si_plan.arg4 != "" { alloc_cstr(si_plan.arg4) } else { 0 }
+
     let argv_ptrs = unsafe { kova_pty_pal_calloc(8, builtin.bitcast[usize](sizeof[usize]())) }
-    let argv_ok = unsafe { kova_term_host_build_shell_argv(shell_cstr, cmd_cstr, backend_kind, argv_ptrs, 8) }
+    let argv_ok = unsafe {
+        kova_term_host_build_shell_argv_with_integration(
+            shell_cstr,
+            cmd_cstr,
+            backend_kind,
+            si_arg1,
+            si_arg2,
+            si_arg3,
+            si_arg4,
+            argv_ptrs,
+            8,
+        )
+    }
     let init_cols = builtin.truncate[u16](sync_state.cols)
     let init_rows = builtin.truncate[u16](sync_state.rows)
     let actor = if argv_ok {
@@ -795,6 +864,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     }
 
     let vt = unsafe { kova_pty_actor_vt_session(actor) }
+    unsafe { kova_vt_session_set_shell_integration(vt, shell_integration_enabled) }
     let wb = unsafe { kova_terminal_workbench_v3_create() }
     let _ = unsafe { kova_terminal_workbench_v3_open_pane(wb, 1, 1, vt, 0) }
     let _ = unsafe { kova_terminal_workbench_v3_bind_pane_pty(wb, 1, actor) }
@@ -836,6 +906,15 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
                 let kc = unsafe { ptr_load[u32](builtin.bitcast[i64](key_code_box), 0) }
                 let mods = unsafe { ptr_load[u8](builtin.bitcast[i64](key_code_box), 4) }
                 let shift_only = (mods & 0x01) != 0 && (mods & 0x06) == 0
+                let ctrl_only = (mods & 0x02) != 0 && (mods & 0x05) == 0
+                if ctrl_only && kc == 0x11000c { // Ctrl+Up: jump to previous prompt
+                    let _ = unsafe { kova_vt_session_jump_prompt(vt, -1) }
+                    continue
+                }
+                if ctrl_only && kc == 0x11000d { // Ctrl+Down: jump to next prompt
+                    let _ = unsafe { kova_vt_session_jump_prompt(vt, 1) }
+                    continue
+                }
                 if shift_only && kc == 0x11000e { // Shift+PageUp
                     let step = if sync_state.rows > 1 { builtin.bitcast[i32](sync_state.rows - 1) } else { 1 }
                     let _ = unsafe { kova_vt_session_scroll_viewport(vt, step) }
@@ -971,12 +1050,21 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
             if unsafe { kova_term_window_poll_click(win, wheel_box, wheel_box.wrapping_add(4)) } {
                 let cx = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 0) }
                 let cy = unsafe { ptr_load[i32](builtin.bitcast[i64](wheel_box), 1) }
-                let cur_off = unsafe { kova_vt_session_scroll_offset(vt) }
-                if cur_off > 0 && cur_w >= 24 && cur_h >= 48 {
-                    let hit_right_edge = cx >= builtin.bitcast[i32](cur_w - 18)
-                    let hit_bottom_zone = cy >= builtin.bitcast[i32](cur_h - 48)
-                    if hit_right_edge && hit_bottom_zone {
-                        let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
+                let hdr_h_px = builtin.lossy_to[i32](sync_state.padding_px + metrics.cell_height_px)
+                let mut handled_click = false
+                if cy >= 0 && cy <= hdr_h_px {
+                    if unsafe { kova_vt_session_click_sticky_header(vt) } != 0 {
+                        handled_click = true
+                    }
+                }
+                if !handled_click {
+                    let cur_off = unsafe { kova_vt_session_scroll_offset(vt) }
+                    if cur_off > 0 && cur_w >= 24 && cur_h >= 48 {
+                        let hit_right_edge = cx >= builtin.bitcast[i32](cur_w - 18)
+                        let hit_bottom_zone = cy >= builtin.bitcast[i32](cur_h - 48)
+                        if hit_right_edge && hit_bottom_zone {
+                            let _ = unsafe { kova_vt_session_snap_to_bottom(vt) }
+                        }
                     }
                 }
             }
@@ -1230,6 +1318,11 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
         if stats_ptr != 0 { kova_pty_pal_free(stats_ptr) }
         if opts_ptr != 0 { kova_pty_pal_free(opts_ptr) }
         if argv_ptrs != 0 { kova_pty_pal_free(argv_ptrs) }
+        if si_arg4 != 0 { kova_pty_pal_free(si_arg4) }
+        if si_arg3 != 0 { kova_pty_pal_free(si_arg3) }
+        if si_arg2 != 0 { kova_pty_pal_free(si_arg2) }
+        if si_arg1 != 0 { kova_pty_pal_free(si_arg1) }
+        if si_dir_buf != 0 { kova_pty_pal_free(si_dir_buf) }
         if tex_ptr != 0 { kova_pty_pal_free(tex_ptr) }
         if node_name_c != 0 { kova_pty_pal_free(node_name_c) }
         if desc_ptr != 0 { kova_pty_pal_free(desc_ptr) }

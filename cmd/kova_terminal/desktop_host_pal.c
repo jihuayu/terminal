@@ -308,6 +308,108 @@ bool kova_term_host_build_shell_argv(const char* shell,
     return true;
 }
 
+static bool dir_exists_c(const char* path) {
+    if (!path || !path[0]) return false;
+#if defined(_WIN32)
+    DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+size_t kova_term_host_locate_shell_integration_dir(char* out_buf, size_t buf_cap) {
+    char env_dir[512];
+    if (kova_term_host_getenv_copy("KOVA_SHELL_INTEGRATION_DIR", env_dir, sizeof(env_dir)) > 0 &&
+        dir_exists_c(env_dir)) {
+        size_t len = strlen(env_dir);
+        if (out_buf && buf_cap > 0) {
+            size_t take = len < (buf_cap - 1) ? len : (buf_cap - 1);
+            memcpy(out_buf, env_dir, take);
+            out_buf[take] = '\0';
+        }
+        return len;
+    }
+
+    char exe_dir[512];
+    exe_dir[0] = '\0';
+#if defined(_WIN32)
+    DWORD n = GetModuleFileNameA(NULL, exe_dir, (DWORD)sizeof(exe_dir));
+    if (n > 0 && n < sizeof(exe_dir)) {
+        char* slash = strrchr(exe_dir, '\\');
+        if (!slash) slash = strrchr(exe_dir, '/');
+        if (slash) *slash = '\0';
+    }
+#else
+    ssize_t n = readlink("/proc/self/exe", exe_dir, sizeof(exe_dir) - 1);
+    if (n > 0) {
+        exe_dir[n] = '\0';
+        char* slash = strrchr(exe_dir, '/');
+        if (slash) *slash = '\0';
+    }
+#endif
+
+    char cand[1024];
+    const char* rels[3] = {
+        "assets/shell-integration",
+        "../assets/shell-integration",
+        "../../assets/shell-integration",
+    };
+    for (int i = 0; i < 3; ++i) {
+        if (exe_dir[0]) {
+            snprintf(cand, sizeof(cand), "%s/%s", exe_dir, rels[i]);
+            if (dir_exists_c(cand)) {
+                size_t len = strlen(cand);
+                if (out_buf && buf_cap > 0) {
+                    size_t take = len < (buf_cap - 1) ? len : (buf_cap - 1);
+                    memcpy(out_buf, cand, take);
+                    out_buf[take] = '\0';
+                }
+                return len;
+            }
+        }
+    }
+    if (dir_exists_c("assets/shell-integration")) {
+        const char* p = "assets/shell-integration";
+        size_t len = strlen(p);
+        if (out_buf && buf_cap > 0) {
+            size_t take = len < (buf_cap - 1) ? len : (buf_cap - 1);
+            memcpy(out_buf, p, take);
+            out_buf[take] = '\0';
+        }
+        return len;
+    }
+    if (out_buf && buf_cap > 0) out_buf[0] = '\0';
+    return 0;
+}
+
+bool kova_term_host_build_shell_argv_with_integration(const char* shell,
+                                                      const char* cmd,
+                                                      uint32_t backend_kind,
+                                                      const char* arg1,
+                                                      const char* arg2,
+                                                      const char* arg3,
+                                                      const char* arg4,
+                                                      const char** out_argv,
+                                                      size_t max_ptrs) {
+    if (!shell || !shell[0] || !out_argv || max_ptrs < 8) return false;
+    if (cmd && cmd[0]) {
+        return kova_term_host_build_shell_argv(shell, cmd, backend_kind, out_argv, max_ptrs);
+    }
+    if ((arg1 && arg1[0]) || (arg2 && arg2[0]) || (arg3 && arg3[0]) || (arg4 && arg4[0])) {
+        size_t idx = 0;
+        out_argv[idx++] = shell;
+        if (arg1 && arg1[0] && idx + 1 < max_ptrs) out_argv[idx++] = arg1;
+        if (arg2 && arg2[0] && idx + 1 < max_ptrs) out_argv[idx++] = arg2;
+        if (arg3 && arg3[0] && idx + 1 < max_ptrs) out_argv[idx++] = arg3;
+        if (arg4 && arg4[0] && idx + 1 < max_ptrs) out_argv[idx++] = arg4;
+        out_argv[idx] = NULL;
+        return true;
+    }
+    return kova_term_host_build_shell_argv(shell, cmd, backend_kind, out_argv, max_ptrs);
+}
+
 /* --- Native Desktop Window Host --- */
 
 static void push_key_event(kova_term_window_t* win, uint32_t key_code, uint8_t modifiers) {
