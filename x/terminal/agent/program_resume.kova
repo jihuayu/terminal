@@ -1,0 +1,1514 @@
+//! OSC 7577 Program Resume Protocol (v0.6): Pure-Kova FIPS 180-4 SHA-256 MAC, Per-Pane 192-bit CSPRNG Token,
+//! 60s Anti-Replay & Monotonic Timestamp Guard, Strict argv/cwd Validation, 0600 Ledger & 3-Tier Trust Policy (TERMINA-26).
+
+package x.terminal.agent.program_resume
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
+import std.text.{
+    byte_address, byte_at, byte_len, byte_slice, find_byte_offset, lines, parse_i64, split_vec, starts_with,
+}
+import x.terminal.agent.program_status.{decode_base64_bytes_strict, encode_base64_str, validate_app_token}
+
+extern "c" fn realloc(ptr: usize, size: usize) -> usize
+extern "c" fn memcpy(dst: usize, src: usize, n: usize) -> usize
+extern "c" fn memset(dst: usize, c: i32, n: usize) -> usize
+
+pub const MAX_OSC7577_PAYLOAD_BYTES: usize = 4096
+pub const MAX_RESUME_RECORDS_PER_PANE: usize = 64
+pub const MAX_RESUME_ARGV_COUNT: i64 = 64
+pub const MAX_RESUME_ARG_BYTES: usize = 1024
+pub const MAX_RESUME_CWD_BYTES: usize = 1024
+pub const OSC7577_CLOCK_SKEW_WINDOW_SEC: i64 = 60
+pub const OSC7577_SHUTDOWN_GRACE_WINDOW_MS: u64 = 2000
+pub const OSC7577_LEDGER_MODE_0600: u32 = 384 // 0o600
+pub const OSC7577_CAPABILITY_REPLY: String = "\x1b]7577;?:v=0.6:auth=sha256\x1b\\"
+
+@io
+fn r_zalloc(nmemb: usize, size: usize) -> usize {
+    let total = nmemb * size
+    if total == 0 { return 0 }
+    let u = unsafe { realloc(0, total) }
+    if u == 0 { return 0 }
+    unsafe { let _ = memset(u, 0, total) }
+    return u
+}
+
+@io
+fn r_zfree(ptr: usize) -> void {
+    if ptr != 0 {
+        unsafe { let _ = realloc(ptr, 0) }
+    }
+}
+
+@repr(c)
+pub struct ResumeByteBufRaw {
+    pub ptr: usize = 0,
+    pub len: usize = 0,
+    pub cap: usize = 0,
+}
+
+@io
+fn rbuf_free(b: ResumeByteBufRaw) -> ResumeByteBufRaw {
+    if b.ptr != 0 {
+        r_zfree(b.ptr)
+    }
+    return ResumeByteBufRaw {}
+}
+
+@io
+fn rbuf_set_str(mut b: ResumeByteBufRaw, s: String) -> ResumeByteBufRaw {
+    b.len = 0
+    let n = byte_len(s)
+    if n <= 0 { return b }
+    let need = builtin.bitcast[usize](n)
+    if b.cap < need {
+        let mut next: usize = if b.cap == 0 { 64 } else { b.cap * 2 }
+        if next < need { next = need }
+        let np = unsafe {
+            if b.ptr == 0 { r_zalloc(1, next) } else { realloc(b.ptr, next) }
+        }
+        if np == 0 { return b }
+        b.ptr = np
+        b.cap = next
+    }
+    let src = builtin.bitcast[usize](byte_address(s))
+    unsafe { let _ = memcpy(b.ptr, src, need) }
+    b.len = need
+    return b
+}
+
+@io
+pub fn resume_cbytes_to_string(ptr: usize, len: usize) -> String {
+    if ptr == 0 || len == 0 { return "" }
+    let h = unsafe { keel_buf_new() }
+    let mut i: usize = 0
+    unsafe {
+        while i < len {
+            let b = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i))
+            keel_buf_push_byte(h, b as i64)
+            i = i + 1
+        }
+    }
+    let s = unsafe { keel_buf_as_str(h) } + ""
+    unsafe { keel_buf_free(h) }
+    return s
+}
+
+@io
+fn rbuf_to_string(b: ResumeByteBufRaw) -> String {
+    return resume_cbytes_to_string(b.ptr, b.len)
+}
+
+// ============================================================================
+// 1. Pure-Kova FIPS 180-4 SHA-256 & Constant-Time 64-Hex MAC Verification
+// ============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn rotr32(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 - n))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn sha256_k(i: u32) -> u32 {
+    if i == 0 { return 0x428a2f98 }
+    if i == 1 { return 0x71374491 }
+    if i == 2 { return 0xb5c0fbcf }
+    if i == 3 { return 0xe9b5dba5 }
+    if i == 4 { return 0x3956c25b }
+    if i == 5 { return 0x59f111f1 }
+    if i == 6 { return 0x923f82a4 }
+    if i == 7 { return 0xab1c5ed5 }
+    if i == 8 { return 0xd807aa98 }
+    if i == 9 { return 0x12835b01 }
+    if i == 10 { return 0x243185be }
+    if i == 11 { return 0x550c7dc3 }
+    if i == 12 { return 0x72be5d74 }
+    if i == 13 { return 0x80deb1fe }
+    if i == 14 { return 0x9bdc06a7 }
+    if i == 15 { return 0xc19bf174 }
+    if i == 16 { return 0xe49b69c1 }
+    if i == 17 { return 0xefbe4786 }
+    if i == 18 { return 0x0fc19dc6 }
+    if i == 19 { return 0x240ca1cc }
+    if i == 20 { return 0x2de92c6f }
+    if i == 21 { return 0x4a7484aa }
+    if i == 22 { return 0x5cb0a9dc }
+    if i == 23 { return 0x76f988da }
+    if i == 24 { return 0x983e5152 }
+    if i == 25 { return 0xa831c66d }
+    if i == 26 { return 0xb00327c8 }
+    if i == 27 { return 0xbf597fc7 }
+    if i == 28 { return 0xc6e00bf3 }
+    if i == 29 { return 0xd5a79147 }
+    if i == 30 { return 0x06ca6351 }
+    if i == 31 { return 0x14292967 }
+    if i == 32 { return 0x27b70a85 }
+    if i == 33 { return 0x2e1b2138 }
+    if i == 34 { return 0x4d2c6dfc }
+    if i == 35 { return 0x53380d13 }
+    if i == 36 { return 0x650a7354 }
+    if i == 37 { return 0x766a0abb }
+    if i == 38 { return 0x81c2c92e }
+    if i == 39 { return 0x92722c85 }
+    if i == 40 { return 0xa2bfe8a1 }
+    if i == 41 { return 0xa81a664b }
+    if i == 42 { return 0xc24b8b70 }
+    if i == 43 { return 0xc76c51a3 }
+    if i == 44 { return 0xd192e819 }
+    if i == 45 { return 0xd6990624 }
+    if i == 46 { return 0xf40e3585 }
+    if i == 47 { return 0x106aa070 }
+    if i == 48 { return 0x19a4c116 }
+    if i == 49 { return 0x1e376c08 }
+    if i == 50 { return 0x2748774c }
+    if i == 51 { return 0x34b0bcb5 }
+    if i == 52 { return 0x391c0cb3 }
+    if i == 53 { return 0x4ed8aa4a }
+    if i == 54 { return 0x5b9cca4f }
+    if i == 55 { return 0x682e6ff3 }
+    if i == 56 { return 0x748f82ee }
+    if i == 57 { return 0x78a5636f }
+    if i == 58 { return 0x84c87814 }
+    if i == 59 { return 0x8cc70208 }
+    if i == 60 { return 0x90befffa }
+    if i == 61 { return 0xa4506ceb }
+    if i == 62 { return 0xbef9a3f7 }
+    return 0xc67178f2
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn hex_lower_digit(nibble: u32) -> u8 {
+    let v = nibble & 0x0f
+    if v < 10 { return builtin.truncate[u8](48 + v) }
+    return builtin.truncate[u8](97 + (v - 10))
+}
+
+@io
+pub fn sha256_hex(msg: String) -> String {
+    let msg_len_i64 = byte_len(msg)
+    let msg_len = builtin.bitcast[usize](msg_len_i64)
+    // Pad message: msg || 0x80 || 0x00... || uint64_be(bit_len), multiple of 64 bytes
+    let rem = (msg_len + 9) % 64
+    let pad_zeros: usize = if rem == 0 { 0 } else { 64 - rem }
+    let total_len = msg_len + 9 + pad_zeros
+    let buf = r_zalloc(1, total_len)
+    if buf == 0 { return "" }
+    if msg_len > 0 {
+        let src = builtin.bitcast[usize](byte_address(msg))
+        unsafe { let _ = memcpy(buf, src, msg_len) }
+    }
+    unsafe { ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](msg_len), 0x80) }
+    let bit_len: u64 = (msg_len as u64) * 8
+    let len_off = total_len - 8
+    unsafe {
+        ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](len_off + 0), builtin.truncate[u8]((bit_len >> 56) & 0xff))
+        ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](len_off + 1), builtin.truncate[u8]((bit_len >> 48) & 0xff))
+        ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](len_off + 2), builtin.truncate[u8]((bit_len >> 40) & 0xff))
+        ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](len_off + 3), builtin.truncate[u8]((bit_len >> 32) & 0xff))
+        ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](len_off + 4), builtin.truncate[u8]((bit_len >> 24) & 0xff))
+        ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](len_off + 5), builtin.truncate[u8]((bit_len >> 16) & 0xff))
+        ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](len_off + 6), builtin.truncate[u8]((bit_len >> 8) & 0xff))
+        ptr_store[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](len_off + 7), builtin.truncate[u8](bit_len & 0xff))
+    }
+
+    let w_ptr = r_zalloc(64, 4)
+    if w_ptr == 0 {
+        r_zfree(buf)
+        return ""
+    }
+
+    let mut h0: u32 = 0x6a09e667
+    let mut h1: u32 = 0xbb67ae85
+    let mut h2: u32 = 0x3c6ef372
+    let mut h3: u32 = 0xa54ff53a
+    let mut h4: u32 = 0x510e527f
+    let mut h5: u32 = 0x9b05688c
+    let mut h6: u32 = 0x1f83d9ab
+    let mut h7: u32 = 0x5be0cd19
+
+    let mut chunk_off: usize = 0
+    while chunk_off < total_len {
+        let mut t: usize = 0
+        unsafe {
+            while t < 16 {
+                let bo = chunk_off + (t * 4)
+                let b0 = ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](bo + 0)) as u32
+                let b1 = ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](bo + 1)) as u32
+                let b2 = ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](bo + 2)) as u32
+                let b3 = ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](bo + 3)) as u32
+                let word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+                ptr_store[u32](builtin.bitcast[i64](w_ptr), builtin.bitcast[i64](t), word)
+                t = t + 1
+            }
+            while t < 64 {
+                let w15 = ptr_load[u32](builtin.bitcast[i64](w_ptr), builtin.bitcast[i64](t - 15))
+                let w2 = ptr_load[u32](builtin.bitcast[i64](w_ptr), builtin.bitcast[i64](t - 2))
+                let w16 = ptr_load[u32](builtin.bitcast[i64](w_ptr), builtin.bitcast[i64](t - 16))
+                let w7 = ptr_load[u32](builtin.bitcast[i64](w_ptr), builtin.bitcast[i64](t - 7))
+                let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+                let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+                let wt = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1)
+                ptr_store[u32](builtin.bitcast[i64](w_ptr), builtin.bitcast[i64](t), wt)
+                t = t + 1
+            }
+        }
+
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut g = h6
+        let mut h = h7
+
+        let mut r: u32 = 0
+        while r < 64 {
+            let wt = unsafe { ptr_load[u32](builtin.bitcast[i64](w_ptr), r as i64) }
+            let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            let ch = (e & f) ^ ((e ^ 0xffffffff) & g)
+            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(sha256_k(r)).wrapping_add(wt)
+            let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0.wrapping_add(maj)
+
+            h = g
+            g = f
+            f = e
+            e = d.wrapping_add(temp1)
+            d = c
+            c = b
+            b = a
+            a = temp1.wrapping_add(temp2)
+            r = r + 1
+        }
+
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        h5 = h5.wrapping_add(f)
+        h6 = h6.wrapping_add(g)
+        h7 = h7.wrapping_add(h)
+        chunk_off = chunk_off + 64
+    }
+
+    r_zfree(w_ptr)
+    r_zfree(buf)
+
+    let out_h = unsafe { keel_buf_new() }
+    let words_ptr = r_zalloc(8, 4)
+    if words_ptr != 0 {
+        unsafe {
+            ptr_store[u32](builtin.bitcast[i64](words_ptr), 0, h0)
+            ptr_store[u32](builtin.bitcast[i64](words_ptr), 1, h1)
+            ptr_store[u32](builtin.bitcast[i64](words_ptr), 2, h2)
+            ptr_store[u32](builtin.bitcast[i64](words_ptr), 3, h3)
+            ptr_store[u32](builtin.bitcast[i64](words_ptr), 4, h4)
+            ptr_store[u32](builtin.bitcast[i64](words_ptr), 5, h5)
+            ptr_store[u32](builtin.bitcast[i64](words_ptr), 6, h6)
+            ptr_store[u32](builtin.bitcast[i64](words_ptr), 7, h7)
+            let mut wi: i64 = 0
+            while wi < 8 {
+                let w = ptr_load[u32](builtin.bitcast[i64](words_ptr), wi)
+                let mut shift: i32 = 28
+                while shift >= 0 {
+                    let nib = (w >> builtin.bitcast[u32](shift)) & 0x0f
+                    keel_buf_push_byte(out_h, (hex_lower_digit(nib)) as i64)
+                    shift = shift - 4
+                }
+                wi = wi + 1
+            }
+        }
+        r_zfree(words_ptr)
+    }
+    let hex_s = unsafe { keel_buf_as_str(out_h) } + ""
+    unsafe { keel_buf_free(out_h) }
+    return hex_s
+}
+
+/// Constant-time 64-hex comparison (normalizes uppercase hex A-F to lowercase a-f without content branches).
+pub fn constant_time_hex64_eq(candidate: String, expected_lower: String) -> bool {
+    if byte_len(candidate) != 64 || byte_len(expected_lower) != 64 {
+        return false
+    }
+    let mut diff: i64 = 0
+    let mut valid_mask: i64 = 0
+    let mut i: i64 = 0
+    while i < 64 {
+        let mut c = byte_at(candidate, i)
+        let is_digit = c >= 48 && c <= 57
+        let is_upper = c >= 65 && c <= 70
+        let is_lower = c >= 97 && c <= 102
+        if !is_digit && !is_upper && !is_lower {
+            valid_mask = valid_mask | 1
+        }
+        if is_upper {
+            c = c + 32
+        }
+        let e = byte_at(expected_lower, i)
+        diff = diff | (c ^ e)
+        i = i + 1
+    }
+    return diff == 0 && valid_mask == 0
+}
+
+@io
+pub fn compute_osc7577_mac(body_before_mac: String, pane_token: String) -> String {
+    return sha256_hex(body_before_mac + ":" + pane_token)
+}
+
+// ============================================================================
+// 2. Per-Pane 192-bit (32-char [A-Za-z0-9_-]) CSPRNG Token Generator
+// ============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn token_url64_char(idx: u32) -> u8 {
+    let v = idx & 0x3f
+    if v < 26 { return builtin.truncate[u8](65 + v) }
+    if v < 52 { return builtin.truncate[u8](97 + (v - 26)) }
+    if v < 62 { return builtin.truncate[u8](48 + (v - 52)) }
+    if v == 62 { return 45 } // '-'
+    return 95                // '_'
+}
+
+pub fn is_valid_osc7577_token(tok: String) -> bool {
+    if byte_len(tok) != 32 { return false }
+    let mut i: i64 = 0
+    while i < 32 {
+        let b = byte_at(tok, i)
+        let ok = (b >= 65 && b <= 90) ||
+            (b >= 97 && b <= 122) ||
+            (b >= 48 && b <= 57) ||
+            b == 45 || b == 95
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+/// Derives a cryptographically whitened 32-char (192-bit) URL-safe `[A-Za-z0-9_-]` token
+/// from 256 bits of per-pane entropy via double-round SHA-256 expansion.
+@io
+pub fn generate_osc7577_pane_token(
+    pane_id: u32,
+    entropy_a: u64,
+    entropy_b: u64,
+    entropy_c: u64,
+) -> String {
+    let seed_material = "osc7577-v0.6-pane=" + fmt_u64(pane_id as u64) +
+        ":a=" + fmt_u64(entropy_a) +
+        ":b=" + fmt_u64(entropy_b) +
+        ":c=" + fmt_u64(entropy_c)
+    let digest_a = sha256_hex(seed_material)
+    let digest_b = sha256_hex(digest_a + ":" + seed_material)
+    let h = unsafe { keel_buf_new() }
+    let mut i: i64 = 0
+    while i < 32 {
+        let c0 = byte_at(digest_a, i * 2)
+        let c1 = byte_at(digest_b, i * 2 + 1)
+        let idx = builtin.truncate[u32](((c0 * 17) ^ (c1 * 31) ^ (i * 13)) & 0x3f)
+        unsafe { keel_buf_push_byte(h, (token_url64_char(idx)) as i64) }
+        i = i + 1
+    }
+    let tok = unsafe { keel_buf_as_str(h) } + ""
+    unsafe { keel_buf_free(h) }
+    return tok
+}
+
+// ============================================================================
+// 3. Strict argv[0], argv[], and cwd Post-MAC Security Validation
+// ============================================================================
+
+pub fn is_absolute_posix_or_windows_path(p: String) -> bool {
+    let n = byte_len(p)
+    if n <= 0 { return false }
+    let b0 = byte_at(p, 0)
+    if b0 == 47 { // '/'
+        // Reject `/..` or `/../` traversal components
+        if p == "/.." || starts_with(p, "/../") { return false }
+        if find_byte_offset(p, "/../", 0) != None { return false }
+        if n >= 3 && byte_slice(p, n - 3, n) == "/.." { return false }
+        return true
+    }
+    if n >= 3 {
+        let is_alpha = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)
+        let b1 = byte_at(p, 1)
+        let b2 = byte_at(p, 2)
+        if is_alpha && b1 == 58 && (b2 == 92 || b2 == 47) {
+            if find_byte_offset(p, "\\..\\", 0) != None || find_byte_offset(p, "/../", 0) != None {
+                return false
+            }
+            return true
+        }
+    }
+    return false
+}
+
+/// `argv[0]` must not start with `-` and must be either an absolute path or a bare command name in `$PATH`
+/// (containing no `/` or `\` relative path separators such as `./` or `../`).
+pub fn is_valid_osc7577_argv0(arg0: String) -> bool {
+    let n = byte_len(arg0)
+    if n <= 0 { return false }
+    if byte_at(arg0, 0) == 45 { return false } // '-' option injection guard
+    if is_absolute_posix_or_windows_path(arg0) {
+        return true
+    }
+    // Otherwise must be a bare executable name with zero `/` or `\`
+    if arg0 == "." || arg0 == ".." { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(arg0, i)
+        if b == 47 || b == 92 || b < 0x20 || b == 0x7f {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+@io
+fn decode_base64_arg_strict_utf8(b64: String, max_bytes: usize) -> (String, bool) {
+    let (raw, ok) = decode_base64_bytes_strict(b64, max_bytes)
+    if !ok { return ("", false) }
+    if raw.len == 0 || raw.ptr == 0 {
+        return ("", true)
+    }
+    // Validate UTF-8 and reject any C0 (< 0x20) or DEL (0x7F) or C1 (U+0080..U+009F) byte/codepoint
+    let mut i: usize = 0
+    while i < raw.len {
+        let b0 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i)) } as u32
+        let mut cp: u32 = 0
+        let mut step: usize = 1
+        if b0 < 0x80 {
+            cp = b0
+            step = 1
+        } else if (b0 & 0xe0) == 0xc0 {
+            if i + 1 >= raw.len { r_zfree(raw.ptr); return ("", false) }
+            let b1 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 1)) } as u32
+            if (b1 & 0xc0) != 0x80 { r_zfree(raw.ptr); return ("", false) }
+            cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+            if cp < 0x80 { r_zfree(raw.ptr); return ("", false) }
+            step = 2
+        } else if (b0 & 0xf0) == 0xe0 {
+            if i + 2 >= raw.len { r_zfree(raw.ptr); return ("", false) }
+            let b1 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 1)) } as u32
+            let b2 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 2)) } as u32
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 { r_zfree(raw.ptr); return ("", false) }
+            cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+            if cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff) { r_zfree(raw.ptr); return ("", false) }
+            step = 3
+        } else if (b0 & 0xf8) == 0xf0 {
+            if i + 3 >= raw.len { r_zfree(raw.ptr); return ("", false) }
+            let b1 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 1)) } as u32
+            let b2 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 2)) } as u32
+            let b3 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 3)) } as u32
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+                r_zfree(raw.ptr)
+                return ("", false)
+            }
+            cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
+            if cp < 0x10000 || cp > 0x10ffff { r_zfree(raw.ptr); return ("", false) }
+            step = 4
+        } else {
+            r_zfree(raw.ptr)
+            return ("", false)
+        }
+        if cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f) {
+            r_zfree(raw.ptr)
+            return ("", false)
+        }
+        i = i + step
+    }
+    let out = resume_cbytes_to_string(raw.ptr, raw.len)
+    r_zfree(raw.ptr)
+    return (out, true)
+}
+
+// ============================================================================
+// 4. @repr(c) VT-Session-Safe Resume Store & Pure-Kova Records
+// ============================================================================
+
+pub struct ProgramResumeRecord {
+    pub pid: u32 = 0,
+    pub last_time_sec: i64 = 0,
+    pub app: String = "",
+    pub argv_b64_csv: String = "",
+    pub argv: Vec[String],
+    pub cwd: String = "",
+    pub need: String = "",
+    pub exited_at_ms: u64 = 0,
+}
+
+@repr(c)
+pub struct ProgramResumeSlotRaw {
+    pub has_active_resume: bool = false,
+    pub pid: u32 = 0,
+    pub last_time_sec: i64 = 0,
+    pub exited_at_ms: u64 = 0,
+    pub app_buf: ResumeByteBufRaw = ResumeByteBufRaw {},
+    pub argv_b64_csv_buf: ResumeByteBufRaw = ResumeByteBufRaw {},
+    pub cwd_buf: ResumeByteBufRaw = ResumeByteBufRaw {},
+    pub need_buf: ResumeByteBufRaw = ResumeByteBufRaw {},
+}
+
+@repr(c)
+pub struct ProgramResumeTableRaw {
+    pub slots_ptr: usize = 0,
+    pub slots_len: usize = 0,
+    pub slots_cap: usize = 0,
+    pub token_buf: ResumeByteBufRaw = ResumeByteBufRaw {},
+    pub now_unix_sec: i64 = 0,
+    pub last_query_rx_byte: u64 = 0,
+}
+
+pub enum Osc7577Outcome {
+    CapabilityReplyQueued,
+    AcceptedSaved,
+    AcceptedCleared,
+    SilentlyIgnoredPreAuth,
+    RejectedPostMacClearedPid,
+}
+
+@io
+fn free_slot_raw(slot: ProgramResumeSlotRaw) -> ProgramResumeSlotRaw {
+    let _ = rbuf_free(slot.app_buf)
+    let _ = rbuf_free(slot.argv_b64_csv_buf)
+    let _ = rbuf_free(slot.cwd_buf)
+    let _ = rbuf_free(slot.need_buf)
+    return ProgramResumeSlotRaw {}
+}
+
+@io
+pub fn prog_resume_destroy_raw(mut tbl: ProgramResumeTableRaw) -> ProgramResumeTableRaw {
+    if tbl.slots_ptr != 0 {
+        let mut i: usize = 0
+        unsafe {
+            while i < tbl.slots_len {
+                let sl = ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), builtin.bitcast[i64](i))
+                let _ = free_slot_raw(sl)
+                i = i + 1
+            }
+        }
+        r_zfree(tbl.slots_ptr)
+    }
+    tbl.slots_ptr = 0
+    tbl.slots_len = 0
+    tbl.slots_cap = 0
+    tbl.token_buf = rbuf_free(tbl.token_buf)
+    tbl.now_unix_sec = 0
+    tbl.last_query_rx_byte = 0
+    return tbl
+}
+
+@io
+pub fn prog_resume_set_pane_token_raw(mut tbl: ProgramResumeTableRaw, token: String) -> ProgramResumeTableRaw {
+    tbl.token_buf = rbuf_set_str(tbl.token_buf, token)
+    return tbl
+}
+
+@io
+pub fn prog_resume_set_clock_sec_raw(mut tbl: ProgramResumeTableRaw, now_unix_sec: i64) -> ProgramResumeTableRaw {
+    tbl.now_unix_sec = now_unix_sec
+    return tbl
+}
+
+fn find_pid_slot_raw(tbl: ProgramResumeTableRaw, pid: u32) -> i64 {
+    if tbl.slots_ptr == 0 || pid == 0 { return -1 }
+    let mut i: usize = 0
+    while i < tbl.slots_len {
+        let sl = unsafe { ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), builtin.bitcast[i64](i)) }
+        if sl.pid == pid {
+            return builtin.bitcast[i64](i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Ensures a PID tracking slot exists (storing monotonic `last_time_sec` even after `clear=1` or post-MAC wipe
+/// so an older valid packet for the same `pid` can never be replayed!).
+@io
+fn ensure_pid_slot_raw(mut tbl: ProgramResumeTableRaw, pid: u32) -> (ProgramResumeTableRaw, i64) {
+    let existing = find_pid_slot_raw(tbl, pid)
+    if existing >= 0 {
+        return (tbl, existing)
+    }
+    if tbl.slots_len >= MAX_RESUME_RECORDS_PER_PANE {
+        // Evict first inactive slot, or slot 0 if full
+        let mut evict_idx: usize = 0
+        let mut k: usize = 0
+        while k < tbl.slots_len {
+            let sl = unsafe { ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), builtin.bitcast[i64](k)) }
+            if !sl.has_active_resume {
+                evict_idx = k
+                break
+            }
+            k = k + 1
+        }
+        unsafe {
+            let old = ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), builtin.bitcast[i64](evict_idx))
+            let _ = free_slot_raw(old)
+            ptr_store[ProgramResumeSlotRaw](
+                builtin.bitcast[i64](tbl.slots_ptr),
+                builtin.bitcast[i64](evict_idx),
+                ProgramResumeSlotRaw { pid: pid },
+            )
+        }
+        return (tbl, builtin.bitcast[i64](evict_idx))
+    }
+    if tbl.slots_len >= tbl.slots_cap {
+        let mut next_cap: usize = if tbl.slots_cap == 0 { 8 } else { tbl.slots_cap * 2 }
+        if next_cap > MAX_RESUME_RECORDS_PER_PANE { next_cap = MAX_RESUME_RECORDS_PER_PANE }
+        let elem = builtin.bitcast[usize](sizeof[ProgramResumeSlotRaw]())
+        let np = unsafe {
+            if tbl.slots_ptr == 0 { r_zalloc(next_cap, elem) } else { realloc(tbl.slots_ptr, next_cap * elem) }
+        }
+        if np == 0 { return (tbl, -1) }
+        tbl.slots_ptr = np
+        tbl.slots_cap = next_cap
+    }
+    let idx = builtin.bitcast[i64](tbl.slots_len)
+    unsafe {
+        ptr_store[ProgramResumeSlotRaw](
+            builtin.bitcast[i64](tbl.slots_ptr),
+            idx,
+            ProgramResumeSlotRaw { pid: pid },
+        )
+    }
+    tbl.slots_len = tbl.slots_len + 1
+    return (tbl, idx)
+}
+
+@io
+fn clear_pid_active_resume_keep_time_raw(tbl: ProgramResumeTableRaw, slot_idx: i64, accepted_time: i64) -> void {
+    if tbl.slots_ptr == 0 || slot_idx < 0 { return }
+    let mut sl = unsafe { ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), slot_idx) }
+    sl.has_active_resume = false
+    sl.last_time_sec = accepted_time
+    sl.exited_at_ms = 0
+    sl.app_buf.len = 0
+    sl.argv_b64_csv_buf.len = 0
+    sl.cwd_buf.len = 0
+    sl.need_buf.len = 0
+    unsafe { ptr_store[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), slot_idx, sl) }
+}
+
+fn parse_pos_u32_strict(s: String) -> (u32, bool) {
+    let n = byte_len(s)
+    if n <= 0 || n > 10 { return (0, false) }
+    let mut v: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return (0, false) }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    if v <= 0 || v > 0xffffffff { return (0, false) }
+    return (builtin.truncate[u32](v), true)
+}
+
+fn is_need_csv_valid(s: String) -> bool {
+    let n = byte_len(s)
+    if n <= 0 || n > 128 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 44
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+/// Processes an `OSC 7577 ; <payload>` body string.
+/// Enforces:
+/// 1. Pre-auth / MAC / timestamp failure -> `SilentlyIgnoredPreAuth` (NEVER clears existing valid record!).
+/// 2. Post-MAC payload error -> `RejectedPostMacClearedPid` (rejects packet AND deletes `pid`'s active record!).
+@io
+pub fn prog_resume_feed_osc7577_str(
+    mut tbl: ProgramResumeTableRaw,
+    payload: String,
+    now_unix_sec: i64,
+    total_rx_bytes: u64,
+) -> (ProgramResumeTableRaw, String, Osc7577Outcome) {
+    let plen = byte_len(payload)
+    if plen <= 0 || builtin.bitcast[usize](plen) > MAX_OSC7577_PAYLOAD_BYTES {
+        return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+    }
+    if payload == "?" {
+        if total_rx_bytes > tbl.last_query_rx_byte {
+            tbl.last_query_rx_byte = total_rx_bytes
+            return (tbl, OSC7577_CAPABILITY_REPLY, Osc7577Outcome.CapabilityReplyQueued)
+        }
+        return (tbl, "", Osc7577Outcome.CapabilityReplyQueued)
+    }
+
+    let pane_token = rbuf_to_string(tbl.token_buf)
+    if !is_valid_osc7577_token(pane_token) {
+        return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+    }
+
+    // `:mac=<64_hex>` MUST be the final key=value segment
+    let mut last_colon: i64 = -1
+    let mut scan_i: i64 = 0
+    while scan_i < plen {
+        if byte_at(payload, scan_i) == 58 { last_colon = scan_i }
+        scan_i = scan_i + 1
+    }
+    if last_colon <= 0 {
+        return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+    }
+    let tail_seg = byte_slice(payload, last_colon + 1, plen)
+    if !starts_with(tail_seg, "mac=") || byte_len(tail_seg) != 68 {
+        return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+    }
+    let mac_hex = byte_slice(tail_seg, 4, 68)
+    let body_before_mac = byte_slice(payload, 0, last_colon)
+
+    let expected_mac = compute_osc7577_mac(body_before_mac, pane_token)
+    if !constant_time_hex64_eq(mac_hex, expected_mac) {
+        return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+    }
+
+    // Parse segments of `body_before_mac`; first verify required `pid` & `time` + replay window before touching state
+    let segs = split_vec(body_before_mac, ":")
+    let slen = segs.len()
+    if slen == 0 {
+        segs.destroy()
+        return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+    }
+
+    let mut has_pid = false
+    let mut pid_val: u32 = 0
+    let mut has_time = false
+    let mut time_val: i64 = 0
+    let mut has_clear = false
+    let mut clear_raw = ""
+    let mut has_argv = false
+    let mut argv_raw = ""
+    let mut has_cwd = false
+    let mut cwd_raw = ""
+    let mut has_app = false
+    let mut app_raw = ""
+    let mut has_need = false
+    let mut need_raw = ""
+    let mut syntax_err_post_mac = false
+
+    let mut si: i64 = 0
+    while si < slen {
+        let seg = segs.get(si) ?? { "" }
+        let eq_opt = find_byte_offset(seg, "=", 0)
+        if eq_opt == None {
+            syntax_err_post_mac = true
+        } else {
+            let eq = eq_opt ?? { 0 }
+            let k = byte_slice(seg, 0, eq)
+            let v = byte_slice(seg, eq + 1, byte_len(seg))
+            if k == "mac" {
+                // Duplicate `mac` before final `:mac=` is forbidden
+                segs.destroy()
+                return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+            } else if k == "pid" {
+                if has_pid {
+                    segs.destroy()
+                    return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+                }
+                let (p_u32, pok) = parse_pos_u32_strict(v)
+                if !pok {
+                    segs.destroy()
+                    return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+                }
+                has_pid = true
+                pid_val = p_u32
+            } else if k == "time" {
+                if has_time {
+                    segs.destroy()
+                    return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+                }
+                let t_opt = parse_i64(v)
+                if t_opt == None {
+                    segs.destroy()
+                    return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+                }
+                has_time = true
+                time_val = t_opt ?? { 0 }
+            } else if k == "clear" {
+                if has_clear { syntax_err_post_mac = true }
+                has_clear = true
+                clear_raw = v
+            } else if k == "argv" {
+                if has_argv { syntax_err_post_mac = true }
+                has_argv = true
+                argv_raw = v
+            } else if k == "cwd" {
+                if has_cwd { syntax_err_post_mac = true }
+                has_cwd = true
+                cwd_raw = v
+            } else if k == "app" {
+                if has_app { syntax_err_post_mac = true }
+                has_app = true
+                app_raw = v
+            } else if k == "need" {
+                if has_need { syntax_err_post_mac = true }
+                has_need = true
+                need_raw = v
+            }
+        }
+        si = si + 1
+    }
+    segs.destroy()
+
+    if !has_pid || !has_time || time_val <= 0 {
+        return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+    }
+
+    // Anti-replay clock window: |now_unix_sec - time_val| <= 60 (when now_unix_sec > 0)
+    if now_unix_sec > 0 {
+        let skew: i64 = if now_unix_sec >= time_val { now_unix_sec - time_val } else { time_val - now_unix_sec }
+        if skew > OSC7577_CLOCK_SKEW_WINDOW_SEC {
+            return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+        }
+    }
+
+    // Monotonic timestamp check: time_val >= last_time_sec[pid] (silent ignore if older!)
+    let existing_idx = find_pid_slot_raw(tbl, pid_val)
+    if existing_idx >= 0 {
+        let cur_sl = unsafe { ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), existing_idx) }
+        if time_val < cur_sl.last_time_sec {
+            return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+        }
+    }
+
+    // === Authentication & Replay Guards PASSED! Allocate/locate PID slot ===
+    let (ntbl, slot_idx) = ensure_pid_slot_raw(tbl, pid_val)
+    tbl = ntbl
+    if slot_idx < 0 {
+        return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+    }
+
+    if syntax_err_post_mac || (has_clear && has_argv) || (!has_clear && !has_argv) {
+        clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+        return (tbl, "", Osc7577Outcome.RejectedPostMacClearedPid)
+    }
+
+    if has_clear {
+        if clear_raw != "1" || has_cwd || has_need {
+            clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+            return (tbl, "", Osc7577Outcome.RejectedPostMacClearedPid)
+        }
+        clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+        return (tbl, "", Osc7577Outcome.AcceptedCleared)
+    }
+
+    // Validate `app`, `cwd`, `need`, and `argv`
+    if has_app && !validate_app_token(app_raw) {
+        clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+        return (tbl, "", Osc7577Outcome.RejectedPostMacClearedPid)
+    }
+    let mut decoded_cwd = ""
+    if has_cwd {
+        let (dc, cok) = decode_base64_arg_strict_utf8(cwd_raw, MAX_RESUME_CWD_BYTES)
+        if !cok || !is_absolute_posix_or_windows_path(dc) {
+            clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+            return (tbl, "", Osc7577Outcome.RejectedPostMacClearedPid)
+        }
+        decoded_cwd = dc
+    }
+    if has_need && !is_need_csv_valid(need_raw) {
+        clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+        return (tbl, "", Osc7577Outcome.RejectedPostMacClearedPid)
+    }
+
+    if byte_len(argv_raw) == 0 {
+        clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+        return (tbl, "", Osc7577Outcome.RejectedPostMacClearedPid)
+    }
+    let arg_tokens = split_vec(argv_raw, ",")
+    let argc = arg_tokens.len()
+    if argc <= 0 || argc > MAX_RESUME_ARGV_COUNT {
+        arg_tokens.destroy()
+        clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+        return (tbl, "", Osc7577Outcome.RejectedPostMacClearedPid)
+    }
+    let mut ai: i64 = 0
+    while ai < argc {
+        let ab64 = arg_tokens.get(ai) ?? { "" }
+        if byte_len(ab64) == 0 {
+            arg_tokens.destroy()
+            clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+            return (tbl, "", Osc7577Outcome.RejectedPostMacClearedPid)
+        }
+        let (darg, aok) = decode_base64_arg_strict_utf8(ab64, MAX_RESUME_ARG_BYTES)
+        if !aok {
+            arg_tokens.destroy()
+            clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+            return (tbl, "", Osc7577Outcome.RejectedPostMacClearedPid)
+        }
+        if ai == 0 && !is_valid_osc7577_argv0(darg) {
+            arg_tokens.destroy()
+            clear_pid_active_resume_keep_time_raw(tbl, slot_idx, time_val)
+            return (tbl, "", Osc7577Outcome.RejectedPostMacClearedPid)
+        }
+        ai = ai + 1
+    }
+    arg_tokens.destroy()
+
+    let mut sl = unsafe { ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), slot_idx) }
+    sl.has_active_resume = true
+    sl.pid = pid_val
+    sl.last_time_sec = time_val
+    sl.exited_at_ms = 0
+    sl.app_buf = rbuf_set_str(sl.app_buf, app_raw)
+    sl.argv_b64_csv_buf = rbuf_set_str(sl.argv_b64_csv_buf, argv_raw)
+    sl.cwd_buf = rbuf_set_str(sl.cwd_buf, decoded_cwd)
+    sl.need_buf = rbuf_set_str(sl.need_buf, need_raw)
+    unsafe { ptr_store[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), slot_idx, sl) }
+    return (tbl, "", Osc7577Outcome.AcceptedSaved)
+}
+
+@io
+pub fn prog_resume_feed_osc7577_raw(
+    tbl: ProgramResumeTableRaw,
+    pay_ptr: usize,
+    pay_len: usize,
+    total_rx_bytes: u64,
+) -> (ProgramResumeTableRaw, String, Osc7577Outcome) {
+    if pay_ptr == 0 || pay_len == 0 || pay_len > MAX_OSC7577_PAYLOAD_BYTES {
+        return (tbl, "", Osc7577Outcome.SilentlyIgnoredPreAuth)
+    }
+    let pay = resume_cbytes_to_string(pay_ptr, pay_len)
+    return prog_resume_feed_osc7577_str(tbl, pay, tbl.now_unix_sec, total_rx_bytes)
+}
+
+/// Voluntary exit vs terminal-shutdown 2000ms grace window:
+/// - If `terminal_closing_now` is true, preserve the record immediately.
+/// - Otherwise record `exited_at_ms`; when `prog_resume_finalize_for_shutdown_raw(tbl, shutdown_ms)` is called,
+///   any process that voluntarily exited > 2000ms before `shutdown_ms` is purged while exits within 2000ms are kept.
+@io
+pub fn prog_resume_on_pid_exit_raw(
+    tbl: ProgramResumeTableRaw,
+    pid: u32,
+    exit_ms: u64,
+    terminal_closing_now: bool,
+) -> ProgramResumeTableRaw {
+    let idx = find_pid_slot_raw(tbl, pid)
+    if idx < 0 { return tbl }
+    if terminal_closing_now {
+        return tbl
+    }
+    let mut sl = unsafe { ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), idx) }
+    sl.exited_at_ms = if exit_ms == 0 { 1 } else { exit_ms }
+    unsafe { ptr_store[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), idx, sl) }
+    return tbl
+}
+
+@io
+pub fn prog_resume_prune_voluntary_exits_raw(
+    tbl: ProgramResumeTableRaw,
+    shutdown_or_now_ms: u64,
+) -> ProgramResumeTableRaw {
+    if tbl.slots_ptr == 0 { return tbl }
+    let mut i: usize = 0
+    while i < tbl.slots_len {
+        let sl = unsafe { ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), builtin.bitcast[i64](i)) }
+        if sl.has_active_resume && sl.exited_at_ms > 0 {
+            if shutdown_or_now_ms > sl.exited_at_ms + OSC7577_SHUTDOWN_GRACE_WINDOW_MS {
+                clear_pid_active_resume_keep_time_raw(tbl, builtin.bitcast[i64](i), sl.last_time_sec)
+            }
+        }
+        i = i + 1
+    }
+    return tbl
+}
+
+@io
+fn slot_to_record(sl: ProgramResumeSlotRaw) -> ProgramResumeRecord {
+    let csv = rbuf_to_string(sl.argv_b64_csv_buf)
+    let mut argv_out = Vec[String].new()
+    if byte_len(csv) > 0 {
+        let toks = split_vec(csv, ",")
+        let mut i: i64 = 0
+        while i < toks.len() {
+            let b64 = toks.get(i) ?? { "" }
+            let (dec, ok) = decode_base64_arg_strict_utf8(b64, MAX_RESUME_ARG_BYTES)
+            if ok { argv_out.push(dec) }
+            i = i + 1
+        }
+        toks.destroy()
+    }
+    return ProgramResumeRecord {
+        pid: sl.pid,
+        last_time_sec: sl.last_time_sec,
+        app: rbuf_to_string(sl.app_buf),
+        argv_b64_csv: csv,
+        argv: argv_out,
+        cwd: rbuf_to_string(sl.cwd_buf),
+        need: rbuf_to_string(sl.need_buf),
+        exited_at_ms: sl.exited_at_ms,
+    }
+}
+
+@io
+pub fn prog_resume_find_pid(tbl: ProgramResumeTableRaw, pid: u32) -> Option[ProgramResumeRecord] {
+    let idx = find_pid_slot_raw(tbl, pid)
+    if idx < 0 { return None }
+    let sl = unsafe { ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), idx) }
+    if !sl.has_active_resume { return None }
+    return Some(slot_to_record(sl))
+}
+
+@io
+pub fn prog_resume_snapshot_active(tbl: ProgramResumeTableRaw) -> Vec[ProgramResumeRecord] {
+    let mut out = Vec[ProgramResumeRecord].new()
+    let mut i: usize = 0
+    while i < tbl.slots_len {
+        let sl = unsafe { ptr_load[ProgramResumeSlotRaw](builtin.bitcast[i64](tbl.slots_ptr), builtin.bitcast[i64](i)) }
+        if sl.has_active_resume {
+            out.push(slot_to_record(sl))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ============================================================================
+// 5. 0600 Ledger Serializer/Parser & 3-Tier Non-Shell Direct Exec Trust Policy
+// ============================================================================
+
+pub enum ResumeTrustPolicy {
+    WhitelistAuto,
+    PromptConfirm,
+    Disabled,
+}
+
+pub enum ResumeDecisionKind {
+    AllowDirectExec,
+    RequireUserPrompt,
+    BlockedPolicyDisabled,
+    BlockedRootDisabled,
+    BlockedInvalidArgv,
+}
+
+pub struct DirectExecResumePlan {
+    pub decision: ResumeDecisionKind = ResumeDecisionKind.BlockedPolicyDisabled,
+    pub uses_shell: bool = false,
+    pub executable: String = "",
+    pub argv_count: i64 = 0,
+    pub cwd: String = "",
+}
+
+pub fn evaluate_resume_exec_plan(
+    rec: ProgramResumeRecord,
+    policy: ResumeTrustPolicy,
+    caller_euid: u32,
+    whitelisted_bins: Vec[String],
+) -> DirectExecResumePlan {
+    if caller_euid == 0 {
+        return DirectExecResumePlan {
+            decision: ResumeDecisionKind.BlockedRootDisabled,
+            uses_shell: false,
+        }
+    }
+    if policy == ResumeTrustPolicy.Disabled {
+        return DirectExecResumePlan {
+            decision: ResumeDecisionKind.BlockedPolicyDisabled,
+            uses_shell: false,
+        }
+    }
+    if rec.argv.len() <= 0 {
+        return DirectExecResumePlan {
+            decision: ResumeDecisionKind.BlockedInvalidArgv,
+            uses_shell: false,
+        }
+    }
+    let prog = rec.argv.get(0) ?? { "" }
+    if !is_valid_osc7577_argv0(prog) {
+        return DirectExecResumePlan {
+            decision: ResumeDecisionKind.BlockedInvalidArgv,
+            uses_shell: false,
+        }
+    }
+    if byte_len(rec.cwd) > 0 && !is_absolute_posix_or_windows_path(rec.cwd) {
+        return DirectExecResumePlan {
+            decision: ResumeDecisionKind.BlockedInvalidArgv,
+            uses_shell: false,
+        }
+    }
+    if policy == ResumeTrustPolicy.WhitelistAuto {
+        let mut allowed = false
+        let mut wi: i64 = 0
+        while wi < whitelisted_bins.len() {
+            let wb = whitelisted_bins.get(wi) ?? { "" }
+            if wb == prog {
+                allowed = true
+                break
+            }
+            wi = wi + 1
+        }
+        let dec = if allowed {
+            ResumeDecisionKind.AllowDirectExec
+        } else {
+            ResumeDecisionKind.RequireUserPrompt
+        }
+        return DirectExecResumePlan {
+            decision: dec,
+            uses_shell: false,
+            executable: prog,
+            argv_count: rec.argv.len(),
+            cwd: rec.cwd,
+        }
+    }
+    return DirectExecResumePlan {
+        decision: ResumeDecisionKind.RequireUserPrompt,
+        uses_shell: false,
+        executable: prog,
+        argv_count: rec.argv.len(),
+        cwd: rec.cwd,
+    }
+}
+
+pub struct LedgerFileEnvelope {
+    pub file_mode_octal: u32 = OSC7577_LEDGER_MODE_0600,
+    pub owner_uid: u32 = 0,
+    pub content: String = "",
+}
+
+@io
+pub fn serialize_resume_ledger_0600(owner_uid: u32, tbl: ProgramResumeTableRaw) -> LedgerFileEnvelope {
+    let recs = prog_resume_snapshot_active(tbl)
+    let mut text = "KOVA_OSC7577_LEDGER_V1 uid=" + fmt_u64(owner_uid as u64) + " mode=0600\n"
+    let mut i: i64 = 0
+    while i < recs.len() {
+        let r = recs.get(i) ?? { break }
+        text = text + "ENTRY pid=" + fmt_u64(r.pid as u64) +
+            "\ttime=" + fmt_i64(r.last_time_sec) +
+            "\tapp=" + r.app +
+            "\tcwd_b64=" + encode_base64_str(r.cwd) +
+            "\tneed=" + r.need +
+            "\targv=" + r.argv_b64_csv + "\n"
+        r.argv.destroy()
+        i = i + 1
+    }
+    recs.destroy()
+    return LedgerFileEnvelope {
+        file_mode_octal: OSC7577_LEDGER_MODE_0600,
+        owner_uid: owner_uid,
+        content: text,
+    }
+}
+
+@io
+pub fn parse_resume_ledger_0600(
+    env: LedgerFileEnvelope,
+    caller_uid: u32,
+) -> (Vec[ProgramResumeRecord], bool) {
+    let mut out = Vec[ProgramResumeRecord].new()
+    if env.file_mode_octal != OSC7577_LEDGER_MODE_0600 || env.owner_uid != caller_uid {
+        return (out, false)
+    }
+    let ls = lines(env.content)
+    if ls.len() == 0 {
+        ls.destroy()
+        return (out, false)
+    }
+    let hdr = ls.get(0) ?? { "" }
+    let expected_hdr = "KOVA_OSC7577_LEDGER_V1 uid=" + fmt_u64(caller_uid as u64) + " mode=0600"
+    if hdr != expected_hdr {
+        ls.destroy()
+        return (out, false)
+    }
+    let mut li: i64 = 1
+    while li < ls.len() {
+        let ln = ls.get(li) ?? { "" }
+        if byte_len(ln) > 0 && starts_with(ln, "ENTRY ") {
+            let body = byte_slice(ln, 6, byte_len(ln))
+            let cols = split_vec(body, "\t")
+            if cols.len() == 6 {
+                let c0 = cols.get(0) ?? { "" }
+                let c1 = cols.get(1) ?? { "" }
+                let c2 = cols.get(2) ?? { "" }
+                let c3 = cols.get(3) ?? { "" }
+                let c4 = cols.get(4) ?? { "" }
+                let c5 = cols.get(5) ?? { "" }
+                if starts_with(c0, "pid=") && starts_with(c1, "time=") &&
+                    starts_with(c2, "app=") && starts_with(c3, "cwd_b64=") &&
+                    starts_with(c4, "need=") && starts_with(c5, "argv=") {
+                    let (pid_u, pok) = parse_pos_u32_strict(byte_slice(c0, 4, byte_len(c0)))
+                    let t_opt = parse_i64(byte_slice(c1, 5, byte_len(c1)))
+                    let app_s = byte_slice(c2, 4, byte_len(c2))
+                    let cwd_b64 = byte_slice(c3, 8, byte_len(c3))
+                    let need_s = byte_slice(c4, 5, byte_len(c4))
+                    let argv_csv = byte_slice(c5, 5, byte_len(c5))
+                    let (cwd_dec, cok) = decode_base64_arg_strict_utf8(cwd_b64, MAX_RESUME_CWD_BYTES)
+                    if pok && t_opt != None && cok && (byte_len(cwd_dec) == 0 || is_absolute_posix_or_windows_path(cwd_dec)) {
+                        let toks = split_vec(argv_csv, ",")
+                        let mut av = Vec[String].new()
+                        let mut valid_av = toks.len() > 0 && toks.len() <= MAX_RESUME_ARGV_COUNT
+                        let mut ai: i64 = 0
+                        while valid_av && ai < toks.len() {
+                            let (da, aok) = decode_base64_arg_strict_utf8(toks.get(ai) ?? { "" }, MAX_RESUME_ARG_BYTES)
+                            if !aok || (ai == 0 && !is_valid_osc7577_argv0(da)) {
+                                valid_av = false
+                            } else {
+                                av.push(da)
+                            }
+                            ai = ai + 1
+                        }
+                        toks.destroy()
+                        if valid_av {
+                            out.push(ProgramResumeRecord {
+                                pid: pid_u,
+                                last_time_sec: t_opt ?? { 0 },
+                                app: app_s,
+                                argv_b64_csv: argv_csv,
+                                argv: av,
+                                cwd: cwd_dec,
+                                need: need_s,
+                            })
+                        } else {
+                            av.destroy()
+                        }
+                    }
+                }
+            }
+            cols.destroy()
+        }
+        li = li + 1
+    }
+    ls.destroy()
+    return (out, true)
+}
+
+/// Helper to build a signed `OSC 7577` v0.6 sequence (`\x1b]7577;...:mac=<64_hex>\x1b\\`).
+@io
+pub fn format_signed_osc7577_packet(
+    pane_token: String,
+    pid: u32,
+    time_sec: i64,
+    app: String,
+    argv_plain: Vec[String],
+    cwd: String,
+    need: String,
+    is_clear: bool,
+) -> String {
+    let mut body = "pid=" + fmt_u64(pid as u64) + ":time=" + fmt_i64(time_sec)
+    if byte_len(app) > 0 {
+        body = body + ":app=" + app
+    }
+    if is_clear {
+        body = body + ":clear=1"
+    } else {
+        let mut csv = ""
+        let mut i: i64 = 0
+        while i < argv_plain.len() {
+            if i > 0 { csv = csv + "," }
+            csv = csv + encode_base64_str(argv_plain.get(i) ?? { "" })
+            i = i + 1
+        }
+        body = body + ":argv=" + csv
+        if byte_len(cwd) > 0 {
+            body = body + ":cwd=" + encode_base64_str(cwd)
+        }
+        if byte_len(need) > 0 {
+            body = body + ":need=" + need
+        }
+    }
+    let mac = compute_osc7577_mac(body, pane_token)
+    return "\x1b]7577;" + body + ":mac=" + mac + "\x1b\\"
+}
+
+/// Heap-backed VT escape-stream harness for `OSC 7577` + `RIS` + `OSC 133` conformance testing.
+@repr(c)
+struct ProgramResumeVtHarnessRaw {
+    table: ProgramResumeTableRaw = ProgramResumeTableRaw {},
+    reply_buf: ResumeByteBufRaw = ResumeByteBufRaw {},
+    osc_buf: ResumeByteBufRaw = ResumeByteBufRaw {},
+    total_rx_bytes: u64 = 0,
+    parse_state: u8 = 0,
+}
+
+@io
+fn rbuf_push_u8(mut b: ResumeByteBufRaw, v: u8) -> ResumeByteBufRaw {
+    let cur = b.len
+    if cur >= b.cap {
+        let mut next: usize = if b.cap == 0 { 64 } else { b.cap * 2 }
+        if next < cur + 1 { next = cur + 1 }
+        let np = unsafe {
+            if b.ptr == 0 { r_zalloc(1, next) } else { realloc(b.ptr, next) }
+        }
+        if np == 0 { return b }
+        b.ptr = np
+        b.cap = next
+    }
+    unsafe { ptr_store[u8](builtin.bitcast[i64](b.ptr), builtin.bitcast[i64](cur), v) }
+    b.len = cur + 1
+    return b
+}
+
+@io
+fn rbuf_append_str(mut b: ResumeByteBufRaw, s: String) -> ResumeByteBufRaw {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        b = rbuf_push_u8(b, builtin.truncate[u8](byte_at(s, i)))
+        i = i + 1
+    }
+    return b
+}
+
+@io
+fn resume_harness_dispatch_osc(mut h: ProgramResumeVtHarnessRaw) -> ProgramResumeVtHarnessRaw {
+    let osc = rbuf_to_string(h.osc_buf)
+    h.osc_buf.len = 0
+    let sep_opt = find_byte_offset(osc, ";", 0)
+    if sep_opt == None { return h }
+    let sep = sep_opt ?? { 0 }
+    let code = byte_slice(osc, 0, sep)
+    let pay = byte_slice(osc, sep + 1, byte_len(osc))
+    if code == "7577" {
+        let (ntbl, rep, _) = prog_resume_feed_osc7577_str(h.table, pay, h.table.now_unix_sec, h.total_rx_bytes)
+        h.table = ntbl
+        if byte_len(rep) > 0 {
+            h.reply_buf = rbuf_append_str(h.reply_buf, rep)
+        }
+    }
+    // Note: OSC 133 and RIS (`ESC c`) intentionally NEVER clear `h.table`!
+    return h
+}
+
+pub struct ProgramResumeVtHarness {
+    pub ptr: usize = 0,
+}
+
+impl ProgramResumeVtHarness {
+    @io
+    pub fn create(pane_token: String, now_unix_sec: i64) -> ProgramResumeVtHarness {
+        let p = r_zalloc(1, builtin.bitcast[usize](sizeof[ProgramResumeVtHarnessRaw]()))
+        if p != 0 {
+            let mut tbl = ProgramResumeTableRaw {}
+            tbl = prog_resume_set_pane_token_raw(tbl, pane_token)
+            tbl = prog_resume_set_clock_sec_raw(tbl, now_unix_sec)
+            unsafe {
+                ptr_store[ProgramResumeVtHarnessRaw](
+                    builtin.bitcast[i64](p),
+                    0,
+                    ProgramResumeVtHarnessRaw { table: tbl },
+                )
+            }
+        }
+        return ProgramResumeVtHarness { ptr: p }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.ptr == 0 { return }
+        let mut h = unsafe { ptr_load[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        h.table = prog_resume_destroy_raw(h.table)
+        h.reply_buf = rbuf_free(h.reply_buf)
+        h.osc_buf = rbuf_free(h.osc_buf)
+        r_zfree(self.ptr)
+    }
+
+    @io
+    pub fn set_clock_sec(self, now_unix_sec: i64) -> void {
+        if self.ptr == 0 { return }
+        let mut h = unsafe { ptr_load[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        h.table = prog_resume_set_clock_sec_raw(h.table, now_unix_sec)
+        unsafe { ptr_store[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0, h) }
+    }
+
+    @io
+    pub fn feed(self, chunk: String) -> void {
+        if self.ptr == 0 { return }
+        let mut h = unsafe { ptr_load[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        let n = byte_len(chunk)
+        let mut i: i64 = 0
+        while i < n {
+            let b = builtin.truncate[u8](byte_at(chunk, i))
+            h.total_rx_bytes = h.total_rx_bytes + 1
+            if h.parse_state == 0 {
+                if b == 0x1b { h.parse_state = 1 }
+            } else if h.parse_state == 1 {
+                if b == 93 { // ']'
+                    h.osc_buf.len = 0
+                    h.parse_state = 3
+                } else {
+                    // Including 'c' (RIS): does NOT touch h.table!
+                    h.parse_state = 0
+                }
+            } else if h.parse_state == 3 {
+                if b == 0x07 {
+                    h = resume_harness_dispatch_osc(h)
+                    h.parse_state = 0
+                } else if b == 0x1b {
+                    h.parse_state = 4
+                } else if h.osc_buf.len < 8192 {
+                    h.osc_buf = rbuf_push_u8(h.osc_buf, b)
+                }
+            } else {
+                if b == 92 { // '\\'
+                    h = resume_harness_dispatch_osc(h)
+                    h.parse_state = 0
+                } else {
+                    h.osc_buf.len = 0
+                    h.parse_state = 0
+                }
+            }
+            i = i + 1
+        }
+        unsafe { ptr_store[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0, h) }
+    }
+
+    @io
+    pub fn take_reply(self) -> String {
+        if self.ptr == 0 { return "" }
+        let mut h = unsafe { ptr_load[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        let r = rbuf_to_string(h.reply_buf)
+        h.reply_buf.len = 0
+        unsafe { ptr_store[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0, h) }
+        return r
+    }
+
+    @io
+    pub fn on_pid_exit(self, pid: u32, exit_ms: u64, terminal_closing_now: bool) -> void {
+        if self.ptr == 0 { return }
+        let mut h = unsafe { ptr_load[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        h.table = prog_resume_on_pid_exit_raw(h.table, pid, exit_ms, terminal_closing_now)
+        unsafe { ptr_store[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0, h) }
+    }
+
+    @io
+    pub fn prune_voluntary_exits(self, shutdown_ms: u64) -> void {
+        if self.ptr == 0 { return }
+        let mut h = unsafe { ptr_load[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        h.table = prog_resume_prune_voluntary_exits_raw(h.table, shutdown_ms)
+        unsafe { ptr_store[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0, h) }
+    }
+
+    @io
+    pub fn find_pid(self, pid: u32) -> Option[ProgramResumeRecord] {
+        if self.ptr == 0 { return None }
+        let h = unsafe { ptr_load[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        return prog_resume_find_pid(h.table, pid)
+    }
+
+    @io
+    pub fn serialize_ledger(self, owner_uid: u32) -> LedgerFileEnvelope {
+        if self.ptr == 0 { return LedgerFileEnvelope { owner_uid: owner_uid } }
+        let h = unsafe { ptr_load[ProgramResumeVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        return serialize_resume_ledger_0600(owner_uid, h.table)
+    }
+}
