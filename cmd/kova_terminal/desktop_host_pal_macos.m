@@ -98,13 +98,13 @@ static NSColor *frame_background(uint32_t rgb) {
     uint32_t clientWidth, clientHeight;
     CGFloat backingScale;
     BOOL resizePending, closeRequested, mouseTracking, preeditDirty;
-    NSRect caretPixels;
     NSData *preedit;
     NSMutableData *commits;
     NSImage *frame;
     NSColor *background;
     uint32_t menuCommand;
 @private
+    NSRect _caretPixels;
     NSString *_markedText;
     NSRange _markedSelection;
     NSEvent *_interpretedKey;
@@ -115,6 +115,7 @@ static NSColor *frame_background(uint32_t rgb) {
 - (void)updateBackingSize;
 - (void)enqueue:(kova_term_event_t)event;
 - (NSPoint)viewPointForPixelPoint:(NSPoint)pixel;
+- (void)setIMECaretPixels:(NSRect)pixels;
 @end
 
 @implementation KovaTerminalView
@@ -133,7 +134,21 @@ static NSColor *frame_background(uint32_t rgb) {
 
 - (NSPoint)viewPointForPixelPoint:(NSPoint)pixel {
     NSPoint origin = self.bounds.origin;
-    return NSMakePoint(origin.x + pixel.x / backingScale, origin.y + pixel.y / backingScale);
+    CGFloat scale = backingScale ?: 1.0;
+    return NSMakePoint(origin.x + pixel.x / scale, origin.y + pixel.y / scale);
+}
+
+- (NSRect)imeCaretRectInView {
+    NSRect pixels = NSIsEmptyRect(_caretPixels) ? NSMakeRect(0, 0, 8, 17) : _caretPixels;
+    CGFloat scale = backingScale ?: 1.0;
+    return (NSRect){[self viewPointForPixelPoint:pixels.origin],
+                    NSMakeSize(NSWidth(pixels) / scale, NSHeight(pixels) / scale)};
+}
+
+- (void)setIMECaretPixels:(NSRect)pixels {
+    _caretPixels = pixels;
+    [self.inputContext invalidateCharacterCoordinates];
+    [self setNeedsDisplay:YES];
 }
 
 - (NSPoint)pixelPointForEvent:(NSEvent *)event {
@@ -195,15 +210,38 @@ static NSColor *frame_background(uint32_t rgb) {
 - (void)drawRect:(NSRect)dirtyRect {
     [(background ?: frame_background(0x0d1117)) setFill];
     NSRectFill(dirtyRect);
-    if (!frame) return;
+    if (frame) {
+        // The renderer supplies physical pixels. Anchor them at the top left
+        // and let the background fill any newly exposed space while resizing.
+        NSSize size = frame.size;
+        NSRect points = {self.bounds.origin, NSMakeSize(size.width / backingScale, size.height / backingScale)};
+        [NSGraphicsContext currentContext].imageInterpolation = NSImageInterpolationNone;
+        [frame drawInRect:points fromRect:NSZeroRect
+                operation:NSCompositingOperationCopy fraction:1.0 respectFlipped:YES hints:nil];
+    }
+    if (self.hasMarkedText) [self drawMarkedText];
+}
 
-    // The renderer supplies physical pixels. Anchor them at the top left and
-    // let the background fill any newly exposed space while resizing.
-    NSSize size = frame.size;
-    NSRect points = {self.bounds.origin, NSMakeSize(size.width / backingScale, size.height / backingScale)};
-    [NSGraphicsContext currentContext].imageInterpolation = NSImageInterpolationNone;
-    [frame drawInRect:points fromRect:NSZeroRect
-            operation:NSCompositingOperationCopy fraction:1.0 respectFlipped:YES hints:nil];
+- (void)drawMarkedText {
+    NSRect caret = [self imeCaretRectInView];
+    CGFloat scale = backingScale ?: 1.0;
+    NSFont *font = [NSFont monospacedSystemFontOfSize:MAX(1.0, NSHeight(caret) * 0.8)
+                                            weight:NSFontWeightRegular];
+    NSDictionary<NSAttributedStringKey, id> *attributes = @{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: NSColor.textColor,
+        NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+    };
+    NSSize size = [_markedText sizeWithAttributes:attributes];
+    NSRect overlay = caret;
+    overlay.size.width = MAX(NSWidth(caret), ceil(size.width * scale) / scale);
+    overlay.size.height = MAX(NSHeight(caret), ceil(size.height * scale) / scale);
+    [NSColor.textBackgroundColor setFill];
+    NSRectFill(overlay);
+
+    CGFloat offset = floor((NSHeight(overlay) - size.height) * 0.5 * scale) / scale;
+    [_markedText drawAtPoint:NSMakePoint(NSMinX(caret), NSMinY(caret) + offset)
+              withAttributes:attributes];
 }
 
 - (void)forwardKey:(uint32_t)key shifted:(uint32_t)shifted modifiers:(uint32_t)mods event:(NSEvent *)event {
@@ -296,6 +334,7 @@ static NSColor *frame_background(uint32_t rgb) {
     NSString *string = plain_text(text);
     BOOL composing = self.hasMarkedText || _interpretedComposition;
     if (self.hasMarkedText) [self unmarkText];
+    [self setNeedsDisplay:YES];
     if (string.length == 0) return;
 
     uint32_t scalar = single_scalar(string);
@@ -321,6 +360,7 @@ static NSColor *frame_background(uint32_t rgb) {
     _markedSelection = selectedRange;
     preedit = [_markedText dataUsingEncoding:NSUTF8StringEncoding];
     preeditDirty = YES;
+    [self setNeedsDisplay:YES];
 }
 
 - (void)unmarkText {
@@ -329,6 +369,7 @@ static NSColor *frame_background(uint32_t rgb) {
     _markedSelection = NSMakeRange(NSNotFound, 0);
     preedit = nil;
     preeditDirty = YES;
+    [self setNeedsDisplay:YES];
 }
 
 - (BOOL)hasMarkedText { return _markedText.length > 0; }
@@ -353,10 +394,8 @@ static NSColor *frame_background(uint32_t rgb) {
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
     if (actualRange) *actualRange = range;
     if (!self.window) return NSZeroRect;
-    NSRect pixels = NSIsEmptyRect(caretPixels) ? NSMakeRect(0, 0, 8, 17) : caretPixels;
-    NSRect points = {[self viewPointForPixelPoint:pixels.origin],
-                     NSMakeSize(pixels.size.width / backingScale, pixels.size.height / backingScale)};
-    return [self.window convertRectToScreen:[self convertRect:points toView:nil]];
+    NSRect caret = [self imeCaretRectInView];
+    return [self.window convertRectToScreen:[self convertRect:caret toView:nil]];
 }
 
 - (void)mouseEvent:(NSEvent *)event kind:(uint32_t)kind button:(uint32_t)button {
@@ -392,7 +431,7 @@ static NSColor *frame_background(uint32_t rgb) {
 - (void)scrollWheel:(NSEvent *)event {
     // Kova's accumulator uses 40 units per line. Precise scrolling reports
     // points, so use the caret's line height to give those deltas the same units.
-    CGFloat lineHeight = NSHeight(caretPixels) / backingScale;
+    CGFloat lineHeight = NSHeight(_caretPixels) / backingScale;
     double unitsPerDelta = event.hasPreciseScrollingDeltas ? 40.0 / MAX(12.0, lineHeight) : 40.0;
     _wheelRemainder += event.scrollingDeltaY * unitsPerDelta;
     int32_t delta = (int32_t)_wheelRemainder;
@@ -596,9 +635,7 @@ bool kova_term_window_present_bgra(kova_term_window_t *win, const uint8_t *bgra,
 void kova_term_window_set_ime_caret_rect(kova_term_window_t *win, float x, float y, float w, float h) {
     if (!win) return;
     @autoreleasepool {
-        KovaTerminalView *view = window_view(win);
-        view->caretPixels = NSMakeRect(x, y, w, h);
-        [view.inputContext invalidateCharacterCoordinates];
+        [window_view(win) setIMECaretPixels:NSMakeRect(x, y, w, h)];
     }
 }
 

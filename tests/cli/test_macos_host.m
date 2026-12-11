@@ -14,6 +14,7 @@
 
 @interface TestTerminalView : KovaTerminalView
 @property(nonatomic) BOOL consumeKey;
+@property(nonatomic) BOOL displayInvalidated;
 @end
 
 // Supply a fixed layout translation so Shift+1 is independent of the input
@@ -34,6 +35,11 @@
 @end
 
 @implementation TestTerminalView
+- (void)setNeedsDisplay:(BOOL)flag {
+    [super setNeedsDisplay:flag];
+    self.displayInvalidated = flag;
+}
+
 - (void)interpretKeyEvents:(NSArray<NSEvent *> *)keyEvents {
     if (!self.consumeKey) {
         [self insertText:keyEvents.firstObject.characters replacementRange:NSMakeRange(NSNotFound, 0)];
@@ -105,10 +111,82 @@ static void test_shifted_punctuation(void) {
     CHECK(view->eventHead == view->eventTail);
 }
 
+static NSBitmapImageRep *render_view(KovaTerminalView *view) {
+    NSInteger width = (NSInteger)(NSWidth(view.bounds) * view->backingScale);
+    NSInteger height = (NSInteger)(NSHeight(view.bounds) * view->backingScale);
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    CGContextRef context = CGContextRetain([NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap].CGContext);
+    CHECK(context != NULL);
+    CGContextTranslateCTM(context, 0, height);
+    CGContextScaleCTM(context, view->backingScale, -view->backingScale);
+    [NSGraphicsContext saveGraphicsState];
+    [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:context flipped:YES]];
+    [view drawRect:view.bounds];
+    [NSGraphicsContext restoreGraphicsState];
+    CGContextRelease(context);
+    return bitmap;
+}
+
+static BOOL has_ink(NSBitmapImageRep *bitmap, NSColor *fill, NSColor *background, NSInteger x, NSInteger y) {
+    for (NSInteger row = y + 1; row < y + 24; ++row) {
+        for (NSInteger col = x + 1; col < x + 32; ++col) {
+            NSColor *pixel = [bitmap colorAtX:col y:row];
+            if (![pixel isEqual:fill] && ![pixel isEqual:background]) return YES;
+        }
+    }
+    return NO;
+}
+
+static void test_inline_preedit(CGFloat scale, NSString *composition) {
+    TestTerminalView *view = [[TestTerminalView alloc] initWithFrame:NSMakeRect(0, 0, 160, 100)];
+    view->backingScale = scale;
+    view->background = NSColor.magentaColor;
+    NSRect caret = NSMakeRect(24, 36, 12, 24);
+    NSRange noReplacement = NSMakeRange(NSNotFound, 0);
+    [view setIMECaretPixels:caret];
+    CHECK(NSEqualRects(view.imeCaretRectInView, NSMakeRect(24 / scale, 36 / scale, 12 / scale, 24 / scale)));
+    NSBitmapImageRep *empty = render_view(view);
+    NSColor *backgroundPixel = [empty colorAtX:24 y:36];
+
+    view.displayInvalidated = NO;
+    [view setMarkedText:composition selectedRange:NSMakeRange(0, 0) replacementRange:noReplacement];
+    CHECK(view.displayInvalidated && view.hasMarkedText);
+    NSBitmapImageRep *marked = render_view(view);
+    NSColor *fill = [marked colorAtX:24 y:36];
+    CHECK(![fill isEqual:backgroundPixel]);
+    CHECK([[marked colorAtX:23 y:36] isEqual:backgroundPixel]);
+    CHECK([[marked colorAtX:24 y:35] isEqual:backgroundPixel]);
+    CHECK(has_ink(marked, fill, backgroundPixel, 24, 36));
+
+    view.displayInvalidated = NO;
+    [view setIMECaretPixels:NSOffsetRect(caret, 16, 30)];
+    CHECK(view.displayInvalidated);
+    NSBitmapImageRep *moved = render_view(view);
+    CHECK([[moved colorAtX:24 y:36] isEqual:backgroundPixel]);
+    CHECK([[moved colorAtX:40 y:66] isEqual:fill]);
+
+    view.displayInvalidated = NO;
+    [view unmarkText];
+    CHECK(view.displayInvalidated && !view.hasMarkedText);
+    CHECK([[render_view(view) colorAtX:40 y:66] isEqual:backgroundPixel]);
+
+    [view setMarkedText:composition selectedRange:NSMakeRange(0, 0) replacementRange:noReplacement];
+    view.displayInvalidated = NO;
+    [view insertText:composition replacementRange:noReplacement];
+    CHECK(view.displayInvalidated && !view.hasMarkedText);
+    CHECK([view->commits isEqualToData:[composition dataUsingEncoding:NSUTF8StringEncoding]]);
+    CHECK([[render_view(view) colorAtX:40 y:66] isEqual:backgroundPixel]);
+}
+
 int main(void) {
     @autoreleasepool {
         test_key_releases();
         test_shifted_punctuation();
+        test_inline_preedit(1.0, @"中文");
+        test_inline_preedit(2.0, @"日本語");
+        test_inline_preedit(2.0, @"한글");
     }
     return EXIT_SUCCESS;
 }
