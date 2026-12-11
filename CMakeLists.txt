@@ -69,6 +69,7 @@ endfunction()
 _kova_terminal_link_dir("${KOVA_UI_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui")
 _kova_terminal_link_dir("${KOVA_UI_DIR}/x/ui" "${CMAKE_CURRENT_SOURCE_DIR}/x/ui")
 _kova_terminal_link_dir("${KOVA_UI_DIR}/x/infra" "${CMAKE_CURRENT_SOURCE_DIR}/x/infra")
+_kova_terminal_link_dir("${KOVA_UI_DIR}/x/pal" "${CMAKE_CURRENT_SOURCE_DIR}/x/pal")
 
 set(_saved_build_testing "${BUILD_TESTING}")
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
