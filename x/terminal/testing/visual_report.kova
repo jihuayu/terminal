@@ -1,0 +1,796 @@
+//! 100% Offscreen Pure-Kova Visual Test Evidence, APNG Muxer & Report Library.
+//!
+//! Zero external dependencies (no ffmpeg, no C++, no HWND):
+//!   - Lossless PNG chunk parser & validator (signature + every chunk CRC-32)
+//!   - Spec-compliant Animated PNG (APNG) muxer (`IHDR` + `acTL` + `fcTL`/`IDAT`/`fdAT` + `IEND`)
+//!   - Stored-DEFLATE PNG encoder + Base64 helper (for self-contained Kitty `f=100` visual checkpoints)
+//!   - Pixel FNV-1a 64-bit digest + non-monochrome colorful RGB pixel detector
+//!   - Lossless VT `.jsonl` event replay exporter
+//!   - GitHub/VS Code/Browser-compatible Markdown visual evidence report generator (`report.md`)
+
+package x.terminal.testing.visual_report
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
+import std.text.{byte_at, byte_len}
+import x.terminal.core.raw_mem.{RawBuf, crc32_bytes_raw, kova_pty_pal_calloc, kova_pty_pal_free}
+
+// =============================================================================
+// 1. Big-Endian Helpers, Pixel FNV-64 & Color Analysis
+// =============================================================================
+
+pub fn read_u32_be_ptr(ptr: usize, off: usize) -> u32 {
+    if ptr == 0 { return 0 }
+    let base = builtin.bitcast[i64](ptr)
+    let o = builtin.bitcast[i64](off)
+    unsafe {
+        let b0 = ptr_load[u8](base, o) as u32
+        let b1 = ptr_load[u8](base, o + 1) as u32
+        let b2 = ptr_load[u8](base, o + 2) as u32
+        let b3 = ptr_load[u8](base, o + 3) as u32
+        return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+}
+
+@io
+pub fn append_u32_be(mut buf: RawBuf, v: u32) -> RawBuf {
+    let _ = buf.push_u8(builtin.truncate[u8]((v >> 24) & 0xff))
+    let _ = buf.push_u8(builtin.truncate[u8]((v >> 16) & 0xff))
+    let _ = buf.push_u8(builtin.truncate[u8]((v >> 8) & 0xff))
+    let _ = buf.push_u8(builtin.truncate[u8](v & 0xff))
+    return buf
+}
+
+@io
+pub fn append_u16_be(mut buf: RawBuf, v: u16) -> RawBuf {
+    let _ = buf.push_u8(builtin.truncate[u8]((v >> 8) & 0xff))
+    let _ = buf.push_u8(builtin.truncate[u8](v & 0xff))
+    return buf
+}
+
+@io
+pub fn append_png_sig(mut buf: RawBuf) -> RawBuf {
+    let _ = buf.push_u8(137)
+    let _ = buf.push_u8(80)
+    let _ = buf.push_u8(78)
+    let _ = buf.push_u8(71)
+    let _ = buf.push_u8(13)
+    let _ = buf.push_u8(10)
+    let _ = buf.push_u8(26)
+    let _ = buf.push_u8(10)
+    return buf
+}
+
+pub fn has_png_sig(ptr: usize, len: usize) -> bool {
+    if ptr == 0 || len < 8 { return false }
+    let b = builtin.bitcast[i64](ptr)
+    unsafe {
+        return ptr_load[u8](b, 0) == 137 &&
+            ptr_load[u8](b, 1) == 80 &&
+            ptr_load[u8](b, 2) == 78 &&
+            ptr_load[u8](b, 3) == 71 &&
+            ptr_load[u8](b, 4) == 13 &&
+            ptr_load[u8](b, 5) == 10 &&
+            ptr_load[u8](b, 6) == 26 &&
+            ptr_load[u8](b, 7) == 10
+    }
+}
+
+@io
+pub fn append_png_chunk(
+    mut out: RawBuf,
+    t0: u8,
+    t1: u8,
+    t2: u8,
+    t3: u8,
+    payload_ptr: usize,
+    payload_len: usize,
+) -> RawBuf {
+    out = append_u32_be(out, builtin.truncate[u32](payload_len))
+    let tag_start = out.len
+    let _ = out.push_u8(t0)
+    let _ = out.push_u8(t1)
+    let _ = out.push_u8(t2)
+    let _ = out.push_u8(t3)
+    if payload_len > 0 {
+        let _ = out.append_bytes(payload_ptr, payload_len)
+    }
+    let crc = crc32_bytes_raw(out.ptr.wrapping_add(tag_start), 4 + payload_len)
+    out = append_u32_be(out, crc)
+    return out
+}
+
+pub fn fnv1a_64_bytes(ptr: usize, len: usize) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    if ptr == 0 || len == 0 { return h }
+    let base = builtin.bitcast[i64](ptr)
+    let mut i: usize = 0
+    unsafe {
+        while i < len {
+            let b = ptr_load[u8](base, builtin.bitcast[i64](i)) as u64
+            h = (h ^ b).wrapping_mul(0x100000001b3)
+            i = i + 1
+        }
+    }
+    return h
+}
+
+fn hex_nibble_byte(n: u64) -> i64 {
+    let v = builtin.bitcast[i64](n & 0xf)
+    return if v < 10 { 48 + v } else { 87 + v }
+}
+
+pub fn format_hex_u64(val: u64) -> String {
+    let h = unsafe { keel_buf_new() }
+    let mut shift: u32 = 60
+    let mut i: u32 = 0
+    while i < 16 {
+        let nib = (val >> (shift as u64)) & 0xf
+        unsafe { keel_buf_push_byte(h, hex_nibble_byte(nib)) }
+        if shift >= 4 { shift = shift - 4 }
+        i = i + 1
+    }
+    let s = unsafe { keel_buf_as_str(h) } + ""
+    unsafe { keel_buf_free(h) }
+    return s
+}
+
+pub fn format_ms_x100(ms_x100: u64) -> String {
+    let whole = ms_x100 / 100
+    let frac = ms_x100 % 100
+    let frac_str = if frac < 10 { "0" + fmt_u64(frac) } else { fmt_u64(frac) }
+    return fmt_u64(whole) + "." + frac_str
+}
+
+pub struct PixelInspectStats {
+    pub total_pixels: u32 = 0,
+    pub non_bg_pixels: u32 = 0,
+    pub colorful_pixels: u32 = 0,
+    pub fnv64: u64 = 0,
+}
+
+fn abs_diff_u8(a: u8, b: u8) -> u32 {
+    return if a >= b { (a - b) as u32 } else { (b - a) as u32 }
+}
+
+pub fn analyze_rgba_pixels(rgba_ptr: usize, width: u32, height: u32) -> PixelInspectStats {
+    if rgba_ptr == 0 || width == 0 || height == 0 {
+        return PixelInspectStats {}
+    }
+    let total = width * height
+    let byte_count: usize = (total as usize) * 4
+    let base = builtin.bitcast[i64](rgba_ptr)
+    let bg_r = unsafe { ptr_load[u8](base, 0) }
+    let bg_g = unsafe { ptr_load[u8](base, 1) }
+    let bg_b = unsafe { ptr_load[u8](base, 2) }
+    let mut non_bg: u32 = 0
+    let mut colorful: u32 = 0
+    let mut i: usize = 0
+    unsafe {
+        while i + 3 < byte_count {
+            let idx = builtin.bitcast[i64](i)
+            let r = ptr_load[u8](base, idx)
+            let g = ptr_load[u8](base, idx + 1)
+            let b = ptr_load[u8](base, idx + 2)
+            if r != bg_r || g != bg_g || b != bg_b {
+                non_bg = non_bg + 1
+                if abs_diff_u8(r, g) >= 24 || abs_diff_u8(g, b) >= 24 || abs_diff_u8(r, b) >= 24 {
+                    colorful = colorful + 1
+                }
+            }
+            i = i + 4
+        }
+    }
+    return PixelInspectStats {
+        total_pixels: total,
+        non_bg_pixels: non_bg,
+        colorful_pixels: colorful,
+        fnv64: fnv1a_64_bytes(rgba_ptr, byte_count),
+    }
+}
+
+// =============================================================================
+// 2. PNG Parser, Validator & Spec-Compliant APNG Clip Muxer
+// =============================================================================
+
+pub struct ParsedPngFrame {
+    pub valid: bool,
+    pub width: u32,
+    pub height: u32,
+    pub ihdr: RawBuf,
+    pub idat: RawBuf,
+}
+
+impl ParsedPngFrame {
+    @io
+    pub fn destroy(self) -> void {
+        let ParsedPngFrame { ihdr, idat, .. } = self
+        let mut a = ihdr
+        let mut b = idat
+        a.destroy()
+        b.destroy()
+    }
+}
+
+fn tag_is(ptr: usize, off: usize, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    let b = builtin.bitcast[i64](ptr)
+    let o = builtin.bitcast[i64](off)
+    unsafe {
+        return ptr_load[u8](b, o) == c0 &&
+            ptr_load[u8](b, o + 1) == c1 &&
+            ptr_load[u8](b, o + 2) == c2 &&
+            ptr_load[u8](b, o + 3) == c3
+    }
+}
+
+@io
+pub fn parse_png_frame(png_ptr: usize, png_len: usize) -> ParsedPngFrame {
+    let mut ihdr = RawBuf.empty()
+    let mut idat = RawBuf.empty()
+    if !has_png_sig(png_ptr, png_len) {
+        return ParsedPngFrame { valid: false, width: 0, height: 0, ihdr: ihdr, idat: idat }
+    }
+    let mut pos: usize = 8
+    let mut got_ihdr = false
+    let mut got_iend = false
+    let mut w: u32 = 0
+    let mut h: u32 = 0
+    while pos + 12 <= png_len {
+        let clen = read_u32_be_ptr(png_ptr, pos) as usize
+        let tag_off = pos + 4
+        let data_off = pos + 8
+        if data_off + clen + 4 > png_len {
+            return ParsedPngFrame { valid: false, width: 0, height: 0, ihdr: ihdr, idat: idat }
+        }
+        let expected_crc = read_u32_be_ptr(png_ptr, data_off + clen)
+        let actual_crc = crc32_bytes_raw(png_ptr.wrapping_add(tag_off), 4 + clen)
+        if expected_crc != actual_crc {
+            return ParsedPngFrame { valid: false, width: 0, height: 0, ihdr: ihdr, idat: idat }
+        }
+        // IHDR
+        if tag_is(png_ptr, tag_off, 73, 72, 68, 82) {
+            if clen != 13 {
+                return ParsedPngFrame { valid: false, width: 0, height: 0, ihdr: ihdr, idat: idat }
+            }
+            ihdr.clear()
+            let _ = ihdr.append_bytes(png_ptr.wrapping_add(data_off), 13)
+            w = read_u32_be_ptr(png_ptr, data_off)
+            h = read_u32_be_ptr(png_ptr, data_off + 4)
+            got_ihdr = true
+        } else if tag_is(png_ptr, tag_off, 73, 68, 65, 84) {
+            // IDAT
+            let _ = idat.append_bytes(png_ptr.wrapping_add(data_off), clen)
+        } else if tag_is(png_ptr, tag_off, 73, 69, 78, 68) {
+            // IEND
+            got_iend = true
+            break
+        }
+        pos = data_off + clen + 4
+    }
+    let ok = got_ihdr && got_iend && w > 0 && h > 0 && idat.len > 0
+    return ParsedPngFrame { valid: ok, width: w, height: h, ihdr: ihdr, idat: idat }
+}
+
+@io
+pub fn validate_png_buffer(png_ptr: usize, png_len: usize) -> bool {
+    let parsed = parse_png_frame(png_ptr, png_len)
+    let ok = parsed.valid
+    parsed.destroy()
+    return ok
+}
+
+pub struct ApngValidationResult {
+    pub valid: bool = false,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub actl_frames: u32 = 0,
+    pub fctl_count: u32 = 0,
+    pub idat_count: u32 = 0,
+    pub fdat_count: u32 = 0,
+    pub crc_errors: u32 = 0,
+    pub seq_errors: u32 = 0,
+}
+
+@io
+pub fn validate_apng_buffer(ptr: usize, len: usize) -> ApngValidationResult {
+    let mut res = ApngValidationResult {}
+    if !has_png_sig(ptr, len) {
+        return res
+    }
+    let mut pos: usize = 8
+    let mut got_ihdr = false
+    let mut got_actl = false
+    let mut got_iend = false
+    let mut expected_seq: u32 = 0
+    while pos + 12 <= len {
+        let clen = read_u32_be_ptr(ptr, pos) as usize
+        let tag_off = pos + 4
+        let data_off = pos + 8
+        if data_off + clen + 4 > len {
+            return res
+        }
+        let expected_crc = read_u32_be_ptr(ptr, data_off + clen)
+        let actual_crc = crc32_bytes_raw(ptr.wrapping_add(tag_off), 4 + clen)
+        if expected_crc != actual_crc {
+            res.crc_errors = res.crc_errors + 1
+            return res
+        }
+        if tag_is(ptr, tag_off, 73, 72, 68, 82) && clen == 13 {
+            // IHDR
+            res.width = read_u32_be_ptr(ptr, data_off)
+            res.height = read_u32_be_ptr(ptr, data_off + 4)
+            got_ihdr = true
+        } else if tag_is(ptr, tag_off, 97, 99, 84, 76) && clen == 8 {
+            // acTL
+            res.actl_frames = read_u32_be_ptr(ptr, data_off)
+            got_actl = true
+        } else if tag_is(ptr, tag_off, 102, 99, 84, 76) && clen == 26 {
+            // fcTL
+            let seq = read_u32_be_ptr(ptr, data_off)
+            if seq != expected_seq {
+                res.seq_errors = res.seq_errors + 1
+            }
+            expected_seq = expected_seq + 1
+            res.fctl_count = res.fctl_count + 1
+        } else if tag_is(ptr, tag_off, 73, 68, 65, 84) {
+            // IDAT
+            res.idat_count = res.idat_count + 1
+        } else if tag_is(ptr, tag_off, 102, 100, 65, 84) && clen >= 4 {
+            // fdAT
+            let seq = read_u32_be_ptr(ptr, data_off)
+            if seq != expected_seq {
+                res.seq_errors = res.seq_errors + 1
+            }
+            expected_seq = expected_seq + 1
+            res.fdat_count = res.fdat_count + 1
+        } else if tag_is(ptr, tag_off, 73, 69, 78, 68) {
+            // IEND
+            got_iend = true
+            break
+        }
+        pos = data_off + clen + 4
+    }
+    res.valid = got_ihdr && got_actl && got_iend &&
+        res.crc_errors == 0 && res.seq_errors == 0 &&
+        res.actl_frames >= 1 &&
+        res.fctl_count == res.actl_frames &&
+        res.idat_count >= 1 &&
+        res.fdat_count + 1 == res.actl_frames
+    return res
+}
+
+pub struct ApngClipBuilder {
+    pub width: u32,
+    pub height: u32,
+    pub num_plays: u32,
+    pub frame_count: u32,
+    pub next_seq: u32,
+    pub ihdr: RawBuf,
+    pub frame_chunks: RawBuf,
+}
+
+impl ApngClipBuilder {
+    pub fn new(num_plays: u32) -> ApngClipBuilder {
+        return ApngClipBuilder {
+            width: 0,
+            height: 0,
+            num_plays: num_plays,
+            frame_count: 0,
+            next_seq: 0,
+            ihdr: RawBuf.empty(),
+            frame_chunks: RawBuf.empty(),
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let ApngClipBuilder { ihdr, frame_chunks, .. } = self
+        let mut a = ihdr
+        let mut b = frame_chunks
+        a.destroy()
+        b.destroy()
+    }
+
+    @io
+    pub fn add_png_frame(
+        mut self,
+        png_ptr: usize,
+        png_len: usize,
+        delay_num: u16,
+        delay_den: u16,
+    ) -> bool {
+        let parsed = parse_png_frame(png_ptr, png_len)
+        if !parsed.valid {
+            parsed.destroy()
+            return false
+        }
+        if self.frame_count == 0 {
+            self.width = parsed.width
+            self.height = parsed.height
+            let _ = self.ihdr.append_bytes(parsed.ihdr.ptr, parsed.ihdr.len)
+        } else if parsed.width != self.width || parsed.height != self.height {
+            parsed.destroy()
+            return false
+        }
+
+        // Build 26-byte fcTL chunk payload
+        let mut fctl = RawBuf.empty()
+        fctl = append_u32_be(fctl, self.next_seq)
+        self.next_seq = self.next_seq + 1
+        fctl = append_u32_be(fctl, self.width)
+        fctl = append_u32_be(fctl, self.height)
+        fctl = append_u32_be(fctl, 0) // x_offset
+        fctl = append_u32_be(fctl, 0) // y_offset
+        fctl = append_u16_be(fctl, delay_num)
+        fctl = append_u16_be(fctl, delay_den)
+        let _ = fctl.push_u8(0) // APNG_DISPOSE_OP_NONE
+        let _ = fctl.push_u8(0) // APNG_BLEND_OP_SOURCE
+        self.frame_chunks = append_png_chunk(self.frame_chunks, 102, 99, 84, 76, fctl.ptr, fctl.len)
+        fctl.destroy()
+
+        if self.frame_count == 0 {
+            // Frame 0 uses standard IDAT so non-APNG viewers display keyframe 0 cleanly
+            self.frame_chunks = append_png_chunk(
+                self.frame_chunks, 73, 68, 65, 84, parsed.idat.ptr, parsed.idat.len,
+            )
+        } else {
+            // Subsequent frames use fdAT (4-byte sequence_number + IDAT zlib stream)
+            let mut fdat = RawBuf.empty()
+            let _ = fdat.reserve(4 + parsed.idat.len)
+            fdat = append_u32_be(fdat, self.next_seq)
+            self.next_seq = self.next_seq + 1
+            let _ = fdat.append_bytes(parsed.idat.ptr, parsed.idat.len)
+            self.frame_chunks = append_png_chunk(self.frame_chunks, 102, 100, 65, 84, fdat.ptr, fdat.len)
+            fdat.destroy()
+        }
+
+        self.frame_count = self.frame_count + 1
+        parsed.destroy()
+        return true
+    }
+
+    @io
+    pub fn build_bytes(self) -> RawBuf {
+        let mut out = RawBuf.empty()
+        if self.frame_count == 0 || self.ihdr.len != 13 {
+            return out
+        }
+        let _ = out.reserve(64 + self.frame_chunks.len)
+        out = append_png_sig(out)
+        // IHDR
+        out = append_png_chunk(out, 73, 72, 68, 82, self.ihdr.ptr, self.ihdr.len)
+        // acTL (num_frames, num_plays)
+        let mut actl = RawBuf.empty()
+        actl = append_u32_be(actl, self.frame_count)
+        actl = append_u32_be(actl, self.num_plays)
+        out = append_png_chunk(out, 97, 99, 84, 76, actl.ptr, actl.len)
+        actl.destroy()
+        // All fcTL + IDAT + fdAT chunks
+        let _ = out.append_bytes(self.frame_chunks.ptr, self.frame_chunks.len)
+        // IEND
+        out = append_png_chunk(out, 73, 69, 78, 68, 0, 0)
+        return out
+    }
+}
+
+// =============================================================================
+// 3. Minimal Stored-DEFLATE RGBA8 -> PNG & Base64 Encoder (For Self-Contained Tests)
+// =============================================================================
+
+fn adler32_bytes(ptr: usize, len: usize) -> u32 {
+    let mut s1: u32 = 1
+    let mut s2: u32 = 0
+    if ptr == 0 || len == 0 { return 1 }
+    let base = builtin.bitcast[i64](ptr)
+    let mut i: usize = 0
+    unsafe {
+        while i < len {
+            let b = ptr_load[u8](base, builtin.bitcast[i64](i)) as u32
+            s1 = (s1 + b) % 65521
+            s2 = (s2 + s1) % 65521
+            i = i + 1
+        }
+    }
+    return (s2 << 16) | s1
+}
+
+/// Encodes a small RGBA8 image (<= 60 KiB raw scanlines) into a valid stored-DEFLATE PNG.
+@io
+pub fn encode_small_rgba_to_png(rgba_ptr: usize, width: u32, height: u32) -> RawBuf {
+    let mut out = RawBuf.empty()
+    if rgba_ptr == 0 || width == 0 || height == 0 { return out }
+    let stride: usize = (width as usize) * 4
+    let raw_len: usize = (height as usize) * (1 + stride)
+    if raw_len > 65000 { return out }
+
+    let mut raw = RawBuf.empty()
+    let _ = raw.reserve(raw_len)
+    let mut y: u32 = 0
+    while y < height {
+        let _ = raw.push_u8(0) // PNG filter None
+        let row_off = (y as usize) * stride
+        let _ = raw.append_bytes(rgba_ptr.wrapping_add(row_off), stride)
+        y = y + 1
+    }
+
+    // Wrap raw scanlines in RFC 1950 zlib + single stored RFC 1951 DEFLATE block
+    let mut zbuf = RawBuf.empty()
+    let _ = zbuf.reserve(raw.len + 16)
+    let _ = zbuf.push_u8(0x78)
+    let _ = zbuf.push_u8(0x01)
+    let _ = zbuf.push_u8(0x01) // BFINAL=1, BTYPE=00 (stored)
+    let l16: u16 = builtin.truncate[u16](raw.len)
+    let nl16: u16 = l16 ^ 0xffff
+    let _ = zbuf.push_u8(builtin.truncate[u8](l16 & 0xff))
+    let _ = zbuf.push_u8(builtin.truncate[u8]((l16 >> 8) & 0xff))
+    let _ = zbuf.push_u8(builtin.truncate[u8](nl16 & 0xff))
+    let _ = zbuf.push_u8(builtin.truncate[u8]((nl16 >> 8) & 0xff))
+    let _ = zbuf.append_bytes(raw.ptr, raw.len)
+    let adler = adler32_bytes(raw.ptr, raw.len)
+    zbuf = append_u32_be(zbuf, adler)
+    raw.destroy()
+
+    let mut ihdr = RawBuf.empty()
+    ihdr = append_u32_be(ihdr, width)
+    ihdr = append_u32_be(ihdr, height)
+    let _ = ihdr.push_u8(8) // 8-bit depth
+    let _ = ihdr.push_u8(6) // RGBA color type 6
+    let _ = ihdr.push_u8(0)
+    let _ = ihdr.push_u8(0)
+    let _ = ihdr.push_u8(0)
+
+    out = append_png_sig(out)
+    out = append_png_chunk(out, 73, 72, 68, 82, ihdr.ptr, ihdr.len)
+    out = append_png_chunk(out, 73, 68, 65, 84, zbuf.ptr, zbuf.len)
+    out = append_png_chunk(out, 73, 69, 78, 68, 0, 0)
+    ihdr.destroy()
+    zbuf.destroy()
+    return out
+}
+
+fn b64_char(v: u32) -> u8 {
+    let idx = v & 63
+    if idx < 26 { return builtin.truncate[u8](65 + idx) }
+    if idx < 52 { return builtin.truncate[u8](97 + (idx - 26)) }
+    if idx < 62 { return builtin.truncate[u8](48 + (idx - 52)) }
+    if idx == 62 { return 43 } // '+'
+    return 47 // '/'
+}
+
+@io
+pub fn base64_encode_bytes(src_ptr: usize, src_len: usize) -> RawBuf {
+    let mut out = RawBuf.empty()
+    if src_ptr == 0 || src_len == 0 { return out }
+    let _ = out.reserve(((src_len + 2) / 3) * 4)
+    let base = builtin.bitcast[i64](src_ptr)
+    let mut i: usize = 0
+    unsafe {
+        while i < src_len {
+            let b0 = ptr_load[u8](base, builtin.bitcast[i64](i)) as u32
+            let has1 = (i + 1) < src_len
+            let has2 = (i + 2) < src_len
+            let b1: u32 = if has1 { ptr_load[u8](base, builtin.bitcast[i64](i + 1)) as u32 } else { 0 }
+            let b2: u32 = if has2 { ptr_load[u8](base, builtin.bitcast[i64](i + 2)) as u32 } else { 0 }
+            let triple = (b0 << 16) | (b1 << 8) | b2
+            let _ = out.push_u8(b64_char((triple >> 18) & 63))
+            let _ = out.push_u8(b64_char((triple >> 12) & 63))
+            let _ = out.push_u8(if has1 { b64_char((triple >> 6) & 63) } else { 61 })
+            let _ = out.push_u8(if has2 { b64_char(triple & 63) } else { 61 })
+            i = i + 3
+        }
+    }
+    return out
+}
+
+// =============================================================================
+// 4. Lossless VT Replay (.jsonl) Exporter
+// =============================================================================
+
+pub struct VtReplayJsonlBuilder {
+    pub buf: RawBuf,
+    pub event_seq: u32,
+}
+
+impl VtReplayJsonlBuilder {
+    @io
+    pub fn new(checkpoint_id: String, cols: u32, rows: u32) -> VtReplayJsonlBuilder {
+        let mut b = RawBuf.empty()
+        let _ = b.append_lit("{\"format\":\"kova-vt-replay-v1\",\"checkpoint\":\"")
+        let _ = b.append_lit(checkpoint_id)
+        let _ = b.append_lit("\",\"cols\":")
+        b.append_u64_dec(cols as u64)
+        let _ = b.append_lit(",\"rows\":")
+        b.append_u64_dec(rows as u64)
+        let _ = b.append_lit("}\n")
+        return VtReplayJsonlBuilder { buf: b, event_seq: 0 }
+    }
+
+    @io
+    pub fn record_vt_bytes(mut self, ts_ms: u64, data_ptr: usize, data_len: usize) -> void {
+        let _ = self.buf.append_lit("{\"seq\":")
+        self.buf.append_u64_dec(self.event_seq as u64)
+        let _ = self.buf.append_lit(",\"ts_ms\":")
+        self.buf.append_u64_dec(ts_ms)
+        let _ = self.buf.append_lit(",\"bytes_len\":")
+        self.buf.append_u64_dec(data_len as u64)
+        let _ = self.buf.append_lit(",\"hex\":\"")
+        if data_ptr != 0 && data_len > 0 {
+            let base = builtin.bitcast[i64](data_ptr)
+            let mut i: usize = 0
+            unsafe {
+                while i < data_len {
+                    let v = ptr_load[u8](base, builtin.bitcast[i64](i)) as u64
+                    let _ = self.buf.push_u8(builtin.truncate[u8](hex_nibble_byte(v >> 4)))
+                    let _ = self.buf.push_u8(builtin.truncate[u8](hex_nibble_byte(v & 0xf)))
+                    i = i + 1
+                }
+            }
+        }
+        let _ = self.buf.append_lit("\"}\n")
+        self.event_seq = self.event_seq + 1
+    }
+
+    @io
+    pub fn record_vt_lit(mut self, ts_ms: u64, text: String) -> void {
+        let n = byte_len(text)
+        let tmp = unsafe { kova_pty_pal_calloc(builtin.bitcast[usize](n) + 1, 1) }
+        if tmp == 0 { return }
+        let mut i: i64 = 0
+        while i < n {
+            unsafe { ptr_store[u8](builtin.bitcast[i64](tmp), i, builtin.truncate[u8](byte_at(text, i))) }
+            i = i + 1
+        }
+        self.record_vt_bytes(ts_ms, tmp, builtin.bitcast[usize](n))
+        unsafe { kova_pty_pal_free(tmp) }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let VtReplayJsonlBuilder { buf, .. } = self
+        let mut a = buf
+        a.destroy()
+    }
+}
+
+// =============================================================================
+// 5. Markdown Visual Evidence Report Generator (`report.md`)
+// =============================================================================
+
+pub struct CheckpointEvidence {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub passed: bool,
+    pub render_ms_x100: u64,
+    pub dirty_rows: u32,
+    pub frame_count: u32,
+    pub non_bg_pixels: u32,
+    pub colorful_pixels: u32,
+    pub fnv64_hex: String,
+    pub shot_rel_path: String,
+    pub clip_rel_path: String,
+    pub replay_rel_path: String,
+    pub notes: String,
+}
+
+pub struct VisualReportBuilder {
+    pub entries: Vec[CheckpointEvidence],
+}
+
+impl VisualReportBuilder {
+    pub fn new() -> VisualReportBuilder {
+        return VisualReportBuilder { entries: Vec[CheckpointEvidence].new() }
+    }
+
+    pub fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+
+    pub fn add(mut self, ev: CheckpointEvidence) -> void {
+        self.entries.push(ev)
+    }
+
+    pub fn passed_count(self) -> u32 {
+        let mut ok: u32 = 0
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.get(i) ?? { break }
+            if e.passed { ok = ok + 1 }
+            i = i + 1
+        }
+        return ok
+    }
+
+    @io
+    pub fn render_markdown(self, platform: String, total_elapsed_ms: u64) -> RawBuf {
+        let total = builtin.lossy_to[u32](self.entries.len())
+        let passed = self.passed_count()
+        let failed = total - passed
+        let mut md = RawBuf.empty()
+        let _ = md.append_lit("# Kova Terminal Offscreen Visual Evidence Report\n\n")
+        let _ = md.append_lit("- **Status**: ")
+        let _ = md.append_lit(if failed == 0 { "PASS" } else { "FAIL" })
+        let _ = md.append_lit(" (")
+        md.append_u64_dec(passed as u64)
+        let _ = md.append_lit("/")
+        md.append_u64_dec(total as u64)
+        let _ = md.append_lit(" checkpoints passed)\n")
+        let _ = md.append_lit("- **Platform**: ")
+        let _ = md.append_lit(platform)
+        let _ = md.append_lit(" (100% offscreen GPU pipeline, zero HWND)\n")
+        let _ = md.append_lit("- **Total Elapsed**: ")
+        md.append_u64_dec(total_elapsed_ms)
+        let _ = md.append_lit(" ms\n")
+        let _ = md.append_lit("- **Clip Format**: Zero-dependency lossless APNG (`.apng.png`, plays inline in GitHub/VS Code/browsers)\n\n")
+
+        let _ = md.append_lit("## Checkpoint Summary\n\n")
+        let _ = md.append_lit("| Checkpoint | Status | Render (ms) | Dirty Rows | Frames | Non-BG px | Colorful px | Pixel FNV-64 |\n")
+        let _ = md.append_lit("|---|---|---:|---:|---:|---:|---:|---|\n")
+
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.get(i) ?? { break }
+            let _ = md.append_lit("| `")
+            let _ = md.append_lit(e.id)
+            let _ = md.append_lit("` | ")
+            let _ = md.append_lit(if e.passed { "PASS" } else { "FAIL" })
+            let _ = md.append_lit(" | ")
+            let _ = md.append_lit(format_ms_x100(e.render_ms_x100))
+            let _ = md.append_lit(" | ")
+            md.append_u64_dec(e.dirty_rows as u64)
+            let _ = md.append_lit(" | ")
+            md.append_u64_dec(e.frame_count as u64)
+            let _ = md.append_lit(" | ")
+            md.append_u64_dec(e.non_bg_pixels as u64)
+            let _ = md.append_lit(" | ")
+            md.append_u64_dec(e.colorful_pixels as u64)
+            let _ = md.append_lit(" | `")
+            let _ = md.append_lit(e.fnv64_hex)
+            let _ = md.append_lit("` |\n")
+            i = i + 1
+        }
+
+        let _ = md.append_lit("\n## Visual Checkpoints\n\n")
+        let mut j: i64 = 0
+        while j < self.entries.len() {
+            let e = self.entries.get(j) ?? { break }
+            let _ = md.append_lit("### ")
+            let _ = md.append_lit(e.title)
+            let _ = md.append_lit(" (`")
+            let _ = md.append_lit(e.id)
+            let _ = md.append_lit("`)\n\n")
+            let _ = md.append_lit(e.description)
+            let _ = md.append_lit("\n\n")
+            if byte_len(e.notes) > 0 {
+                let _ = md.append_lit("- **Verification**: ")
+                let _ = md.append_lit(e.notes)
+                let _ = md.append_lit("\n")
+            }
+            if byte_len(e.replay_rel_path) > 0 {
+                let _ = md.append_lit("- **VT Replay**: [")
+                let _ = md.append_lit(e.replay_rel_path)
+                let _ = md.append_lit("](")
+                let _ = md.append_lit(e.replay_rel_path)
+                let _ = md.append_lit(")\n")
+            }
+            let _ = md.append_lit("\n")
+            if byte_len(e.shot_rel_path) > 0 {
+                let _ = md.append_lit("![")
+                let _ = md.append_lit(e.id)
+                let _ = md.append_lit(" keyframe](")
+                let _ = md.append_lit(e.shot_rel_path)
+                let _ = md.append_lit(")\n\n")
+            }
+            if byte_len(e.clip_rel_path) > 0 {
+                let _ = md.append_lit("![")
+                let _ = md.append_lit(e.id)
+                let _ = md.append_lit(" animated clip](")
+                let _ = md.append_lit(e.clip_rel_path)
+                let _ = md.append_lit(")\n\n")
+            }
+            j = j + 1
+        }
+        return md
+    }
+}

@@ -213,6 +213,30 @@ add_executable(kova_terminal_mux
 set_target_properties(kova_terminal_mux PROPERTIES OUTPUT_NAME "kova-terminal-mux")
 target_link_libraries(kova_terminal_mux PRIVATE kova_terminal)
 
+# 3d. Pure-Kova Offscreen Visual Test Evidence & APNG Report Generator CLI (`kova-terminal-visual-report`).
+set(KOVA_TERMINAL_VISUAL_REPORT_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_visual_report_app${CMAKE_C_OUTPUT_EXTENSION}")
+add_custom_command(
+    OUTPUT "${KOVA_TERMINAL_VISUAL_REPORT_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
+        "${KOVA_TERMINAL_KOVA_BIN}" build
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_report/main.kova"
+        --emit-obj --export-only --release
+        -o "${KOVA_TERMINAL_VISUAL_REPORT_OBJ}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_report/main.kova"
+        ${KOVA_TERMINAL_PURE_SOURCES}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    VERBATIM
+)
+set_source_files_properties("${KOVA_TERMINAL_VISUAL_REPORT_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+
+add_executable(kova_terminal_visual_report
+    cmd/kova_terminal_report/entry_pal.c
+    "${KOVA_TERMINAL_VISUAL_REPORT_OBJ}"
+)
+set_target_properties(kova_terminal_visual_report PROPERTIES OUTPUT_NAME "kova-terminal-visual-report")
+target_link_libraries(kova_terminal_visual_report PRIVATE kova_terminal)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(kova_terminal_stage1_tests tests/test_terminal_stage1.cpp)
@@ -394,6 +418,11 @@ if(BUILD_TESTING)
 
     add_test(NAME kova_terminal_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --version)
     add_test(NAME kova_terminal_cli_headless_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --smoke)
+    add_test(
+        NAME kova_terminal_visual_report_tests
+        COMMAND $<TARGET_FILE:kova_terminal_visual_report>
+            --out-dir "${CMAKE_CURRENT_BINARY_DIR}/visual-report-test-out"
+    )
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
     # The Python E2E suites exercise the POSIX pty/termios/fcntl modules directly.

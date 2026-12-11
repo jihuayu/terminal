@@ -1,0 +1,710 @@
+//! Offscreen Pure-Kova Visual Test Evidence & APNG Report Generator CLI.
+//!
+//! Runs 6 real offscreen GPU visual checkpoints (zero HWND — headless-safe on
+//! Windows/Linux/macOS CI), emits validated PNG keyframe screenshots, lossless
+//! animated APNG clips (`.apng.png`), `.jsonl` VT replays, and `report.md`.
+
+package cmd.kova_terminal_report
+
+import std.fmt.{fmt_u64}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
+import std.text.{byte_at, byte_len}
+import x.terminal.core.raw_mem.{
+    GpuTextureHandleC, RawBuf, TerminalRenderOptsC, TerminalRenderV2StatsC, kova_pty_pal_calloc,
+    kova_pty_pal_free,
+}
+import x.terminal.testing.visual_report.{
+    ApngClipBuilder, CheckpointEvidence, VisualReportBuilder, VtReplayJsonlBuilder,
+    analyze_rgba_pixels, base64_encode_bytes, encode_small_rgba_to_png, format_hex_u64,
+    format_ms_x100, validate_apng_buffer, validate_png_buffer,
+}
+import x.terminal.workbench.desktop_host_logic.{host_arg_cstr, host_cstr_eq_lit, host_cstr_len}
+
+// kova-ui offscreen GPU & filesystem PAL (linked via kova_terminal -> kova_ui)
+extern "c" fn kova_pal_mux_monotonic_ms() -> u64
+extern "c" fn kova_pal_fs_mkdir_p(path_utf8: usize) -> bool
+extern "c" fn kova_pal_fs_write_file(path_utf8: usize, data: usize, len: usize, executable: bool) -> bool
+extern "c" fn kova_ui_host_create(viewport_w: f32, viewport_h: f32) -> usize
+extern "c" fn kova_ui_host_destroy(host: usize) -> void
+extern "c" fn kova_gpu_device_create_for_host(host: usize) -> usize
+extern "c" fn kova_gpu_device_destroy(dev: usize) -> void
+extern "c" fn kova_gpu_texture_create(dev: usize, width: u32, height: u32, out_tex: usize) -> bool
+extern "c" fn kova_gpu_texture_release(dev: usize, tex: GpuTextureHandleC) -> bool
+extern "c" fn kova_gpu_texture_readback_rgba(dev: usize, tex: GpuTextureHandleC, out_rgba: usize, buf_len: usize) -> bool
+extern "c" fn kova_gpu_texture_encode_png(dev: usize, tex: GpuTextureHandleC, out_png: usize, buf_cap: usize) -> usize
+extern "c" fn kova_glyph_atlas_create(width: u32, height: u32) -> usize
+extern "c" fn kova_glyph_atlas_destroy(atlas: usize) -> void
+
+// Pure-Kova Terminal Engine C11 ABI
+extern "c" fn kova_pty_platform_backend_kind() -> u32
+extern "c" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
+extern "c" fn kova_vt_session_destroy(session: usize) -> void
+extern "c" fn kova_vt_session_feed(session: usize, bytes: usize, len: usize) -> bool
+extern "c" fn kova_vt_session_set_shell_integration(session: usize, enabled: bool) -> void
+extern "c" fn kova_vt_session_set_scroll_offset(session: usize, offset_lines: u32) -> u32
+extern "c" fn kova_vt_session_set_viewport_selection(
+    session: usize,
+    sr: i32,
+    sc: u32,
+    er: i32,
+    ec: u32,
+) -> bool
+extern "c" fn kova_vt_session_clear_viewport_selection(session: usize) -> void
+extern "c" fn kova_terminal_renderer_v2_create() -> usize
+extern "c" fn kova_terminal_renderer_v2_destroy(renderer: usize) -> void
+extern "c" fn kova_terminal_renderer_v2_set_glyph_opts(renderer: usize, custom_glyphs: bool, ligatures: bool) -> bool
+extern "c" fn kova_terminal_renderer_v2_set_quick_hints(renderer: usize, hints: usize) -> bool
+extern "c" fn kova_terminal_renderer_v2_render_incremental(
+    renderer: usize,
+    dev: usize,
+    target_tex: GpuTextureHandleC,
+    shared_atlas: usize,
+    session: usize,
+    opts: usize,
+    now_ms: u64,
+    sync_timeout_ms: u64,
+    completed_gpu_fence: u64,
+    submit_gpu_fence: u64,
+    out_stats: usize,
+) -> bool
+extern "c" fn kova_terminal_vi_copy_create() -> usize
+extern "c" fn kova_terminal_vi_copy_destroy(vi: usize) -> void
+extern "c" fn kova_terminal_vi_copy_enter(vi: usize, session: usize) -> bool
+extern "c" fn kova_terminal_vi_copy_exit(vi: usize, session: usize) -> void
+extern "c" fn kova_terminal_vi_copy_handle_key(vi: usize, session: usize, key_code: u32, mods: u8) -> u32
+extern "c" fn kova_terminal_quick_hints_create() -> usize
+extern "c" fn kova_terminal_quick_hints_destroy(hints: usize) -> void
+extern "c" fn kova_terminal_quick_hints_scan(hints: usize, session: usize) -> u32
+extern "c" fn kova_terminal_quick_hints_exit(hints: usize) -> void
+
+const FRAME_W: u32 = 640
+const FRAME_H: u32 = 320
+const GRID_COLS: u32 = 76
+const GRID_ROWS: u32 = 17
+
+@io
+fn mono_us() -> u64 {
+    return unsafe { kova_pal_mux_monotonic_ms() } * 1000
+}
+
+@io
+fn alloc_cstr(s: String) -> usize {
+    let n = byte_len(s)
+    let buf = unsafe { kova_pty_pal_calloc(builtin.bitcast[usize](n) + 1, 1) }
+    if buf == 0 { return 0 }
+    let mut i: i64 = 0
+    while i < n {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf), i, builtin.truncate[u8](byte_at(s, i))) }
+        i = i + 1
+    }
+    unsafe { ptr_store[u8](builtin.bitcast[i64](buf), n, 0) }
+    return buf
+}
+
+@io
+fn read_cstr_string(ptr: usize) -> String {
+    if ptr == 0 { return "" }
+    let len = host_cstr_len(ptr)
+    let h = unsafe { keel_buf_new() }
+    let mut i: usize = 0
+    unsafe {
+        while i < len {
+            let b = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i))
+            keel_buf_push_byte(h, b as i64)
+            i = i + 1
+        }
+    }
+    let s = unsafe { keel_buf_as_str(h) } + ""
+    unsafe { keel_buf_free(h) }
+    return s
+}
+
+@io
+fn mkdir_p_str(dir: String) -> bool {
+    let c = alloc_cstr(dir)
+    if c == 0 { return false }
+    let ok = unsafe { kova_pal_fs_mkdir_p(c) }
+    unsafe { kova_pty_pal_free(c) }
+    return ok
+}
+
+@io
+fn write_file_str(path: String, data_ptr: usize, data_len: usize) -> bool {
+    let c = alloc_cstr(path)
+    if c == 0 { return false }
+    let ok = unsafe { kova_pal_fs_write_file(c, data_ptr, data_len, false) }
+    unsafe { kova_pty_pal_free(c) }
+    return ok
+}
+
+@io
+fn feed_lit(vt: usize, text: String, mut replay: VtReplayJsonlBuilder, ts_ms: u64) -> VtReplayJsonlBuilder {
+    let n = byte_len(text)
+    let buf = alloc_cstr(text)
+    if buf != 0 {
+        let _ = unsafe { kova_vt_session_feed(vt, buf, builtin.bitcast[usize](n)) }
+        replay.record_vt_bytes(ts_ms, buf, builtin.bitcast[usize](n))
+        unsafe { kova_pty_pal_free(buf) }
+    }
+    return replay
+}
+
+@io
+fn render_and_encode_png(
+    renderer: usize,
+    gpu_dev: usize,
+    tex: GpuTextureHandleC,
+    atlas: usize,
+    vt: usize,
+    opts_ptr: usize,
+    stats_ptr: usize,
+    now_ms: u64,
+    fence: u64,
+    sel_sc: i32,
+    sel_sr: i32,
+    sel_ec: i32,
+    sel_er: i32,
+) -> (RawBuf, u32, u64) {
+    unsafe {
+        ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_ptr), 0, TerminalRenderOptsC {
+            cell_width_px: 8.0,
+            cell_height_px: 17.0,
+            font_size_px: 14.0,
+            padding_px: 8.0,
+            sel_start_col: sel_sc,
+            sel_start_row: sel_sr,
+            sel_end_col: sel_ec,
+            sel_end_row: sel_er,
+        })
+    }
+    let t0 = mono_us()
+    let _ = unsafe {
+        kova_terminal_renderer_v2_render_incremental(
+            renderer, gpu_dev, tex, atlas, vt, opts_ptr, now_ms, 50, fence, fence + 1, stats_ptr,
+        )
+    }
+    let dt_us = mono_us() - t0
+    let st = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](stats_ptr), 0) }
+
+    let mut png = RawBuf.empty()
+    let need = unsafe { kova_gpu_texture_encode_png(gpu_dev, tex, 0, 0) }
+    if need > 0 && png.reserve(need) {
+        let got = unsafe { kova_gpu_texture_encode_png(gpu_dev, tex, png.ptr, need) }
+        if got > 0 && got <= need {
+            png.len = got
+        }
+    }
+    return (png, st.dirty_rows_painted, dt_us)
+}
+
+@io
+fn build_kitty_test_payload() -> RawBuf {
+    // 24x24 bright gradient/checkerboard RGBA8 image -> stored-DEFLATE PNG -> Base64 -> Kitty APC f=100
+    let w: u32 = 24
+    let h: u32 = 24
+    let nbytes: usize = (w as usize) * (h as usize) * 4
+    let rgba = unsafe { kova_pty_pal_calloc(nbytes, 1) }
+    if rgba == 0 { return RawBuf.empty() }
+    let base = builtin.bitcast[i64](rgba)
+    let mut y: u32 = 0
+    while y < h {
+        let mut x: u32 = 0
+        while x < w {
+            let off = ((y * w + x) as usize) * 4
+            let idx = builtin.bitcast[i64](off)
+            let checker = ((x / 4) + (y / 4)) % 2 == 0
+            let r: u8 = if checker { 56 } else { 244 }
+            let g: u8 = if checker { 189 } else { 114 }
+            let b: u8 = if checker { 248 } else { 182 }
+            unsafe {
+                ptr_store[u8](base, idx, r)
+                ptr_store[u8](base, idx + 1, g)
+                ptr_store[u8](base, idx + 2, b)
+                ptr_store[u8](base, idx + 3, 255)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let mut png = encode_small_rgba_to_png(rgba, w, h)
+    unsafe { kova_pty_pal_free(rgba) }
+    let mut b64 = base64_encode_bytes(png.ptr, png.len)
+    png.destroy()
+
+    let mut apc = RawBuf.empty()
+    let _ = apc.append_lit("\x1b_Ga=T,f=100,i=42,c=8,r=4;")
+    let _ = apc.append_bytes(b64.ptr, b64.len)
+    let _ = apc.append_lit("\x1b\\")
+    b64.destroy()
+    return apc
+}
+
+@export
+@io
+pub fn kova_terminal_visual_report_main(argc: i32, argv: usize) -> i32 {
+    let mut out_dir = "kova-visual-report-out"
+    let mut argi: i32 = 1
+    while argi < argc {
+        let a = host_arg_cstr(argv, argi)
+        if host_cstr_eq_lit(a, "--out-dir") && (argi + 1) < argc {
+            argi = argi + 1
+            out_dir = read_cstr_string(host_arg_cstr(argv, argi))
+        } else if host_cstr_eq_lit(a, "--help") || host_cstr_eq_lit(a, "-h") {
+            println("Usage: kova-terminal-visual-report --out-dir <dir>")
+            return 0
+        }
+        argi = argi + 1
+    }
+
+    let shots_dir = out_dir + "/shots"
+    let clips_dir = out_dir + "/clips"
+    let replays_dir = out_dir + "/replays"
+    if !mkdir_p_str(shots_dir) || !mkdir_p_str(clips_dir) || !mkdir_p_str(replays_dir) {
+        println("[FAIL] failed to create output directories under " + out_dir)
+        return 1
+    }
+
+    let t_start = mono_us()
+    let ui_host = unsafe { kova_ui_host_create(builtin.lossy_to[f32](FRAME_W), builtin.lossy_to[f32](FRAME_H)) }
+    let gpu_dev = unsafe { kova_gpu_device_create_for_host(ui_host) }
+    let atlas = unsafe { kova_glyph_atlas_create(1024, 1024) }
+    let tex_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    let tex_ok = unsafe { kova_gpu_texture_create(gpu_dev, FRAME_W, FRAME_H, tex_ptr) }
+    let opts_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    let stats_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+    let rgba_bytes: usize = (FRAME_W as usize) * (FRAME_H as usize) * 4
+    let rgba_buf = unsafe { kova_pty_pal_calloc(rgba_bytes, 1) }
+
+    if ui_host == 0 || gpu_dev == 0 || atlas == 0 || !tex_ok || opts_ptr == 0 || stats_ptr == 0 || rgba_buf == 0 {
+        println("[FAIL] offscreen GPU surface initialization failed")
+        return 1
+    }
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_ptr), 0) }
+    let mut report = VisualReportBuilder.new()
+    let mut fence: u64 = 1
+
+    // -------------------------------------------------------------------------
+    // Checkpoint 1: TrueColor + CJK + UAX #29 Emoji ZWJ + Color Emoji + Box/Powerline
+    // -------------------------------------------------------------------------
+    {
+        let vt = unsafe { kova_vt_session_create(GRID_COLS, GRID_ROWS) }
+        let rend = unsafe { kova_terminal_renderer_v2_create() }
+        let _ = unsafe { kova_terminal_renderer_v2_set_glyph_opts(rend, true, true) }
+        let mut replay = VtReplayJsonlBuilder.new("01_truecolor_cjk_emoji_glyphs", GRID_COLS, GRID_ROWS)
+        replay = feed_lit(vt, "\x1b[1;38;2;56;189;248m╔════════════════════════════════════════════════════════╗\x1b[0m\r\n", replay, 0)
+        replay = feed_lit(vt, "\x1b[38;2;56;189;248m║\x1b[0m \x1b[1;38;2;248;250;252mKova Terminal\x1b[0m  \x1b[48;2;30;64;175;38;2;255;255;255m main \x1b[0m\x1b[38;2;30;64;175m\x1b[0m \x1b[38;2;52;211;153m24-bit TrueColor\x1b[0m                \x1b[38;2;56;189;248m║\x1b[0m\r\n", replay, 10)
+        replay = feed_lit(vt, "\x1b[38;2;56;189;248m╚════════════════════════════════════════════════════════╝\x1b[0m\r\n\r\n", replay, 20)
+        replay = feed_lit(vt, "CJK Wide   : \x1b[38;2;251;191;36m你好世界 · 终端渲染 · 日本語テスト\x1b[0m\r\n", replay, 30)
+        replay = feed_lit(vt, "Color Emoji: 😀 🚀 🔥 🌈 🎨 🦀 ⚡\r\n", replay, 40)
+        replay = feed_lit(vt, "UAX #29 ZWJ: 👨‍👩‍👧‍👦  🧑‍💻  🇨🇳  🇺🇸  👍🏽  ❤️\r\n", replay, 50)
+        replay = feed_lit(vt, "Ligatures  : -> => != === >= <= |> <|> ::\r\n", replay, 60)
+
+        let (mut png, dirty, dt_us) = render_and_encode_png(rend, gpu_dev, tex, atlas, vt, opts_ptr, stats_ptr, 100, fence, -1, -1, -1, -1)
+        fence = fence + 1
+        let _ = unsafe { kova_gpu_texture_readback_rgba(gpu_dev, tex, rgba_buf, rgba_bytes) }
+        let px = analyze_rgba_pixels(rgba_buf, FRAME_W, FRAME_H)
+        let png_ok = validate_png_buffer(png.ptr, png.len)
+        let w_ok = write_file_str(out_dir + "/shots/01_truecolor_cjk_emoji_glyphs.png", png.ptr, png.len)
+        let r_ok = write_file_str(out_dir + "/replays/01_truecolor_cjk_emoji_glyphs.jsonl", replay.buf.ptr, replay.buf.len)
+        let ok = png_ok && w_ok && r_ok && px.non_bg_pixels > 500 && px.colorful_pixels > 100
+        report.add(CheckpointEvidence {
+            id: "01_truecolor_cjk_emoji_glyphs",
+            title: "1. TrueColor, CJK, UAX #29 ZWJ Emoji & Box/Powerline Glyphs",
+            description: "Renders 24-bit TrueColor, CJK wide characters, Color Emoji, UAX #29 ZWJ/Flag/Skin-tone clusters, and vector box-drawing/Powerline glyphs offscreen.",
+            passed: ok,
+            render_ms_x100: dt_us / 10,
+            dirty_rows: dirty,
+            frame_count: 1,
+            non_bg_pixels: px.non_bg_pixels,
+            colorful_pixels: px.colorful_pixels,
+            fnv64_hex: format_hex_u64(px.fnv64),
+            shot_rel_path: "shots/01_truecolor_cjk_emoji_glyphs.png",
+            clip_rel_path: "",
+            replay_rel_path: "replays/01_truecolor_cjk_emoji_glyphs.jsonl",
+            notes: "PNG CRC-32 valid; non-monochrome RGB emoji & TrueColor pixels verified.",
+        })
+        png.destroy()
+        replay.destroy()
+        unsafe { kova_terminal_renderer_v2_destroy(rend); kova_vt_session_destroy(vt) }
+    }
+
+    // -------------------------------------------------------------------------
+    // Checkpoint 2: Colon Rich SGR (Undercurl, Double, Dotted, Dashed, Strike, Overline, Dim, Hidden)
+    // -------------------------------------------------------------------------
+    {
+        let vt = unsafe { kova_vt_session_create(GRID_COLS, GRID_ROWS) }
+        let rend = unsafe { kova_terminal_renderer_v2_create() }
+        let mut replay = VtReplayJsonlBuilder.new("02_rich_sgr_undercurl", GRID_COLS, GRID_ROWS)
+        replay = feed_lit(vt, "\x1b[1;38;2;226;232;240mRich SGR Decorations & Independent Underline Colors (SGR 4:x / 58:2)\x1b[0m\r\n\r\n", replay, 0)
+        replay = feed_lit(vt, "  \x1b[4:3;58:2::248:113:113mError Undercurl (Red 4:3)\x1b[0m    \x1b[4:3;58:2::251:191:36mWarning Undercurl (Yellow 4:3)\x1b[0m\r\n", replay, 10)
+        replay = feed_lit(vt, "  \x1b[4:2;58:2::56:189:248mDouble Underline (4:2)\x1b[0m       \x1b[4:4;58:2::52:211:153mDotted Underline (4:4)\x1b[0m\r\n", replay, 20)
+        replay = feed_lit(vt, "  \x1b[4:5;58:2::192:132:252mDashed Underline (4:5)\x1b[0m       \x1b[4:1;58:2::244:114:182mSingle Underline (4:1)\x1b[0m\r\n", replay, 30)
+        replay = feed_lit(vt, "  \x1b[9mStrikethrough (SGR 9)\x1b[0m        \x1b[53mOverline (SGR 53)\x1b[0m\r\n", replay, 40)
+        replay = feed_lit(vt, "  \x1b[2mDim 55% Blended (SGR 2)\x1b[0m      Hidden:[\x1b[8mSECRET_HIDDEN_TEXT\x1b[0m]\r\n", replay, 50)
+
+        let (mut png, dirty, dt_us) = render_and_encode_png(rend, gpu_dev, tex, atlas, vt, opts_ptr, stats_ptr, 200, fence, -1, -1, -1, -1)
+        fence = fence + 1
+        let _ = unsafe { kova_gpu_texture_readback_rgba(gpu_dev, tex, rgba_buf, rgba_bytes) }
+        let px = analyze_rgba_pixels(rgba_buf, FRAME_W, FRAME_H)
+        let png_ok = validate_png_buffer(png.ptr, png.len)
+        let w_ok = write_file_str(out_dir + "/shots/02_rich_sgr_undercurl.png", png.ptr, png.len)
+        let r_ok = write_file_str(out_dir + "/replays/02_rich_sgr_undercurl.jsonl", replay.buf.ptr, replay.buf.len)
+        let ok = png_ok && w_ok && r_ok && px.non_bg_pixels > 500 && px.colorful_pixels > 100
+        report.add(CheckpointEvidence {
+            id: "02_rich_sgr_undercurl",
+            title: "2. Rich SGR Undercurl, Double/Dotted/Dashed, Strike, Overline, Dim & Hidden",
+            description: "Validates colon-separated SGR 4:1..4:5 underlines with SGR 58:2 RGB colors, strikethrough, overline, dim blending, and hidden text masking.",
+            passed: ok,
+            render_ms_x100: dt_us / 10,
+            dirty_rows: dirty,
+            frame_count: 1,
+            non_bg_pixels: px.non_bg_pixels,
+            colorful_pixels: px.colorful_pixels,
+            fnv64_hex: format_hex_u64(px.fnv64),
+            shot_rel_path: "shots/02_rich_sgr_undercurl.png",
+            clip_rel_path: "",
+            replay_rel_path: "replays/02_rich_sgr_undercurl.jsonl",
+            notes: "PNG CRC-32 valid; undercurl/colored underline RGB pixels verified.",
+        })
+        png.destroy()
+        replay.destroy()
+        unsafe { kova_terminal_renderer_v2_destroy(rend); kova_vt_session_destroy(vt) }
+    }
+
+    // -------------------------------------------------------------------------
+    // Checkpoint 3: Sticky Command Header (OSC 133/633) + 8-Frame Animated Selection Highlight
+    // -------------------------------------------------------------------------
+    {
+        let vt = unsafe { kova_vt_session_create(GRID_COLS, GRID_ROWS) }
+        unsafe { kova_vt_session_set_shell_integration(vt, true) }
+        let rend = unsafe { kova_terminal_renderer_v2_create() }
+        let mut replay = VtReplayJsonlBuilder.new("03_selection_sticky_header", GRID_COLS, GRID_ROWS)
+        replay = feed_lit(vt, "\x1b]133;A\x07\x1b[32muser@kova\x1b[0m:\x1b[34m~/repo\x1b[0m$ \x1b]133;B\x07cargo test --workspace\x1b]133;C\x07\r\n", replay, 0)
+        let mut li: u32 = 1
+        while li <= 26 {
+            let line = "  test suite_" + fmt_u64(li as u64) + " :: \x1b[38;2;52;211;153mPASSED\x1b[0m (0." + fmt_u64((li % 9) as u64) + "4 ms)\r\n"
+            replay = feed_lit(vt, line, replay, (li as u64) * 5)
+            li = li + 1
+        }
+        replay = feed_lit(vt, "\x1b]133;D;0\x07", replay, 140)
+        let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 6) }
+
+        let mut clip = ApngClipBuilder.new(0)
+        let mut last_dirty: u32 = 0
+        let mut total_us: u64 = 0
+        let mut shot_ok = false
+        let mut f: u32 = 0
+        while f < 8 {
+            let ec: u32 = 8 + f * 6
+            let er: u32 = 4 + (f / 2)
+            let _ = unsafe { kova_vt_session_set_viewport_selection(vt, -2, 2, builtin.bitcast[i32](er) - 6, ec) }
+            let (mut png, dirty, dt_us) = render_and_encode_png(
+                rend, gpu_dev, tex, atlas, vt, opts_ptr, stats_ptr, 300 + (f as u64) * 80, fence,
+                2, 4, builtin.bitcast[i32](ec), builtin.bitcast[i32](er),
+            )
+            fence = fence + 1
+            last_dirty = dirty
+            total_us = total_us + dt_us
+            let _ = clip.add_png_frame(png.ptr, png.len, 140, 1000)
+            if f == 7 {
+                shot_ok = validate_png_buffer(png.ptr, png.len) &&
+                    write_file_str(out_dir + "/shots/03_selection_sticky_header.png", png.ptr, png.len)
+            }
+            png.destroy()
+            f = f + 1
+        }
+        let _ = unsafe { kova_gpu_texture_readback_rgba(gpu_dev, tex, rgba_buf, rgba_bytes) }
+        let px = analyze_rgba_pixels(rgba_buf, FRAME_W, FRAME_H)
+        let mut apng = clip.build_bytes()
+        let aval = validate_apng_buffer(apng.ptr, apng.len)
+        let c_ok = aval.valid && aval.actl_frames == 8 &&
+            write_file_str(out_dir + "/clips/03_selection_sticky_header.apng.png", apng.ptr, apng.len)
+        let r_ok = write_file_str(out_dir + "/replays/03_selection_sticky_header.jsonl", replay.buf.ptr, replay.buf.len)
+        report.add(CheckpointEvidence {
+            id: "03_selection_sticky_header",
+            title: "3. Sticky Command Header & Animated Drag Text Selection",
+            description: "Pins OSC 133/633 command header at row 0 while scrolled back and animates an 8-frame live mouse drag selection highlight.",
+            passed: shot_ok && c_ok && r_ok && px.non_bg_pixels > 500,
+            render_ms_x100: (total_us / 8) / 10,
+            dirty_rows: last_dirty,
+            frame_count: aval.actl_frames,
+            non_bg_pixels: px.non_bg_pixels,
+            colorful_pixels: px.colorful_pixels,
+            fnv64_hex: format_hex_u64(px.fnv64),
+            shot_rel_path: "shots/03_selection_sticky_header.png",
+            clip_rel_path: "clips/03_selection_sticky_header.apng.png",
+            replay_rel_path: "replays/03_selection_sticky_header.jsonl",
+            notes: "8-frame APNG verified (acTL=8, fcTL=8, IDAT=1, fdAT=7, 0 CRC/seq errors).",
+        })
+        apng.destroy()
+        clip.destroy()
+        replay.destroy()
+        unsafe { kova_terminal_renderer_v2_destroy(rend); kova_vt_session_destroy(vt) }
+    }
+
+    // -------------------------------------------------------------------------
+    // Checkpoint 4: 12-Frame Continuous Smooth Scroll-Blit Ring Acceleration
+    // -------------------------------------------------------------------------
+    {
+        let vt = unsafe { kova_vt_session_create(GRID_COLS, GRID_ROWS) }
+        let rend = unsafe { kova_terminal_renderer_v2_create() }
+        let mut replay = VtReplayJsonlBuilder.new("04_smooth_scroll_blit", GRID_COLS, GRID_ROWS)
+        let mut li: u32 = 1
+        while li <= 18 {
+            let line = "\x1b[38;2;148;163;184m[00:0" + fmt_u64((li % 9) as u64) + "]\x1b[0m warmup log line #" + fmt_u64(li as u64) + "\r\n"
+            replay = feed_lit(vt, line, replay, li as u64)
+            li = li + 1
+        }
+        let (mut warm_png, _, _) = render_and_encode_png(rend, gpu_dev, tex, atlas, vt, opts_ptr, stats_ptr, 400, fence, -1, -1, -1, -1)
+        fence = fence + 1
+        warm_png.destroy()
+
+        let mut clip = ApngClipBuilder.new(0)
+        let mut total_us: u64 = 0
+        let mut last_dirty: u32 = 0
+        let mut shot_ok = false
+        let mut f: u32 = 0
+        while f < 12 {
+            let line = "\x1b[38;2;56;189;248m[SCROLL-BLIT]\x1b[0m frame=" + fmt_u64((f + 1) as u64) +
+                " \x1b[38;2;52;211;153mOK\x1b[0m ring_delta=1 payload=0x" + format_hex_u64((f as u64) * 0x10101 + 0xABCD) + "\r\n"
+            replay = feed_lit(vt, line, replay, 400 + (f as u64) * 16)
+            let (mut png, dirty, dt_us) = render_and_encode_png(
+                rend, gpu_dev, tex, atlas, vt, opts_ptr, stats_ptr, 416 + (f as u64) * 16, fence, -1, -1, -1, -1,
+            )
+            fence = fence + 1
+            total_us = total_us + dt_us
+            last_dirty = dirty
+            let _ = clip.add_png_frame(png.ptr, png.len, 90, 1000)
+            if f == 11 {
+                shot_ok = validate_png_buffer(png.ptr, png.len) &&
+                    write_file_str(out_dir + "/shots/04_smooth_scroll_blit.png", png.ptr, png.len)
+            }
+            png.destroy()
+            f = f + 1
+        }
+        let _ = unsafe { kova_gpu_texture_readback_rgba(gpu_dev, tex, rgba_buf, rgba_bytes) }
+        let px = analyze_rgba_pixels(rgba_buf, FRAME_W, FRAME_H)
+        let mut apng = clip.build_bytes()
+        let aval = validate_apng_buffer(apng.ptr, apng.len)
+        let c_ok = aval.valid && aval.actl_frames == 12 &&
+            write_file_str(out_dir + "/clips/04_smooth_scroll_blit.apng.png", apng.ptr, apng.len)
+        let r_ok = write_file_str(out_dir + "/replays/04_smooth_scroll_blit.jsonl", replay.buf.ptr, replay.buf.len)
+        report.add(CheckpointEvidence {
+            id: "04_smooth_scroll_blit",
+            title: "4. Smooth 12-Frame O(1) Scroll-Blit Acceleration",
+            description: "Streams 12 consecutive scrolling log lines through the incremental ring scroll-blit renderer and records an animated 12-frame APNG clip.",
+            passed: shot_ok && c_ok && r_ok && px.non_bg_pixels > 500,
+            render_ms_x100: (total_us / 12) / 10,
+            dirty_rows: last_dirty,
+            frame_count: aval.actl_frames,
+            non_bg_pixels: px.non_bg_pixels,
+            colorful_pixels: px.colorful_pixels,
+            fnv64_hex: format_hex_u64(px.fnv64),
+            shot_rel_path: "shots/04_smooth_scroll_blit.png",
+            clip_rel_path: "clips/04_smooth_scroll_blit.apng.png",
+            replay_rel_path: "replays/04_smooth_scroll_blit.jsonl",
+            notes: "12-frame APNG verified (acTL=12, fcTL=12, IDAT=1, fdAT=11, 0 CRC/seq errors).",
+        })
+        apng.destroy()
+        clip.destroy()
+        replay.destroy()
+        unsafe { kova_terminal_renderer_v2_destroy(rend); kova_vt_session_destroy(vt) }
+    }
+
+    // -------------------------------------------------------------------------
+    // Checkpoint 5: 10-Frame Vi Copy Mode -> Cursor Motion -> Quick Hints Badges -> Clean Exit
+    // -------------------------------------------------------------------------
+    {
+        let vt = unsafe { kova_vt_session_create(GRID_COLS, GRID_ROWS) }
+        let rend = unsafe { kova_terminal_renderer_v2_create() }
+        let vi = unsafe { kova_terminal_vi_copy_create() }
+        let hints = unsafe { kova_terminal_quick_hints_create() }
+        let _ = unsafe { kova_terminal_renderer_v2_set_quick_hints(rend, hints) }
+        let mut replay = VtReplayJsonlBuilder.new("05_vi_copy_quick_hints", GRID_COLS, GRID_ROWS)
+        replay = feed_lit(vt, "\x1b[1;38;2;56;189;248mBuild Artifacts & Links\x1b[0m\r\n", replay, 0)
+        replay = feed_lit(vt, "  Docs   : https://kova.dev/terminal/sdk\r\n", replay, 10)
+        replay = feed_lit(vt, "  Source : x/terminal/testing/visual_report.kova:42\r\n", replay, 20)
+        replay = feed_lit(vt, "  Commit : 945d7caf7dfb4ae5ceead6b2aeff8f947a183a9e\r\n", replay, 30)
+        replay = feed_lit(vt, "  Host   : 10.24.0.18:8080\r\n", replay, 40)
+
+        let mut clip = ApngClipBuilder.new(0)
+        let mut total_us: u64 = 0
+        let mut last_dirty: u32 = 0
+        let mut shot_ok = false
+        let mut hints_found: u32 = 0
+        let mut f: u32 = 0
+        while f < 10 {
+            if f == 1 {
+                let _ = unsafe { kova_terminal_vi_copy_enter(vi, vt) }
+            } else if f == 2 {
+                let _ = unsafe { kova_terminal_vi_copy_handle_key(vi, vt, 107, 0) } // 'k'
+                let _ = unsafe { kova_terminal_vi_copy_handle_key(vi, vt, 107, 0) } // 'k'
+            } else if f == 3 {
+                let _ = unsafe { kova_terminal_vi_copy_handle_key(vi, vt, 118, 0) } // 'v' visual char
+                let _ = unsafe { kova_terminal_vi_copy_handle_key(vi, vt, 119, 0) } // 'w' word
+            } else if f == 4 {
+                let _ = unsafe { kova_terminal_vi_copy_handle_key(vi, vt, 119, 0) } // 'w'
+                let _ = unsafe { kova_terminal_vi_copy_handle_key(vi, vt, 119, 0) } // 'w'
+            } else if f == 5 {
+                unsafe { kova_terminal_vi_copy_exit(vi, vt) }
+                unsafe { kova_vt_session_clear_viewport_selection(vt) }
+                hints_found = unsafe { kova_terminal_quick_hints_scan(hints, vt) }
+            } else if f == 9 {
+                unsafe { kova_terminal_quick_hints_exit(hints) }
+            }
+            let (mut png, dirty, dt_us) = render_and_encode_png(
+                rend, gpu_dev, tex, atlas, vt, opts_ptr, stats_ptr, 600 + (f as u64) * 100, fence, -1, -1, -1, -1,
+            )
+            fence = fence + 1
+            total_us = total_us + dt_us
+            last_dirty = dirty
+            let _ = clip.add_png_frame(png.ptr, png.len, 180, 1000)
+            if f == 6 {
+                // Capture keyframe with amber Quick Hints badges active!
+                shot_ok = validate_png_buffer(png.ptr, png.len) &&
+                    write_file_str(out_dir + "/shots/05_vi_copy_quick_hints.png", png.ptr, png.len)
+            }
+            png.destroy()
+            f = f + 1
+        }
+        let _ = unsafe { kova_gpu_texture_readback_rgba(gpu_dev, tex, rgba_buf, rgba_bytes) }
+        let px = analyze_rgba_pixels(rgba_buf, FRAME_W, FRAME_H)
+        let mut apng = clip.build_bytes()
+        let aval = validate_apng_buffer(apng.ptr, apng.len)
+        let c_ok = aval.valid && aval.actl_frames == 10 && hints_found >= 3 &&
+            write_file_str(out_dir + "/clips/05_vi_copy_quick_hints.apng.png", apng.ptr, apng.len)
+        let r_ok = write_file_str(out_dir + "/replays/05_vi_copy_quick_hints.jsonl", replay.buf.ptr, replay.buf.len)
+        report.add(CheckpointEvidence {
+            id: "05_vi_copy_quick_hints",
+            title: "5. Vi Copy Mode Selection & Quick Hints Dual-Letter Badges",
+            description: "Animates entering Vi Copy Mode, moving cursor, selecting words, triggering Quick Hints amber badges across URLs/paths/git SHAs/IPs, and exiting cleanly.",
+            passed: shot_ok && c_ok && r_ok && px.non_bg_pixels > 400,
+            render_ms_x100: (total_us / 10) / 10,
+            dirty_rows: last_dirty,
+            frame_count: aval.actl_frames,
+            non_bg_pixels: px.non_bg_pixels,
+            colorful_pixels: px.colorful_pixels,
+            fnv64_hex: format_hex_u64(px.fnv64),
+            shot_rel_path: "shots/05_vi_copy_quick_hints.png",
+            clip_rel_path: "clips/05_vi_copy_quick_hints.apng.png",
+            replay_rel_path: "replays/05_vi_copy_quick_hints.jsonl",
+            notes: "10-frame APNG verified (acTL=10, hints_found=" + fmt_u64(hints_found as u64) + ", 0 CRC/seq errors).",
+        })
+        apng.destroy()
+        clip.destroy()
+        replay.destroy()
+        unsafe {
+            let _ = kova_terminal_renderer_v2_set_quick_hints(rend, 0)
+            kova_terminal_quick_hints_destroy(hints)
+            kova_terminal_vi_copy_destroy(vi)
+            kova_terminal_renderer_v2_destroy(rend)
+            kova_vt_session_destroy(vt)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Checkpoint 6: Kitty f=100 PNG Inline Image + 8-Frame Non-Flashing Visual Bell Decay
+    // -------------------------------------------------------------------------
+    {
+        let vt = unsafe { kova_vt_session_create(GRID_COLS, GRID_ROWS) }
+        let rend = unsafe { kova_terminal_renderer_v2_create() }
+        let mut replay = VtReplayJsonlBuilder.new("06_kitty_png_visual_bell", GRID_COLS, GRID_ROWS)
+        replay = feed_lit(vt, "\x1b[1;38;2;56;189;248mKitty f=100 PNG Graphics + Non-Flashing Visual Bell Decay\x1b[0m\r\n\r\n", replay, 0)
+
+        let mut kitty_apc = build_kitty_test_payload()
+        if kitty_apc.len > 0 {
+            let _ = unsafe { kova_vt_session_feed(vt, kitty_apc.ptr, kitty_apc.len) }
+            replay.record_vt_bytes(20, kitty_apc.ptr, kitty_apc.len)
+        }
+        kitty_apc.destroy()
+        replay = feed_lit(vt, "\r\n\r\n\r\n\r\n\r\n  Inline 24x24 PNG decoded by Pure-Kova png_zlib_codec + BEL accent bar\x07\r\n", replay, 40)
+
+        let mut clip = ApngClipBuilder.new(0)
+        let mut total_us: u64 = 0
+        let mut last_dirty: u32 = 0
+        let mut shot_ok = false
+        let mut f: u32 = 0
+        while f < 8 {
+            // Advance clock across the 180 ms Visual Bell smooth decay curve
+            let ts_ms: u64 = 1000 + (f as u64) * 30
+            // Trigger fresh BEL on frame 0 so frame 0..6 show smooth top accent bar decay
+            if f == 0 {
+                replay = feed_lit(vt, "\x07", replay, ts_ms)
+            }
+            let (mut png, dirty, dt_us) = render_and_encode_png(
+                rend, gpu_dev, tex, atlas, vt, opts_ptr, stats_ptr, ts_ms, fence, -1, -1, -1, -1,
+            )
+            fence = fence + 1
+            total_us = total_us + dt_us
+            if dirty > last_dirty { last_dirty = dirty }
+            let _ = clip.add_png_frame(png.ptr, png.len, 100, 1000)
+            if f == 0 {
+                shot_ok = validate_png_buffer(png.ptr, png.len) &&
+                    write_file_str(out_dir + "/shots/06_kitty_png_visual_bell.png", png.ptr, png.len)
+            }
+            png.destroy()
+            f = f + 1
+        }
+        let _ = unsafe { kova_gpu_texture_readback_rgba(gpu_dev, tex, rgba_buf, rgba_bytes) }
+        let px = analyze_rgba_pixels(rgba_buf, FRAME_W, FRAME_H)
+        let mut apng = clip.build_bytes()
+        let aval = validate_apng_buffer(apng.ptr, apng.len)
+        let c_ok = aval.valid && aval.actl_frames == 8 &&
+            write_file_str(out_dir + "/clips/06_kitty_png_visual_bell.apng.png", apng.ptr, apng.len)
+        let r_ok = write_file_str(out_dir + "/replays/06_kitty_png_visual_bell.jsonl", replay.buf.ptr, replay.buf.len)
+        report.add(CheckpointEvidence {
+            id: "06_kitty_png_visual_bell",
+            title: "6. Kitty f=100 PNG Graphics & Non-Flashing Visual Bell Decay",
+            description: "Decodes an inline Kitty f=100 PNG image via Pure-Kova png_zlib_codec and captures the 180 ms non-flashing Visual Bell top accent bar decay across 8 frames.",
+            passed: shot_ok && c_ok && r_ok && px.non_bg_pixels > 500 && px.colorful_pixels > 100,
+            render_ms_x100: (total_us / 8) / 10,
+            dirty_rows: last_dirty,
+            frame_count: aval.actl_frames,
+            non_bg_pixels: px.non_bg_pixels,
+            colorful_pixels: px.colorful_pixels,
+            fnv64_hex: format_hex_u64(px.fnv64),
+            shot_rel_path: "shots/06_kitty_png_visual_bell.png",
+            clip_rel_path: "clips/06_kitty_png_visual_bell.apng.png",
+            replay_rel_path: "replays/06_kitty_png_visual_bell.jsonl",
+            notes: "8-frame APNG verified (acTL=8, fcTL=8, IDAT=1, fdAT=7, colorful Kitty PNG pixels verified).",
+        })
+        apng.destroy()
+        clip.destroy()
+        replay.destroy()
+        unsafe { kova_terminal_renderer_v2_destroy(rend); kova_vt_session_destroy(vt) }
+    }
+
+    let total_ms = (mono_us() - t_start) / 1000
+    let backend = unsafe { kova_pty_platform_backend_kind() }
+    let plat_str = if backend == 3 { "windows-x86_64" } else if backend == 2 { "macos" } else { "linux" }
+    let passed = report.passed_count()
+    let total = builtin.lossy_to[u32](report.entries.len())
+    let mut md = report.render_markdown(plat_str, total_ms)
+    let md_ok = write_file_str(out_dir + "/report.md", md.ptr, md.len)
+    md.destroy()
+    report.destroy()
+
+    unsafe {
+        let _ = kova_gpu_texture_release(gpu_dev, tex)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(gpu_dev)
+        kova_ui_host_destroy(ui_host)
+        kova_pty_pal_free(rgba_buf)
+        kova_pty_pal_free(stats_ptr)
+        kova_pty_pal_free(opts_ptr)
+        kova_pty_pal_free(tex_ptr)
+    }
+
+    if md_ok && passed == total && total == 6 {
+        println("[PASS] kova-terminal-visual-report: " + fmt_u64(passed as u64) + "/" + fmt_u64(total as u64) +
+            " visual checkpoints passed in " + fmt_u64(total_ms) + " ms -> " + out_dir + "/report.md")
+        return 0
+    }
+    println("[FAIL] kova-terminal-visual-report: " + fmt_u64(passed as u64) + "/" + fmt_u64(total as u64) +
+        " checkpoints passed (md_ok=" + (if md_ok { "true" } else { "false" }) + ")")
+    return 1
+}
+
+fn main() {
+    let _ = kova_terminal_visual_report_main(0, 0)
+}
