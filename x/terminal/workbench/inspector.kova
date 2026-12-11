@@ -1,0 +1,691 @@
+//! Built-in Terminal Inspector Developer Sidebar & Controlled Agent/CDP Session Bridge (TERMINA-22).
+//! Zero overhead when closed; read-only telemetry decoupled from `x/terminal/agent/**`.
+//! Enforces capability-token auth, password/echo-off privacy locks, anti-escalation isolation,
+//! immutable UI audit badges, and one-click human takeover / interrupt.
+
+package x.terminal.workbench.inspector
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice}
+import x.terminal.view.interaction_a11y.{HoverTargetKind, is_sensitive_prompt_text}
+import x.ui.{
+    Column, ColumnProps, FontToken, Row, RowProps, Rx, Style, Text, TextProps, UiChildren, UiNode,
+}
+
+// ============================================================================
+// 1. Inspector Data Models (5 Panels: Hover Cell, Modes/Margins, TX/RX Trace,
+//    Perf/Memory Ledger, Read-Only Agent Protocol Telemetry)
+// ============================================================================
+
+pub const TRACE_DIR_RX: u8 = 1
+pub const TRACE_DIR_TX: u8 = 2
+pub const TRACE_DIR_ALL: u8 = 3
+
+pub const TRACE_CAT_TEXT: u8 = 1
+pub const TRACE_CAT_CSI: u8 = 2
+pub const TRACE_CAT_OSC: u8 = 4
+pub const TRACE_CAT_ESC: u8 = 8
+pub const TRACE_CAT_APC_DCS: u8 = 16
+pub const TRACE_CAT_CONTROL: u8 = 32
+pub const TRACE_CAT_ALL: u8 = 63
+
+pub struct InspectorHoverCell {
+    pub col: u32 = 0,
+    pub row: u32 = 0,
+    pub codepoint: u32 = 32,
+    pub display_width: u8 = 1,
+    pub is_wide_continuation: bool = false,
+    pub fg_rgb: u32 = 0xe6edf3,
+    pub bg_rgb: u32 = 0x0d1117,
+    pub attrs: u8 = 0,
+    pub hyperlink_kind: HoverTargetKind = HoverTargetKind.None,
+    pub hyperlink_target: String = "",
+    pub hyperlink_line: u32 = 0,
+    pub hyperlink_col: u32 = 0,
+}
+
+pub struct InspectorModeSnapshot {
+    pub cols: u32 = 80,
+    pub rows: u32 = 24,
+    pub cursor_col: u32 = 0,
+    pub cursor_row: u32 = 0,
+    pub cursor_visible: bool = true,
+    pub alternate_screen: bool = false,
+    pub app_cursor_keys: bool = false,
+    pub auto_wrap: bool = true,
+    pub origin_mode: bool = false,
+    pub bracketed_paste: bool = false,
+    pub focus_reporting: bool = false,
+    pub mouse_sgr_1006: bool = false,
+    pub sync_output_2026: bool = false,
+    pub kitty_kbd_flags: u32 = 0,
+    pub scroll_top: u32 = 0,
+    pub scroll_bottom: u32 = 23,
+}
+
+pub struct InspectorTraceEntry {
+    pub seq: u64 = 0,
+    pub timestamp_ms: u64 = 0,
+    pub direction: u8 = TRACE_DIR_RX,
+    pub category: u8 = TRACE_CAT_TEXT,
+    pub raw_byte_len: u32 = 0,
+    pub masked: bool = false,
+    pub decoded: String = "",
+}
+
+pub struct InspectorPerfLedger {
+    pub dirty_rows_last_frame: u32 = 0,
+    pub glyph_draws_last_frame: u32 = 0,
+    pub atlas_hits: u64 = 0,
+    pub atlas_misses: u64 = 0,
+    pub parse_us: u32 = 0,
+    pub render_us: u32 = 0,
+    pub scrollback_active_lines: u32 = 0,
+    pub scrollback_compressed_lines: u32 = 0,
+    pub scrollback_active_bytes: u64 = 0,
+    pub scrollback_saved_bytes: u64 = 0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_atlas_hit_rate_permille(hits: u64, misses: u64) -> u32 {
+    let total = hits + misses
+    if total == 0 { return 1000 }
+    return builtin.truncate[u32]((hits * 1000) / total)
+}
+
+pub enum Osc7577SigState {
+    None,
+    Verified,
+    InvalidSignature,
+    UntrustedKey,
+}
+
+pub enum AgentDetectionTier {
+    None,
+    Tier1OscExplicit,
+    Tier2ProcessHeuristic,
+    Tier3PromptPattern,
+}
+
+// Read-only telemetry slot for Inspector Panel 5 (100% decoupled from x/terminal/agent/**).
+pub struct InspectorAgentTelemetry {
+    pub osc7501_agent_name: String = "",
+    pub osc7501_status: String = "idle",
+    pub osc7501_task_id: String = "",
+    pub osc7501_updated_ms: u64 = 0,
+    pub osc7577_resume_present: bool = false,
+    pub osc7577_sig_state: Osc7577SigState = Osc7577SigState.None,
+    pub osc7577_signer_id: String = "",
+    pub detection_tier: AgentDetectionTier = AgentDetectionTier.None,
+    pub detection_label: String = "",
+}
+
+// Classifies a raw VT chunk into its protocol trace category and produces a concise decoded summary.
+pub fn decode_vt_trace_summary(raw_chunk: String, direction: u8, sensitive_mode: bool) -> (u8, bool, String) {
+    let n = byte_len(raw_chunk)
+    if sensitive_mode && direction == TRACE_DIR_TX {
+        return (TRACE_CAT_CONTROL, true, "[MASKED:SENSITIVE_INPUT]")
+    }
+    if n <= 0 {
+        return (TRACE_CAT_TEXT, false, "EMPTY")
+    }
+    let b0 = byte_at(raw_chunk, 0)
+    if b0 == 0x1b {
+        if n >= 2 {
+            let b1 = byte_at(raw_chunk, 1)
+            if b1 == 91 { // '[' CSI
+                let body = byte_slice(raw_chunk, 2, if n > 48 { 48 } else { n })
+                return (TRACE_CAT_CSI, false, "CSI " + body)
+            }
+            if b1 == 93 { // ']' OSC
+                let mut end = n
+                if end > 0 && byte_at(raw_chunk, end - 1) == 7 { end = end - 1 }
+                if end >= 2 && byte_at(raw_chunk, end - 2) == 0x1b && byte_at(raw_chunk, end - 1) == 92 {
+                    end = end - 2
+                }
+                let body = byte_slice(raw_chunk, 2, if end > 64 { 64 } else { end })
+                return (TRACE_CAT_OSC, false, "OSC " + body)
+            }
+            if b1 == 95 || b1 == 80 { // '_' APC or 'P' DCS
+                let tag = if b1 == 95 { "APC " } else { "DCS " }
+                let body = byte_slice(raw_chunk, 2, if n > 48 { 48 } else { n })
+                return (TRACE_CAT_APC_DCS, false, tag + body)
+            }
+            return (TRACE_CAT_ESC, false, "ESC " + byte_slice(raw_chunk, 1, if n > 16 { 16 } else { n }))
+        }
+        return (TRACE_CAT_ESC, false, "ESC")
+    }
+    if b0 < 32 {
+        return (TRACE_CAT_CONTROL, false, "CTRL 0x" + fmt_i64(b0))
+    }
+    let preview = byte_slice(raw_chunk, 0, if n > 48 { 48 } else { n })
+    return (TRACE_CAT_TEXT, false, "TEXT \"" + preview + "\"")
+}
+
+// Parses read-only OSC 7501 status payloads like "agent=claude;status=running;task=t42"
+// strictly for Inspector telemetry display (zero execution or privilege elevation).
+pub fn parse_osc7501_readonly_telemetry(payload: String, now_ms: u64, prev: InspectorAgentTelemetry) -> InspectorAgentTelemetry {
+    let mut name = prev.osc7501_agent_name
+    let mut status = prev.osc7501_status
+    let mut task_id = prev.osc7501_task_id
+    let n = byte_len(payload)
+    let mut pos: i64 = 0
+    while pos < n {
+        let mut sep = pos
+        while sep < n && byte_at(payload, sep) != 59 { sep = sep + 1 }
+        let mut eq: i64 = -1
+        let mut i = pos
+        while i < sep {
+            if byte_at(payload, i) == 61 { eq = i; break }
+            i = i + 1
+        }
+        if eq > pos && (eq + 1) <= sep {
+            let k = byte_slice(payload, pos, eq)
+            let v = byte_slice(payload, eq + 1, sep)
+            if k == "agent" { name = v }
+            else if k == "status" { status = v }
+            else if k == "task" { task_id = v }
+        }
+        pos = sep + 1
+    }
+    return InspectorAgentTelemetry {
+        osc7501_agent_name: name,
+        osc7501_status: status,
+        osc7501_task_id: task_id,
+        osc7501_updated_ms: now_ms,
+        osc7577_resume_present: prev.osc7577_resume_present,
+        osc7577_sig_state: prev.osc7577_sig_state,
+        osc7577_signer_id: prev.osc7577_signer_id,
+        detection_tier: AgentDetectionTier.Tier1OscExplicit,
+        detection_label: "osc7501:" + name,
+    }
+}
+
+pub struct TerminalInspectorState {
+    pub open: bool = false,
+    pub trace_paused: bool = false,
+    pub filter_dir_mask: u8 = TRACE_DIR_ALL,
+    pub filter_cat_mask: u8 = TRACE_CAT_ALL,
+    pub max_trace_entries: i64 = 256,
+    pub next_trace_seq: u64 = 1,
+    pub hover_cell: InspectorHoverCell = InspectorHoverCell {},
+    pub modes: InspectorModeSnapshot = InspectorModeSnapshot {},
+    pub perf: InspectorPerfLedger = InspectorPerfLedger {},
+    pub agent_telemetry: InspectorAgentTelemetry = InspectorAgentTelemetry {},
+    pub traces: Vec[InspectorTraceEntry],
+}
+
+impl TerminalInspectorState {
+    pub fn create(max_trace_entries: i64) -> TerminalInspectorState {
+        let cap = if max_trace_entries > 0 { max_trace_entries } else { 256 }
+        return TerminalInspectorState {
+            open: false,
+            trace_paused: false,
+            filter_dir_mask: TRACE_DIR_ALL,
+            filter_cat_mask: TRACE_CAT_ALL,
+            max_trace_entries: cap,
+            next_trace_seq: 1,
+            hover_cell: InspectorHoverCell {},
+            modes: InspectorModeSnapshot {},
+            perf: InspectorPerfLedger {},
+            agent_telemetry: InspectorAgentTelemetry {},
+            traces: Vec[InspectorTraceEntry].new(),
+        }
+    }
+
+    pub fn destroy(self) {
+        self.traces.destroy()
+    }
+
+    pub fn toggle_open(mut self) -> bool {
+        self.open = !self.open
+        return self.open
+    }
+
+    pub fn set_trace_paused(mut self, paused: bool) -> void {
+        self.trace_paused = paused
+    }
+
+    pub fn set_trace_filter(mut self, dir_mask: u8, cat_mask: u8) -> void {
+        self.filter_dir_mask = dir_mask
+        self.filter_cat_mask = cat_mask
+    }
+
+    // Zero overhead when inspector is closed or trace is paused.
+    pub fn record_trace(
+        mut self,
+        direction: u8,
+        raw_chunk: String,
+        timestamp_ms: u64,
+        pty_echo_enabled: bool,
+        active_prompt_text: String,
+    ) -> bool {
+        if !self.open || self.trace_paused {
+            return false
+        }
+        if (direction & self.filter_dir_mask) == 0 {
+            return false
+        }
+        let sensitive = !pty_echo_enabled || is_sensitive_prompt_text(active_prompt_text)
+        let (cat, masked, summary) = decode_vt_trace_summary(raw_chunk, direction, sensitive)
+        if (cat & self.filter_cat_mask) == 0 {
+            return false
+        }
+        let seq = self.next_trace_seq
+        self.next_trace_seq = self.next_trace_seq + 1
+        let entry = InspectorTraceEntry {
+            seq: seq,
+            timestamp_ms: timestamp_ms,
+            direction: direction,
+            category: cat,
+            raw_byte_len: builtin.truncate[u32](byte_len(raw_chunk)),
+            masked: masked,
+            decoded: summary,
+        }
+        if self.traces.len() >= self.max_trace_entries {
+            let slot = builtin.bitcast[i64]((seq - 1) % builtin.bitcast[u64](self.max_trace_entries))
+            let _ = self.traces.set(slot, entry)
+        } else {
+            self.traces.push(entry)
+        }
+        return true
+    }
+
+    pub fn record_osc7501(mut self, payload: String, now_ms: u64) -> void {
+        if !self.open { return }
+        self.agent_telemetry = parse_osc7501_readonly_telemetry(payload, now_ms, self.agent_telemetry)
+    }
+
+    pub fn record_osc7577_sig(mut self, state: Osc7577SigState, signer_id: String) -> void {
+        self.agent_telemetry = InspectorAgentTelemetry {
+            osc7501_agent_name: self.agent_telemetry.osc7501_agent_name,
+            osc7501_status: self.agent_telemetry.osc7501_status,
+            osc7501_task_id: self.agent_telemetry.osc7501_task_id,
+            osc7501_updated_ms: self.agent_telemetry.osc7501_updated_ms,
+            osc7577_resume_present: true,
+            osc7577_sig_state: state,
+            osc7577_signer_id: signer_id,
+            detection_tier: self.agent_telemetry.detection_tier,
+            detection_label: self.agent_telemetry.detection_label,
+        }
+    }
+}
+
+pub fn TerminalInspectorSidebar(open: bool, hover: InspectorHoverCell, modes: InspectorModeSnapshot, perf: InspectorPerfLedger, telemetry: InspectorAgentTelemetry) -> UiNode {
+    if !open {
+        return Column(ColumnProps {
+            style: Style { width: 0, height: 0 },
+            children: UiChildren.from_slice([]),
+        })
+    }
+    let hit_rate = compute_atlas_hit_rate_permille(perf.atlas_hits, perf.atlas_misses)
+    return Column(ColumnProps {
+        style: Style { width: 320, gap: 6 },
+        children: UiChildren.from_slice([
+            Row(RowProps {
+                style: Style { height: 24 },
+                children: UiChildren.from_slice([
+                    Text(TextProps {
+                        text: Rx.const("Cell (" + fmt_i64(hover.col as i64) + "," + fmt_i64(hover.row as i64) + ") U+" + fmt_i64(hover.codepoint as i64)),
+                        font: FontToken.Mono,
+                    }),
+                ]),
+            }),
+            Row(RowProps {
+                style: Style { height: 24 },
+                children: UiChildren.from_slice([
+                    Text(TextProps {
+                        text: Rx.const("Modes " + fmt_i64(modes.cols as i64) + "x" + fmt_i64(modes.rows as i64) + " DECSTBM=" + fmt_i64(modes.scroll_top as i64) + ".." + fmt_i64(modes.scroll_bottom as i64)),
+                        font: FontToken.Mono,
+                    }),
+                ]),
+            }),
+            Row(RowProps {
+                style: Style { height: 24 },
+                children: UiChildren.from_slice([
+                    Text(TextProps {
+                        text: Rx.const("Perf dirty=" + fmt_i64(perf.dirty_rows_last_frame as i64) + " atlas=" + fmt_i64(hit_rate as i64) + "pm"),
+                        font: FontToken.Mono,
+                    }),
+                ]),
+            }),
+            Row(RowProps {
+                style: Style { height: 24 },
+                children: UiChildren.from_slice([
+                    Text(TextProps {
+                        text: Rx.const("Agent " + telemetry.osc7501_agent_name + " [" + telemetry.osc7501_status + "]"),
+                        font: FontToken.Mono,
+                    }),
+                ]),
+            }),
+        ]),
+    })
+}
+
+// ============================================================================
+// 2. Controlled Agent Structured Session API & On-Demand CDP/A11y Bridge
+// ============================================================================
+
+pub const AGENT_CAP_READ_VIEWPORT: u32 = 1
+pub const AGENT_CAP_READ_BLOCK: u32 = 2
+pub const AGENT_CAP_SUBMIT_CMD: u32 = 4
+pub const AGENT_CAP_INTERRUPT: u32 = 8
+pub const AGENT_CAP_ALL: u32 = 15
+
+pub enum AgentBridgeStatus {
+    Ok,
+    ErrUnauthorized,
+    ErrSensitiveMode,
+    ErrHumanTakeoverActive,
+    ErrUntrustedOutputBlocked,
+    ErrBlockNotFound,
+    ErrCanceled,
+}
+
+pub enum AgentOpState {
+    Running,
+    Exited(i32),
+    CanceledByHumanTakeover,
+    NotFound,
+}
+
+pub struct CapabilityTokenRecord {
+    pub token_id: u32,
+    pub secret: String,
+    pub caps_mask: u32,
+    pub expires_at_ms: u64,
+    pub revoked: bool = false,
+}
+
+pub struct AgentAuditRecord {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub actor: String, // "Agent" or "Human"
+    pub token_id: u32,
+    pub action: String,
+    pub detail: String,
+    pub outcome: AgentBridgeStatus,
+}
+
+pub struct TrackedAgentOp {
+    pub op_id: u64,
+    pub token_id: u32,
+    pub block_id: u64,
+    pub command_line: String,
+    pub state: AgentOpState,
+}
+
+pub struct ControlledAgentBridge {
+    pub next_op_id: u64 = 1,
+    pub next_audit_seq: u64 = 1,
+    pub pty_echo_enabled: bool = true,
+    pub sensitive_prompt_active: bool = false,
+    pub human_takeover_active: bool = false,
+    pub interrupts_sent: u32 = 0,
+    pub tokens: Vec[CapabilityTokenRecord],
+    pub ops: Vec[TrackedAgentOp],
+    pub audit_log: Vec[AgentAuditRecord],
+}
+
+impl ControlledAgentBridge {
+    pub fn create() -> ControlledAgentBridge {
+        return ControlledAgentBridge {
+            next_op_id: 1,
+            next_audit_seq: 1,
+            pty_echo_enabled: true,
+            sensitive_prompt_active: false,
+            human_takeover_active: false,
+            interrupts_sent: 0,
+            tokens: Vec[CapabilityTokenRecord].new(),
+            ops: Vec[TrackedAgentOp].new(),
+            audit_log: Vec[AgentAuditRecord].new(),
+        }
+    }
+
+    pub fn destroy(self) {
+        let ControlledAgentBridge { tokens, ops, audit_log, .. } = self
+        tokens.destroy()
+        ops.destroy()
+        audit_log.destroy()
+    }
+
+    fn append_audit(
+        mut self,
+        timestamp_ms: u64,
+        actor: String,
+        token_id: u32,
+        action: String,
+        detail: String,
+        outcome: AgentBridgeStatus,
+    ) -> void {
+        let seq = self.next_audit_seq
+        self.next_audit_seq = self.next_audit_seq + 1
+        self.audit_log.push(AgentAuditRecord {
+            seq: seq,
+            timestamp_ms: timestamp_ms,
+            actor: actor,
+            token_id: token_id,
+            action: action,
+            detail: detail,
+            outcome: outcome,
+        })
+    }
+
+    pub fn is_sensitive_locked(self) -> bool {
+        return !self.pty_echo_enabled || self.sensitive_prompt_active
+    }
+
+    pub fn update_pty_privacy_state(mut self, pty_echo_enabled: bool, active_prompt_text: String) -> void {
+        self.pty_echo_enabled = pty_echo_enabled
+        self.sensitive_prompt_active = is_sensitive_prompt_text(active_prompt_text)
+    }
+
+    // Registers a capability token. Hard-blocks any attempt originating from terminal output!
+    pub fn register_token(
+        mut self,
+        token_id: u32,
+        secret: String,
+        caps_mask: u32,
+        expires_at_ms: u64,
+        from_terminal_output: bool,
+        now_ms: u64,
+    ) -> AgentBridgeStatus {
+        if from_terminal_output {
+            self.append_audit(now_ms, "UntrustedOutput", token_id, "register_token", "[BLOCKED]", AgentBridgeStatus.ErrUntrustedOutputBlocked)
+            return AgentBridgeStatus.ErrUntrustedOutputBlocked
+        }
+        if token_id == 0 || byte_len(secret) == 0 {
+            return AgentBridgeStatus.ErrUnauthorized
+        }
+        self.tokens.push(CapabilityTokenRecord {
+            token_id: token_id,
+            secret: secret,
+            caps_mask: caps_mask,
+            expires_at_ms: expires_at_ms,
+            revoked: false,
+        })
+        self.append_audit(now_ms, "Host", token_id, "register_token", "granted", AgentBridgeStatus.Ok)
+        return AgentBridgeStatus.Ok
+    }
+
+    pub fn revoke_token(mut self, token_id: u32, now_ms: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.tokens.len() {
+            let t = self.tokens.get(i) ?? { break }
+            if t.token_id == token_id {
+                let _ = self.tokens.set(i, CapabilityTokenRecord {
+                    token_id: t.token_id,
+                    secret: t.secret,
+                    caps_mask: t.caps_mask,
+                    expires_at_ms: t.expires_at_ms,
+                    revoked: true,
+                })
+                self.append_audit(now_ms, "Host", token_id, "revoke_token", "revoked", AgentBridgeStatus.Ok)
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn authorize(self, token_id: u32, secret: String, required_cap: u32, now_ms: u64) -> bool {
+        if token_id == 0 || byte_len(secret) == 0 { return false }
+        let mut i: i64 = 0
+        while i < self.tokens.len() {
+            let t = self.tokens.get(i) ?? { break }
+            if t.token_id == token_id {
+                if t.revoked { return false }
+                if t.expires_at_ms > 0 && now_ms > t.expires_at_ms { return false }
+                if (t.caps_mask & required_cap) != required_cap { return false }
+                return t.secret == secret
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn submit_command(
+        mut self,
+        token_id: u32,
+        secret: String,
+        command_line: String,
+        block_id: u64,
+        from_terminal_output: bool,
+        now_ms: u64,
+    ) -> (AgentBridgeStatus, u64) {
+        if from_terminal_output {
+            self.append_audit(now_ms, "UntrustedOutput", token_id, "submit_command", "[BLOCKED]", AgentBridgeStatus.ErrUntrustedOutputBlocked)
+            return (AgentBridgeStatus.ErrUntrustedOutputBlocked, 0)
+        }
+        if !self.authorize(token_id, secret, AGENT_CAP_SUBMIT_CMD, now_ms) {
+            self.append_audit(now_ms, "Agent", token_id, "submit_command", "[DENIED]", AgentBridgeStatus.ErrUnauthorized)
+            return (AgentBridgeStatus.ErrUnauthorized, 0)
+        }
+        if self.human_takeover_active {
+            self.append_audit(now_ms, "Agent", token_id, "submit_command", "[HUMAN_TAKEOVER]", AgentBridgeStatus.ErrHumanTakeoverActive)
+            return (AgentBridgeStatus.ErrHumanTakeoverActive, 0)
+        }
+        if self.is_sensitive_locked() {
+            self.append_audit(now_ms, "Agent", token_id, "submit_command", "[SENSITIVE_LOCK]", AgentBridgeStatus.ErrSensitiveMode)
+            return (AgentBridgeStatus.ErrSensitiveMode, 0)
+        }
+        let op_id = self.next_op_id
+        self.next_op_id = self.next_op_id + 1
+        self.ops.push(TrackedAgentOp {
+            op_id: op_id,
+            token_id: token_id,
+            block_id: block_id,
+            command_line: command_line,
+            state: AgentOpState.Running,
+        })
+        self.append_audit(now_ms, "Agent", token_id, "submit_command", command_line, AgentBridgeStatus.Ok)
+        return (AgentBridgeStatus.Ok, op_id)
+    }
+
+    pub fn mark_op_exited(mut self, op_id: u64, exit_code: i32) -> bool {
+        let mut i: i64 = 0
+        while i < self.ops.len() {
+            let op = self.ops.get(i) ?? { break }
+            if op.op_id == op_id {
+                let _ = self.ops.set(i, TrackedAgentOp {
+                    op_id: op.op_id,
+                    token_id: op.token_id,
+                    block_id: op.block_id,
+                    command_line: op.command_line,
+                    state: AgentOpState.Exited(exit_code),
+                })
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn await_block_exit(self, token_id: u32, secret: String, op_id: u64, now_ms: u64) -> (AgentBridgeStatus, AgentOpState) {
+        if !self.authorize(token_id, secret, AGENT_CAP_SUBMIT_CMD, now_ms) {
+            return (AgentBridgeStatus.ErrUnauthorized, AgentOpState.NotFound)
+        }
+        let mut i: i64 = 0
+        while i < self.ops.len() {
+            let op = self.ops.get(i) ?? { break }
+            if op.op_id == op_id {
+                match op.state {
+                    .CanceledByHumanTakeover => { return (AgentBridgeStatus.ErrCanceled, op.state) },
+                    _ => { return (AgentBridgeStatus.Ok, op.state) },
+                }
+            }
+            i = i + 1
+        }
+        return (AgentBridgeStatus.ErrBlockNotFound, AgentOpState.NotFound)
+    }
+
+    pub fn can_read_semantic_viewport(mut self, token_id: u32, secret: String, now_ms: u64) -> AgentBridgeStatus {
+        if !self.authorize(token_id, secret, AGENT_CAP_READ_VIEWPORT, now_ms) {
+            self.append_audit(now_ms, "Agent", token_id, "read_viewport", "[DENIED]", AgentBridgeStatus.ErrUnauthorized)
+            return AgentBridgeStatus.ErrUnauthorized
+        }
+        if self.is_sensitive_locked() {
+            self.append_audit(now_ms, "Agent", token_id, "read_viewport", "[REDACTED:SENSITIVE]", AgentBridgeStatus.ErrSensitiveMode)
+            return AgentBridgeStatus.ErrSensitiveMode
+        }
+        return AgentBridgeStatus.Ok
+    }
+
+    pub fn can_read_block_output(mut self, token_id: u32, secret: String, now_ms: u64) -> AgentBridgeStatus {
+        if !self.authorize(token_id, secret, AGENT_CAP_READ_BLOCK, now_ms) {
+            self.append_audit(now_ms, "Agent", token_id, "read_block", "[DENIED]", AgentBridgeStatus.ErrUnauthorized)
+            return AgentBridgeStatus.ErrUnauthorized
+        }
+        if self.is_sensitive_locked() {
+            self.append_audit(now_ms, "Agent", token_id, "read_block", "[REDACTED:SENSITIVE]", AgentBridgeStatus.ErrSensitiveMode)
+            return AgentBridgeStatus.ErrSensitiveMode
+        }
+        return AgentBridgeStatus.Ok
+    }
+
+    pub fn send_interrupt(mut self, token_id: u32, secret: String, now_ms: u64) -> AgentBridgeStatus {
+        if !self.authorize(token_id, secret, AGENT_CAP_INTERRUPT, now_ms) {
+            self.append_audit(now_ms, "Agent", token_id, "send_interrupt", "[DENIED]", AgentBridgeStatus.ErrUnauthorized)
+            return AgentBridgeStatus.ErrUnauthorized
+        }
+        self.interrupts_sent = self.interrupts_sent + 1
+        self.append_audit(now_ms, "Agent", token_id, "send_interrupt", "SIGINT", AgentBridgeStatus.Ok)
+        return AgentBridgeStatus.Ok
+    }
+
+    // One-Click Human Takeover: immediately cancels all in-flight Agent ops,
+    // sends SIGINT interrupt, blocks further Agent command submission, and logs Human takeover.
+    pub fn human_takeover_interrupt(mut self, now_ms: u64) -> u32 {
+        self.human_takeover_active = true
+        self.interrupts_sent = self.interrupts_sent + 1
+        let mut canceled: u32 = 0
+        let mut i: i64 = 0
+        while i < self.ops.len() {
+            let op = self.ops.get(i) ?? { break }
+            match op.state {
+                .Running => {
+                    let _ = self.ops.set(i, TrackedAgentOp {
+                        op_id: op.op_id,
+                        token_id: op.token_id,
+                        block_id: op.block_id,
+                        command_line: op.command_line,
+                        state: AgentOpState.CanceledByHumanTakeover,
+                    })
+                    canceled = canceled + 1
+                },
+                _ => {},
+            }
+            i = i + 1
+        }
+        self.append_audit(now_ms, "Human", 0, "human_takeover_interrupt", "SIGINT+cancel", AgentBridgeStatus.Ok)
+        return canceled
+    }
+
+    pub fn resume_agent_after_human_takeover(mut self, now_ms: u64) -> void {
+        self.human_takeover_active = false
+        self.append_audit(now_ms, "Human", 0, "resume_agent", "resumed", AgentBridgeStatus.Ok)
+    }
+}

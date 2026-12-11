@@ -1027,6 +1027,255 @@ bool kova_vt_session_copy_block_to_clipboard(kova_vt_session_t* session,
                                              bool include_command);
 bool kova_vt_session_toggle_block_collapsed(kova_vt_session_t* session, uint64_t block_id);
 
+/* TERMINA-22: Built-in Terminal Inspector Sidebar & Controlled Agent/CDP API */
+/* ========================================================================== */
+
+typedef struct kova_terminal_inspector kova_terminal_inspector_t;
+typedef struct kova_terminal_agent_bridge kova_terminal_agent_bridge_t;
+
+#define KOVA_TRACE_DIR_RX 1u
+#define KOVA_TRACE_DIR_TX 2u
+#define KOVA_TRACE_DIR_ALL 3u
+
+#define KOVA_TRACE_CAT_TEXT 1u
+#define KOVA_TRACE_CAT_CSI 2u
+#define KOVA_TRACE_CAT_OSC 4u
+#define KOVA_TRACE_CAT_ESC 8u
+#define KOVA_TRACE_CAT_APC_DCS 16u
+#define KOVA_TRACE_CAT_CONTROL 32u
+#define KOVA_TRACE_CAT_ALL 63u
+
+#define KOVA_AGENT_CAP_READ_VIEWPORT 1u
+#define KOVA_AGENT_CAP_READ_BLOCK 2u
+#define KOVA_AGENT_CAP_SUBMIT_CMD 4u
+#define KOVA_AGENT_CAP_INTERRUPT 8u
+#define KOVA_AGENT_CAP_ALL 15u
+
+typedef enum {
+    KOVA_AGENT_OK = 0,
+    KOVA_AGENT_ERR_UNAUTHORIZED = 1,
+    KOVA_AGENT_ERR_SENSITIVE_MODE = 2,
+    KOVA_AGENT_ERR_HUMAN_TAKEOVER_ACTIVE = 3,
+    KOVA_AGENT_ERR_UNTRUSTED_OUTPUT_BLOCKED = 4,
+    KOVA_AGENT_ERR_BLOCK_NOT_FOUND = 5,
+    KOVA_AGENT_ERR_CANCELED = 6,
+} kova_agent_bridge_status_c_t;
+
+typedef enum {
+    KOVA_AGENT_OP_RUNNING = 0,
+    KOVA_AGENT_OP_EXITED = 1,
+    KOVA_AGENT_OP_CANCELED_HUMAN = 2,
+} kova_agent_op_state_c_t;
+
+typedef enum {
+    KOVA_OSC7577_SIG_NONE = 0,
+    KOVA_OSC7577_SIG_VERIFIED = 1,
+    KOVA_OSC7577_SIG_INVALID = 2,
+    KOVA_OSC7577_SIG_UNTRUSTED = 3,
+} kova_osc7577_sig_state_c_t;
+
+typedef struct {
+    uint32_t col;
+    uint32_t row;
+    uint32_t codepoint;
+    uint32_t fg_rgb;
+    uint32_t bg_rgb;
+    uint8_t display_width;
+    uint8_t attrs;
+    bool is_wide_cont;
+    uint8_t pad0;
+    uint32_t hyperlink_kind;
+    uint32_t hyperlink_line;
+    uint32_t hyperlink_col;
+} kova_inspector_cell_info_c_t;
+
+typedef struct {
+    uint32_t cols;
+    uint32_t rows;
+    uint32_t cursor_col;
+    uint32_t cursor_row;
+    uint32_t scroll_top;
+    uint32_t scroll_bottom;
+    uint32_t kitty_kbd_flags;
+    bool cursor_visible;
+    bool alternate_screen;
+    bool app_cursor_keys;
+    bool auto_wrap;
+    bool origin_mode;
+    bool bracketed_paste;
+    bool focus_reporting;
+    bool mouse_sgr_1006;
+    bool sync_output_2026;
+} kova_inspector_modes_c_t;
+
+typedef struct {
+    uint64_t seq;
+    uint64_t timestamp_ms;
+    uint8_t direction;
+    uint8_t category;
+    bool masked;
+    uint8_t pad0;
+    uint32_t raw_byte_len;
+} kova_inspector_trace_entry_c_t;
+
+typedef struct {
+    uint32_t dirty_rows_last_frame;
+    uint32_t glyph_draws_last_frame;
+    uint32_t atlas_hit_rate_permille;
+    uint32_t parse_us;
+    uint32_t render_us;
+    uint32_t scrollback_active_lines;
+    uint32_t scrollback_compressed_lines;
+    uint32_t pad0;
+    uint64_t atlas_hits;
+    uint64_t atlas_misses;
+    uint64_t scrollback_active_bytes;
+    uint64_t scrollback_saved_bytes;
+} kova_inspector_perf_ledger_c_t;
+
+typedef struct {
+    uint64_t osc7501_updated_ms;
+    bool osc7577_resume_present;
+    uint8_t pad0;
+    uint16_t pad1;
+    uint32_t osc7577_sig_state;
+    uint32_t detection_tier;
+} kova_inspector_agent_telemetry_c_t;
+
+typedef struct {
+    uint64_t seq;
+    uint64_t timestamp_ms;
+    uint32_t token_id;
+    uint32_t outcome;
+} kova_agent_audit_entry_c_t;
+
+kova_terminal_inspector_t* kova_terminal_inspector_create(uint32_t max_trace_entries);
+void kova_terminal_inspector_destroy(kova_terminal_inspector_t* ins);
+void kova_terminal_inspector_set_open(kova_terminal_inspector_t* ins, bool open);
+bool kova_terminal_inspector_is_open(const kova_terminal_inspector_t* ins);
+void kova_terminal_inspector_set_trace_paused(kova_terminal_inspector_t* ins, bool paused);
+void kova_terminal_inspector_set_trace_filter(kova_terminal_inspector_t* ins, uint8_t dir_mask, uint8_t cat_mask);
+bool kova_terminal_inspector_inspect_cell(const kova_vt_session_t* session,
+                                          uint32_t col,
+                                          uint32_t row,
+                                          kova_inspector_cell_info_c_t* out_cell,
+                                          char* out_link_buf,
+                                          size_t link_cap);
+bool kova_terminal_inspector_snapshot_modes(const kova_vt_session_t* session,
+                                            uint32_t kitty_kbd_flags,
+                                            kova_inspector_modes_c_t* out_modes);
+bool kova_terminal_inspector_record_trace(kova_terminal_inspector_t* ins,
+                                          const kova_vt_session_t* session,
+                                          uint8_t direction,
+                                          const uint8_t* bytes,
+                                          size_t len,
+                                          uint64_t timestamp_ms,
+                                          bool pty_echo_enabled);
+size_t kova_terminal_inspector_trace_count(const kova_terminal_inspector_t* ins);
+bool kova_terminal_inspector_get_trace(const kova_terminal_inspector_t* ins,
+                                       size_t index,
+                                       kova_inspector_trace_entry_c_t* out_entry,
+                                       char* out_decoded_buf,
+                                       size_t buf_cap);
+bool kova_terminal_inspector_record_perf(kova_terminal_inspector_t* ins,
+                                         const kova_vt_session_t* session,
+                                         uint32_t dirty_rows,
+                                         uint32_t glyph_draws,
+                                         uint64_t atlas_hits,
+                                         uint64_t atlas_misses,
+                                         uint32_t parse_us,
+                                         uint32_t render_us);
+bool kova_terminal_inspector_get_perf(const kova_terminal_inspector_t* ins,
+                                      kova_inspector_perf_ledger_c_t* out_perf);
+bool kova_terminal_inspector_record_osc7501(kova_terminal_inspector_t* ins,
+                                            const char* payload,
+                                            size_t payload_len,
+                                            uint64_t now_ms);
+bool kova_terminal_inspector_record_osc7577(kova_terminal_inspector_t* ins,
+                                            uint32_t sig_state,
+                                            const char* signer_id);
+bool kova_terminal_inspector_set_detection_tier(kova_terminal_inspector_t* ins,
+                                                uint32_t tier,
+                                                const char* label);
+bool kova_terminal_inspector_get_agent_telemetry(const kova_terminal_inspector_t* ins,
+                                                 kova_inspector_agent_telemetry_c_t* out_meta,
+                                                 char* out_agent_buf,
+                                                 size_t agent_cap,
+                                                 char* out_status_buf,
+                                                 size_t status_cap,
+                                                 char* out_signer_buf,
+                                                 size_t signer_cap);
+
+kova_terminal_agent_bridge_t* kova_terminal_agent_bridge_create(void);
+void kova_terminal_agent_bridge_destroy(kova_terminal_agent_bridge_t* br);
+uint32_t kova_terminal_agent_bridge_register_token(kova_terminal_agent_bridge_t* br,
+                                                   uint32_t token_id,
+                                                   const char* secret,
+                                                   uint32_t caps_mask,
+                                                   uint64_t expires_at_ms,
+                                                   bool from_terminal_output,
+                                                   uint64_t now_ms);
+bool kova_terminal_agent_bridge_revoke_token(kova_terminal_agent_bridge_t* br,
+                                             uint32_t token_id,
+                                             uint64_t now_ms);
+void kova_terminal_agent_bridge_set_privacy_state(kova_terminal_agent_bridge_t* br,
+                                                  bool pty_echo_enabled,
+                                                  bool sensitive_prompt_override);
+uint32_t kova_terminal_agent_bridge_submit_command(kova_terminal_agent_bridge_t* br,
+                                                   kova_vt_session_t* session,
+                                                   kova_pty_actor_t* pty_actor,
+                                                   uint32_t token_id,
+                                                   const char* secret,
+                                                   const uint8_t* cmd_utf8,
+                                                   size_t cmd_len,
+                                                   uint64_t block_id,
+                                                   bool from_terminal_output,
+                                                   uint64_t now_ms,
+                                                   uint64_t* out_op_id);
+bool kova_terminal_agent_bridge_mark_op_exited(kova_terminal_agent_bridge_t* br,
+                                               uint64_t op_id,
+                                               int32_t exit_code);
+uint32_t kova_terminal_agent_bridge_await_block_exit(const kova_terminal_agent_bridge_t* br,
+                                                     uint32_t token_id,
+                                                     const char* secret,
+                                                     uint64_t op_id,
+                                                     uint64_t now_ms,
+                                                     uint32_t* out_op_state,
+                                                     int32_t* out_exit_code);
+uint32_t kova_terminal_agent_bridge_read_block_output(kova_terminal_agent_bridge_t* br,
+                                                      const kova_vt_session_t* session,
+                                                      uint32_t token_id,
+                                                      const char* secret,
+                                                      uint64_t block_id,
+                                                      uint64_t now_ms,
+                                                      kova_command_block_c_t* out_block);
+uint32_t kova_terminal_agent_bridge_read_viewport_cdp_json(kova_terminal_agent_bridge_t* br,
+                                                           const kova_vt_session_t* session,
+                                                           uint32_t token_id,
+                                                           const char* secret,
+                                                           uint64_t now_ms,
+                                                           char* out_json_buf,
+                                                           size_t buf_cap,
+                                                           size_t* out_written);
+uint32_t kova_terminal_agent_bridge_send_interrupt(kova_terminal_agent_bridge_t* br,
+                                                   kova_pty_actor_t* pty_actor,
+                                                   uint32_t token_id,
+                                                   const char* secret,
+                                                   uint64_t now_ms);
+uint32_t kova_terminal_agent_bridge_human_takeover(kova_terminal_agent_bridge_t* br,
+                                                   kova_pty_actor_t* pty_actor,
+                                                   uint64_t now_ms);
+void kova_terminal_agent_bridge_resume_agent(kova_terminal_agent_bridge_t* br, uint64_t now_ms);
+size_t kova_terminal_agent_bridge_audit_count(const kova_terminal_agent_bridge_t* br);
+bool kova_terminal_agent_bridge_get_audit(const kova_terminal_agent_bridge_t* br,
+                                          size_t index,
+                                          kova_agent_audit_entry_c_t* out_entry,
+                                          char* out_actor_buf,
+                                          size_t actor_cap,
+                                          char* out_action_buf,
+                                          size_t action_cap,
+                                          char* out_detail_buf,
+                                          size_t detail_cap);
 #ifdef __cplusplus
 }
 #endif
