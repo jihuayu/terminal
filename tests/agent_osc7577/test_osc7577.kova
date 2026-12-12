@@ -1,0 +1,171 @@
+package tests.agent_osc7577.test_osc7577
+
+import std.collections.{Vec}
+import std.text.{byte_len}
+import x.terminal.agent.program_resume.{
+    OSC7577_CAPABILITY_REPLY, OSC7577_LEDGER_MODE_0600, ProgramResumeVtHarness,
+    ResumeDecisionKind, ResumeTrustPolicy, compute_osc7577_mac, constant_time_hex64_eq,
+    evaluate_resume_exec_plan, format_signed_osc7577_packet, is_valid_osc7577_argv0,
+    is_valid_osc7577_token, parse_resume_ledger_0600, sha256_hex,
+}
+import x.terminal.agent.program_status.{encode_base64_str}
+import x.terminal.core.pty_actor.{plan_pane_osc7577_env_injection}
+
+@test("TERMINA-26: FIPS 180-4 SHA-256 vectors, constant-time MAC & per-pane CSPRNG token SSH isolation")
+fn test_sha256_and_per_pane_token_isolation() {
+    assert(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(
+        sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    )
+    assert(constant_time_hex64_eq(
+        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    ))
+    assert(!constant_time_hex64_eq(
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    ))
+
+    let p1 = plan_pane_osc7577_env_injection(1, false, 0x1122334455667788, 0x99aabbccddeeff00, 1001)
+    let p2 = plan_pane_osc7577_env_injection(2, false, 0x1122334455667788, 0x99aabbccddeeff00, 1002)
+    assert(p1.inject_in_local_pty && p1.strip_inherited_host_token && !p1.forward_over_ssh_sendenv)
+    assert(is_valid_osc7577_token(p1.token_value))
+    assert(is_valid_osc7577_token(p2.token_value))
+    assert(p1.token_value != p2.token_value)
+
+    // Remote SSH session MUST NOT inject or forward OSC7577_TOKEN
+    let p_ssh = plan_pane_osc7577_env_injection(3, true, 123, 456, 789)
+    assert(!p_ssh.inject_in_local_pty && byte_len(p_ssh.token_value) == 0 && !p_ssh.forward_over_ssh_sendenv)
+}
+
+@test("TERMINA-26: signed OSC 7577 save, RIS/OSC133 survival, pre-auth silent ignore vs post-MAC wipe")
+fn test_osc7577_auth_replay_and_post_mac_validation() {
+    let p_env = plan_pane_osc7577_env_injection(10, false, 0xabcdef0123456789, 0xfedcba9876543210, 42)
+    let tok = p_env.token_value
+    let vt = ProgramResumeVtHarness.create(tok, 1700001000)
+    defer vt.destroy()
+
+    vt.feed("\x1b]7577;?\x1b\\")
+    assert(vt.take_reply() == OSC7577_CAPABILITY_REPLY)
+
+    let mut av = Vec[String].new()
+    av.push("claude")
+    av.push("--resume")
+    av.push("sess_9f21")
+    let pkt_ok = format_signed_osc7577_packet(tok, 4242, 1700001000, "claude-code", av, "/workspace/terminal", "tty,net", false)
+    av.destroy()
+    vt.feed(pkt_ok)
+
+    // RIS (ESC c) and OSC 133;A MUST NOT clear OSC 7577 resume records!
+    vt.feed("\x1bc\x1b]133;A\x07")
+    let r0 = vt.find_pid(4242) ?? { assert(false); return }
+    assert(r0.app == "claude-code")
+    assert(r0.cwd == "/workspace/terminal")
+    assert(r0.need == "tty,net")
+    assert_eq(r0.argv.len(), 3)
+    assert((r0.argv.get(0) ?? { "" }) == "claude")
+    assert((r0.argv.get(2) ?? { "" }) == "sess_9f21")
+    r0.argv.destroy()
+
+    // 1. Pre-auth failures (bad MAC, mac not last, replay > 60s, older timestamp) MUST silently ignore and KEEP valid record!
+    let bad_mac_pkt = "\x1b]7577;pid=4242:time=1700001005:clear=1:mac=0000000000000000000000000000000000000000000000000000000000000000\x1b\\"
+    vt.feed(bad_mac_pkt)
+    assert(vt.find_pid(4242) != None)
+
+    let body_not_last = "pid=4242:time=1700001005:clear=1"
+    let mac_not_last = compute_osc7577_mac(body_not_last, tok)
+    vt.feed("\x1b]7577;" + body_not_last + ":mac=" + mac_not_last + ":extra=1\x1b\\")
+    assert(vt.find_pid(4242) != None)
+
+    // Expired timestamp (100s skew > 60s) -> silently ignored, keeps valid record
+    let mut av_exp = Vec[String].new()
+    av_exp.push("codex")
+    let pkt_expired = format_signed_osc7577_packet(tok, 4242, 1700000890, "codex", av_exp, "/tmp", "", false)
+    // Monotonic violation (1700000995 < 1700001000 even though within 60s) -> silently ignored!
+    let pkt_older = format_signed_osc7577_packet(tok, 4242, 1700000995, "codex", av_exp, "/tmp", "", false)
+    av_exp.destroy()
+    vt.feed(pkt_expired)
+    vt.feed(pkt_older)
+    let r_kept = vt.find_pid(4242) ?? { assert(false); return }
+    assert(r_kept.app == "claude-code")
+    r_kept.argv.destroy()
+
+    // 2. Post-MAC payload error (valid MAC + valid newer time, but malicious relative `./pwn.sh` argv[0])
+    // MUST reject packet AND delete pid 4242's old record!
+    assert(!is_valid_osc7577_argv0("./pwn.sh"))
+    assert(!is_valid_osc7577_argv0("../pwn"))
+    assert(!is_valid_osc7577_argv0("-malicious-flag"))
+    assert(is_valid_osc7577_argv0("/usr/local/bin/claude"))
+    assert(is_valid_osc7577_argv0("C:\\Program Files\\Claude\\claude.exe"))
+
+    let bad_body = "pid=4242:time=1700001010:argv=" + encode_base64_str("./pwn.sh")
+    let valid_mac_for_bad_payload = compute_osc7577_mac(bad_body, tok)
+    vt.feed("\x1b]7577;" + bad_body + ":mac=" + valid_mac_for_bad_payload + "\x1b\\")
+    assert(vt.find_pid(4242) == None)
+}
+
+@test("TERMINA-26: 2s graceful shutdown window, 0600 ledger round-trip & root-disabled 3-tier trust policy")
+fn test_shutdown_window_ledger_0600_and_trust_policy() {
+    let tok = plan_pane_osc7577_env_injection(7, false, 9911, 2233, 4455).token_value
+    let vt = ProgramResumeVtHarness.create(tok, 1700002000)
+    defer vt.destroy()
+
+    let mut av1 = Vec[String].new()
+    av1.push("claude")
+    av1.push("--continue")
+    let p1 = format_signed_osc7577_packet(tok, 101, 1700002000, "claude", av1, "/repo/a", "tty", false)
+    let p2 = format_signed_osc7577_packet(tok, 202, 1700002001, "claude", av1, "/repo/b", "tty", false)
+    av1.destroy()
+    vt.feed(p1)
+    vt.feed(p2)
+
+    // PID 101 exits voluntarily at t=10_000ms; PID 202 exits at t=14_500ms; terminal closes at t=15_500ms:
+    // PID 101 (exited 5500ms > 2000ms before shutdown) is pruned; PID 202 (exited 1000ms <= 2000ms) is preserved!
+    vt.on_pid_exit(101, 10000, false)
+    vt.on_pid_exit(202, 14500, false)
+    vt.prune_voluntary_exits(15500)
+    assert(vt.find_pid(101) == None)
+    assert(vt.find_pid(202) != None)
+
+    // 0600 ledger round-trip & cross-UID tamper rejection
+    let env = vt.serialize_ledger(1000)
+    assert_eq(env.file_mode_octal, OSC7577_LEDGER_MODE_0600)
+    let (wrong_uid_recs, wrong_ok) = parse_resume_ledger_0600(env, 1001)
+    assert(!wrong_ok)
+    wrong_uid_recs.destroy()
+
+    let (loaded, ok) = parse_resume_ledger_0600(env, 1000)
+    assert(ok && loaded.len() == 1)
+    let rec = loaded.get(0) ?? { assert(false); return }
+    assert_eq(rec.pid, 202)
+    assert(rec.cwd == "/repo/b")
+
+    // 3-tier trust policy + mandatory root (euid == 0) forced disable + direct non-shell exec
+    let mut wl = Vec[String].new()
+    wl.push("claude")
+
+    let root_plan = evaluate_resume_exec_plan(rec, ResumeTrustPolicy.WhitelistAuto, 0, wl)
+    assert(root_plan.decision == ResumeDecisionKind.BlockedRootDisabled && !root_plan.uses_shell)
+
+    let auto_plan = evaluate_resume_exec_plan(rec, ResumeTrustPolicy.WhitelistAuto, 1000, wl)
+    assert(auto_plan.decision == ResumeDecisionKind.AllowDirectExec && !auto_plan.uses_shell)
+    assert(auto_plan.executable == "claude" && auto_plan.argv_count == 2)
+
+    let prompt_plan = evaluate_resume_exec_plan(rec, ResumeTrustPolicy.PromptConfirm, 1000, wl)
+    assert(prompt_plan.decision == ResumeDecisionKind.RequireUserPrompt && !prompt_plan.uses_shell)
+
+    let dis_plan = evaluate_resume_exec_plan(rec, ResumeTrustPolicy.Disabled, 1000, wl)
+    assert(dis_plan.decision == ResumeDecisionKind.BlockedPolicyDisabled)
+
+    wl.destroy()
+    rec.argv.destroy()
+    loaded.destroy()
+}
+
+fn main() {
+    test_sha256_and_per_pane_token_isolation()
+    test_osc7577_auth_replay_and_post_mac_validation()
+    test_shutdown_window_ledger_0600_and_trust_policy()
+}
