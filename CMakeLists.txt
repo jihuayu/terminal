@@ -80,6 +80,29 @@ set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(KOVA_UI_BUILD_WORKBENCH OFF CACHE BOOL "" FORCE)
 set(KOVA_UI_BUILD_TUI OFF CACHE BOOL "" FORCE)
 set(KOVA_UI_ENABLE_WEBP OFF CACHE BOOL "Terminal does not require WebP; enable zero-third-party-DLL builds" FORCE)
+# UI #213 moved the ABI object producers into mod.kova. Its CMake project
+# imports installed objects at configure time. Do not invoke its desktop stage.
+file(STRINGS "${KOVA_UI_DIR}/mod.kova" _ui_build_entry REGEX "^pub fn build[(]" LIMIT_COUNT 1)
+if(_ui_build_entry)
+    message(STATUS "Preparing Kova UI exports from ${KOVA_UI_DIR}")
+    get_filename_component(_ui_bin_dir "${KOVA_UI_KOVA_BIN}" DIRECTORY)
+    set(_ui_path "$ENV{PATH}")
+    if(CMAKE_HOST_WIN32)
+        set(ENV{PATH} "${_ui_bin_dir};${_ui_path}")
+    else()
+        set(ENV{PATH} "${_ui_bin_dir}:${_ui_path}")
+    endif()
+    execute_process(
+        COMMAND "${KOVA_UI_KOVA_BIN}" build --release -Dnative=false
+        WORKING_DIRECTORY "${KOVA_UI_DIR}"
+        RESULT_VARIABLE _ui_build_result
+    )
+    set(ENV{PATH} "${_ui_path}")
+    if(NOT _ui_build_result STREQUAL "0")
+        message(FATAL_ERROR "Kova UI export build failed (${_ui_build_result}). Check the Kova SDK version and diagnostics above.")
+    endif()
+endif()
+
 add_subdirectory("${KOVA_UI_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/kova-ui" EXCLUDE_FROM_ALL)
 if(_saved_build_testing)
     set(BUILD_TESTING ON CACHE BOOL "" FORCE)
