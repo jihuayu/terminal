@@ -3,6 +3,12 @@
 
 package x.terminal.ffi.c_abi_exports
 
+import x.terminal.session.session.{
+    Transport, PtyActorObj, session_attach, session_detach, session_write, session_resize, session_pump, session_flush_vt_replies, session_has_exited, drain_effects,
+}
+import x.terminal.agent.session_adapter.{create_compatible_session, destroy_compatible_session}
+import x.terminal.view.draw_scratch.{load_draw, save_draw, DrawScratch}
+import x.terminal.view.batch_renderer.{release_scratch}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{byte_at, byte_len, byte_slice}
@@ -67,6 +73,7 @@ import x.terminal.mux.kmux_daemon.{
 import x.terminal.mux.kmux_protocol.{
     kmux_ct_memeq, kmux_generate_token_hex, kmux_read_token_file, kmux_write_token_file,
 }
+import x.terminal.transport.pty.{kova_pal_pty_backend_kind, kova_pal_pty_destroy, kova_pal_pty_is_echo_enabled, kova_pal_pty_poll_exit, kova_pal_pty_read, kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write, KOVA_TTY_FLAG_ECHO, KOVA_TTY_FLAG_ICANON, KOVA_TTY_FLAG_KNOWN, kova_pty_pal_query_tty_flags}
 import x.terminal.core.raw_mem.{
     ATTR_UNDERLINE, ATTR_WIDE_CONT, DEFAULT_BG_RGB, DEFAULT_FG_RGB, KOVA_TERMINAL_ABI_VER,
     SEARCH_CANCELED, SEARCH_RUNNING,
@@ -79,9 +86,9 @@ import x.terminal.core.raw_mem.{
     copy_to_cbuf_ret_full, copy_to_cbuf_ret_written, cstr_len,
     ext_decor_has_ul_color, ext_decor_overline, ext_decor_ul_rgb, ext_decor_ul_style,
     find_byte_in_range, kova_pty_pal_calloc, kova_pty_pal_free,
-    kova_pal_pty_backend_kind, kova_pal_pty_destroy, kova_pal_pty_is_echo_enabled,
-    kova_pal_pty_poll_exit, kova_pal_pty_read, kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
-    KOVA_TTY_FLAG_ECHO, KOVA_TTY_FLAG_ICANON, KOVA_TTY_FLAG_KNOWN, kova_pty_pal_query_tty_flags,
+
+
+
     encode_utf8_to_ptr,
     make_blank_cell, memcpy, memset, parse_signed_i32_bytes, realloc,
 }
@@ -94,7 +101,7 @@ import x.terminal.core.vt_engine.{
     total_scrollback_pushed_abs,
     MOUSE_TRACK_BUTTON_1002, MOUSE_TRACK_NORMAL_1000, MOUSE_TRACK_OFF,
     vt_session_active_kitty_kbd_flags, vt_session_active_modify_other_keys,
-    vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, vt_session_resize_obj,
+     vt_session_feed_fast, vt_session_resize_obj,
     vt_snapshot_restore_active_obj, vt_snapshot_restore_history_obj, vt_snapshot_serialize_obj,
 }
 import x.terminal.core.vt_session.{VtModeFlags}
@@ -164,13 +171,13 @@ pub fn kova_terminal_abi_version() -> u32 {
 @export
 @io
 pub fn kova_vt_session_create(cols: u32, rows: u32) -> usize {
-    return vt_session_create_obj(cols, rows)
+    return create_desktop_session(cols, rows)
 }
 
 @export
 @io
 pub fn kova_vt_session_destroy(session: usize) -> void {
-    vt_session_destroy_obj(session)
+    destroy_desktop_session(session)
 }
 
 @export
@@ -313,48 +320,11 @@ pub fn kova_vt_session_encode_key(
     return n
 }
 
-@repr(c)
-struct PtyActorObj {
-    pal_pty: usize,
-    child_exited: bool,
-    exit_code: i32,
-    ring_capacity: usize,
-    rx_ring: RawRing,
-    tx_ring: RawRing,
-    io_scratch_ptr: usize,
-    io_scratch_cap: usize,
-    total_fed: u64,
-    dropped_bytes: u64,
-    vt: usize,
-}
-
-fn pty_actor_flush_tx(mut a: PtyActorObj) -> PtyActorObj {
-    if a.pal_pty == 0 || a.tx_ring.len == 0 { return a }
-    while a.tx_ring.len > 0 {
-        let want: usize = if a.tx_ring.len < a.io_scratch_cap { a.tx_ring.len } else { a.io_scratch_cap }
-        // Peek contiguous chunk directly from ring head without extra copy!
-        let first = a.tx_ring.cap - a.tx_ring.head
-        let chunk_n = if first < want { first } else { want }
-        let w = unsafe { kova_pal_pty_write(a.pal_pty, a.tx_ring.ptr.wrapping_add(a.tx_ring.head), chunk_n) }
-        if w > 0 {
-            let mut tr = a.tx_ring
-            let _ = tr.drain(0, builtin.bitcast[usize](w))
-            a.tx_ring = tr
-        } else {
-            break
-        }
+fn native_transport() -> Transport {
+    return Transport {
+        read_bytes: kova_pal_pty_read, write_bytes: kova_pal_pty_write,
+        resize: kova_pal_pty_resize, poll_exit: kova_pal_pty_poll_exit, close: kova_pal_pty_destroy,
     }
-    return a
-}
-
-fn pty_actor_reap(mut a: PtyActorObj) -> PtyActorObj {
-    if a.pal_pty == 0 || a.child_exited { return a }
-    let code_box = a.io_scratch_ptr // reuse first 4 bytes of io_scratch for exit code
-    if unsafe { kova_pal_pty_poll_exit(a.pal_pty, code_box) } {
-        a.child_exited = true
-        a.exit_code = unsafe { ptr_load[i32](builtin.bitcast[i64](code_box), 0) }
-    }
-    return a
 }
 
 @export
@@ -369,32 +339,16 @@ pub fn kova_pty_actor_spawn(
     if prog == 0 || cols == 0 || rows == 0 || ring_capacity_bytes < 64 { return 0 }
     let pal = unsafe { kova_pal_pty_spawn(prog, argv, cols, rows) }
     if pal == 0 { return 0 }
-    let vt = vt_session_create_obj(cols as u32, rows as u32)
+    let vt = create_desktop_session(cols as u32, rows as u32)
     if vt == 0 {
         unsafe { kova_pal_pty_destroy(pal) }
         return 0
     }
-    let ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[PtyActorObj]())) }
+    let ptr = session_attach(pal, vt, ring_capacity_bytes)
     if ptr == 0 {
-        vt_session_destroy_obj(vt)
-        unsafe { kova_pal_pty_destroy(pal) }
-        return 0
+        destroy_desktop_session(vt)
+        kova_pal_pty_destroy(pal)
     }
-    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](ptr), 0) }
-    a.pal_pty = pal
-    a.ring_capacity = ring_capacity_bytes
-    let mut rx = RawRing {}
-    let _ = rx.init(ring_capacity_bytes)
-    a.rx_ring = rx
-    let mut tx = RawRing {}
-    let _ = tx.init(16384)
-    a.tx_ring = tx
-    // 64 KiB syscall read/coalesce scratch buffer (Warp KPI #5!)
-    let scratch_cap: usize = if ring_capacity_bytes > 65536 { ring_capacity_bytes } else { 65536 }
-    a.io_scratch_ptr = unsafe { kova_pty_pal_calloc(1, scratch_cap) }
-    a.io_scratch_cap = scratch_cap
-    a.vt = vt
-    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](ptr), 0, a) }
     return ptr
 }
 
@@ -402,31 +356,14 @@ pub fn kova_pty_actor_spawn(
 @io
 pub fn kova_pty_actor_destroy(actor: usize) -> void {
     if actor == 0 { return }
-    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
-    unsafe {
-        if a.pal_pty != 0 { kova_pal_pty_destroy(a.pal_pty) }
-        if a.rx_ring.ptr != 0 { kova_pty_pal_free(a.rx_ring.ptr) }
-        if a.tx_ring.ptr != 0 { kova_pty_pal_free(a.tx_ring.ptr) }
-        if a.io_scratch_ptr != 0 { kova_pty_pal_free(a.io_scratch_ptr) }
-    }
-    vt_session_destroy_obj(a.vt)
+    destroy_desktop_session(session_detach(actor, native_transport()))
     unsafe { kova_pty_pal_free(actor) }
 }
 
 @export
 @io
 pub fn kova_pty_actor_write(actor: usize, bytes: usize, len: usize) -> bool {
-    if actor == 0 || (bytes == 0 && len > 0) { return false }
-    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
-    if a.pal_pty == 0 { return false }
-    if len > 0 {
-        let mut tr = a.tx_ring
-        if !tr.push_bytes(bytes, len) { return false }
-        a.tx_ring = tr
-    }
-    a = pty_actor_flush_tx(a)
-    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
-    return true
+    return session_write(actor, native_transport(), bytes, len)
 }
 
 @export
@@ -442,100 +379,19 @@ pub fn kova_pty_actor_send_sigint(actor: usize) -> bool {
 @export
 @io
 pub fn kova_pty_actor_resize(actor: usize, cols: u16, rows: u16) -> bool {
-    if actor == 0 || cols == 0 || rows == 0 { return false }
-    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
-    if a.pal_pty == 0 { return false }
-    if !(unsafe { kova_pal_pty_resize(a.pal_pty, cols, rows) }) { return false }
-    return vt_session_resize_obj(a.vt, cols as u32, rows as u32)
+    return session_resize(actor, native_transport(), cols, rows)
 }
 
 @export
 @io
 pub fn kova_pty_actor_pump(actor: usize, max_batch_bytes: usize) -> usize {
-    if actor == 0 { return 0 }
-    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
-    if a.vt == 0 { return 0 }
-    a = pty_actor_flush_tx(a)
-
-    let mut feed_n: usize = 0
-    if a.rx_ring.len == 0 && a.pal_pty != 0 && max_batch_bytes > 0 {
-        // Zero-copy pass-through when rx_ring is empty: read straight into io_scratch and feed VT!
-        let mut want: usize = if max_batch_bytes < a.ring_capacity { max_batch_bytes } else { a.ring_capacity }
-        if want > a.io_scratch_cap { want = a.io_scratch_cap }
-        let n = unsafe { kova_pal_pty_read(a.pal_pty, a.io_scratch_ptr, want) }
-        if n > 0 {
-            let got = builtin.bitcast[usize](n)
-            let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
-            a.total_fed = a.total_fed + (got as u64)
-            feed_n = got
-        }
-    } else {
-        // Buffered path when rx_ring already has pending bytes
-        if a.pal_pty != 0 && a.rx_ring.len < a.ring_capacity {
-            while a.rx_ring.len < a.ring_capacity {
-                let space = a.ring_capacity - a.rx_ring.len
-                let max_chunk: usize = if space < 65536 { space } else { 65536 }
-                let want = if max_chunk < a.io_scratch_cap { max_chunk } else { a.io_scratch_cap }
-                let n = unsafe { kova_pal_pty_read(a.pal_pty, a.io_scratch_ptr, want) }
-                if n > 0 {
-                    let mut rr = a.rx_ring
-                    let _ = rr.push_bytes(a.io_scratch_ptr, builtin.bitcast[usize](n))
-                    a.rx_ring = rr
-                } else {
-                    break
-                }
-            }
-        }
-        let mut take: usize = if max_batch_bytes < a.rx_ring.len { max_batch_bytes } else { a.rx_ring.len }
-        if take > a.io_scratch_cap { take = a.io_scratch_cap }
-        if take > 0 {
-            let mut rr = a.rx_ring
-            let got = rr.drain(a.io_scratch_ptr, take)
-            a.rx_ring = rr
-            let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
-            a.total_fed = a.total_fed + (got as u64)
-            feed_n = got
-        }
-    }
-
-    // Always flush pending DSR/DA terminal replies back into PTY master (not VT input!)
-    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](a.vt), 0) }
-    if s.pty_reply_queue.len > 0 {
-        let mut tr = a.tx_ring
-        let _ = tr.push_bytes(s.pty_reply_queue.ptr, s.pty_reply_queue.len)
-        a.tx_ring = tr
-        s.pty_reply_queue.len = 0
-        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](a.vt), 0, s) }
-        a = pty_actor_flush_tx(a)
-    }
-    a = pty_actor_reap(a)
-    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
-    return feed_n
+    return session_pump(actor, native_transport(), max_batch_bytes)
 }
 
 @export
 @io
 pub fn kova_pty_actor_flush_vt_replies(actor: usize) -> usize {
-    if actor == 0 { return 0 }
-    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
-    if a.vt == 0 || a.pal_pty == 0 { return 0 }
-    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](a.vt), 0) }
-    let reply_len = s.pty_reply_queue.len
-    if reply_len == 0 {
-        a = pty_actor_flush_tx(a)
-        unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
-        return 0
-    }
-    let mut tr = a.tx_ring
-    if !tr.push_bytes(s.pty_reply_queue.ptr, reply_len) {
-        return 0
-    }
-    a.tx_ring = tr
-    s.pty_reply_queue.len = 0
-    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](a.vt), 0, s) }
-    a = pty_actor_flush_tx(a)
-    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
-    return reply_len
+    return session_flush_vt_replies(actor, native_transport())
 }
 
 @export
@@ -548,16 +404,7 @@ pub fn kova_pty_actor_vt_session(actor: usize) -> usize {
 @export
 @io
 pub fn kova_pty_actor_has_exited(actor: usize, out_exit_code: usize) -> bool {
-    if actor == 0 { return true }
-    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
-    a = pty_actor_reap(a)
-    unsafe {
-        ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a)
-        if a.child_exited && out_exit_code != 0 {
-            ptr_store[i32](builtin.bitcast[i64](out_exit_code), 0, a.exit_code)
-        }
-    }
-    return a.child_exited
+    return session_has_exited(actor, native_transport(), out_exit_code)
 }
 
 @export
@@ -701,18 +548,7 @@ pub fn kova_vt_session_encode_paste(
 @export
 @io
 pub fn kova_vt_session_drain_pty_reply(session: usize, out_bytes: usize, buf_cap: usize) -> usize {
-    if session == 0 { return 0 }
-    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
-    let n = s.pty_reply_queue.len
-    if n == 0 { return 0 }
-    if out_bytes != 0 && buf_cap >= n {
-        unsafe {
-            let _ = memcpy(out_bytes, s.pty_reply_queue.ptr, n)
-            s.pty_reply_queue.len = 0
-            ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s)
-        }
-    }
-    return n
+    return drain_effects(session, out_bytes, buf_cap)
 }
 
 @export
@@ -1124,9 +960,11 @@ pub fn kova_terminal_project_a11y_row(session: usize, row: u32, out_utf8: usize,
 pub fn kova_terminal_set_ime_preedit(session: usize, utf8_preedit: usize, len: usize) -> bool {
     if session == 0 || (utf8_preedit == 0 && len > 0) { return false }
     let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
-    let mut buf = s.ime_preedit
+    let mut buf = load_draw(s.view_attachment).ime_preedit
     let _ = buf.set_bytes(utf8_preedit, len)
-    s.ime_preedit = buf
+    let mut draw = load_draw(s.view_attachment)
+    draw.ime_preedit = buf
+    save_draw(s.view_attachment, draw)
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s) }
     return true
 }
@@ -1136,7 +974,7 @@ pub fn kova_terminal_set_ime_preedit(session: usize, utf8_preedit: usize, len: u
 pub fn kova_terminal_get_ime_preedit(session: usize, out_utf8: usize, buf_cap: usize) -> usize {
     if session == 0 { return 0 }
     let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
-    return copy_to_cbuf_ret_full(s.ime_preedit.ptr, s.ime_preedit.len, out_utf8, buf_cap)
+    return copy_to_cbuf_ret_full(load_draw(s.view_attachment).ime_preedit.ptr, load_draw(s.view_attachment).ime_preedit.len, out_utf8, buf_cap)
 }
 
 @export
@@ -2901,8 +2739,8 @@ pub fn kova_terminal_ime_overlay_geometry(
         s.rows,
         ccol,
         crow,
-        s.ime_preedit.ptr,
-        s.ime_preedit.len,
+        load_draw(s.view_attachment).ime_preedit.ptr,
+        load_draw(s.view_attachment).ime_preedit.len,
     )
     unsafe { ptr_store[ImeOverlayGeometryC](builtin.bitcast[i64](out_geom), 0, geom) }
     return true
@@ -6764,13 +6602,13 @@ pub fn kova_ssh_probe_system_version(ssh_bin_or_null: usize, out_buf: usize, buf
     bbuf.destroy()
     if pal == 0 { return false }
 
-    let vt = vt_session_create_obj(160, 4)
+    let vt = create_desktop_session(160, 4)
     let scratch = unsafe { kova_pty_pal_calloc(4096, 1) }
     let code_box = unsafe { kova_pty_pal_calloc(4, 1) }
     if vt == 0 || scratch == 0 || code_box == 0 {
         if code_box != 0 { unsafe { kova_pty_pal_free(code_box) } }
         if scratch != 0 { unsafe { kova_pty_pal_free(scratch) } }
-        if vt != 0 { vt_session_destroy_obj(vt) }
+        if vt != 0 { destroy_desktop_session(vt) }
         unsafe { kova_pal_pty_destroy(pal) }
         return false
     }
@@ -6836,7 +6674,7 @@ pub fn kova_ssh_probe_system_version(ssh_bin_or_null: usize, out_buf: usize, buf
         kova_pty_pal_free(scratch)
         kova_pal_pty_destroy(pal)
     }
-    vt_session_destroy_obj(vt)
+    destroy_desktop_session(vt)
     return ok
 }
 
@@ -6931,31 +6769,16 @@ pub fn kova_ssh_pty_actor_spawn_interactive(
         kova_pal_ssh_pty_spawn(prog, argv, cols, rows, askpass_bin, askpass_endpoint, askpass_token)
     }
     if pal == 0 { return 0 }
-    let vt = vt_session_create_obj(cols as u32, rows as u32)
+    let vt = create_desktop_session(cols as u32, rows as u32)
     if vt == 0 {
         unsafe { kova_pal_pty_destroy(pal) }
         return 0
     }
-    let ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[PtyActorObj]())) }
+    let ptr = session_attach(pal, vt, ring_capacity_bytes)
     if ptr == 0 {
-        vt_session_destroy_obj(vt)
-        unsafe { kova_pal_pty_destroy(pal) }
-        return 0
+        destroy_desktop_session(vt)
+        kova_pal_pty_destroy(pal)
     }
-    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](ptr), 0) }
-    a.pal_pty = pal
-    a.ring_capacity = ring_capacity_bytes
-    let mut rx = RawRing {}
-    let _ = rx.init(ring_capacity_bytes)
-    a.rx_ring = rx
-    let mut tx = RawRing {}
-    let _ = tx.init(16384)
-    a.tx_ring = tx
-    let scratch_cap: usize = if ring_capacity_bytes > 65536 { ring_capacity_bytes } else { 65536 }
-    a.io_scratch_ptr = unsafe { kova_pty_pal_calloc(1, scratch_cap) }
-    a.io_scratch_cap = scratch_cap
-    a.vt = vt
-    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](ptr), 0, a) }
     return ptr
 }
 
@@ -8381,4 +8204,28 @@ pub fn exp_kova_pal_ssh_askpass_client_exchange(endpoint: usize, token: usize, p
 @io
 pub fn exp_kova_pal_ssh_pty_spawn(prog: usize, argv: usize, cols: u16, rows: u16, askpass_bin: usize, endpoint: usize, token: usize) -> usize {
     return pal_ssh_pty_spawn(prog, argv, cols, rows, askpass_bin, endpoint, token)
+}
+
+@io
+fn create_desktop_session(cols: u32, rows: u32) -> usize {
+    let ptr = create_compatible_session(cols, rows)
+    if ptr == 0 { return 0 }
+    let draw = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[DrawScratch]()))
+    if draw == 0 {
+        destroy_compatible_session(ptr)
+        return 0
+    }
+    unsafe {
+        let mut s = ptr_load[VtSessionObj](builtin.bitcast[i64](ptr), 0)
+        s.view_attachment = draw
+        ptr_store[VtSessionObj](builtin.bitcast[i64](ptr), 0, s)
+    }
+    return ptr
+}
+
+@io
+fn destroy_desktop_session(ptr: usize) -> void {
+    if ptr == 0 { return }
+    release_scratch(unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](ptr), 0) })
+    destroy_compatible_session(ptr)
 }

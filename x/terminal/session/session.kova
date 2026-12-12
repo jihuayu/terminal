@@ -1,0 +1,253 @@
+//! The owner serializes calls. No transport may reenter a session during a call.
+//! Reads return a byte count, zero for would-block, negative for EOF.
+
+package x.terminal.session.session
+
+import x.terminal.core.raw_mem.{RawRing, memset, kova_pty_pal_calloc, kova_pty_pal_free, memcpy}
+import x.terminal.core.vt_engine.{VtSessionObj, vt_session_feed_fast, vt_session_resize_obj}
+
+pub struct Transport {
+    pub read_bytes: fn(usize, usize, usize) -> i64,
+    pub write_bytes: fn(usize, usize, usize) -> i64,
+    pub resize: fn(usize, u16, u16) -> bool,
+    pub poll_exit: fn(usize, usize) -> bool,
+    pub close: fn(usize) -> void,
+}
+
+@repr(c)
+pub struct PtyActorObj {
+    pub pal_pty: usize,
+    eof: bool,
+    child_exited: bool,
+    exit_code: i32,
+    ring_capacity: usize,
+    rx_ring: RawRing,
+    tx_ring: RawRing,
+    pub io_scratch_ptr: usize,
+    io_scratch_cap: usize,
+    pub total_fed: u64,
+    pub dropped_bytes: u64,
+    pub vt: usize,
+}
+
+fn pty_actor_flush_tx(mut a: PtyActorObj, transport: Transport) -> PtyActorObj {
+    if a.pal_pty == 0 || a.tx_ring.len == 0 { return a }
+    while a.tx_ring.len > 0 {
+        let want: usize = if a.tx_ring.len < a.io_scratch_cap { a.tx_ring.len } else { a.io_scratch_cap }
+        // Peek contiguous chunk directly from ring head without extra copy!
+        let first = a.tx_ring.cap - a.tx_ring.head
+        let chunk_n = if first < want { first } else { want }
+        let w = unsafe { transport.write_bytes(a.pal_pty, a.tx_ring.ptr.wrapping_add(a.tx_ring.head), chunk_n) }
+        if w > 0 {
+            let mut tr = a.tx_ring
+            let _ = tr.drain(0, builtin.bitcast[usize](w))
+            a.tx_ring = tr
+        } else {
+            break
+        }
+    }
+    return a
+}
+
+fn pty_actor_reap(mut a: PtyActorObj, transport: Transport) -> PtyActorObj {
+    if a.pal_pty == 0 || a.child_exited { return a }
+    let code_box = a.io_scratch_ptr // reuse first 4 bytes of io_scratch for exit code
+    if unsafe { transport.poll_exit(a.pal_pty, code_box) } {
+        a.child_exited = true
+        a.exit_code = unsafe { ptr_load[i32](builtin.bitcast[i64](code_box), 0) }
+    }
+    return a
+}
+
+
+// Retains ownership in the caller on failure.
+@io
+pub fn session_attach(pal: usize, vt: usize, ring_capacity_bytes: usize) -> usize {
+    if pal == 0 || vt == 0 || ring_capacity_bytes < 64 { return 0 }
+    let ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[PtyActorObj]())) }
+    if ptr == 0 {
+        return 0
+    }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](ptr), 0) }
+    a.pal_pty = pal
+    a.ring_capacity = ring_capacity_bytes
+    let mut rx = RawRing {}
+    let rx_ok = rx.init(ring_capacity_bytes)
+    a.rx_ring = rx
+    let mut tx = RawRing {}
+    let tx_ok = tx.init(16384)
+    a.tx_ring = tx
+    // 64 KiB syscall read/coalesce scratch buffer (Warp KPI #5!)
+    let scratch_cap: usize = if ring_capacity_bytes > 65536 { ring_capacity_bytes } else { 65536 }
+    a.io_scratch_ptr = unsafe { kova_pty_pal_calloc(1, scratch_cap) }
+    if !rx_ok || !tx_ok || a.io_scratch_ptr == 0 {
+        rx.destroy()
+        tx.destroy()
+        kova_pty_pal_free(a.io_scratch_ptr)
+        kova_pty_pal_free(ptr)
+        return 0
+    }
+    a.io_scratch_cap = scratch_cap
+    a.vt = vt
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](ptr), 0, a) }
+    return ptr
+}
+
+
+// Clear the owner's handle before calling any external service. A second
+// close on this owner is a no-op. The VT is returned for facade teardown.
+@io
+pub fn session_detach(actor: usize, transport: Transport) -> usize {
+    if actor == 0 { return 0 }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    let vt = a.vt
+    if vt == 0 { return 0 }
+    unsafe { let _ = memset(actor, 0, builtin.bitcast[usize](sizeof[PtyActorObj]())) }
+    let close = transport.close
+    close(a.pal_pty)
+    kova_pty_pal_free(a.rx_ring.ptr)
+    kova_pty_pal_free(a.tx_ring.ptr)
+    kova_pty_pal_free(a.io_scratch_ptr)
+    return vt
+}
+
+@io
+pub fn session_write(actor: usize, transport: Transport, bytes: usize, len: usize) -> bool {
+    if actor == 0 || (bytes == 0 && len > 0) { return false }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.pal_pty == 0 { return false }
+    if len > 0 {
+        let mut tr = a.tx_ring
+        if !tr.push_bytes(bytes, len) { return false }
+        a.tx_ring = tr
+    }
+    a = pty_actor_flush_tx(a, transport)
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+    return true
+}
+
+@io
+pub fn session_resize(actor: usize, transport: Transport, cols: u16, rows: u16) -> bool {
+    if actor == 0 || cols == 0 || rows == 0 { return false }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.pal_pty == 0 { return false }
+    if !(unsafe { transport.resize(a.pal_pty, cols, rows) }) { return false }
+    return vt_session_resize_obj(a.vt, cols as u32, rows as u32)
+}
+
+@io
+pub fn session_pump(actor: usize, transport: Transport, max_batch_bytes: usize) -> usize {
+    if actor == 0 { return 0 }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.vt == 0 { return 0 }
+    a = pty_actor_flush_tx(a, transport)
+
+    let mut feed_n: usize = 0
+    if a.rx_ring.len == 0 && a.pal_pty != 0 && max_batch_bytes > 0 {
+        // Zero-copy pass-through when rx_ring is empty: read straight into io_scratch and feed VT!
+        let mut want: usize = if max_batch_bytes < a.ring_capacity { max_batch_bytes } else { a.ring_capacity }
+        if want > a.io_scratch_cap { want = a.io_scratch_cap }
+        let n = unsafe { transport.read_bytes(a.pal_pty, a.io_scratch_ptr, want) }
+        if n < 0 { a.eof = true }
+        if n > 0 {
+            let got = builtin.bitcast[usize](n)
+            let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
+            a.total_fed = a.total_fed + (got as u64)
+            feed_n = got
+        }
+    } else {
+        // Buffered path when rx_ring already has pending bytes
+        if a.pal_pty != 0 && a.rx_ring.len < a.ring_capacity {
+            while a.rx_ring.len < a.ring_capacity {
+                let space = a.ring_capacity - a.rx_ring.len
+                let max_chunk: usize = if space < 65536 { space } else { 65536 }
+                let want = if max_chunk < a.io_scratch_cap { max_chunk } else { a.io_scratch_cap }
+                let n = unsafe { transport.read_bytes(a.pal_pty, a.io_scratch_ptr, want) }
+                if n < 0 { a.eof = true }
+                if n > 0 {
+                    let mut rr = a.rx_ring
+                    let _ = rr.push_bytes(a.io_scratch_ptr, builtin.bitcast[usize](n))
+                    a.rx_ring = rr
+                } else {
+                    break
+                }
+            }
+        }
+        let mut take: usize = if max_batch_bytes < a.rx_ring.len { max_batch_bytes } else { a.rx_ring.len }
+        if take > a.io_scratch_cap { take = a.io_scratch_cap }
+        if take > 0 {
+            let mut rr = a.rx_ring
+            let got = rr.drain(a.io_scratch_ptr, take)
+            a.rx_ring = rr
+            let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
+            a.total_fed = a.total_fed + (got as u64)
+            feed_n = got
+        }
+    }
+
+    a = pty_actor_reap(a, transport)
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+    let _ = session_flush_vt_replies(actor, transport)
+    return feed_n
+}
+
+@io
+pub fn session_flush_vt_replies(actor: usize, transport: Transport) -> usize {
+    if actor == 0 { return 0 }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.vt == 0 || a.pal_pty == 0 { return 0 }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](a.vt), 0) }
+    let reply_len = s.pty_reply_queue.len
+    if reply_len == 0 {
+        a = pty_actor_flush_tx(a, transport)
+        unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+        return 0
+    }
+    let mut tr = a.tx_ring
+    if !tr.push_bytes(s.pty_reply_queue.ptr, reply_len) {
+        return 0
+    }
+    a.tx_ring = tr
+    s.pty_reply_queue.len = 0
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](a.vt), 0, s) }
+    a = pty_actor_flush_tx(a, transport)
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+    return reply_len
+}
+
+@io
+pub fn session_has_exited(actor: usize, transport: Transport, out_exit_code: usize) -> bool {
+    if actor == 0 { return true }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    a = pty_actor_reap(a, transport)
+    unsafe {
+        ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a)
+    }
+    if a.child_exited && !a.eof {
+        let _ = session_pump(actor, transport, a.io_scratch_cap)
+        a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    }
+    let done = a.child_exited && a.eof && a.rx_ring.len == 0
+    unsafe {
+        if done && out_exit_code != 0 {
+            ptr_store[i32](builtin.bitcast[i64](out_exit_code), 0, a.exit_code)
+        }
+    }
+    return done
+}
+
+@io
+pub fn drain_effects(session: usize, out_bytes: usize, buf_cap: usize) -> usize {
+    if session == 0 { return 0 }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
+    let n = s.pty_reply_queue.len
+    if n == 0 { return 0 }
+    if out_bytes != 0 && buf_cap >= n {
+        unsafe {
+            let _ = memcpy(out_bytes, s.pty_reply_queue.ptr, n)
+            s.pty_reply_queue.len = 0
+            ptr_store[VtSessionObj](builtin.bitcast[i64](session), 0, s)
+        }
+    }
+    return n
+}

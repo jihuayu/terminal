@@ -1,0 +1,217 @@
+package x.terminal.agent.session_adapter
+
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.vt_engine.{VtSessionObj, ProtocolPorts, vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast}
+import x.terminal.pal.graphics_pal.{pal_read_sandboxed_transfer}
+import std.collections.{Vec}
+import std.text.{byte_address, byte_len}
+import x.terminal.agent.program_status.{
+    ProgramStatusRecord, ProgramStatusTableRaw,
+    agent_cbytes_to_string, prog_status_acknowledge_attention_raw, prog_status_destroy_raw,
+    prog_status_feed_osc7501_raw, prog_status_feed_osc9_raw,
+    prog_status_find_record, prog_status_on_prompt_or_exit_raw,
+    prog_status_reset_ris_raw, prog_status_snapshot_records,
+}
+import x.terminal.agent.program_resume.{
+    ProgramResumeRecord, ProgramResumeTableRaw,
+    prog_resume_destroy_raw, prog_resume_feed_osc7577_raw, prog_resume_find_pid,
+    prog_resume_on_pid_exit_raw, prog_resume_prune_voluntary_exits_raw,
+    prog_resume_set_clock_sec_raw, prog_resume_set_pane_token_raw, prog_resume_snapshot_active,
+}
+
+@repr(c)
+struct ProtocolState {
+    pub prog_status: ProgramStatusTableRaw,
+    pub prog_resume: ProgramResumeTableRaw,
+}
+
+@io
+fn handle_fact(ctx: usize, code: u32, data: usize, len: usize, offset: u64) -> String {
+    let mut s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    let mut reply = ""
+    if code == 7577 {
+        let (table, rep, _outcome) = prog_resume_feed_osc7577_raw(s.prog_resume, data, len, offset)
+        s.prog_resume = table
+        reply = rep
+    } else if code == 7501 {
+        let (table, rep, _ok) = prog_status_feed_osc7501_raw(s.prog_status, data, len, offset)
+        s.prog_status = table
+        reply = rep
+    } else if code == 9 {
+        let (table, _ok) = prog_status_feed_osc9_raw(s.prog_status, data, len)
+        s.prog_status = table
+    } else if code == 133 {
+        s.prog_status = prog_status_on_prompt_or_exit_raw(s.prog_status)
+    } else if code == 0 {
+        s.prog_status = prog_status_reset_ris_raw(s.prog_status)
+    }
+    unsafe { ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, s) }
+    return reply
+}
+
+@io
+fn context_of(session_ptr: usize) -> usize {
+    if session_ptr == 0 { return 0 }
+    let vt = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    if vt.protocol_ports == 0 { return 0 }
+    return unsafe { ptr_load[ProtocolPorts](builtin.bitcast[i64](vt.protocol_ports), 0) }.context
+}
+
+@io
+pub fn create_compatible_session(cols: u32, rows: u32) -> usize {
+    let ptr = vt_session_create_obj(cols, rows)
+    if ptr == 0 { return 0 }
+    let ctx = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[ProtocolState]()))
+    let ports = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[ProtocolPorts]()))
+    if ctx == 0 || ports == 0 {
+        kova_pty_pal_free(ctx)
+        kova_pty_pal_free(ports)
+        vt_session_destroy_obj(ptr)
+        return 0
+    }
+    let state = ProtocolState { prog_status: ProgramStatusTableRaw { next_seq: 1 }, prog_resume: ProgramResumeTableRaw {} }
+    let services = ProtocolPorts { context: ctx, on_fact: handle_fact, read_transfer: pal_read_sandboxed_transfer }
+    unsafe {
+        ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, state)
+        ptr_store[ProtocolPorts](builtin.bitcast[i64](ports), 0, services)
+        let mut vt = ptr_load[VtSessionObj](builtin.bitcast[i64](ptr), 0)
+        vt.protocol_ports = ports
+        ptr_store[VtSessionObj](builtin.bitcast[i64](ptr), 0, vt)
+    }
+    return ptr
+}
+
+@io
+pub fn destroy_compatible_session(ptr: usize) -> void {
+    if ptr == 0 { return }
+    let ctx = context_of(ptr)
+    if ctx != 0 {
+        let s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+        let _ = prog_status_destroy_raw(s.prog_status)
+        let _ = prog_resume_destroy_raw(s.prog_resume)
+        let vt = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](ptr), 0) }
+        kova_pty_pal_free(ctx)
+        kova_pty_pal_free(vt.protocol_ports)
+    }
+    vt_session_destroy_obj(ptr)
+}
+
+// ============================================================================
+// Agent Program Status Protocol Helpers (OSC 7501 v0.4 & OSC 9;4, TERMINA-25)
+// ============================================================================
+
+@io
+pub fn vt_session_feed_str(session_ptr: usize, text: String) -> bool {
+    if session_ptr == 0 { return false }
+    let n = byte_len(text)
+    if n <= 0 { return true }
+    let addr = builtin.bitcast[usize](byte_address(text))
+    return vt_session_feed_fast(session_ptr, addr, builtin.bitcast[usize](n))
+}
+
+@io
+pub fn vt_session_take_pty_reply_str(session_ptr: usize) -> String {
+    if session_ptr == 0 { return "" }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    let out = agent_cbytes_to_string(s.pty_reply_queue.ptr, s.pty_reply_queue.len)
+    let mut q = s.pty_reply_queue
+    q.clear()
+    s.pty_reply_queue = q
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
+    return out
+}
+
+@io
+pub fn vt_session_on_process_exit_obj(session_ptr: usize) -> void {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return }
+    let mut s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    s.prog_status = prog_status_on_prompt_or_exit_raw(s.prog_status)
+    unsafe { ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, s) }
+}
+
+@io
+pub fn vt_session_acknowledge_attention_obj(session_ptr: usize) -> void {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return }
+    let mut s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    s.prog_status = prog_status_acknowledge_attention_raw(s.prog_status)
+    unsafe { ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, s) }
+}
+
+@io
+pub fn vt_session_snapshot_program_statuses_obj(session_ptr: usize) -> Vec[ProgramStatusRecord] {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return Vec[ProgramStatusRecord].new() }
+    let s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    return prog_status_snapshot_records(s.prog_status)
+}
+
+@io
+pub fn vt_session_find_program_status_obj(session_ptr: usize, id: String) -> Option[ProgramStatusRecord] {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return None }
+    let s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    return prog_status_find_record(s.prog_status, id)
+}
+
+// ============================================================================
+// Agent Program Resume Protocol Helpers (OSC 7577 v0.6, TERMINA-26)
+// ============================================================================
+
+@io
+pub fn vt_session_set_osc7577_token_obj(session_ptr: usize, token: String) -> void {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return }
+    let mut s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    s.prog_resume = prog_resume_set_pane_token_raw(s.prog_resume, token)
+    unsafe { ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, s) }
+}
+
+@io
+pub fn vt_session_set_osc7577_clock_sec_obj(session_ptr: usize, now_unix_sec: i64) -> void {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return }
+    let mut s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    s.prog_resume = prog_resume_set_clock_sec_raw(s.prog_resume, now_unix_sec)
+    unsafe { ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, s) }
+}
+
+@io
+pub fn vt_session_on_tracked_pid_exit_obj(
+    session_ptr: usize,
+    pid: u32,
+    exit_ms: u64,
+    terminal_closing_now: bool,
+) -> void {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return }
+    let mut s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    s.prog_resume = prog_resume_on_pid_exit_raw(s.prog_resume, pid, exit_ms, terminal_closing_now)
+    unsafe { ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, s) }
+}
+
+@io
+pub fn vt_session_prune_voluntary_resume_exits_obj(session_ptr: usize, shutdown_ms: u64) -> void {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return }
+    let mut s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    s.prog_resume = prog_resume_prune_voluntary_exits_raw(s.prog_resume, shutdown_ms)
+    unsafe { ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, s) }
+}
+
+@io
+pub fn vt_session_find_program_resume_obj(session_ptr: usize, pid: u32) -> Option[ProgramResumeRecord] {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return None }
+    let s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    return prog_resume_find_pid(s.prog_resume, pid)
+}
+
+@io
+pub fn vt_session_snapshot_program_resumes_obj(session_ptr: usize) -> Vec[ProgramResumeRecord] {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return Vec[ProgramResumeRecord].new() }
+    let s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    return prog_resume_snapshot_active(s.prog_resume)
+}

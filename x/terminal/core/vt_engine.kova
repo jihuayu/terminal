@@ -31,29 +31,13 @@ import x.terminal.core.raw_mem.{
     crc32_bytes_raw, cstr_len, encode_utf8_to_ptr, ext_decor_has_ul_color, ext_decor_overline,
     ext_decor_ul_rgb, ext_decor_ul_style, find_byte_in_range, is_default_blank,
     kova_pty_pal_calloc, kova_pty_pal_free,
-    kova_pal_read_sandboxed_transfer, kova_pal_graphics_free,
     make_blank_cell, memcpy, memset, pack_ext_decor, parse_signed_i32_bytes,
     read_u32_le_ptr, realloc, unicode_cell_width, write_u32_le_ptr,
 }
-import x.terminal.pal.pal_core.{pal_dyn_fn}
 import x.terminal.core.png_zlib_codec.{
     decode_png_rgba_raw, is_safe_transfer_path_raw, zlib_inflate_raw,
 }
-import std.collections.{Vec}
-import std.text.{byte_address, byte_len}
-import x.terminal.agent.program_status.{
-    ProgramStatusRecord, ProgramStatusTableRaw,
-    agent_cbytes_to_string, prog_status_acknowledge_attention_raw, prog_status_destroy_raw,
-    prog_status_feed_osc7501_raw, prog_status_feed_osc9_raw,
-    prog_status_find_record, prog_status_on_prompt_or_exit_raw,
-    prog_status_reset_ris_raw, prog_status_snapshot_records,
-}
-import x.terminal.agent.program_resume.{
-    ProgramResumeRecord, ProgramResumeTableRaw,
-    prog_resume_destroy_raw, prog_resume_feed_osc7577_raw, prog_resume_find_pid,
-    prog_resume_on_pid_exit_raw, prog_resume_prune_voluntary_exits_raw,
-    prog_resume_set_clock_sec_raw, prog_resume_set_pane_token_raw, prog_resume_snapshot_active,
-}
+import std.text.{byte_len}
 import x.terminal.core.scrollback_arena.{ScrollbackStore, SparseStyleSpan}
 
 pub const PARSE_GROUND: u8 = 0
@@ -386,7 +370,6 @@ pub struct VtSessionObj {
     pub hyperlinks_cap: usize,
     pub blocked_effects_count: u32,
 
-    pub ime_preedit: RawBuf,
 
     pub shell_integration_opt_in: bool,
     pub shell_phase: u32,
@@ -421,19 +404,8 @@ pub struct VtSessionObj {
     pub visual_bell_started_ms: u64,
     pub visual_bell_duration_ms: u64,
 
-    // Cached monospace PAL font & zero-alloc frame batch buffers
-    pub mono_font_ptr: usize,
-    pub mono_font_px_q6: u32,
-    pub mono_font_destroy_addr: usize,
-    pub render_bg_ptr: usize,
-    pub render_bg_cap: usize,
-    pub render_gl_ptr: usize,
-    pub render_gl_cap: usize,
-    pub render_im_ptr: usize,
-    pub render_im_cap: usize,
-    pub render_bitset_ptr: usize,
-    pub render_bitset_cap: usize,
-    pub render_ext_pool: RawBuf,
+    // Borrowed by the desktop facade. Never dereferenced or released by VT.
+    pub view_attachment: usize,
 
     // Viewport scrollback composite offset, anti-jump pinning & cross-boundary overlays (TERMINA-3)
     pub viewport_scroll_offset: u32,
@@ -458,9 +430,28 @@ pub struct VtSessionObj {
     pub kitty_kbd_primary: KittyKbdStackRaw,
     pub kitty_kbd_alternate: KittyKbdStackRaw,
 
-    // TERMINA-25 & TERMINA-26: Agent Program Status (OSC 7501) & Program Resume (OSC 7577)
-    pub prog_status: ProgramStatusTableRaw,
-    pub prog_resume: ProgramResumeTableRaw,
+    // Optional synchronous protocol services, owned by the embedding session.
+    pub protocol_ports: usize,
+}
+
+pub struct ProtocolPorts {
+    pub context: usize,
+    pub on_fact: fn(usize, u32, usize, usize, u64) -> String,
+    pub read_transfer: fn(u8, usize, usize, usize, usize, usize) -> bool,
+}
+
+@io
+fn dispatch_fact(mut s: VtSessionObj, code: u32, data: usize, len: usize) -> VtSessionObj {
+    if s.protocol_ports == 0 { return s }
+    let ports = unsafe { ptr_load[ProtocolPorts](builtin.bitcast[i64](s.protocol_ports), 0) }
+    let handler = ports.on_fact
+    let reply = handler(ports.context, code, data, len, s.total_rx_bytes)
+    if byte_len(reply) > 0 {
+        let mut q = s.pty_reply_queue
+        let _ = q.append_lit(reply)
+        s.pty_reply_queue = q
+    }
+    return s
 }
 
 @pure
@@ -549,7 +540,6 @@ fn update_dyn_colors_dirty(mut s: VtSessionObj) -> VtSessionObj {
     return s
 }
 
-@inline
 fn bump_phys_row_gen(p: ScreenPlaneRaw, phys_r: u32) -> void {
     if p.phys_row_gens_ptr != 0 && phys_r < p.rows {
         unsafe {
@@ -752,8 +742,6 @@ pub fn vt_session_create_obj(cols: u32, rows: u32) -> usize {
     s.next_notif_seq = 1
     s.osc99_urgency = 1
     s.visual_bell_duration_ms = 180
-    s.prog_status = ProgramStatusTableRaw { next_seq: 1 }
-    s.prog_resume = ProgramResumeTableRaw {}
 
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](ptr), 0, s) }
     return ptr
@@ -797,16 +785,12 @@ pub fn vt_session_destroy_obj(ptr: usize) -> void {
         s.grapheme_table_ptr = 0
     }
     s.authorized_clipboard = free_rawbuf_ptr(s.authorized_clipboard)
-    s.ime_preedit = free_rawbuf_ptr(s.ime_preedit)
     s.current_cwd = free_rawbuf_ptr(s.current_cwd)
     s.kitty_chunk.b64_buf = free_rawbuf_ptr(s.kitty_chunk.b64_buf)
     s.kitty_decode_scratch = free_rawbuf_ptr(s.kitty_decode_scratch)
     s.osc99_id = free_rawbuf_ptr(s.osc99_id)
     s.osc99_title = free_rawbuf_ptr(s.osc99_title)
     s.osc99_body = free_rawbuf_ptr(s.osc99_body)
-    s.render_ext_pool = free_rawbuf_ptr(s.render_ext_pool)
-    s.prog_status = prog_status_destroy_raw(s.prog_status)
-    s.prog_resume = prog_resume_destroy_raw(s.prog_resume)
 
     unsafe {
         let mut hi: usize = 0
@@ -847,14 +831,6 @@ pub fn vt_session_destroy_obj(ptr: usize) -> void {
             kova_pty_pal_free(s.notif_ring_ptr)
         }
 
-        if s.mono_font_ptr != 0 && s.mono_font_destroy_addr != 0 {
-            let destroy_fn = pal_dyn_fn[extern "C" fn(usize) -> void](s.mono_font_destroy_addr)
-            destroy_fn(s.mono_font_ptr)
-        }
-        if s.render_bg_ptr != 0 { kova_pty_pal_free(s.render_bg_ptr) }
-        if s.render_gl_ptr != 0 { kova_pty_pal_free(s.render_gl_ptr) }
-        if s.render_im_ptr != 0 { kova_pty_pal_free(s.render_im_ptr) }
-        if s.render_bitset_ptr != 0 { kova_pty_pal_free(s.render_bitset_ptr) }
         if s.sb_row_scratch_ptr != 0 { kova_pty_pal_free(s.sb_row_scratch_ptr) }
         if s.search_hl_ptr != 0 { kova_pty_pal_free(s.search_hl_ptr) }
         kova_pty_pal_free(ptr)
@@ -2056,7 +2032,7 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
     p.last_cell_valid = false
     if final_b == 64 { // '@' ICH (Insert Blank Characters, shifting right with CJK boundary cleanup)
         p.pending_wrap = false
-        let avail = if p.cursor_col < s.cols { s.cols - p.cursor_col } else { 0 }
+        let avail: u32 = if p.cursor_col < s.cols { s.cols - p.cursor_col } else { 0 }
         let n_req = csi_arg_or(s, 0, 1)
         let n = if n_req < avail { n_req } else { avail }
         if n > 0 {
@@ -2093,7 +2069,7 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
         }
     } else if final_b == 65 { // 'A' CUU
         let d = csi_arg_or(s, 0, 1)
-        let min_r = if s.decom { p.scroll_top } else { 0 }
+        let min_r: u32 = if s.decom { p.scroll_top } else { 0 }
         p.cursor_row = if p.cursor_row > (min_r + d) { p.cursor_row - d } else { min_r }
         p.pending_wrap = false
     } else if final_b == 66 { // 'B' CUD
@@ -2249,7 +2225,7 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
         }
     } else if final_b == 80 { // 'P' DCH (Delete Characters shifting left with CJK boundary cleanup)
         p.pending_wrap = false
-        let avail = if p.cursor_col < s.cols { s.cols - p.cursor_col } else { 0 }
+        let avail: u32 = if p.cursor_col < s.cols { s.cols - p.cursor_col } else { 0 }
         let n_req = csi_arg_or(s, 0, 1)
         let n = if n_req < avail { n_req } else { avail }
         if n > 0 {
@@ -2300,7 +2276,7 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
         }
     } else if final_b == 88 { // 'X' ECH (Erase Characters with current bg, no cursor move, CJK boundary cleanup)
         p.pending_wrap = false
-        let avail = if p.cursor_col < s.cols { s.cols - p.cursor_col } else { 0 }
+        let avail: u32 = if p.cursor_col < s.cols { s.cols - p.cursor_col } else { 0 }
         let n_req = csi_arg_or(s, 0, 1)
         let n = if n_req < avail { n_req } else { avail }
         if n > 0 {
@@ -2449,6 +2425,8 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
     return s
 }
 
+@no_alloc
+@no_suspend
 fn hex_nibble(c: u8) -> i32 {
     if c >= 48 && c <= 57 { return (c - 48) as i32 }
     if c >= 97 && c <= 102 { return (10 + (c - 97)) as i32 }
@@ -2952,35 +2930,13 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
                 s.current_cwd = decode_osc7_cwd(pay_ptr, pay_len, s.current_cwd)
             }
         } else if bytes_eq_lit(code_ptr, code_len, "7577") {
-            let (nres, rep7577, _outc) = prog_resume_feed_osc7577_raw(
-                s.prog_resume,
-                pay_ptr,
-                pay_len,
-                s.total_rx_bytes,
-            )
-            s.prog_resume = nres
-            if byte_len(rep7577) > 0 {
-                let mut q = s.pty_reply_queue
-                let _ = q.append_lit(rep7577)
-                s.pty_reply_queue = q
-            }
+            s = dispatch_fact(s, 7577, pay_ptr, pay_len)
         } else if bytes_eq_lit(code_ptr, code_len, "7501") {
-            let (ntbl, rep, _ok) = prog_status_feed_osc7501_raw(
-                s.prog_status,
-                pay_ptr,
-                pay_len,
-                s.total_rx_bytes,
-            )
-            s.prog_status = ntbl
-            if byte_len(rep) > 0 {
-                let mut q = s.pty_reply_queue
-                let _ = q.append_lit(rep)
-                s.pty_reply_queue = q
-            }
+            s = dispatch_fact(s, 7501, pay_ptr, pay_len)
         } else if bytes_eq_lit(code_ptr, code_len, "133") || bytes_eq_lit(code_ptr, code_len, "633") {
             let is_633 = bytes_eq_lit(code_ptr, code_len, "633")
             if !s.use_alternate && pay_len > 0 && (unsafe { ptr_load[u8](builtin.bitcast[i64](pay_ptr), 0) } == 65) {
-                s.prog_status = prog_status_on_prompt_or_exit_raw(s.prog_status)
+                s = dispatch_fact(s, 133, pay_ptr, pay_len)
             }
             if !s.shell_integration_opt_in || s.use_alternate {
                 s.shell_phase = SHELL_PHASE_RAW_FALLBACK
@@ -3163,8 +3119,7 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
             let is_progress = pay_len >= 2 &&
                 unsafe { ptr_load[u8](builtin.bitcast[i64](pay_ptr), 0) == 52 && ptr_load[u8](builtin.bitcast[i64](pay_ptr), 1) == 59 }
             if is_progress {
-                let (ntbl, _ok) = prog_status_feed_osc9_raw(s.prog_status, pay_ptr, pay_len)
-                s.prog_status = ntbl
+                s = dispatch_fact(s, 9, pay_ptr, pay_len)
             } else if pay_len > 0 {
                 s = push_notification(s, 9, 1, 0, 0, 0, 0, pay_ptr, pay_len)
             }
@@ -3367,7 +3322,7 @@ pub fn total_scrollback_pushed_abs(s: VtSessionObj) -> i64 {
     return builtin.bitcast[i64](s.sb.evicted_lines.wrapping_add(s.sb.lines_len as u64))
 }
 
-fn append_kitty_reply(mut s: VtSessionObj, img_id: u32, quiet: u8, ok: bool, err_lit: str) -> VtSessionObj {
+fn append_kitty_reply(mut s: VtSessionObj, img_id: u32, quiet: u8, ok: bool, err_lit: String) -> VtSessionObj {
     if ok && quiet >= 1 { return s }
     if !ok && quiet >= 2 { return s }
     let mut q = s.pty_reply_queue
@@ -3814,15 +3769,17 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
-        if !is_safe_transfer_path_raw(payload_ptr, payload_len) {
+        if s.protocol_ports == 0 || !is_safe_transfer_path_raw(payload_ptr, payload_len) {
             s.blocked_effects_count = s.blocked_effects_count + 1
             s = append_kitty_reply(s, done_id, done_quiet, false, "EACCES")
             return s
         }
+        let ports = unsafe { ptr_load[ProtocolPorts](builtin.bitcast[i64](s.protocol_ports), 0) }
+        let read_transfer = ports.read_transfer
         let slots = unsafe { kova_pty_pal_calloc(2, 8) }
         if slots == 0 { return s }
         let ok_tr = unsafe {
-            kova_pal_read_sandboxed_transfer(
+            read_transfer(
                 done_med,
                 payload_ptr,
                 payload_len,
@@ -3835,7 +3792,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
         let tr_len = unsafe { ptr_load[usize](builtin.bitcast[i64](slots.wrapping_add(8)), 0) }
         unsafe { kova_pty_pal_free(slots) }
         if !ok_tr || tr_buf == 0 {
-            if tr_buf != 0 { unsafe { kova_pal_graphics_free(tr_buf) } }
+            if tr_buf != 0 { unsafe { kova_pty_pal_free(tr_buf) } }
             s.blocked_effects_count = s.blocked_effects_count + 1
             s = append_kitty_reply(s, done_id, done_quiet, false, "EACCES")
             return s
@@ -3848,7 +3805,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
     // Step 2: Optional Pure-Kova zlib decompression (o=z)
     if done_comp != 0 {
         if done_comp != 122 {
-            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            if owned_pal_buf != 0 { unsafe { kova_pty_pal_free(owned_pal_buf) } }
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
@@ -3858,7 +3815,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
             builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
         )
         if owned_pal_buf != 0 {
-            unsafe { kova_pal_graphics_free(owned_pal_buf) }
+            unsafe { kova_pty_pal_free(owned_pal_buf) }
             owned_pal_buf = 0
         }
         owned_inf_buf = inf.buf
@@ -3881,7 +3838,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
             builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
         )
         if owned_pal_buf != 0 {
-            unsafe { kova_pal_graphics_free(owned_pal_buf) }
+            unsafe { kova_pty_pal_free(owned_pal_buf) }
             owned_pal_buf = 0
         }
         owned_inf_buf.destroy()
@@ -3906,7 +3863,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
     let rgba_bytes = px_count * 4
     if done_fmt == 32 {
         if payload_len != rgba_bytes {
-            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            if owned_pal_buf != 0 { unsafe { kova_pty_pal_free(owned_pal_buf) } }
             owned_inf_buf.destroy()
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
@@ -3916,7 +3873,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
             done_cs, done_rs, done_z, should_place, done_ph,
         )
         s = s_com
-        if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+        if owned_pal_buf != 0 { unsafe { kova_pty_pal_free(owned_pal_buf) } }
         owned_inf_buf.destroy()
         if !ok_com {
             s.blocked_effects_count = s.blocked_effects_count + 1
@@ -3924,14 +3881,14 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
         return s
     } else if done_fmt == 24 {
         if payload_len != px_count * 3 {
-            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            if owned_pal_buf != 0 { unsafe { kova_pty_pal_free(owned_pal_buf) } }
             owned_inf_buf.destroy()
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
         let tmp_rgba = unsafe { kova_pty_pal_calloc(1, rgba_bytes) }
         if tmp_rgba == 0 {
-            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            if owned_pal_buf != 0 { unsafe { kova_pty_pal_free(owned_pal_buf) } }
             owned_inf_buf.destroy()
             return s
         }
@@ -3948,7 +3905,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
                 p = p + 1
             }
         }
-        if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+        if owned_pal_buf != 0 { unsafe { kova_pty_pal_free(owned_pal_buf) } }
         owned_inf_buf.destroy()
         let (s_com, ok_com) = commit_decoded_image_rgba(
             s, done_id, done_w, done_h, tmp_rgba, rgba_bytes,
@@ -3961,7 +3918,7 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
         }
         return s
     }
-    if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+    if owned_pal_buf != 0 { unsafe { kova_pty_pal_free(owned_pal_buf) } }
     owned_inf_buf.destroy()
     s.blocked_effects_count = s.blocked_effects_count + 1
     return s
@@ -4168,7 +4125,7 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             s.modify_other_keys_alt = 0
             s.kitty_kbd_primary = KittyKbdStackRaw {}
             s.kitty_kbd_alternate = KittyKbdStackRaw {}
-            s.prog_status = prog_status_reset_ris_raw(s.prog_status)
+            s = dispatch_fact(s, 0, 0, 0)
             mark_all_dirty_raw(s)
             s.parse_state = PARSE_GROUND
         } else {
@@ -4338,14 +4295,12 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
 }
 
 // Warp KPI #2: SWAR 8-Byte Printable ASCII Fast Path + In-Register CR/LF/CSI Loop (>= 350 MB/s!)
-@inline
 @no_alloc
 @no_suspend
 fn pack_cell_hi64(bg: u32, attrs: u8, hlink: u16) -> u64 {
     return (bg as u64) | ((builtin.bitcast[u64](1)) << 32) | ((attrs as u64) << 40) | ((hlink as u64) << 48)
 }
 
-@inline
 @no_alloc
 @no_suspend
 fn apply_sgr_single_code(code: u32, fg: u32, bg: u32, attrs: u8) -> (bool, u32, u32, u8) {
@@ -6234,114 +6189,4 @@ pub fn vt_snapshot_restore_history_obj(
         unsafe { ptr_store[u32](builtin.bitcast[i64](out_rows_loaded_ptr), 0, loaded) }
     }
     return SNAPSHOT_OK
-}
-
-// ============================================================================
-// Agent Program Status Protocol Helpers (OSC 7501 v0.4 & OSC 9;4, TERMINA-25)
-// ============================================================================
-
-@io
-pub fn vt_session_feed_str(session_ptr: usize, text: String) -> bool {
-    if session_ptr == 0 { return false }
-    let n = byte_len(text)
-    if n <= 0 { return true }
-    let addr = builtin.bitcast[usize](byte_address(text))
-    return vt_session_feed_fast(session_ptr, addr, builtin.bitcast[usize](n))
-}
-
-@io
-pub fn vt_session_take_pty_reply_str(session_ptr: usize) -> String {
-    if session_ptr == 0 { return "" }
-    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    let out = agent_cbytes_to_string(s.pty_reply_queue.ptr, s.pty_reply_queue.len)
-    let mut q = s.pty_reply_queue
-    q.clear()
-    s.pty_reply_queue = q
-    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
-    return out
-}
-
-@io
-pub fn vt_session_on_process_exit_obj(session_ptr: usize) -> void {
-    if session_ptr == 0 { return }
-    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    s.prog_status = prog_status_on_prompt_or_exit_raw(s.prog_status)
-    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
-}
-
-@io
-pub fn vt_session_acknowledge_attention_obj(session_ptr: usize) -> void {
-    if session_ptr == 0 { return }
-    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    s.prog_status = prog_status_acknowledge_attention_raw(s.prog_status)
-    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
-}
-
-@io
-pub fn vt_session_snapshot_program_statuses_obj(session_ptr: usize) -> Vec[ProgramStatusRecord] {
-    if session_ptr == 0 { return Vec[ProgramStatusRecord].new() }
-    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    return prog_status_snapshot_records(s.prog_status)
-}
-
-@io
-pub fn vt_session_find_program_status_obj(session_ptr: usize, id: String) -> Option[ProgramStatusRecord] {
-    if session_ptr == 0 { return None }
-    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    return prog_status_find_record(s.prog_status, id)
-}
-
-// ============================================================================
-// Agent Program Resume Protocol Helpers (OSC 7577 v0.6, TERMINA-26)
-// ============================================================================
-
-@io
-pub fn vt_session_set_osc7577_token_obj(session_ptr: usize, token: String) -> void {
-    if session_ptr == 0 { return }
-    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    s.prog_resume = prog_resume_set_pane_token_raw(s.prog_resume, token)
-    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
-}
-
-@io
-pub fn vt_session_set_osc7577_clock_sec_obj(session_ptr: usize, now_unix_sec: i64) -> void {
-    if session_ptr == 0 { return }
-    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    s.prog_resume = prog_resume_set_clock_sec_raw(s.prog_resume, now_unix_sec)
-    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
-}
-
-@io
-pub fn vt_session_on_tracked_pid_exit_obj(
-    session_ptr: usize,
-    pid: u32,
-    exit_ms: u64,
-    terminal_closing_now: bool,
-) -> void {
-    if session_ptr == 0 { return }
-    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    s.prog_resume = prog_resume_on_pid_exit_raw(s.prog_resume, pid, exit_ms, terminal_closing_now)
-    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
-}
-
-@io
-pub fn vt_session_prune_voluntary_resume_exits_obj(session_ptr: usize, shutdown_ms: u64) -> void {
-    if session_ptr == 0 { return }
-    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    s.prog_resume = prog_resume_prune_voluntary_exits_raw(s.prog_resume, shutdown_ms)
-    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
-}
-
-@io
-pub fn vt_session_find_program_resume_obj(session_ptr: usize, pid: u32) -> Option[ProgramResumeRecord] {
-    if session_ptr == 0 { return None }
-    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    return prog_resume_find_pid(s.prog_resume, pid)
-}
-
-@io
-pub fn vt_session_snapshot_program_resumes_obj(session_ptr: usize) -> Vec[ProgramResumeRecord] {
-    if session_ptr == 0 { return Vec[ProgramResumeRecord].new() }
-    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    return prog_resume_snapshot_active(s.prog_resume)
 }
