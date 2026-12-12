@@ -1,0 +1,522 @@
+//! Bounded 12-Frame Nested Runtime Scope Stack (`PaneScopeStack`) & 3-Source Confidence Arbiter (TERMINA-30).
+//! Models nested `LocalShell -> SshSession -> Multiplexer -> RemoteShell -> DatabaseRepl / CodingAgent / FullscreenTui`
+//! hierarchies without ever injecting bytes into PTY stdin or promoting OSC 0/2 window titles to Authoritative.
+
+package x.terminal.agent.pane_scope_stack
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, trim_ascii}
+import x.terminal.core.runtime_facts.{
+    RuntimeFacts, assert_zero_pty_stdin_injection, extract_command_head, extract_ssh_target_from_command,
+    infer_database_repl_from_prompt, is_known_coding_agent_bin, is_known_database_repl_bin,
+    is_known_fullscreen_tui_bin, is_known_multiplexer_bin, is_known_shell_bin,
+    is_osc133_executing, is_osc133_shell_idle, is_same_local_host, parse_osc7_uri,
+}
+
+pub const MAX_PANE_SCOPE_DEPTH: i64 = 12
+
+pub enum ScopeKind {
+    LocalShell,
+    SshSession,
+    RemoteShell,
+    Multiplexer,
+    DatabaseRepl,
+    CodingAgent,
+    FullscreenTui,
+    CommandRunning,
+    Unknown,
+}
+
+pub enum ScopeConfidence {
+    Authoritative,
+    Inferred,
+    Unknown,
+}
+
+pub enum NativeEditorGateMode {
+    AllowMultilineBlockEditor,
+    ForceRawPtyPassthrough,
+}
+
+pub struct ScopeFrame {
+    pub kind: ScopeKind = ScopeKind.Unknown,
+    pub confidence: ScopeConfidence = ScopeConfidence.Unknown,
+    pub host: String = "",
+    pub cwd: String = "",
+    pub command_head: String = "",
+    pub entered_at_gen: u64 = 0,
+}
+
+pub struct PaneScopeStack {
+    pub frames: Vec[ScopeFrame],
+    pub overflow_evicted_count: u32 = 0,
+    pub last_reduced_gen: u64 = 0,
+    pub title_display_hint_only: String = "",
+}
+
+pub fn scope_kind_name(k: ScopeKind) -> String {
+    if k == ScopeKind.LocalShell { return "local_shell" }
+    if k == ScopeKind.SshSession { return "ssh_session" }
+    if k == ScopeKind.RemoteShell { return "remote_shell" }
+    if k == ScopeKind.Multiplexer { return "multiplexer" }
+    if k == ScopeKind.DatabaseRepl { return "database_repl" }
+    if k == ScopeKind.CodingAgent { return "coding_agent" }
+    if k == ScopeKind.FullscreenTui { return "fullscreen_tui" }
+    if k == ScopeKind.CommandRunning { return "command_running" }
+    return "unknown"
+}
+
+pub fn scope_confidence_name(c: ScopeConfidence) -> String {
+    if c == ScopeConfidence.Authoritative { return "authoritative" }
+    if c == ScopeConfidence.Inferred { return "inferred" }
+    return "unknown"
+}
+
+impl PaneScopeStack {
+    pub fn create_empty() -> PaneScopeStack {
+        return PaneScopeStack {
+            frames: Vec[ScopeFrame].new(),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.frames.destroy()
+    }
+
+    pub fn depth(self) -> i64 {
+        return self.frames.len()
+    }
+
+    pub fn top(self) -> ScopeFrame {
+        let n = self.frames.len()
+        if n <= 0 {
+            return ScopeFrame {
+                kind: ScopeKind.Unknown,
+                confidence: ScopeConfidence.Unknown,
+            }
+        }
+        return self.frames.get(n - 1) ?? {
+            ScopeFrame {
+                kind: ScopeKind.Unknown,
+                confidence: ScopeConfidence.Unknown,
+            }
+        }
+    }
+}
+
+fn reuse_entered_gen(prev: PaneScopeStack, idx: i64, candidate: ScopeFrame, cur_gen: u64) -> u64 {
+    if idx >= 0 && idx < prev.frames.len() {
+        let old = prev.frames.get(idx) ?? { return cur_gen }
+        if old.kind == candidate.kind && old.host == candidate.host && old.command_head == candidate.command_head {
+            return if old.entered_at_gen > 0 { old.entered_at_gen } else { cur_gen }
+        }
+    }
+    return cur_gen
+}
+
+fn push_bounded_frame(
+    mut out: Vec[ScopeFrame],
+    prev: PaneScopeStack,
+    mut frame: ScopeFrame,
+    cur_gen: u64,
+    mut evicted: u32,
+) -> (Vec[ScopeFrame], u32) {
+    let target_idx = out.len()
+    frame.entered_at_gen = reuse_entered_gen(prev, target_idx, frame, cur_gen)
+    if out.len() < MAX_PANE_SCOPE_DEPTH {
+        out.push(frame)
+        return (out, evicted)
+    }
+    // Depth cap (12): preserve frame[0] (outermost root anchor) and shift frames[2..11] left by 1
+    let mut k: i64 = 1
+    while k + 1 < MAX_PANE_SCOPE_DEPTH {
+        let nxt = out.get(k + 1) ?? { frame }
+        let _ = out.set(k, nxt)
+        k = k + 1
+    }
+    let _ = out.set(MAX_PANE_SCOPE_DEPTH - 1, frame)
+    evicted = evicted + 1
+    return (out, evicted)
+}
+
+/// Core 3-Source Scope Reducer (TERMINA-30):
+/// Arbitrates authoritative VT/OS facts + passive heuristics into a bounded 12-frame `PaneScopeStack`.
+/// Never injects bytes into PTY stdin and NEVER promotes `osc0_window_title` to `Authoritative`.
+pub fn reduce_pane_scope_stack(
+    prev: PaneScopeStack,
+    facts: RuntimeFacts,
+    generation: u64,
+) -> PaneScopeStack {
+    let mut frames = Vec[ScopeFrame].new()
+    let mut evicted: u32 = 0
+
+    // Hard safety guard: if caller violated zero-stdin-injection invariant, degrade immediately to Unknown
+    if !assert_zero_pty_stdin_injection(facts) {
+        frames.push(ScopeFrame {
+            kind: ScopeKind.Unknown,
+            confidence: ScopeConfidence.Unknown,
+            entered_at_gen: generation,
+        })
+        return PaneScopeStack {
+            frames: frames,
+            overflow_evicted_count: 0,
+            last_reduced_gen: generation,
+            title_display_hint_only: facts.osc0_window_title,
+        }
+    }
+
+    let local_host = if byte_len(trim_ascii(facts.local_hostname)) > 0 {
+        trim_ascii(facts.local_hostname)
+    } else {
+        "localhost"
+    }
+    let local_shell = if byte_len(trim_ascii(facts.local_shell_name)) > 0 {
+        extract_command_head(facts.local_shell_name)
+    } else {
+        "sh"
+    }
+    let osc7 = parse_osc7_uri(facts.osc7_raw_uri)
+    let fg_bin = extract_command_head(facts.foreground_process_name)
+    let cmd133_bin = extract_command_head(facts.osc133_command)
+
+    // 1. Base Frame: LocalShell (unless direct native SSH transport with no local shell wrapper)
+    let base_cwd = if osc7.valid && is_same_local_host(osc7.host, local_host) {
+        osc7.cwd
+    } else if byte_len(facts.local_cwd) > 0 {
+        facts.local_cwd
+    } else {
+        "~"
+    }
+
+    if !facts.has_native_ssh_transport {
+        let base_conf = if is_known_shell_bin(fg_bin) || is_osc133_shell_idle(facts.osc133_phase) || is_osc133_executing(facts.osc133_phase) || (osc7.valid && is_same_local_host(osc7.host, local_host)) {
+            ScopeConfidence.Authoritative
+        } else if byte_len(fg_bin) > 0 {
+            ScopeConfidence.Authoritative
+        } else {
+            ScopeConfidence.Inferred
+        }
+        let (f0, e0) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.LocalShell,
+            confidence: base_conf,
+            host: local_host,
+            cwd: base_cwd,
+            command_head: local_shell,
+        }, generation, evicted)
+        frames = f0
+        evicted = e0
+    }
+
+    // 2. Detect SSH Session Hop (Authoritative: native SSH transport, foreground `ssh`/`mosh`, or OSC 7 remote host jump!)
+    let fg_is_ssh = fg_bin == "ssh" || fg_bin == "mosh" || fg_bin == "mosh-client"
+    let cmd_is_ssh = is_osc133_executing(facts.osc133_phase) && (cmd133_bin == "ssh" || cmd133_bin == "mosh")
+    let osc7_is_remote = osc7.valid && !is_same_local_host(osc7.host, local_host)
+
+    let in_ssh = facts.has_native_ssh_transport || fg_is_ssh || cmd_is_ssh || osc7_is_remote
+    let mut active_host = local_host
+    let mut active_cwd = base_cwd
+
+    if in_ssh {
+        let mut ssh_host = ""
+        if byte_len(trim_ascii(facts.native_ssh_host)) > 0 {
+            ssh_host = trim_ascii(facts.native_ssh_host)
+        } else if osc7_is_remote {
+            ssh_host = osc7.host
+        } else if byte_len(facts.osc133_command) > 0 {
+            ssh_host = extract_ssh_target_from_command(facts.osc133_command)
+        }
+        if byte_len(ssh_host) == 0 {
+            ssh_host = "remote"
+        }
+        active_host = ssh_host
+        active_cwd = if osc7_is_remote { osc7.cwd } else { "~" }
+
+        let (f_ssh, e_ssh) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.SshSession,
+            confidence: ScopeConfidence.Authoritative,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: "ssh",
+        }, generation, evicted)
+        frames = f_ssh
+        evicted = e_ssh
+    }
+
+    // 3. Detect Multiplexer Frame (`tmux`, `screen`, `zellij`, `kmux`)
+    let fg_is_mux = is_known_multiplexer_bin(fg_bin)
+    let cmd_is_mux = is_osc133_executing(facts.osc133_phase) && is_known_multiplexer_bin(cmd133_bin)
+    if fg_is_mux || cmd_is_mux || facts.dcs_multiplexer_passthrough {
+        let mux_head = if fg_is_mux {
+            fg_bin
+        } else if cmd_is_mux {
+            cmd133_bin
+        } else if byte_len(facts.mux_name_hint) > 0 {
+            extract_command_head(facts.mux_name_hint)
+        } else {
+            "tmux"
+        }
+        let mux_conf = if fg_is_mux || cmd_is_mux || facts.dcs_multiplexer_passthrough {
+            ScopeConfidence.Authoritative
+        } else {
+            ScopeConfidence.Inferred
+        }
+        let (f_mux, e_mux) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.Multiplexer,
+            confidence: mux_conf,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: mux_head,
+        }, generation, evicted)
+        frames = f_mux
+        evicted = e_mux
+    }
+
+    // 4. RemoteShell Frame when inside SSH and remote shell emits OSC 7 or OSC 133 (or passive prompt)
+    if in_ssh {
+        let has_remote_osc = osc7_is_remote || is_osc133_shell_idle(facts.osc133_phase) || is_osc133_executing(facts.osc133_phase)
+        if has_remote_osc {
+            let (f_rsh, e_rsh) = push_bounded_frame(frames, prev, ScopeFrame {
+                kind: ScopeKind.RemoteShell,
+                confidence: ScopeConfidence.Authoritative,
+                host: active_host,
+                cwd: active_cwd,
+                command_head: "remote-shell",
+            }, generation, evicted)
+            frames = f_rsh
+            evicted = e_rsh
+        }
+    }
+
+    // 5. Inner Leaf Application / Agent / REPL / TUI / Unknown Arbitration
+    let proto_agent_app = if byte_len(facts.osc7501_active_app) > 0 {
+        extract_command_head(facts.osc7501_active_app)
+    } else if byte_len(facts.osc7577_active_app) > 0 {
+        extract_command_head(facts.osc7577_active_app)
+    } else {
+        ""
+    }
+
+    // Determine effective inner command candidate (when local, `fg_bin` reflects leaf child; when over SSH, `fg_bin` is `ssh`, so rely on OSC 7501/7577, remote OSC 133, or passive heuristics)
+    let inner_bin = if !in_ssh && byte_len(fg_bin) > 0 && !is_known_shell_bin(fg_bin) && !fg_is_mux {
+        fg_bin
+    } else if is_osc133_executing(facts.osc133_phase) && byte_len(cmd133_bin) > 0 && cmd133_bin != "ssh" && cmd133_bin != "mosh" && !is_known_multiplexer_bin(cmd133_bin) {
+        cmd133_bin
+    } else {
+        ""
+    }
+
+    let prompt_repl = infer_database_repl_from_prompt(facts.bottom_prompt_line)
+
+    if byte_len(proto_agent_app) > 0 && (is_known_coding_agent_bin(proto_agent_app) || facts.osc7501_is_working_or_blocked) {
+        // Tier-1 Authoritative Protocol Agent (OSC 7501 / OSC 7577)
+        let (fa, ea) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.CodingAgent,
+            confidence: ScopeConfidence.Authoritative,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: proto_agent_app,
+        }, generation, evicted)
+        frames = fa
+        evicted = ea
+    } else if byte_len(inner_bin) > 0 && is_known_coding_agent_bin(inner_bin) {
+        let (fa, ea) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.CodingAgent,
+            confidence: ScopeConfidence.Authoritative,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: inner_bin,
+        }, generation, evicted)
+        frames = fa
+        evicted = ea
+    } else if byte_len(inner_bin) > 0 && is_known_database_repl_bin(inner_bin) {
+        let (fd, ed) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.DatabaseRepl,
+            confidence: ScopeConfidence.Authoritative,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: inner_bin,
+        }, generation, evicted)
+        frames = fd
+        evicted = ed
+    } else if byte_len(prompt_repl) > 0 && !facts.use_alternate_screen {
+        // Passive Zero-Install SSH / tmux REPL inference (e.g., `mysql>`, `postgres=#`, `127.0.0.1:6666>`)
+        let (fd, ed) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.DatabaseRepl,
+            confidence: ScopeConfidence.Inferred,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: prompt_repl,
+        }, generation, evicted)
+        frames = fd
+        evicted = ed
+    } else if facts.use_alternate_screen {
+        let tui_head = if byte_len(inner_bin) > 0 { inner_bin } else { "alt-tui" }
+        let tui_conf = if byte_len(inner_bin) > 0 && is_known_fullscreen_tui_bin(inner_bin) {
+            ScopeConfidence.Authoritative
+        } else {
+            ScopeConfidence.Inferred
+        }
+        let (ft, et) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.FullscreenTui,
+            confidence: tui_conf,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: tui_head,
+        }, generation, evicted)
+        frames = ft
+        evicted = et
+    } else if byte_len(inner_bin) > 0 && is_known_fullscreen_tui_bin(inner_bin) {
+        let (ft, et) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.FullscreenTui,
+            confidence: ScopeConfidence.Authoritative,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: inner_bin,
+        }, generation, evicted)
+        frames = ft
+        evicted = et
+    } else if byte_len(inner_bin) > 0 {
+        let (fc, ec) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.CommandRunning,
+            confidence: ScopeConfidence.Authoritative,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: inner_bin,
+        }, generation, evicted)
+        frames = fc
+        evicted = ec
+    } else if (!facts.termios_echo_enabled || !facts.termios_icanon_enabled) && !is_osc133_shell_idle(facts.osc133_phase) {
+        // Uncertain raw / password / remote opaque PTY state -> conservative Unknown fallback!
+        let (fu, eu) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.Unknown,
+            confidence: ScopeConfidence.Unknown,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: "",
+        }, generation, evicted)
+        frames = fu
+        evicted = eu
+    } else if in_ssh && !osc7_is_remote && !is_osc133_shell_idle(facts.osc133_phase) && !is_osc133_executing(facts.osc133_phase) {
+        // Inside uninstrumented SSH with no remote OSC 7/133/7501 and no REPL prompt match:
+        // NEVER promote `osc0_window_title` to Authoritative; push conservative Unknown leaf!
+        let (fu, eu) = push_bounded_frame(frames, prev, ScopeFrame {
+            kind: ScopeKind.Unknown,
+            confidence: ScopeConfidence.Unknown,
+            host: active_host,
+            cwd: active_cwd,
+            command_head: "",
+        }, generation, evicted)
+        frames = fu
+        evicted = eu
+    }
+
+    return PaneScopeStack {
+        frames: frames,
+        overflow_evicted_count: evicted,
+        last_reduced_gen: generation,
+        title_display_hint_only: facts.osc0_window_title,
+    }
+}
+
+/// Pushes an explicit child scope frame onto an existing stack while enforcing the 12-frame cap.
+pub fn push_explicit_scope_frame(
+    prev: PaneScopeStack,
+    frame: ScopeFrame,
+    generation: u64,
+) -> PaneScopeStack {
+    let mut next_frames = Vec[ScopeFrame].new()
+    let mut i: i64 = 0
+    while i < prev.frames.len() {
+        let f = prev.frames.get(i) ?? { break }
+        next_frames.push(f)
+        i = i + 1
+    }
+    let (bounded, ev) = push_bounded_frame(next_frames, prev, frame, generation, prev.overflow_evicted_count)
+    return PaneScopeStack {
+        frames: bounded,
+        overflow_evicted_count: ev,
+        last_reduced_gen: generation,
+        title_display_hint_only: prev.title_display_hint_only,
+    }
+}
+
+/// Arbitrates whether Kova Terminal's native multiline block command editor may intercept keystrokes,
+/// or MUST lock to zero-latency Raw PTY passthrough (`ForceRawPtyPassthrough`).
+pub fn resolve_native_editor_gate(stack: PaneScopeStack, facts: RuntimeFacts) -> NativeEditorGateMode {
+    if facts.use_alternate_screen || !facts.termios_echo_enabled || !facts.termios_icanon_enabled {
+        return NativeEditorGateMode.ForceRawPtyPassthrough
+    }
+    if !is_osc133_shell_idle(facts.osc133_phase) {
+        return NativeEditorGateMode.ForceRawPtyPassthrough
+    }
+    let top = stack.top()
+    if top.confidence != ScopeConfidence.Authoritative {
+        return NativeEditorGateMode.ForceRawPtyPassthrough
+    }
+    if top.kind == ScopeKind.LocalShell || top.kind == ScopeKind.RemoteShell {
+        return NativeEditorGateMode.AllowMultilineBlockEditor
+    }
+    return NativeEditorGateMode.ForceRawPtyPassthrough
+}
+
+pub fn format_scope_breadcrumb(stack: PaneScopeStack) -> String {
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < stack.frames.len() {
+        if i > 0 { out = out + " -> " }
+        let f = stack.frames.get(i) ?? { break }
+        let label = if byte_len(f.command_head) > 0 { f.command_head } else { scope_kind_name(f.kind) }
+        if f.kind == ScopeKind.SshSession && byte_len(f.host) > 0 {
+            out = out + "ssh:" + f.host
+        } else {
+            out = out + scope_kind_name(f.kind) + ":" + label
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn json_escape_simple(s: String) -> String {
+    let n = byte_len(s)
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b == 34 {
+            out = out + "\\\""
+        } else if b == 92 {
+            out = out + "\\\\"
+        } else if b == 10 {
+            out = out + "\\n"
+        } else if b == 13 {
+            out = out + "\\r"
+        } else if b == 9 {
+            out = out + "\\t"
+        } else if b >= 32 {
+            out = out + byte_slice(s, i, i + 1)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn pane_scope_stack_to_json(stack: PaneScopeStack) -> String {
+    let mut json = "{\"depth\":" + fmt_i64(stack.frames.len()) +
+        ",\"overflow_evicted\":" + fmt_u64(stack.overflow_evicted_count as u64) +
+        ",\"frames\":["
+    let mut i: i64 = 0
+    while i < stack.frames.len() {
+        if i > 0 { json = json + "," }
+        let f = stack.frames.get(i) ?? { break }
+        json = json + "{\"kind\":\"" + scope_kind_name(f.kind) +
+            "\",\"confidence\":\"" + scope_confidence_name(f.confidence) +
+            "\",\"host\":\"" + json_escape_simple(f.host) +
+            "\",\"cwd\":\"" + json_escape_simple(f.cwd) +
+            "\",\"command_head\":\"" + json_escape_simple(f.command_head) +
+            "\",\"entered_at_gen\":" + fmt_u64(f.entered_at_gen) + "}"
+        i = i + 1
+    }
+    json = json + "]}"
+    return json
+}
