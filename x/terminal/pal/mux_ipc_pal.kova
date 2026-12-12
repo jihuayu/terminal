@@ -1,0 +1,1128 @@
+//! Pure-Kova Single-User Local & Stdio Mux IPC OS FFI Module (TERMINA-36).
+//! Replaces `src/pal/mux_ipc_pal.c`:
+//! - POSIX: 0700 parent dir + anti-symlink/owner verification + 0600 `AF_UNIX` + `SO_PEERCRED`/`getpeereid`
+//! - Win32: Named Pipe (`FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`) + TokenUser SID-only DACL
+
+package x.terminal.pal.mux_ipc_pal
+
+import x.terminal.pal.pal_core.{
+    OS_LINUX, OS_MACOS, OS_WIN32,
+    pal_calloc, fclose, fopen, fread, pal_free, fwrite, memcpy, memset,
+    pal_alloc_cstr, pal_current_pid, pal_dyn_fn, pal_getenv_copy,
+    pal_ignore_sigpipe, pal_invalid_handle, pal_is_eintr, pal_monotonic_ms, pal_os_kind,
+    pal_posix_errno, pal_random_bytes, pal_setenv_cstr, pal_sleep_ms,
+    pal_sym, pal_utf8_to_wide_alloc, remove, pal_strlen,
+}
+
+// Unified MuxConn layout (64 bytes):
+//   0:  os_kind (u32)
+//   4:  in_fd (i32)
+//   8:  out_fd (i32)
+//   12: alive (u8), owns (u8), overlapped (u8), server_pipe (u8)
+//   16: in_h (usize)
+//   24: out_h (usize)
+//   32: ev_h (usize)
+const CONN_OFF_OS: usize = 0
+const CONN_OFF_IN_FD: usize = 4
+const CONN_OFF_OUT_FD: usize = 8
+const CONN_OFF_ALIVE: usize = 12
+const CONN_OFF_OWNS: usize = 13
+const CONN_OFF_OVERLAPPED: usize = 14
+const CONN_OFF_SRV_PIPE: usize = 15
+const CONN_OFF_IN_H: usize = 16
+const CONN_OFF_OUT_H: usize = 24
+const CONN_OFF_EV_H: usize = 32
+const CONN_BYTES: usize = 64
+
+// Unified MuxServer layout (512 bytes):
+//   0:   os_kind (u32)
+//   4:   fd (i32)
+//   8:   pending (u8), ready (u8)
+//   16:  endpoint_w (usize)
+//   24:  tok_buf (usize)
+//   32:  dacl (usize)
+//   40:  pipe_h (usize)
+//   48:  ev_h (usize)
+//   56:  sd (40 bytes: 56..96)
+//   96:  sa (24 bytes: 96..120)
+//   120: ov (32 bytes: 120..152)
+//   160: endpoint_utf8 (256 bytes: 160..416)
+const SRV_OFF_OS: usize = 0
+const SRV_OFF_FD: usize = 4
+const SRV_OFF_PENDING: usize = 8
+const SRV_OFF_READY: usize = 9
+const SRV_OFF_EP_W: usize = 16
+const SRV_OFF_TOK_BUF: usize = 24
+const SRV_OFF_DACL: usize = 32
+const SRV_OFF_PIPE_H: usize = 40
+const SRV_OFF_EV_H: usize = 48
+const SRV_OFF_SD: usize = 56
+const SRV_OFF_SA: usize = 96
+const SRV_OFF_OV: usize = 120
+const SRV_OFF_EP_U8: usize = 160
+const SRV_BYTES: usize = 448
+
+@io
+pub fn pal_mux_current_uid() -> u32 {
+    let os = pal_os_kind()
+    if os == OS_WIN32 {
+        let gcp_a = pal_sym("kernel32.dll", "GetCurrentProcess")
+        let ch_a = pal_sym("kernel32.dll", "CloseHandle")
+        let opt_a = pal_sym("advapi32.dll", "OpenProcessToken")
+        let gti_a = pal_sym("advapi32.dll", "GetTokenInformation")
+        let ivs_a = pal_sym("advapi32.dll", "IsValidSid")
+        let gsc_a = pal_sym("advapi32.dll", "GetSidSubAuthorityCount")
+        let gsa_a = pal_sym("advapi32.dll", "GetSidSubAuthority")
+        if gcp_a == 0 || ch_a == 0 || opt_a == 0 || gti_a == 0 || ivs_a == 0 || gsc_a == 0 || gsa_a == 0 {
+            return 1000
+        }
+        let fn_gcp = pal_dyn_fn[extern "C" fn() -> usize](gcp_a)
+        let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+        let fn_opt = pal_dyn_fn[extern "C" fn(usize, u32, usize) -> i32](opt_a)
+        let fn_gti = pal_dyn_fn[extern "C" fn(usize, u32, usize, u32, usize) -> i32](gti_a)
+        let fn_ivs = pal_dyn_fn[extern "C" fn(usize) -> i32](ivs_a)
+        let fn_gsc = pal_dyn_fn[extern "C" fn(usize) -> usize](gsc_a)
+        let fn_gsa = pal_dyn_fn[extern "C" fn(usize, u32) -> usize](gsa_a)
+
+        let boxes = unsafe { pal_calloc(2, 8) }
+        if (unsafe { fn_opt(fn_gcp(), 0x0008, boxes) }) == 0 { // TOKEN_QUERY = 8
+            unsafe { pal_free(boxes) }
+            return 1000
+        }
+        let tok = unsafe { ptr_load[usize](builtin.bitcast[i64](boxes), 0) }
+        let need_p = boxes.wrapping_add(8)
+        let _ = unsafe { fn_gti(tok, 1, 0, 0, need_p) } // TokenUser = 1
+        let need = unsafe { ptr_load[u32](builtin.bitcast[i64](need_p), 0) }
+        let mut rid: u32 = 1000
+        if need > 0 {
+            let buf = unsafe { pal_calloc(builtin.lossy_to[usize](need), 1) }
+            if buf != 0 && (unsafe { fn_gti(tok, 1, buf, need, need_p) }) != 0 {
+                let sid = unsafe { ptr_load[usize](builtin.bitcast[i64](buf), 0) }
+                if sid != 0 && (unsafe { fn_ivs(sid) }) != 0 {
+                    let cnt_p = unsafe { fn_gsc(sid) }
+                    if cnt_p != 0 {
+                        let cnt = unsafe { ptr_load[u8](builtin.bitcast[i64](cnt_p), 0) }
+                        if cnt > 0 {
+                            let sub_p = unsafe { fn_gsa(sid, builtin.lossy_to[u32](cnt - 1)) }
+                            if sub_p != 0 {
+                                rid = unsafe { ptr_load[u32](builtin.bitcast[i64](sub_p), 0) }
+                            }
+                        }
+                    }
+                }
+            }
+            if buf != 0 { unsafe { pal_free(buf) } }
+        }
+        let _ = unsafe { fn_close(tok) }
+        unsafe { pal_free(boxes) }
+        return rid
+    }
+    let euid_a = pal_sym("", "geteuid")
+    if euid_a == 0 { return 1000 }
+    let fn_euid = pal_dyn_fn[extern "C" fn() -> u32](euid_a)
+    return unsafe { fn_euid() }
+}
+
+@io
+pub fn pal_mux_current_pid() -> u32 {
+    return pal_current_pid()
+}
+
+@io
+pub fn pal_mux_monotonic_ms() -> u64 {
+    return pal_monotonic_ms()
+}
+
+@io
+pub fn pal_mux_sleep_ms(ms: u32) -> void {
+    pal_sleep_ms(ms)
+}
+
+@io
+pub fn pal_mux_random_bytes(out_buf: usize, len: usize) -> bool {
+    return pal_random_bytes(out_buf, len)
+}
+
+@io
+pub fn pal_mux_getenv(name: usize, out_buf: usize, buf_cap: usize) -> usize {
+    return pal_getenv_copy(name, out_buf, buf_cap)
+}
+
+@io
+pub fn pal_mux_setenv(name: usize, value: usize) -> bool {
+    return pal_setenv_cstr(name, value)
+}
+
+@io
+pub fn pal_mux_write_secret_file(path: usize, data: usize, len: usize) -> bool {
+    if path == 0 || data == 0 || len == 0 { return false }
+    if pal_os_kind() == OS_WIN32 {
+        let mode = pal_alloc_cstr("wb")
+        let fp = unsafe { fopen(path, mode) }
+        unsafe { pal_free(mode) }
+        if fp == 0 { return false }
+        let wr = unsafe { fwrite(data, 1, len, fp) }
+        let _ = unsafe { fclose(fp) }
+        return wr == len
+    }
+    // POSIX non-variadic `creat(path, 0600)` + `fchmod(fd, 0600)` + `write` loop.
+    let creat_a = pal_sym("", "creat")
+    let fchmod_a = pal_sym("", "fchmod")
+    let write_a = pal_sym("", "write")
+    let close_a = pal_sym("", "close")
+    if creat_a == 0 || write_a == 0 || close_a == 0 { return false }
+    let fn_creat = pal_dyn_fn[extern "C" fn(usize, u32) -> i32](creat_a)
+    let fn_write = pal_dyn_fn[extern "C" fn(i32, usize, usize) -> i64](write_a)
+    let fn_close = pal_dyn_fn[extern "C" fn(i32) -> i32](close_a)
+    let fd = unsafe { fn_creat(path, 384) } // 0600 = 384
+    if fd < 0 { return false }
+    if fchmod_a != 0 {
+        let fn_fchmod = pal_dyn_fn[extern "C" fn(i32, u32) -> i32](fchmod_a)
+        let _ = unsafe { fn_fchmod(fd, 384) }
+    }
+    let mut off: usize = 0
+    while off < len {
+        let w = unsafe { fn_write(fd, data.wrapping_add(off), len - off) }
+        if w <= 0 {
+            if w < 0 && pal_is_eintr(pal_posix_errno()) { continue }
+            let _ = unsafe { fn_close(fd) }
+            return false
+        }
+        off = off + builtin.lossy_to[usize](w)
+    }
+    let _ = unsafe { fn_close(fd) }
+    return true
+}
+
+@io
+pub fn pal_mux_read_secret_file(path: usize, out_buf: usize, buf_cap: usize) -> i64 {
+    if path == 0 || out_buf == 0 || buf_cap == 0 { return -1 }
+    let mode = pal_alloc_cstr("rb")
+    let fp = unsafe { fopen(path, mode) }
+    unsafe { pal_free(mode) }
+    if fp == 0 { return -1 }
+    let got = unsafe { fread(out_buf, 1, buf_cap, fp) }
+    let _ = unsafe { fclose(fp) }
+    return builtin.lossy_to[i64](got)
+}
+
+@io
+pub fn pal_mux_unlink_file(path: usize) -> void {
+    if path != 0 && (unsafe { ptr_load[u8](builtin.bitcast[i64](path), 0) }) != 0 {
+        let _ = unsafe { remove(path) }
+    }
+}
+
+@io
+fn posix_fill_sockaddr_un(addr_buf: usize, endpoint: usize, ep_len: usize) -> u32 {
+    let os = pal_os_kind()
+    let max_path: usize = if os == OS_MACOS { 103 } else { 107 }
+    if ep_len == 0 || ep_len > max_path { return 0 }
+    let _ = unsafe { memset(addr_buf, 0, 128) }
+    if os == OS_MACOS {
+        unsafe {
+            ptr_store[u8](builtin.bitcast[i64](addr_buf), 0, 106)
+            ptr_store[u8](builtin.bitcast[i64](addr_buf.wrapping_add(1)), 0, 1) // AF_UNIX = 1
+        }
+    } else {
+        unsafe {
+            ptr_store[u16](builtin.bitcast[i64](addr_buf), 0, 1) // AF_UNIX = 1
+        }
+    }
+    let _ = unsafe { memcpy(addr_buf.wrapping_add(2), endpoint, ep_len) }
+    return if os == OS_MACOS { 106 } else { 110 }
+}
+
+@io
+fn win32_arm_pipe(s: usize, first: bool) -> bool {
+    let cnp_a = pal_sym("kernel32.dll", "CreateNamedPipeW")
+    let conn_a = pal_sym("kernel32.dll", "ConnectNamedPipe")
+    let re_a = pal_sym("kernel32.dll", "ResetEvent")
+    let gle_a = pal_sym("kernel32.dll", "GetLastError")
+    let ch_a = pal_sym("kernel32.dll", "CloseHandle")
+    if cnp_a == 0 || conn_a == 0 || re_a == 0 || gle_a == 0 || ch_a == 0 { return false }
+    let fn_cnp = pal_dyn_fn[extern "C" fn(usize, u32, u32, u32, u32, u32, u32, usize) -> usize](cnp_a)
+    let fn_conn = pal_dyn_fn[extern "C" fn(usize, usize) -> i32](conn_a)
+    let fn_re = pal_dyn_fn[extern "C" fn(usize) -> i32](re_a)
+    let fn_gle = pal_dyn_fn[extern "C" fn() -> u32](gle_a)
+    let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+
+    // PIPE_ACCESS_DUPLEX(3) | FILE_FLAG_OVERLAPPED(0x40000000) | optional FILE_FLAG_FIRST_PIPE_INSTANCE(0x00080000)
+    let om: u32 = if first { 0x40080003 } else { 0x40000003 }
+    // PIPE_REJECT_REMOTE_CLIENTS = 0x00000008, PIPE_UNLIMITED_INSTANCES = 255
+    let ep_w = unsafe { ptr_load[usize](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_EP_W)), 0) }
+    let sa = s.wrapping_add(SRV_OFF_SA)
+    let pipe = unsafe { fn_cnp(ep_w, om, 0x00000008, 255, 262144, 262144, 0, sa) }
+    let inv_h = pal_invalid_handle()
+    if pipe == inv_h || pipe == 0 {
+        unsafe { ptr_store[usize](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_PIPE_H)), 0, inv_h) }
+        return false
+    }
+    unsafe { ptr_store[usize](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_PIPE_H)), 0, pipe) }
+    let ev = unsafe { ptr_load[usize](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_EV_H)), 0) }
+    let ov = s.wrapping_add(SRV_OFF_OV)
+    let _ = unsafe { fn_re(ev) }
+    let _ = unsafe { memset(ov, 0, 32) }
+    unsafe { ptr_store[usize](builtin.bitcast[i64](ov.wrapping_add(24)), 0, ev) }
+    let connected = (unsafe { fn_conn(pipe, ov) }) != 0
+    let err = unsafe { fn_gle() }
+    if connected || err == 535 { // ERROR_PIPE_CONNECTED = 535
+        unsafe {
+            ptr_store[u8](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_READY)), 0, 1)
+            ptr_store[u8](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_PENDING)), 0, 0)
+        }
+        return true
+    }
+    if err == 997 { // ERROR_IO_PENDING = 997
+        unsafe {
+            ptr_store[u8](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_READY)), 0, 0)
+            ptr_store[u8](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_PENDING)), 0, 1)
+        }
+        return true
+    }
+    let _ = unsafe { fn_close(pipe) }
+    unsafe { ptr_store[usize](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_PIPE_H)), 0, inv_h) }
+    return false
+}
+
+@io
+pub fn pal_mux_server_destroy(srv: usize) -> void {
+    if srv == 0 { return }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        let ch_a = pal_sym("kernel32.dll", "CloseHandle")
+        let cio_a = pal_sym("kernel32.dll", "CancelIo")
+        let lf_a = pal_sym("kernel32.dll", "LocalFree")
+        let inv_h = pal_invalid_handle()
+        let pipe = unsafe { ptr_load[usize](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_PIPE_H)), 0) }
+        let pending = unsafe { ptr_load[u8](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_PENDING)), 0) }
+        if pipe != 0 && pipe != inv_h {
+            if pending != 0 && cio_a != 0 {
+                let fn_cio = pal_dyn_fn[extern "C" fn(usize) -> i32](cio_a)
+                let _ = unsafe { fn_cio(pipe) }
+            }
+            if ch_a != 0 {
+                let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+                let _ = unsafe { fn_close(pipe) }
+            }
+        }
+        let ev = unsafe { ptr_load[usize](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_EV_H)), 0) }
+        if ev != 0 && ch_a != 0 {
+            let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+            let _ = unsafe { fn_close(ev) }
+        }
+        let dacl = unsafe { ptr_load[usize](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_DACL)), 0) }
+        if dacl != 0 && lf_a != 0 {
+            let fn_lf = pal_dyn_fn[extern "C" fn(usize) -> usize](lf_a)
+            let _ = unsafe { fn_lf(dacl) }
+        }
+        let tok_b = unsafe { ptr_load[usize](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_TOK_BUF)), 0) }
+        let ep_w = unsafe { ptr_load[usize](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_EP_W)), 0) }
+        unsafe {
+            if tok_b != 0 { pal_free(tok_b) }
+            if ep_w != 0 { pal_free(ep_w) }
+            pal_free(srv)
+        }
+        return
+    }
+    let fd = unsafe { ptr_load[i32](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_FD)), 0) }
+    if fd >= 0 {
+        let close_a = pal_sym("", "close")
+        let unlink_a = pal_sym("", "unlink")
+        if close_a != 0 {
+            let fn_close = pal_dyn_fn[extern "C" fn(i32) -> i32](close_a)
+            let _ = unsafe { fn_close(fd) }
+        }
+        if unlink_a != 0 {
+            let fn_unlink = pal_dyn_fn[extern "C" fn(usize) -> i32](unlink_a)
+            let _ = unsafe { fn_unlink(srv.wrapping_add(SRV_OFF_EP_U8)) }
+        }
+    }
+    unsafe { pal_free(srv) }
+}
+
+@io
+pub fn pal_mux_server_listen(endpoint: usize) -> usize {
+    if endpoint == 0 || (unsafe { ptr_load[u8](builtin.bitcast[i64](endpoint), 0) }) == 0 {
+        return 0
+    }
+    let ep_len = unsafe { pal_strlen(endpoint) }
+    let os = pal_os_kind()
+    if os == OS_WIN32 {
+        if ep_len >= 250 { return 0 }
+        let gcp_a = pal_sym("kernel32.dll", "GetCurrentProcess")
+        let cew_a = pal_sym("kernel32.dll", "CreateEventW")
+        let ch_a = pal_sym("kernel32.dll", "CloseHandle")
+        let opt_a = pal_sym("advapi32.dll", "OpenProcessToken")
+        let gti_a = pal_sym("advapi32.dll", "GetTokenInformation")
+        let sea_a = pal_sym("advapi32.dll", "SetEntriesInAclW")
+        let isd_a = pal_sym("advapi32.dll", "InitializeSecurityDescriptor")
+        let sdd_a = pal_sym("advapi32.dll", "SetSecurityDescriptorDacl")
+        if gcp_a == 0 || cew_a == 0 || ch_a == 0 || opt_a == 0 || gti_a == 0 || sea_a == 0 || isd_a == 0 || sdd_a == 0 {
+            return 0
+        }
+        let fn_gcp = pal_dyn_fn[extern "C" fn() -> usize](gcp_a)
+        let fn_cew = pal_dyn_fn[extern "C" fn(usize, i32, i32, usize) -> usize](cew_a)
+        let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+        let fn_opt = pal_dyn_fn[extern "C" fn(usize, u32, usize) -> i32](opt_a)
+        let fn_gti = pal_dyn_fn[extern "C" fn(usize, u32, usize, u32, usize) -> i32](gti_a)
+        let fn_sea = pal_dyn_fn[extern "C" fn(u32, usize, usize, usize) -> u32](sea_a)
+        let fn_isd = pal_dyn_fn[extern "C" fn(usize, u32) -> i32](isd_a)
+        let fn_sdd = pal_dyn_fn[extern "C" fn(usize, i32, usize, i32) -> i32](sdd_a)
+
+        let s = unsafe { pal_calloc(1, SRV_BYTES) }
+        if s == 0 { return 0 }
+        let inv_h = pal_invalid_handle()
+        let (ep_w, _) = pal_utf8_to_wide_alloc(endpoint, -1)
+        let ev = unsafe { fn_cew(0, 1, 0, 0) }
+        unsafe {
+            ptr_store[u32](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_OS)), 0, OS_WIN32)
+            ptr_store[usize](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_PIPE_H)), 0, inv_h)
+            ptr_store[usize](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_EP_W)), 0, ep_w)
+            ptr_store[usize](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_EV_H)), 0, ev)
+        }
+        let boxes = unsafe { pal_calloc(2, 8) }
+        if ep_w == 0 || ev == 0 || (unsafe { fn_opt(fn_gcp(), 8, boxes) }) == 0 {
+            unsafe { pal_free(boxes) }
+            pal_mux_server_destroy(s)
+            return 0
+        }
+        let tok = unsafe { ptr_load[usize](builtin.bitcast[i64](boxes), 0) }
+        let need_p = boxes.wrapping_add(8)
+        let _ = unsafe { fn_gti(tok, 1, 0, 0, need_p) }
+        let need = unsafe { ptr_load[u32](builtin.bitcast[i64](need_p), 0) }
+        let tok_buf = unsafe { pal_calloc(if need > 0 { builtin.lossy_to[usize](need) } else { 64 }, 1) }
+        unsafe { ptr_store[usize](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_TOK_BUF)), 0, tok_buf) }
+        let ok_tok = tok_buf != 0 && (unsafe { fn_gti(tok, 1, tok_buf, need, need_p) }) != 0
+        let _ = unsafe { fn_close(tok) }
+        unsafe { pal_free(boxes) }
+        if !ok_tok {
+            pal_mux_server_destroy(s)
+            return 0
+        }
+        let sid = unsafe { ptr_load[usize](builtin.bitcast[i64](tok_buf), 0) }
+        // EXPLICIT_ACCESS_W on Win64 (48 bytes):
+        //   0:  grfAccessPermissions (u32 = GENERIC_READ|GENERIC_WRITE = 0xC0000000)
+        //   4:  grfAccessMode (u32 = SET_ACCESS = 2)
+        //   8:  grfInheritance (u32 = 0)
+        //   16: Trustee.pMultipleTrustee (usize = 0)
+        //   24: Trustee.MultipleTrusteeOperation (u32 = 0)
+        //   28: Trustee.TrusteeForm (u32 = TRUSTEE_IS_SID = 0)
+        //   32: Trustee.TrusteeType (u32 = TRUSTEE_IS_USER = 1)
+        //   40: Trustee.ptstrName (usize = sid)
+        let ea = unsafe { pal_calloc(1, 48) }
+        unsafe {
+            ptr_store[u32](builtin.bitcast[i64](ea), 0, 0xC0000000)
+            ptr_store[u32](builtin.bitcast[i64](ea.wrapping_add(4)), 0, 2)
+            ptr_store[u32](builtin.bitcast[i64](ea.wrapping_add(32)), 0, 1)
+            ptr_store[usize](builtin.bitcast[i64](ea.wrapping_add(40)), 0, sid)
+        }
+        let sd = s.wrapping_add(SRV_OFF_SD)
+        let sa = s.wrapping_add(SRV_OFF_SA)
+        let dacl_slot = s.wrapping_add(SRV_OFF_DACL)
+        unsafe {
+            ptr_store[u32](builtin.bitcast[i64](sa), 0, 24)
+            ptr_store[usize](builtin.bitcast[i64](sa.wrapping_add(8)), 0, sd)
+        }
+        let acl_ok = (unsafe { fn_sea(1, ea, 0, dacl_slot) }) == 0
+        unsafe { pal_free(ea) }
+        let dacl = unsafe { ptr_load[usize](builtin.bitcast[i64](dacl_slot), 0) }
+        if !acl_ok || (unsafe { fn_isd(sd, 1) }) == 0 || (unsafe { fn_sdd(sd, 1, dacl, 0) }) == 0 || !win32_arm_pipe(s, true) {
+            pal_mux_server_destroy(s)
+            return 0
+        }
+        return s
+    }
+
+    // POSIX AF_UNIX 0600 listener
+    let max_path: usize = if os == OS_MACOS { 103 } else { 107 }
+    if ep_len >= max_path { return 0 }
+    pal_ignore_sigpipe()
+
+    let mkdir_a = pal_sym("", "mkdir")
+    let rl_a = pal_sym("", "readlink")
+    let opendir_a = pal_sym("", "opendir")
+    let closedir_a = pal_sym("", "closedir")
+    let chmod_a = pal_sym("", "chmod")
+    let unlink_a = pal_sym("", "unlink")
+    let socket_a = pal_sym("", "socket")
+    let umask_a = pal_sym("", "umask")
+    let bind_a = pal_sym("", "bind")
+    let listen_a = pal_sym("", "listen")
+    if mkdir_a == 0 || rl_a == 0 || opendir_a == 0 || closedir_a == 0 || chmod_a == 0 ||
+       unlink_a == 0 || socket_a == 0 || umask_a == 0 || bind_a == 0 || listen_a == 0 {
+        return 0
+    }
+    let fn_mkdir = pal_dyn_fn[extern "C" fn(usize, u32) -> i32](mkdir_a)
+    let fn_rl = pal_dyn_fn[extern "C" fn(usize, usize, usize) -> i64](rl_a)
+    let fn_opendir = pal_dyn_fn[extern "C" fn(usize) -> usize](opendir_a)
+    let fn_closedir = pal_dyn_fn[extern "C" fn(usize) -> i32](closedir_a)
+    let fn_chmod = pal_dyn_fn[extern "C" fn(usize, u32) -> i32](chmod_a)
+    let fn_unlink = pal_dyn_fn[extern "C" fn(usize) -> i32](unlink_a)
+    let fn_socket = pal_dyn_fn[extern "C" fn(i32, i32, i32) -> i32](socket_a)
+    let fn_umask = pal_dyn_fn[extern "C" fn(u32) -> u32](umask_a)
+    let fn_bind = pal_dyn_fn[extern "C" fn(i32, usize, u32) -> i32](bind_a)
+    let fn_listen = pal_dyn_fn[extern "C" fn(i32, i32) -> i32](listen_a)
+
+    let s = unsafe { pal_calloc(1, SRV_BYTES) }
+    if s == 0 { return 0 }
+    unsafe {
+        ptr_store[u32](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_OS)), 0, os)
+        ptr_store[i32](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_FD)), 0, -1)
+        let _ = memcpy(s.wrapping_add(SRV_OFF_EP_U8), endpoint, ep_len + 1)
+    }
+
+    // Find last '/' in endpoint to verify parent directory security (0700, non-symlink, real dir, owned by effective UID).
+    let mut last_slash: i64 = -1
+    let mut idx: usize = 0
+    while idx < ep_len {
+        if (unsafe { ptr_load[u8](builtin.bitcast[i64](endpoint.wrapping_add(idx)), 0) }) == 47 {
+            last_slash = builtin.lossy_to[i64](idx)
+        }
+        idx = idx + 1
+    }
+    if last_slash > 0 && last_slash < 240 {
+        let dlen = builtin.lossy_to[usize](last_slash)
+        let dir_c = unsafe { pal_calloc(256, 1) }
+        let _ = unsafe { memcpy(dir_c, endpoint, dlen) }
+        let _ = unsafe { fn_mkdir(dir_c, 448) } // 0700
+        let rl_buf = dir_c.wrapping_add(248)
+        let is_symlink = (unsafe { fn_rl(dir_c, rl_buf, 4) }) >= 0
+        let d_ptr = if !is_symlink { unsafe { fn_opendir(dir_c) } } else { 0 }
+        if d_ptr != 0 { let _ = unsafe { fn_closedir(d_ptr) } }
+        // Note: skip chmod(0700) on shared sticky system roots like "/tmp" or "/var/tmp";
+        // enforce chmod(0700) ownership check on private socket subdirectories!
+        let is_sys_tmp = (dlen == 4 &&
+            (unsafe { ptr_load[u8](builtin.bitcast[i64](dir_c), 0) }) == 47 &&
+            (unsafe { ptr_load[u8](builtin.bitcast[i64](dir_c.wrapping_add(1)), 0) }) == 116 &&
+            (unsafe { ptr_load[u8](builtin.bitcast[i64](dir_c.wrapping_add(2)), 0) }) == 109 &&
+            (unsafe { ptr_load[u8](builtin.bitcast[i64](dir_c.wrapping_add(3)), 0) }) == 112)
+        let owner_ok = is_sys_tmp || ((unsafe { fn_chmod(dir_c, 448) }) == 0)
+        unsafe { pal_free(dir_c) }
+        if is_symlink || d_ptr == 0 || !owner_ok {
+            pal_mux_server_destroy(s)
+            return 0
+        }
+    }
+
+    let _ = unsafe { fn_unlink(endpoint) }
+    let fd = unsafe { fn_socket(1, 1, 0) } // AF_UNIX=1, SOCK_STREAM=1
+    if fd < 0 {
+        pal_mux_server_destroy(s)
+        return 0
+    }
+    unsafe { ptr_store[i32](builtin.bitcast[i64](s.wrapping_add(SRV_OFF_FD)), 0, fd) }
+    let addr = unsafe { pal_calloc(1, 128) }
+    let alen = posix_fill_sockaddr_un(addr, endpoint, ep_len)
+    let old_mask = unsafe { fn_umask(63) } // 0077
+    let b_rc = unsafe { fn_bind(fd, addr, alen) }
+    let _ = unsafe { fn_umask(old_mask) }
+    unsafe { pal_free(addr) }
+    if b_rc != 0 || (unsafe { fn_chmod(endpoint, 384) }) != 0 || (unsafe { fn_listen(fd, 16) }) != 0 {
+        pal_mux_server_destroy(s)
+        return 0
+    }
+    return s
+}
+
+@io
+pub fn pal_mux_server_accept(
+    srv: usize,
+    timeout_ms: u32,
+    out_peer_uid: usize,
+    out_peer_pid: usize,
+) -> usize {
+    if srv == 0 { return 0 }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        let wf_a = pal_sym("kernel32.dll", "WaitForSingleObject")
+        let gor_a = pal_sym("kernel32.dll", "GetOverlappedResult")
+        let gpid_a = pal_sym("kernel32.dll", "GetNamedPipeClientProcessId")
+        let disc_a = pal_sym("kernel32.dll", "DisconnectNamedPipe")
+        let cew_a = pal_sym("kernel32.dll", "CreateEventW")
+        let ch_a = pal_sym("kernel32.dll", "CloseHandle")
+        if wf_a == 0 || gor_a == 0 || gpid_a == 0 || disc_a == 0 || cew_a == 0 || ch_a == 0 { return 0 }
+        let fn_wait = pal_dyn_fn[extern "C" fn(usize, u32) -> u32](wf_a)
+        let fn_gor = pal_dyn_fn[extern "C" fn(usize, usize, usize, i32) -> i32](gor_a)
+        let fn_gpid = pal_dyn_fn[extern "C" fn(usize, usize) -> i32](gpid_a)
+        let fn_disc = pal_dyn_fn[extern "C" fn(usize) -> i32](disc_a)
+        let fn_cew = pal_dyn_fn[extern "C" fn(usize, i32, i32, usize) -> usize](cew_a)
+        let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+
+        let inv_h = pal_invalid_handle()
+        let mut pipe = unsafe { ptr_load[usize](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_PIPE_H)), 0) }
+        if (pipe == inv_h || pipe == 0) && !win32_arm_pipe(srv, false) { return 0 }
+        pipe = unsafe { ptr_load[usize](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_PIPE_H)), 0) }
+        let ready = unsafe { ptr_load[u8](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_READY)), 0) }
+        if ready == 0 {
+            let pending = unsafe { ptr_load[u8](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_PENDING)), 0) }
+            let ev = unsafe { ptr_load[usize](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_EV_H)), 0) }
+            let dummy = unsafe { pal_calloc(1, 8) }
+            let ok_w = pending != 0 && (unsafe { fn_wait(ev, timeout_ms) }) == 0 &&
+                       (unsafe { fn_gor(pipe, srv.wrapping_add(SRV_OFF_OV), dummy, 0) }) != 0
+            unsafe { pal_free(dummy) }
+            if !ok_w { return 0 }
+            unsafe {
+                ptr_store[u8](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_PENDING)), 0, 0)
+                ptr_store[u8](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_READY)), 0, 1)
+            }
+        }
+        let acc = pipe
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_PIPE_H)), 0, inv_h)
+            ptr_store[u8](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_READY)), 0, 0)
+        }
+        let _ = win32_arm_pipe(srv, false)
+        let pid_box = unsafe { pal_calloc(1, 8) }
+        let ok_pid = (unsafe { fn_gpid(acc, pid_box) }) != 0
+        let cpid = unsafe { ptr_load[u32](builtin.bitcast[i64](pid_box), 0) }
+        unsafe { pal_free(pid_box) }
+        if !ok_pid || cpid == 0 {
+            let _ = unsafe { fn_disc(acc) }
+            let _ = unsafe { fn_close(acc) }
+            return 0
+        }
+        let c = unsafe { pal_calloc(1, CONN_BYTES) }
+        let cev = if c != 0 { unsafe { fn_cew(0, 1, 0, 0) } } else { 0 }
+        if c == 0 || cev == 0 {
+            let _ = unsafe { fn_disc(acc) }
+            let _ = unsafe { fn_close(acc) }
+            if c != 0 { unsafe { pal_free(c) } }
+            return 0
+        }
+        unsafe {
+            ptr_store[u32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OS)), 0, OS_WIN32)
+            ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_ALIVE)), 0, 1)
+            ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OWNS)), 0, 1)
+            ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OVERLAPPED)), 0, 1)
+            ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_SRV_PIPE)), 0, 1)
+            ptr_store[usize](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_IN_H)), 0, acc)
+            ptr_store[usize](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OUT_H)), 0, acc)
+            ptr_store[usize](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_EV_H)), 0, cev)
+            if out_peer_uid != 0 { ptr_store[u32](builtin.bitcast[i64](out_peer_uid), 0, pal_mux_current_uid()) }
+            if out_peer_pid != 0 { ptr_store[u32](builtin.bitcast[i64](out_peer_pid), 0, cpid) }
+        }
+        return c
+    }
+
+    let poll_a = pal_sym("", "poll")
+    let accept_a = pal_sym("", "accept")
+    let close_a = pal_sym("", "close")
+    if poll_a == 0 || accept_a == 0 || close_a == 0 { return 0 }
+    let fn_poll = pal_dyn_fn[extern "C" fn(usize, u64, i32) -> i32](poll_a)
+    let fn_accept = pal_dyn_fn[extern "C" fn(i32, usize, usize) -> i32](accept_a)
+    let fn_close = pal_dyn_fn[extern "C" fn(i32) -> i32](close_a)
+
+    let lfd = unsafe { ptr_load[i32](builtin.bitcast[i64](srv.wrapping_add(SRV_OFF_FD)), 0) }
+    if lfd < 0 { return 0 }
+    let pfd = unsafe { pal_calloc(1, 16) }
+    unsafe {
+        ptr_store[i32](builtin.bitcast[i64](pfd), 0, lfd)
+        ptr_store[i16](builtin.bitcast[i64](pfd.wrapping_add(4)), 0, 1) // POLLIN = 1
+    }
+    let prc = unsafe { fn_poll(pfd, 1, builtin.lossy_to[i32](timeout_ms)) }
+    let rev = unsafe { ptr_load[i16](builtin.bitcast[i64](pfd.wrapping_add(6)), 0) }
+    unsafe { pal_free(pfd) }
+    if prc <= 0 || ((rev & 1) == 0) { return 0 }
+
+    let cfd = unsafe { fn_accept(lfd, 0, 0) }
+    if cfd < 0 { return 0 }
+    let puid = pal_mux_current_uid()
+    let mut ppid: u32 = 0
+    if os == OS_LINUX {
+        let gso_a = pal_sym("", "getsockopt")
+        if gso_a != 0 {
+            let fn_gso = pal_dyn_fn[extern "C" fn(i32, i32, i32, usize, usize) -> i32](gso_a)
+            let cr = unsafe { pal_calloc(1, 24) }
+            let cl_p = cr.wrapping_add(16)
+            unsafe { ptr_store[u32](builtin.bitcast[i64](cl_p), 0, 12) }
+            // SOL_SOCKET = 1, SO_PEERCRED = 17 on Linux
+            let ok_cr = (unsafe { fn_gso(cfd, 1, 17, cr, cl_p) }) == 0
+            let cr_pid = unsafe { ptr_load[u32](builtin.bitcast[i64](cr), 0) }
+            let cr_uid = unsafe { ptr_load[u32](builtin.bitcast[i64](cr.wrapping_add(4)), 0) }
+            unsafe { pal_free(cr) }
+            if !ok_cr || cr_uid != puid {
+                let _ = unsafe { fn_close(cfd) }
+                return 0
+            }
+            ppid = cr_pid
+        }
+    } else if os == OS_MACOS {
+        let gpe_a = pal_sym("", "getpeereid")
+        if gpe_a != 0 {
+            let fn_gpe = pal_dyn_fn[extern "C" fn(i32, usize, usize) -> i32](gpe_a)
+            let ug = unsafe { pal_calloc(2, 4) }
+            let ok_pe = (unsafe { fn_gpe(cfd, ug, ug.wrapping_add(4)) }) == 0
+            let eu = unsafe { ptr_load[u32](builtin.bitcast[i64](ug), 0) }
+            unsafe { pal_free(ug) }
+            if !ok_pe || eu != puid {
+                let _ = unsafe { fn_close(cfd) }
+                return 0
+            }
+        }
+    }
+
+    let c = unsafe { pal_calloc(1, CONN_BYTES) }
+    if c == 0 {
+        let _ = unsafe { fn_close(cfd) }
+        return 0
+    }
+    unsafe {
+        ptr_store[u32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OS)), 0, os)
+        ptr_store[i32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_IN_FD)), 0, cfd)
+        ptr_store[i32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OUT_FD)), 0, cfd)
+        ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_ALIVE)), 0, 1)
+        ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OWNS)), 0, 1)
+        if out_peer_uid != 0 { ptr_store[u32](builtin.bitcast[i64](out_peer_uid), 0, puid) }
+        if out_peer_pid != 0 { ptr_store[u32](builtin.bitcast[i64](out_peer_pid), 0, ppid) }
+    }
+    return c
+}
+
+@io
+pub fn pal_mux_client_connect(endpoint: usize, timeout_ms: u32) -> usize {
+    if endpoint == 0 || (unsafe { ptr_load[u8](builtin.bitcast[i64](endpoint), 0) }) == 0 {
+        return 0
+    }
+    let os = pal_os_kind()
+    if os == OS_WIN32 {
+        let cfw_a = pal_sym("kernel32.dll", "CreateFileW")
+        let wnp_a = pal_sym("kernel32.dll", "WaitNamedPipeW")
+        let gle_a = pal_sym("kernel32.dll", "GetLastError")
+        let cew_a = pal_sym("kernel32.dll", "CreateEventW")
+        let ch_a = pal_sym("kernel32.dll", "CloseHandle")
+        if cfw_a == 0 || gle_a == 0 || cew_a == 0 || ch_a == 0 { return 0 }
+        let fn_cfw = pal_dyn_fn[extern "C" fn(usize, u32, u32, usize, u32, u32, usize) -> usize](cfw_a)
+        let fn_gle = pal_dyn_fn[extern "C" fn() -> u32](gle_a)
+        let fn_cew = pal_dyn_fn[extern "C" fn(usize, i32, i32, usize) -> usize](cew_a)
+        let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+
+        let (wp, _) = pal_utf8_to_wide_alloc(endpoint, -1)
+        if wp == 0 { return 0 }
+        let inv_h = pal_invalid_handle()
+        let t0 = pal_monotonic_ms()
+        let mut h = inv_h
+        while true {
+            // GENERIC_READ|GENERIC_WRITE = 0xC0000000, OPEN_EXISTING = 3, FILE_FLAG_OVERLAPPED = 0x40000000
+            h = unsafe { fn_cfw(wp, 0xC0000000, 0, 0, 3, 0x40000000, 0) }
+            if (h != inv_h && h != 0) || (pal_monotonic_ms() - t0 >= builtin.lossy_to[u64](timeout_ms)) { break }
+            if (unsafe { fn_gle() }) == 231 && wnp_a != 0 { // ERROR_PIPE_BUSY = 231
+                let fn_wnp = pal_dyn_fn[extern "C" fn(usize, u32) -> i32](wnp_a)
+                let _ = unsafe { fn_wnp(wp, 20) }
+            } else {
+                pal_sleep_ms(5)
+            }
+        }
+        unsafe { pal_free(wp) }
+        if h == inv_h || h == 0 { return 0 }
+        let c = unsafe { pal_calloc(1, CONN_BYTES) }
+        let ev = if c != 0 { unsafe { fn_cew(0, 1, 0, 0) } } else { 0 }
+        if c == 0 || ev == 0 {
+            let _ = unsafe { fn_close(h) }
+            if c != 0 { unsafe { pal_free(c) } }
+            return 0
+        }
+        unsafe {
+            ptr_store[u32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OS)), 0, OS_WIN32)
+            ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_ALIVE)), 0, 1)
+            ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OWNS)), 0, 1)
+            ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OVERLAPPED)), 0, 1)
+            ptr_store[usize](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_IN_H)), 0, h)
+            ptr_store[usize](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OUT_H)), 0, h)
+            ptr_store[usize](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_EV_H)), 0, ev)
+        }
+        return c
+    }
+
+    let ep_len = unsafe { pal_strlen(endpoint) }
+    let max_path: usize = if os == OS_MACOS { 103 } else { 107 }
+    if ep_len >= max_path { return 0 }
+    pal_ignore_sigpipe()
+    let socket_a = pal_sym("", "socket")
+    let conn_a = pal_sym("", "connect")
+    let close_a = pal_sym("", "close")
+    if socket_a == 0 || conn_a == 0 || close_a == 0 { return 0 }
+    let fn_socket = pal_dyn_fn[extern "C" fn(i32, i32, i32) -> i32](socket_a)
+    let fn_connect = pal_dyn_fn[extern "C" fn(i32, usize, u32) -> i32](conn_a)
+    let fn_close = pal_dyn_fn[extern "C" fn(i32) -> i32](close_a)
+
+    let addr = unsafe { pal_calloc(1, 128) }
+    let alen = posix_fill_sockaddr_un(addr, endpoint, ep_len)
+    let mut waited: u32 = 0
+    while true {
+        let fd = unsafe { fn_socket(1, 1, 0) }
+        if fd >= 0 && (unsafe { fn_connect(fd, addr, alen) }) == 0 {
+            unsafe { pal_free(addr) }
+            let c = unsafe { pal_calloc(1, CONN_BYTES) }
+            if c == 0 {
+                let _ = unsafe { fn_close(fd) }
+                return 0
+            }
+            unsafe {
+                ptr_store[u32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OS)), 0, os)
+                ptr_store[i32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_IN_FD)), 0, fd)
+                ptr_store[i32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OUT_FD)), 0, fd)
+                ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_ALIVE)), 0, 1)
+                ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OWNS)), 0, 1)
+            }
+            return c
+        }
+        if fd >= 0 { let _ = unsafe { fn_close(fd) } }
+        if waited >= timeout_ms {
+            unsafe { pal_free(addr) }
+            return 0
+        }
+        pal_sleep_ms(5)
+        waited = waited + 5
+    }
+    return 0
+}
+
+@io
+pub fn pal_mux_wrap_os_pipes(in_h_or_fd: usize, out_h_or_fd: usize) -> usize {
+    let os = pal_os_kind()
+    if os != OS_WIN32 { pal_ignore_sigpipe() }
+    let c = unsafe { pal_calloc(1, CONN_BYTES) }
+    if c == 0 { return 0 }
+    unsafe {
+        ptr_store[u32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OS)), 0, os)
+        ptr_store[u8](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_ALIVE)), 0, 1)
+        if os == OS_WIN32 {
+            ptr_store[usize](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_IN_H)), 0, in_h_or_fd)
+            ptr_store[usize](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OUT_H)), 0, out_h_or_fd)
+        } else {
+            ptr_store[i32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_IN_FD)), 0, builtin.lossy_to[i32](in_h_or_fd))
+            ptr_store[i32](builtin.bitcast[i64](c.wrapping_add(CONN_OFF_OUT_FD)), 0, builtin.lossy_to[i32](out_h_or_fd))
+        }
+    }
+    return c
+}
+
+@io
+pub fn pal_mux_wrap_stdio() -> usize {
+    if pal_os_kind() == OS_WIN32 {
+        let gsh_a = pal_sym("kernel32.dll", "GetStdHandle")
+        if gsh_a == 0 { return 0 }
+        let fn_gsh = pal_dyn_fn[extern "C" fn(u32) -> usize](gsh_a)
+        let sm_a = pal_sym("ucrtbase.dll", "_setmode")
+        if sm_a != 0 {
+            let fn_sm = pal_dyn_fn[extern "C" fn(i32, i32) -> i32](sm_a)
+            let _ = unsafe { fn_sm(0, 0x8000) } // _O_BINARY = 0x8000
+            let _ = unsafe { fn_sm(1, 0x8000) }
+        }
+        let inv_h = pal_invalid_handle()
+        let hi = unsafe { fn_gsh(0xFFFFFFF6) } // STD_INPUT_HANDLE (-10)
+        let ho = unsafe { fn_gsh(0xFFFFFFF5) } // STD_OUTPUT_HANDLE (-11)
+        if hi == 0 || hi == inv_h || ho == 0 || ho == inv_h { return 0 }
+        return pal_mux_wrap_os_pipes(hi, ho)
+    }
+    return pal_mux_wrap_os_pipes(0, 1)
+}
+
+@io
+pub fn pal_mux_conn_close(conn: usize) -> void {
+    if conn == 0 { return }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_OS)), 0) }
+    let owns = unsafe { ptr_load[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_OWNS)), 0) }
+    if os == OS_WIN32 {
+        let ch_a = pal_sym("kernel32.dll", "CloseHandle")
+        let ffb_a = pal_sym("kernel32.dll", "FlushFileBuffers")
+        let disc_a = pal_sym("kernel32.dll", "DisconnectNamedPipe")
+        let inv_h = pal_invalid_handle()
+        let in_h = unsafe { ptr_load[usize](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_IN_H)), 0) }
+        let srv_p = unsafe { ptr_load[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_SRV_PIPE)), 0) }
+        if owns != 0 && in_h != 0 && in_h != inv_h {
+            if srv_p != 0 {
+                if ffb_a != 0 {
+                    let fn_ffb = pal_dyn_fn[extern "C" fn(usize) -> i32](ffb_a)
+                    let _ = unsafe { fn_ffb(in_h) }
+                }
+                if disc_a != 0 {
+                    let fn_disc = pal_dyn_fn[extern "C" fn(usize) -> i32](disc_a)
+                    let _ = unsafe { fn_disc(in_h) }
+                }
+            }
+            if ch_a != 0 {
+                let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+                let _ = unsafe { fn_close(in_h) }
+            }
+        }
+        let ev = unsafe { ptr_load[usize](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_EV_H)), 0) }
+        if ev != 0 && ch_a != 0 {
+            let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+            let _ = unsafe { fn_close(ev) }
+        }
+        unsafe { pal_free(conn) }
+        return
+    }
+    let in_fd = unsafe { ptr_load[i32](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_IN_FD)), 0) }
+    if owns != 0 && in_fd >= 0 {
+        let close_a = pal_sym("", "close")
+        if close_a != 0 {
+            let fn_close = pal_dyn_fn[extern "C" fn(i32) -> i32](close_a)
+            let _ = unsafe { fn_close(in_fd) }
+        }
+    }
+    unsafe { pal_free(conn) }
+}
+
+@io
+pub fn pal_mux_conn_is_alive(conn: usize) -> bool {
+    if conn == 0 { return false }
+    return (unsafe { ptr_load[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0) }) != 0
+}
+
+@io
+pub fn pal_mux_conn_poll_readable(conn: usize, timeout_ms: u32) -> i32 {
+    if !pal_mux_conn_is_alive(conn) { return -1 }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        let pnp_a = pal_sym("kernel32.dll", "PeekNamedPipe")
+        if pnp_a == 0 { return -1 }
+        let fn_pnp = pal_dyn_fn[extern "C" fn(usize, usize, u32, usize, usize, usize) -> i32](pnp_a)
+        let in_h = unsafe { ptr_load[usize](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_IN_H)), 0) }
+        let avail_box = unsafe { pal_calloc(1, 8) }
+        let t0 = pal_monotonic_ms()
+        while true {
+            unsafe { ptr_store[u32](builtin.bitcast[i64](avail_box), 0, 0) }
+            if (unsafe { fn_pnp(in_h, 0, 0, 0, avail_box, 0) }) == 0 {
+                unsafe {
+                    pal_free(avail_box)
+                    ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0)
+                }
+                return -1
+            }
+            if (unsafe { ptr_load[u32](builtin.bitcast[i64](avail_box), 0) }) > 0 {
+                unsafe { pal_free(avail_box) }
+                return 1
+            }
+            if pal_monotonic_ms() - t0 >= builtin.lossy_to[u64](timeout_ms) {
+                unsafe { pal_free(avail_box) }
+                return 0
+            }
+            pal_sleep_ms(1)
+        }
+        return 0
+    }
+
+    let poll_a = pal_sym("", "poll")
+    if poll_a == 0 { return -1 }
+    let fn_poll = pal_dyn_fn[extern "C" fn(usize, u64, i32) -> i32](poll_a)
+    let in_fd = unsafe { ptr_load[i32](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_IN_FD)), 0) }
+    let pfd = unsafe { pal_calloc(1, 16) }
+    unsafe {
+        ptr_store[i32](builtin.bitcast[i64](pfd), 0, in_fd)
+        ptr_store[i16](builtin.bitcast[i64](pfd.wrapping_add(4)), 0, 1) // POLLIN
+    }
+    let rc = unsafe { fn_poll(pfd, 1, builtin.lossy_to[i32](timeout_ms)) }
+    let rev = unsafe { ptr_load[i16](builtin.bitcast[i64](pfd.wrapping_add(6)), 0) }
+    unsafe { pal_free(pfd) }
+    if rc < 0 {
+        if pal_is_eintr(pal_posix_errno()) { return 0 }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0) }
+        return -1
+    }
+    if rc == 0 { return 0 }
+    // POLLERR=0x08, POLLHUP=0x10, POLLNVAL=0x20
+    if ((rev & 0x28) != 0) && ((rev & 1) == 0) {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0) }
+        return -1
+    }
+    return if (rev & 0x11) != 0 { 1 } else { 0 }
+}
+
+@io
+pub fn pal_mux_conn_write_all(conn: usize, data: usize, len: usize) -> bool {
+    if !pal_mux_conn_is_alive(conn) || (len > 0 && data == 0) { return false }
+    if len == 0 { return true }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        let wf_a = pal_sym("kernel32.dll", "WriteFile")
+        let re_a = pal_sym("kernel32.dll", "ResetEvent")
+        let gle_a = pal_sym("kernel32.dll", "GetLastError")
+        let gor_a = pal_sym("kernel32.dll", "GetOverlappedResult")
+        if wf_a == 0 || re_a == 0 || gle_a == 0 || gor_a == 0 { return false }
+        let fn_wf = pal_dyn_fn[extern "C" fn(usize, usize, u32, usize, usize) -> i32](wf_a)
+        let fn_re = pal_dyn_fn[extern "C" fn(usize) -> i32](re_a)
+        let fn_gle = pal_dyn_fn[extern "C" fn() -> u32](gle_a)
+        let fn_gor = pal_dyn_fn[extern "C" fn(usize, usize, usize, i32) -> i32](gor_a)
+
+        let out_h = unsafe { ptr_load[usize](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_OUT_H)), 0) }
+        let ev = unsafe { ptr_load[usize](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_EV_H)), 0) }
+        let ov_flag = (unsafe { ptr_load[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_OVERLAPPED)), 0) }) != 0
+        let scratch = unsafe { pal_calloc(1, 48) }
+        let ov = scratch
+        let wr_p = scratch.wrapping_add(32)
+        let mut off: usize = 0
+        while off < len {
+            let rem = len - off
+            let chunk: u32 = if rem > 1048576 { 1048576 } else { builtin.lossy_to[u32](rem) }
+            unsafe { ptr_store[u32](builtin.bitcast[i64](wr_p), 0, 0) }
+            if ov_flag {
+                let _ = unsafe { memset(ov, 0, 32) }
+                let _ = unsafe { fn_re(ev) }
+                unsafe { ptr_store[usize](builtin.bitcast[i64](ov.wrapping_add(24)), 0, ev) }
+                if (unsafe { fn_wf(out_h, data.wrapping_add(off), chunk, wr_p, ov) }) == 0 {
+                    if (unsafe { fn_gle() }) != 997 || (unsafe { fn_gor(out_h, ov, wr_p, 1) }) == 0 {
+                        unsafe {
+                            pal_free(scratch)
+                            ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0)
+                        }
+                        return false
+                    }
+                }
+            } else if (unsafe { fn_wf(out_h, data.wrapping_add(off), chunk, wr_p, 0) }) == 0 {
+                unsafe {
+                    pal_free(scratch)
+                    ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0)
+                }
+                return false
+            }
+            let wr = unsafe { ptr_load[u32](builtin.bitcast[i64](wr_p), 0) }
+            if wr == 0 {
+                unsafe {
+                    pal_free(scratch)
+                    ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0)
+                }
+                return false
+            }
+            off = off + builtin.lossy_to[usize](wr)
+        }
+        unsafe { pal_free(scratch) }
+        return true
+    }
+
+    let write_a = pal_sym("", "write")
+    if write_a == 0 { return false }
+    let fn_write = pal_dyn_fn[extern "C" fn(i32, usize, usize) -> i64](write_a)
+    let out_fd = unsafe { ptr_load[i32](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_OUT_FD)), 0) }
+    let mut off: usize = 0
+    while off < len {
+        let w = unsafe { fn_write(out_fd, data.wrapping_add(off), len - off) }
+        if w <= 0 {
+            if w < 0 && pal_is_eintr(pal_posix_errno()) { continue }
+            unsafe { ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0) }
+            return false
+        }
+        off = off + builtin.lossy_to[usize](w)
+    }
+    return true
+}
+
+@io
+pub fn pal_mux_conn_read_exact(conn: usize, out_buf: usize, len: usize, timeout_ms: u32) -> bool {
+    if !pal_mux_conn_is_alive(conn) || (len > 0 && out_buf == 0) { return false }
+    if len == 0 { return true }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        let rf_a = pal_sym("kernel32.dll", "ReadFile")
+        let re_a = pal_sym("kernel32.dll", "ResetEvent")
+        let gle_a = pal_sym("kernel32.dll", "GetLastError")
+        let wf_a = pal_sym("kernel32.dll", "WaitForSingleObject")
+        let cio_a = pal_sym("kernel32.dll", "CancelIoEx")
+        let gor_a = pal_sym("kernel32.dll", "GetOverlappedResult")
+        if rf_a == 0 || re_a == 0 || gle_a == 0 || wf_a == 0 || gor_a == 0 { return false }
+        let fn_rf = pal_dyn_fn[extern "C" fn(usize, usize, u32, usize, usize) -> i32](rf_a)
+        let fn_re = pal_dyn_fn[extern "C" fn(usize) -> i32](re_a)
+        let fn_gle = pal_dyn_fn[extern "C" fn() -> u32](gle_a)
+        let fn_wait = pal_dyn_fn[extern "C" fn(usize, u32) -> u32](wf_a)
+        let fn_gor = pal_dyn_fn[extern "C" fn(usize, usize, usize, i32) -> i32](gor_a)
+
+        let in_h = unsafe { ptr_load[usize](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_IN_H)), 0) }
+        let ev = unsafe { ptr_load[usize](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_EV_H)), 0) }
+        let ov_flag = (unsafe { ptr_load[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_OVERLAPPED)), 0) }) != 0
+        let scratch = unsafe { pal_calloc(1, 48) }
+        let ov = scratch
+        let got_p = scratch.wrapping_add(32)
+        let dl = pal_monotonic_ms() + builtin.lossy_to[u64](timeout_ms)
+        let mut off: usize = 0
+        while off < len {
+            let now = pal_monotonic_ms()
+            let rem_ms: u32 = if now >= dl { 0 } else { builtin.lossy_to[u32](dl - now) }
+            let rem_b = len - off
+            let chunk: u32 = if rem_b > 1048576 { 1048576 } else { builtin.lossy_to[u32](rem_b) }
+            unsafe { ptr_store[u32](builtin.bitcast[i64](got_p), 0, 0) }
+            if ov_flag {
+                let _ = unsafe { memset(ov, 0, 32) }
+                let _ = unsafe { fn_re(ev) }
+                unsafe { ptr_store[usize](builtin.bitcast[i64](ov.wrapping_add(24)), 0, ev) }
+                if (unsafe { fn_rf(in_h, out_buf.wrapping_add(off), chunk, got_p, ov) }) == 0 {
+                    if (unsafe { fn_gle() }) != 997 || (unsafe { fn_wait(ev, rem_ms) }) != 0 {
+                        if cio_a != 0 {
+                            let fn_cio = pal_dyn_fn[extern "C" fn(usize, usize) -> i32](cio_a)
+                            let _ = unsafe { fn_cio(in_h, ov) }
+                        }
+                        let _ = unsafe { fn_gor(in_h, ov, got_p, 1) }
+                        unsafe {
+                            pal_free(scratch)
+                            ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0)
+                        }
+                        return false
+                    }
+                    if (unsafe { fn_gor(in_h, ov, got_p, 0) }) == 0 {
+                        unsafe {
+                            pal_free(scratch)
+                            ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0)
+                        }
+                        return false
+                    }
+                }
+            } else if pal_mux_conn_poll_readable(conn, rem_ms) <= 0 ||
+                      (unsafe { fn_rf(in_h, out_buf.wrapping_add(off), chunk, got_p, 0) }) == 0 {
+                unsafe {
+                    pal_free(scratch)
+                    ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0)
+                }
+                return false
+            }
+            let got = unsafe { ptr_load[u32](builtin.bitcast[i64](got_p), 0) }
+            if got == 0 {
+                unsafe {
+                    pal_free(scratch)
+                    ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0)
+                }
+                return false
+            }
+            off = off + builtin.lossy_to[usize](got)
+        }
+        unsafe { pal_free(scratch) }
+        return true
+    }
+
+    let poll_a = pal_sym("", "poll")
+    let read_a = pal_sym("", "read")
+    if poll_a == 0 || read_a == 0 { return false }
+    let fn_poll = pal_dyn_fn[extern "C" fn(usize, u64, i32) -> i32](poll_a)
+    let fn_read = pal_dyn_fn[extern "C" fn(i32, usize, usize) -> i64](read_a)
+    let in_fd = unsafe { ptr_load[i32](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_IN_FD)), 0) }
+    let pfd = unsafe { pal_calloc(1, 16) }
+    let mut off: usize = 0
+    while off < len {
+        unsafe {
+            ptr_store[i32](builtin.bitcast[i64](pfd), 0, in_fd)
+            ptr_store[i16](builtin.bitcast[i64](pfd.wrapping_add(4)), 0, 1) // POLLIN
+            ptr_store[i16](builtin.bitcast[i64](pfd.wrapping_add(6)), 0, 0)
+        }
+        let prc = unsafe { fn_poll(pfd, 1, builtin.lossy_to[i32](timeout_ms)) }
+        if prc <= 0 {
+            if prc < 0 && pal_is_eintr(pal_posix_errno()) { continue }
+            unsafe {
+                pal_free(pfd)
+                ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0)
+            }
+            return false
+        }
+        let r = unsafe { fn_read(in_fd, out_buf.wrapping_add(off), len - off) }
+        if r <= 0 {
+            if r < 0 && pal_is_eintr(pal_posix_errno()) { continue }
+            unsafe {
+                pal_free(pfd)
+                ptr_store[u8](builtin.bitcast[i64](conn.wrapping_add(CONN_OFF_ALIVE)), 0, 0)
+            }
+            return false
+        }
+        off = off + builtin.lossy_to[usize](r)
+    }
+    unsafe { pal_free(pfd) }
+    return true
+}

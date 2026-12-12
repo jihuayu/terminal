@@ -1,0 +1,461 @@
+//! Pure-Kova Sandboxed OS Kitty Graphics Transfer & Linux Fontconfig Hygiene PAL (TERMINA-36).
+//! Replaces `src/pal/graphics_pal.c` with 100% Pure-Kova FFI bindings.
+
+package x.terminal.pal.graphics_pal
+
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    cstr_to_string, kova_pal_fs_exists, kova_pal_fs_realpath,
+}
+import x.terminal.pal.pal_core.{
+    MEM_ACQUIRE, MEM_RELEASE, MEM_SEQ_CST, OS_LINUX, OS_WIN32, PAL_OFF_FONT_HYGIENE,
+    pal_calloc, pal_free, pal_getenv_alloc, keel_atomic_i64_cas, keel_atomic_i64_load, keel_atomic_i64_store,
+    pal_malloc, memchr, memcpy, pal_alloc_cstr, pal_dyn_fn, pal_global_state, pal_is_eintr,
+    pal_invalid_handle, pal_os_kind, pal_posix_errno, pal_sleep_ms, pal_sym, pal_utf8_to_wide_alloc,
+}
+
+@io
+pub fn pal_graphics_free(ptr: usize) -> void {
+    if ptr != 0 {
+        unsafe { pal_free(ptr) }
+    }
+}
+
+@io
+pub fn pal_ensure_mono_font_hygiene() -> void {
+    if pal_os_kind() != OS_LINUX { return }
+    let st = pal_global_state()
+    if st == 0 { return }
+    let slot = st.wrapping_add(PAL_OFF_FONT_HYGIENE)
+    let cur = unsafe { keel_atomic_i64_load(slot, MEM_ACQUIRE) }
+    if cur == 2 { return }
+    let exp_box = unsafe { pal_calloc(1, 8) }
+    let won = unsafe { keel_atomic_i64_cas(slot, exp_box, 1, MEM_SEQ_CST) }
+    unsafe { pal_free(exp_box) }
+    if !won {
+        let mut spins: i32 = 0
+        while (unsafe { keel_atomic_i64_load(slot, MEM_ACQUIRE) }) != 2 && spins < 50 {
+            pal_sleep_ms(1)
+            spins += 1
+        }
+        return
+    }
+
+    let fc_init = pal_sym("libfontconfig.so.1", "FcInit")
+    let fc_cur = pal_sym("libfontconfig.so.1", "FcConfigGetCurrent")
+    let fc_parse = pal_sym("libfontconfig.so.1", "FcConfigParseAndLoadFromMemory")
+    if fc_cur != 0 && fc_parse != 0 {
+        if fc_init != 0 {
+            let fn_init = pal_dyn_fn[extern "C" fn() -> i32](fc_init)
+            let _ = unsafe { fn_init() }
+        }
+        let fn_cur = pal_dyn_fn[extern "C" fn() -> usize](fc_cur)
+        let fn_parse = pal_dyn_fn[extern "C" fn(usize, usize, i32) -> i32](fc_parse)
+        let cfg = unsafe { fn_cur() }
+        if cfg != 0 {
+            let xml = "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<fontconfig>\n  <match target=\"font\">\n    <test name=\"family\" compare=\"contains\"><string>Color Emoji</string></test>\n    <edit name=\"charset\" mode=\"assign\">\n      <minus>\n        <name>charset</name>\n        <charset>\n          <int>0x23</int>\n          <int>0x2A</int>\n          <range><int>0x30</int><int>0x39</int></range>\n        </charset>\n      </minus>\n    </edit>\n  </match>\n</fontconfig>\n"
+            let xml_c = pal_alloc_cstr(xml)
+            if xml_c != 0 {
+                if (unsafe { fn_parse(cfg, xml_c, 1) }) != 0 {
+                    let fm_set = pal_sym("libpangocairo-1.0.so.0", "pango_cairo_font_map_set_default")
+                    if fm_set != 0 {
+                        let fn_fm = pal_dyn_fn[extern "C" fn(usize) -> void](fm_set)
+                        unsafe { fn_fm(0) }
+                    }
+                }
+                unsafe { pal_free(xml_c) }
+            }
+        }
+    }
+    unsafe { keel_atomic_i64_store(slot, 2, MEM_RELEASE) }
+}
+
+@io
+fn posix_read_all_fd(fd: i32, sz: usize, out_buf: usize, out_len: usize) -> bool {
+    let read_a = pal_sym("", "read")
+    if read_a == 0 { return false }
+    let fn_read = pal_dyn_fn[extern "C" fn(i32, usize, usize) -> i64](read_a)
+    let buf = unsafe { pal_malloc(sz) }
+    if buf == 0 { return false }
+    let mut got: usize = 0
+    while got < sz {
+        let r = unsafe { fn_read(fd, buf.wrapping_add(got), sz - got) }
+        if r <= 0 {
+            if r < 0 && pal_is_eintr(pal_posix_errno()) { continue }
+            unsafe { pal_free(buf) }
+            return false
+        }
+        got = got + builtin.lossy_to[usize](r)
+    }
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](out_buf), 0, buf)
+        ptr_store[usize](builtin.bitcast[i64](out_len), 0, sz)
+    }
+    return true
+}
+
+@io
+fn read_sandboxed_shm(clean_ptr: usize, name_len: usize, max_bytes: usize, out_buf: usize, out_len: usize) -> bool {
+    let mut i: usize = 0
+    while i < name_len {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](clean_ptr.wrapping_add(i)), 0) }
+        if b == 92 || (i > 0 && b == 47) { return false }
+        i = i + 1
+    }
+    if pal_os_kind() == OS_WIN32 {
+        let first = unsafe { ptr_load[u8](builtin.bitcast[i64](clean_ptr), 0) }
+        let map_name = if first == 47 { clean_ptr.wrapping_add(1) } else { clean_ptr }
+        if (unsafe { ptr_load[u8](builtin.bitcast[i64](map_name), 0) }) == 0 { return false }
+        let ofm_a = pal_sym("kernel32.dll", "OpenFileMappingW")
+        let mvf_a = pal_sym("kernel32.dll", "MapViewOfFile")
+        let uvf_a = pal_sym("kernel32.dll", "UnmapViewOfFile")
+        let vq_a = pal_sym("kernel32.dll", "VirtualQuery")
+        let ch_a = pal_sym("kernel32.dll", "CloseHandle")
+        if ofm_a == 0 || mvf_a == 0 || uvf_a == 0 || vq_a == 0 || ch_a == 0 { return false }
+        let (wname, wlen) = pal_utf8_to_wide_alloc(map_name, -1)
+        if wname == 0 || wlen <= 1 {
+            if wname != 0 { unsafe { pal_free(wname) } }
+            return false
+        }
+        let fn_ofm = pal_dyn_fn[extern "C" fn(u32, i32, usize) -> usize](ofm_a)
+        let fn_mvf = pal_dyn_fn[extern "C" fn(usize, u32, u32, u32, usize) -> usize](mvf_a)
+        let fn_uvf = pal_dyn_fn[extern "C" fn(usize) -> i32](uvf_a)
+        let fn_vq = pal_dyn_fn[extern "C" fn(usize, usize, usize) -> usize](vq_a)
+        let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+
+        let hmap = unsafe { fn_ofm(4, 0, wname) } // FILE_MAP_READ = 4
+        unsafe { pal_free(wname) }
+        if hmap == 0 { return false }
+        let view = unsafe { fn_mvf(hmap, 4, 0, 0, 0) }
+        if view == 0 {
+            let _ = unsafe { fn_close(hmap) }
+            return false
+        }
+        let mbi = unsafe { pal_calloc(1, 64) }
+        let mut ok = false
+        if mbi != 0 && (unsafe { fn_vq(view, mbi, 48) }) != 0 {
+            // 64-bit MEMORY_BASIC_INFORMATION: RegionSize (SIZE_T) @ offset 24
+            let reg_sz = unsafe { ptr_load[usize](builtin.bitcast[i64](mbi.wrapping_add(24)), 0) }
+            if reg_sz > 0 && reg_sz <= max_bytes {
+                let buf = unsafe { pal_malloc(reg_sz) }
+                if buf != 0 {
+                    let _ = unsafe { memcpy(buf, view, reg_sz) }
+                    unsafe {
+                        ptr_store[usize](builtin.bitcast[i64](out_buf), 0, buf)
+                        ptr_store[usize](builtin.bitcast[i64](out_len), 0, reg_sz)
+                    }
+                    ok = true
+                }
+            }
+        }
+        if mbi != 0 { unsafe { pal_free(mbi) } }
+        let _ = unsafe { fn_uvf(view) }
+        let _ = unsafe { fn_close(hmap) }
+        return ok
+    }
+
+    let shm_open_a = pal_sym("rt", "shm_open")
+    let shm_unlink_a = pal_sym("rt", "shm_unlink")
+    let lseek_a = pal_sym("", "lseek")
+    let close_a = pal_sym("", "close")
+    if shm_open_a == 0 || lseek_a == 0 || close_a == 0 { return false }
+    let fn_shm_open = pal_dyn_fn[extern "C" fn(usize, i32, u32) -> i32](shm_open_a)
+    let fn_lseek = pal_dyn_fn[extern "C" fn(i32, i64, i32) -> i64](lseek_a)
+    let fn_close = pal_dyn_fn[extern "C" fn(i32) -> i32](close_a)
+
+    if name_len + 2 >= 512 { return false }
+    let shm_name = unsafe { pal_calloc(512, 1) }
+    if shm_name == 0 { return false }
+    let first = unsafe { ptr_load[u8](builtin.bitcast[i64](clean_ptr), 0) }
+    if first == 47 {
+        let _ = unsafe { memcpy(shm_name, clean_ptr, name_len + 1) }
+    } else {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](shm_name), 0, 47) }
+        let _ = unsafe { memcpy(shm_name.wrapping_add(1), clean_ptr, name_len + 1) }
+    }
+    let fd = unsafe { fn_shm_open(shm_name, 0, 0) } // O_RDONLY = 0
+    if fd < 0 {
+        unsafe { pal_free(shm_name) }
+        return false
+    }
+    let sz_i64 = unsafe { fn_lseek(fd, 0, 2) } // SEEK_END = 2
+    let _ = unsafe { fn_lseek(fd, 0, 0) }      // SEEK_SET = 0
+    let ok = sz_i64 > 0 && builtin.lossy_to[usize](sz_i64) <= max_bytes &&
+             posix_read_all_fd(fd, builtin.lossy_to[usize](sz_i64), out_buf, out_len)
+    let _ = unsafe { fn_close(fd) }
+    if ok && shm_unlink_a != 0 {
+        let fn_shm_unlink = pal_dyn_fn[extern "C" fn(usize) -> i32](shm_unlink_a)
+        let _ = unsafe { fn_shm_unlink(shm_name) }
+    }
+    unsafe { pal_free(shm_name) }
+    return ok
+}
+
+fn str_has_dir_prefix(resolved: String, base: String) -> bool {
+    let rl = byte_len(resolved)
+    let mut bl = byte_len(base)
+    while bl > 1 && byte_at(base, bl - 1) == 47 {
+        bl -= 1
+    }
+    if rl <= bl { return false }
+    let mut i: i64 = 0
+    while i < bl {
+        if byte_at(resolved, i) != byte_at(base, i) { return false }
+        i += 1
+    }
+    return byte_at(resolved, bl) == 47
+}
+
+@io
+fn posix_check_sandbox_root(resolved: String, candidate: String) -> bool {
+    if byte_len(candidate) == 0 { return false }
+    let c = pal_alloc_cstr(candidate)
+    if c == 0 { return false }
+    let rp = unsafe { kova_pal_fs_realpath(c) }
+    unsafe { pal_free(c) }
+    if rp == 0 { return false }
+    let base = cstr_to_string(rp)
+    unsafe { pal_free(rp) }
+    return str_has_dir_prefix(resolved, base)
+}
+
+@io
+pub fn pal_read_sandboxed_transfer(
+    medium: u8,
+    path_or_name: usize,
+    name_len: usize,
+    max_bytes: usize,
+    out_buf: usize,
+    out_len: usize,
+) -> bool {
+    if out_buf != 0 { unsafe { ptr_store[usize](builtin.bitcast[i64](out_buf), 0, 0) } }
+    if out_len != 0 { unsafe { ptr_store[usize](builtin.bitcast[i64](out_len), 0, 0) } }
+    if path_or_name == 0 || name_len == 0 || name_len >= 2048 || max_bytes == 0 || out_buf == 0 || out_len == 0 {
+        return false
+    }
+    if (unsafe { memchr(path_or_name, 0, name_len) }) != 0 { return false }
+
+    let clean = unsafe { pal_calloc(name_len + 1, 1) }
+    if clean == 0 { return false }
+    let _ = unsafe { memcpy(clean, path_or_name, name_len) }
+    unsafe { ptr_store[u8](builtin.bitcast[i64](clean.wrapping_add(name_len)), 0, 0) }
+
+    if medium == 115 { // 's'
+        let ok = read_sandboxed_shm(clean, name_len, max_bytes, out_buf, out_len)
+        unsafe { pal_free(clean) }
+        return ok
+    }
+    if medium != 102 && medium != 116 { // 'f' or 't'
+        unsafe { pal_free(clean) }
+        return false
+    }
+
+    if pal_os_kind() == OS_WIN32 {
+        let gtp_a = pal_sym("kernel32.dll", "GetTempPathW")
+        let cfw_a = pal_sym("kernel32.dll", "CreateFileW")
+        let gfp_a = pal_sym("kernel32.dll", "GetFinalPathNameByHandleW")
+        let gfi_a = pal_sym("kernel32.dll", "GetFileInformationByHandle")
+        let cso_a = pal_sym("kernel32.dll", "CompareStringOrdinal")
+        let rf_a = pal_sym("kernel32.dll", "ReadFile")
+        let df_a = pal_sym("kernel32.dll", "DeleteFileW")
+        let ch_a = pal_sym("kernel32.dll", "CloseHandle")
+        if gtp_a == 0 || cfw_a == 0 || gfp_a == 0 || gfi_a == 0 || cso_a == 0 || rf_a == 0 || df_a == 0 || ch_a == 0 {
+            unsafe { pal_free(clean) }
+            return false
+        }
+        let (wpath, wplen) = pal_utf8_to_wide_alloc(clean, -1)
+        unsafe { pal_free(clean) }
+        if wpath == 0 || wplen <= 1 {
+            if wpath != 0 { unsafe { pal_free(wpath) } }
+            return false
+        }
+        let fn_gtp = pal_dyn_fn[extern "C" fn(u32, usize) -> u32](gtp_a)
+        let fn_cfw = pal_dyn_fn[extern "C" fn(usize, u32, u32, usize, u32, u32, usize) -> usize](cfw_a)
+        let fn_gfp = pal_dyn_fn[extern "C" fn(usize, usize, u32, u32) -> u32](gfp_a)
+        let fn_gfi = pal_dyn_fn[extern "C" fn(usize, usize) -> i32](gfi_a)
+        let fn_cso = pal_dyn_fn[extern "C" fn(usize, i32, usize, i32, i32) -> i32](cso_a)
+        let fn_rf = pal_dyn_fn[extern "C" fn(usize, usize, u32, usize, usize) -> i32](rf_a)
+        let fn_df = pal_dyn_fn[extern "C" fn(usize) -> i32](df_a)
+        let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_a)
+
+        let scratch_w = unsafe { pal_calloc(4096, 2) }
+        let temp_dir = scratch_w
+        let final_temp = scratch_w.wrapping_add(2048)
+        let final_file = unsafe { pal_calloc(2048, 2) }
+        let temp_n = unsafe { fn_gtp(1024, temp_dir) }
+        if temp_n == 0 || temp_n >= 1024 {
+            unsafe {
+                pal_free(wpath)
+                pal_free(scratch_w)
+                pal_free(final_file)
+            }
+            return false
+        }
+        let inv_h = pal_invalid_handle()
+        // OPEN_EXISTING=3, FILE_FLAG_BACKUP_SEMANTICS=0x02000000
+        let ht = unsafe { fn_cfw(temp_dir, 0, 7, 0, 3, 0x02000000, 0) }
+        if ht == inv_h || ht == 0 {
+            unsafe {
+                pal_free(wpath)
+                pal_free(scratch_w)
+                pal_free(final_file)
+            }
+            return false
+        }
+        let mut ft_n = unsafe { fn_gfp(ht, final_temp, 1024, 0) }
+        let _ = unsafe { fn_close(ht) }
+        if ft_n == 0 || ft_n >= 1024 {
+            unsafe {
+                pal_free(wpath)
+                pal_free(scratch_w)
+                pal_free(final_file)
+            }
+            return false
+        }
+        while ft_n > 0 {
+            let last_ch = unsafe { ptr_load[u16](builtin.bitcast[i64](final_temp.wrapping_add(builtin.lossy_to[usize](ft_n - 1) * 2)), 0) }
+            if last_ch != 92 && last_ch != 47 { break }
+            ft_n -= 1
+            unsafe { ptr_store[u16](builtin.bitcast[i64](final_temp.wrapping_add(builtin.lossy_to[usize](ft_n) * 2)), 0, 0) }
+        }
+
+        // GENERIC_READ=0x80000000, FILE_SHARE_READ=1, OPEN_EXISTING=3, FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT=0x00200080
+        let hf = unsafe { fn_cfw(wpath, 0x80000000, 1, 0, 3, 0x00200080, 0) }
+        unsafe { pal_free(wpath) }
+        if hf == inv_h || hf == 0 {
+            unsafe {
+                pal_free(scratch_w)
+                pal_free(final_file)
+            }
+            return false
+        }
+        let fi = unsafe { pal_calloc(1, 64) }
+        let ff_n = unsafe { fn_gfp(hf, final_file, 2048, 0) }
+        let fi_ok = (unsafe { fn_gfi(hf, fi) }) != 0
+        let attrs = unsafe { ptr_load[u32](builtin.bitcast[i64](fi), 0) }
+        let fsz_hi = unsafe { ptr_load[u32](builtin.bitcast[i64](fi.wrapping_add(32)), 0) }
+        let fsz_lo = unsafe { ptr_load[u32](builtin.bitcast[i64](fi.wrapping_add(36)), 0) }
+        unsafe { pal_free(fi) }
+        let sep_ch = if ff_n > ft_n {
+            unsafe { ptr_load[u16](builtin.bitcast[i64](final_file.wrapping_add(builtin.lossy_to[usize](ft_n) * 2)), 0) }
+        } else {
+            builtin.truncate[u16](0)
+        }
+        let valid = fi_ok &&
+            ((attrs & (0x10 | 0x400)) == 0) &&
+            ff_n > ft_n && ff_n < 2048 &&
+            (unsafe { fn_cso(final_file, builtin.lossy_to[i32](ft_n), final_temp, builtin.lossy_to[i32](ft_n), 1) }) == 2 &&
+            (sep_ch == 92 || sep_ch == 47)
+        let fsz: u64 = (builtin.lossy_to[u64](fsz_hi) << 32) | builtin.lossy_to[u64](fsz_lo)
+        unsafe { pal_free(scratch_w) }
+        if !valid || fsz == 0 || fsz > builtin.lossy_to[u64](max_bytes) {
+            let _ = unsafe { fn_close(hf) }
+            unsafe { pal_free(final_file) }
+            return false
+        }
+        let total = builtin.lossy_to[usize](fsz)
+        let buf = unsafe { pal_malloc(total) }
+        if buf == 0 {
+            let _ = unsafe { fn_close(hf) }
+            unsafe { pal_free(final_file) }
+            return false
+        }
+        let rd_box = unsafe { pal_calloc(1, 8) }
+        let mut got: usize = 0
+        while got < total {
+            let rem = total - got
+            let chunk: u32 = if rem > 1048576 { 1048576 } else { builtin.lossy_to[u32](rem) }
+            unsafe { ptr_store[u32](builtin.bitcast[i64](rd_box), 0, 0) }
+            let ok_r = unsafe { fn_rf(hf, buf.wrapping_add(got), chunk, rd_box, 0) }
+            let rd = unsafe { ptr_load[u32](builtin.bitcast[i64](rd_box), 0) }
+            if ok_r == 0 || rd == 0 {
+                unsafe {
+                    pal_free(rd_box)
+                    pal_free(buf)
+                    let _ = fn_close(hf)
+                    pal_free(final_file)
+                }
+                return false
+            }
+            got = got + builtin.lossy_to[usize](rd)
+        }
+        unsafe { pal_free(rd_box) }
+        let _ = unsafe { fn_close(hf) }
+        if medium == 116 {
+            let _ = unsafe { fn_df(final_file) }
+        }
+        unsafe {
+            pal_free(final_file)
+            ptr_store[usize](builtin.bitcast[i64](out_buf), 0, buf)
+            ptr_store[usize](builtin.bitcast[i64](out_len), 0, got)
+        }
+        return true
+    }
+
+    // POSIX sandboxed regular file reader ('f' and 't').
+    let rp_ptr = unsafe { kova_pal_fs_realpath(clean) }
+    unsafe { pal_free(clean) }
+    if rp_ptr == 0 { return false }
+    let resolved = cstr_to_string(rp_ptr)
+
+    let tmp_k = pal_alloc_cstr("TMPDIR")
+    let tmp_v_ptr = if tmp_k != 0 { pal_getenv_alloc(tmp_k) } else { 0 }
+    if tmp_k != 0 { pal_free(tmp_k) }
+    let tmp_env = if tmp_v_ptr != 0 { cstr_to_string(tmp_v_ptr) } else { "" }
+    if tmp_v_ptr != 0 { pal_free(tmp_v_ptr) }
+
+    let in_sandbox = posix_check_sandbox_root(resolved, "/tmp") ||
+                     posix_check_sandbox_root(resolved, "/var/tmp") ||
+                     posix_check_sandbox_root(resolved, "/dev/shm") ||
+                     posix_check_sandbox_root(resolved, tmp_env)
+    if !in_sandbox {
+        unsafe { pal_free(rp_ptr) }
+        return false
+    }
+
+    // Reject symlinks and directories (kova_pal_fs_exists == 1 means non-directory).
+    let rl_a = pal_sym("", "readlink")
+    let open_a = pal_sym("", "open")
+    let lseek_a = pal_sym("", "lseek")
+    let close_a = pal_sym("", "close")
+    let unlink_a = pal_sym("", "unlink")
+    if open_a == 0 || lseek_a == 0 || close_a == 0 {
+        unsafe { pal_free(rp_ptr) }
+        return false
+    }
+    if rl_a != 0 {
+        let fn_rl = pal_dyn_fn[extern "C" fn(usize, usize, usize) -> i64](rl_a)
+        let tmp_rl = unsafe { pal_calloc(1, 8) }
+        let is_link = (unsafe { fn_rl(rp_ptr, tmp_rl, 4) }) >= 0
+        unsafe { pal_free(tmp_rl) }
+        if is_link {
+            unsafe { pal_free(rp_ptr) }
+            return false
+        }
+    }
+    if (unsafe { kova_pal_fs_exists(rp_ptr) }) != 1 {
+        unsafe { pal_free(rp_ptr) }
+        return false
+    }
+
+    // 2-arg O_RDONLY (0) does not read variadic mode_t on any POSIX ABI.
+    let fn_open = pal_dyn_fn[extern "C" fn(usize, i32) -> i32](open_a)
+    let fn_lseek = pal_dyn_fn[extern "C" fn(i32, i64, i32) -> i64](lseek_a)
+    let fn_close = pal_dyn_fn[extern "C" fn(i32) -> i32](close_a)
+    let fd = unsafe { fn_open(rp_ptr, 0) }
+    if fd < 0 {
+        unsafe { pal_free(rp_ptr) }
+        return false
+    }
+    let sz_i64 = unsafe { fn_lseek(fd, 0, 2) } // SEEK_END (fails with ESPIPE < 0 on FIFOs/pipes/sockets)
+    let _ = unsafe { fn_lseek(fd, 0, 0) }      // SEEK_SET
+    let ok = sz_i64 > 0 && builtin.lossy_to[usize](sz_i64) <= max_bytes &&
+             posix_read_all_fd(fd, builtin.lossy_to[usize](sz_i64), out_buf, out_len)
+    let _ = unsafe { fn_close(fd) }
+    if ok && medium == 116 && unlink_a != 0 {
+        let fn_unlink = pal_dyn_fn[extern "C" fn(usize) -> i32](unlink_a)
+        let _ = unsafe { fn_unlink(rp_ptr) }
+    }
+    unsafe { pal_free(rp_ptr) }
+    return ok
+}
