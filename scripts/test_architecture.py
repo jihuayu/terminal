@@ -1,7 +1,7 @@
 import unittest
 from collections import Counter
 
-from check_architecture import format_debt, parse_debt, scan
+from check_architecture import ROOT, format_debt, parse_debt, scan
 
 
 class BoundaryTest(unittest.TestCase):
@@ -34,6 +34,13 @@ class BoundaryTest(unittest.TestCase):
         self.assertEqual(self.rules('import x.terminal.core.input_encoder.{KEY_HOME}'), [])
         self.assertEqual(self.rules('extern "c" fn CreatePseudoConsole()', 'x/terminal/pal/pty_pal.kova'), [])
         self.assertEqual(self.rules('import x.ui.{KeyEvent}', 'x/terminal/view/v.kova'), [])
+
+    def test_frozen_plugin_header(self):
+        path = 'include/terrim/plugin_v1.h'
+        src = (ROOT / path).read_text()
+        self.assertEqual(self.rules(src, path), [])
+        self.assertIn('native-host', self.rules(src + 'void f(void) {}', path))
+        self.assertIn('native-host', self.rules(src, 'include/terrim/another.h'))
 
     def test_ratchet(self):
         edge = ('a.kova', 'render', 'kova_gpu_a')

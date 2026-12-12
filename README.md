@@ -25,6 +25,10 @@ The following inventory includes subsystem models. See the migration map for des
   - `split_tabs_workbench.kova` & `remote_block_workflow.kova`: Multi-tab recursive binary-tree split panes, cross-session deduplicated history fuzzy search, 16-ANSI hot theme switching, remote host/RTT badges, and block actions.
 - **Compatibility bridge** (`x/terminal/ffi/c_abi_exports.kova`): C ABI exports for the desktop executable and existing consumers.
 
+## Plugin SDK
+
+See the [v1 contract and executable C11 example](docs/plugin-v1.md). The contract defines a provider boundary for future integration. The application does not load plugins yet.
+
 ## Build & Test
 
 ```bash
