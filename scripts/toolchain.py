@@ -70,6 +70,8 @@ def bootstrap():
              "-DLLD_DIR=" + env["LLVM_ROOT"] + "/lib/cmake/lld"]
     if WINDOWS:
         preset = "windows-x64-release"
+        # c553379 uses _O_BINARY but includes fcntl.h only on POSIX.
+        flags.append("-DCMAKE_C_FLAGS_INIT=/FIfcntl.h")
         flags.extend(["-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl",
                       "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
                       "-DCMAKE_TOOLCHAIN_FILE=" + env["KEEL_VCPKG_TOOLCHAIN"],
