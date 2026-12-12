@@ -194,9 +194,13 @@ set(KOVA_FULL_ENGINE_LINK_ARGS
     "--link-lib=$<TARGET_FILE:kova_terminal>"
     "--link-lib=$<TARGET_FILE:kova_ui>"
     "--link-lib=$<TARGET_FILE:kova_kview_rt>"
-    "--link-lib=$<TARGET_FILE:kova_yyjson>"
 )
-set(KOVA_FULL_ENGINE_DEPS kova_terminal kova_ui kova_kview_rt kova_yyjson)
+set(KOVA_FULL_ENGINE_DEPS kova_terminal kova_ui kova_kview_rt)
+# Older kova-pl/ui checkouts expose a separate JSON archive.
+if(TARGET kova_yyjson)
+    list(APPEND KOVA_FULL_ENGINE_LINK_ARGS "--link-lib=$<TARGET_FILE:kova_yyjson>")
+    list(APPEND KOVA_FULL_ENGINE_DEPS kova_yyjson)
+endif()
 if(WIN32)
     list(APPEND KOVA_FULL_ENGINE_LINK_ARGS
         "--link-lib=libcpmt.lib"
