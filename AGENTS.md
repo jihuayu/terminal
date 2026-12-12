@@ -11,6 +11,6 @@
 Read [ARCHITECTURE.md](ARCHITECTURE.md) and the [migration map](docs/migration-map.md). Run `python3 scripts/check_architecture.py` and `python3 scripts/test_architecture.py` before review.
 
 ## Toolchain Version
-- **Kova Compiler & Stdlib**: This repository builds and tests against **`kova` branch `dev/0.4.6`** (`kova 0.5.0-breaking` / RC2: explicit numeric cast builtins `builtin.truncate`/`builtin.bitcast`/`builtin.lossy_to`/`builtin.to` and explicit `@io` effect annotations on FFI boundaries).
+- **Kova Compiler & Stdlib**: Resolve exact compiler and UI commits from scripts/toolchain.lock.json. See docs/build-baseline.md for the seed build and dialect probe.
 - **UI Dependency**: Use public Kova UI exports. Existing private imports and native host calls are migration debt.
 - **Windows Build & Verification**: Use `pwsh scripts/test.ps1` (ConPTY PAL with optional app-local `conpty.dll` + `OpenConsole.exe` and fallback to `kernel32.dll`, Direct2D/DirectWrite + inbox ICU via `kova-pl/ui`, `core.autocrlf=false` with LF endings).
