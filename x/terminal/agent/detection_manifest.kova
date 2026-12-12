@@ -1,0 +1,663 @@
+//! 3-Tier Agent Compatibility & Detection Engine (TERMINA-29):
+//! Tier 1 (OSC 7501/7577 & explicit RPC report-agent) > Tier 2 (Hook integrations) > Tier 3 (Declarative TOML
+//! Live-Bottom-Buffer manifests with conservative `idle` fallback, Ctrl+Z suspended retention, 10Hz title spinner
+//! stripping, and structured `explain` JSON diagnostics).
+
+package x.terminal.agent.detection_manifest
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{
+    byte_at, byte_len, byte_slice, contains, find_byte_offset, lines, parse_i64, starts_with, to_lower, trim_ascii,
+}
+import x.terminal.agent.pane_scope_stack.{PaneScopeStack, ScopeKind, scope_kind_name}
+import x.terminal.agent.program_status.{
+    BlockedKind, ProgramState, ProgramStatusRecord, blocked_kind_name, program_state_name,
+}
+import x.terminal.core.runtime_facts.{extract_command_head}
+
+pub enum DetectionTier {
+    NoneDetected,
+    Tier1Protocol,
+    Tier2HookIntegration,
+    Tier3TomlManifest,
+}
+
+pub fn detection_tier_name(t: DetectionTier) -> String {
+    if t == DetectionTier.Tier1Protocol { return "tier1_protocol" }
+    if t == DetectionTier.Tier2HookIntegration { return "tier2_hook" }
+    if t == DetectionTier.Tier3TomlManifest { return "tier3_manifest" }
+    return "none"
+}
+
+pub struct AgentManifestSpec {
+    pub id: String = "",
+    pub display_name: String = "",
+    pub binaries: Vec[String],
+    pub env_hints: Vec[String],
+    pub bottom_scan_rows: i64 = 12,
+    pub working_patterns: Vec[String],
+    pub blocked_permission_patterns: Vec[String],
+    pub blocked_question_patterns: Vec[String],
+    pub blocked_auth_patterns: Vec[String],
+    pub idle_prompt_patterns: Vec[String],
+}
+
+impl AgentManifestSpec {
+    pub fn destroy(self) -> void {
+        let AgentManifestSpec {
+            binaries,
+            env_hints,
+            working_patterns,
+            blocked_permission_patterns,
+            blocked_question_patterns,
+            blocked_auth_patterns,
+            idle_prompt_patterns,
+            ..
+        } = self
+        binaries.destroy()
+        env_hints.destroy()
+        working_patterns.destroy()
+        blocked_permission_patterns.destroy()
+        blocked_question_patterns.destroy()
+        blocked_auth_patterns.destroy()
+        idle_prompt_patterns.destroy()
+    }
+}
+
+fn unquote_toml_str(raw: String) -> String {
+    let s = trim_ascii(raw)
+    let n = byte_len(s)
+    if n >= 2 && ((byte_at(s, 0) == 34 && byte_at(s, n - 1) == 34) || (byte_at(s, 0) == 39 && byte_at(s, n - 1) == 39)) {
+        return byte_slice(s, 1, n - 1)
+    }
+    return s
+}
+
+fn parse_toml_string_array(raw: String) -> Vec[String] {
+    let mut out = Vec[String].new()
+    let s = trim_ascii(raw)
+    let n = byte_len(s)
+    if n < 2 || byte_at(s, 0) != 91 || byte_at(s, n - 1) != 93 {
+        return out
+    }
+    let inner = byte_slice(s, 1, n - 1)
+    let ilen = byte_len(inner)
+    let mut in_quotes = false
+    let mut quote_ch: i64 = 34
+    let mut tok_start: i64 = 0
+    let mut i: i64 = 0
+    while i <= ilen {
+        let at_end = i == ilen
+        let ch: i64 = if at_end { 44 } else { byte_at(inner, i) }
+        if !at_end && !in_quotes && (ch == 34 || ch == 39) {
+            in_quotes = true
+            quote_ch = ch
+        } else if !at_end && in_quotes && ch == quote_ch && (i == 0 || byte_at(inner, i - 1) != 92) {
+            in_quotes = false
+        } else if !in_quotes && ch == 44 {
+            let piece = trim_ascii(byte_slice(inner, tok_start, i))
+            if byte_len(piece) > 0 {
+                out.push(unquote_toml_str(piece))
+            }
+            tok_start = i + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Parses a declarative Tier-3 Agent `.toml` manifest file.
+pub fn parse_agent_manifest_toml(toml_text: String) -> (AgentManifestSpec, bool) {
+    let mut id_val = ""
+    let mut disp_val = ""
+    let mut scan_rows: i64 = 12
+    let mut bins = Vec[String].new()
+    let mut envs = Vec[String].new()
+    let mut work_p = Vec[String].new()
+    let mut perm_p = Vec[String].new()
+    let mut ques_p = Vec[String].new()
+    let mut auth_p = Vec[String].new()
+    let mut idle_p = Vec[String].new()
+
+    let ls = lines(toml_text)
+    let mut li: i64 = 0
+    while li < ls.len() {
+        let raw_ln = trim_ascii(ls.get(li) ?? { "" })
+        if byte_len(raw_ln) > 0 && byte_at(raw_ln, 0) != 35 && byte_at(raw_ln, 0) != 91 {
+            let eq_opt = find_byte_offset(raw_ln, "=", 0)
+            if eq_opt != None {
+                let eq = eq_opt ?? { 0 }
+                let key = trim_ascii(byte_slice(raw_ln, 0, eq))
+                let val = trim_ascii(byte_slice(raw_ln, eq + 1, byte_len(raw_ln)))
+                if key == "id" {
+                    id_val = unquote_toml_str(val)
+                } else if key == "display_name" {
+                    disp_val = unquote_toml_str(val)
+                } else if key == "bottom_scan_rows" {
+                    let n_opt = parse_i64(val)
+                    if n_opt != None {
+                        let parsed_n = n_opt ?? { 12 }
+                        scan_rows = if parsed_n >= 1 && parsed_n <= 64 { parsed_n } else { 12 }
+                    }
+                } else if key == "binaries" {
+                    bins.destroy()
+                    bins = parse_toml_string_array(val)
+                } else if key == "env_hints" {
+                    envs.destroy()
+                    envs = parse_toml_string_array(val)
+                } else if key == "working_patterns" {
+                    work_p.destroy()
+                    work_p = parse_toml_string_array(val)
+                } else if key == "blocked_permission_patterns" {
+                    perm_p.destroy()
+                    perm_p = parse_toml_string_array(val)
+                } else if key == "blocked_question_patterns" {
+                    ques_p.destroy()
+                    ques_p = parse_toml_string_array(val)
+                } else if key == "blocked_auth_patterns" {
+                    auth_p.destroy()
+                    auth_p = parse_toml_string_array(val)
+                } else if key == "idle_prompt_patterns" {
+                    idle_p.destroy()
+                    idle_p = parse_toml_string_array(val)
+                }
+            }
+        }
+        li = li + 1
+    }
+    ls.destroy()
+
+    let ok = byte_len(id_val) > 0 && bins.len() > 0
+    if byte_len(disp_val) == 0 { disp_val = id_val }
+    return (AgentManifestSpec {
+        id: id_val,
+        display_name: disp_val,
+        binaries: bins,
+        env_hints: envs,
+        bottom_scan_rows: scan_rows,
+        working_patterns: work_p,
+        blocked_permission_patterns: perm_p,
+        blocked_question_patterns: ques_p,
+        blocked_auth_patterns: auth_p,
+        idle_prompt_patterns: idle_p,
+    }, ok)
+}
+
+/// Returns the 6 bundled Tier-3 manifests matching `assets/agent-manifests/{claude,codex,antigravity,opencode,cursor,pi}.toml`.
+pub fn load_bundled_agent_manifests() -> Vec[AgentManifestSpec] {
+    let mut out = Vec[AgentManifestSpec].new()
+    let (m1, _) = parse_agent_manifest_toml(
+        "id = \"claude\"\ndisplay_name = \"Claude Code\"\nbinaries = [\"claude\", \"claude-code\"]\n" +
+        "env_hints = [\"claude\", \"claude-code\", \"CLAUDECODE\"]\nbottom_scan_rows = 12\n" +
+        "working_patterns = [\"esc to interrupt\", \"Thinking...\", \"Running tool\", \"Compacting conversation\"]\n" +
+        "blocked_permission_patterns = [\"Do you want to proceed?\", \"Allow once\", \"Allow for this session\", \"Yes, and don't ask again\"]\n" +
+        "blocked_question_patterns = [\"Enter your answer\", \"Select an option\", \"Type something else\"]\n" +
+        "blocked_auth_patterns = [\"Please run /login\", \"API key expired\", \"OAuth authentication required\"]\n" +
+        "idle_prompt_patterns = [\"> \", \"❯ \", \"? for shortcuts\"]\n"
+    )
+    out.push(m1)
+
+    let (m2, _) = parse_agent_manifest_toml(
+        "id = \"codex\"\ndisplay_name = \"Codex CLI\"\nbinaries = [\"codex\", \"openai-codex\"]\n" +
+        "env_hints = [\"codex\", \"CODEX_CLI\"]\nbottom_scan_rows = 12\n" +
+        "working_patterns = [\"Working...\", \"Executing command\", \"Ctrl+C to interrupt\", \"Applying patch\"]\n" +
+        "blocked_permission_patterns = [\"Approve command?\", \"Allow command execution?\", \"[y/n/a]\", \"Run this command?\"]\n" +
+        "blocked_question_patterns = [\"Clarification needed:\", \"Choose option:\"]\n" +
+        "blocked_auth_patterns = [\"OPENAI_API_KEY is not set\", \"Sign in with ChatGPT\"]\n" +
+        "idle_prompt_patterns = [\"codex> \", \"› \"]\n"
+    )
+    out.push(m2)
+
+    let (m3, _) = parse_agent_manifest_toml(
+        "id = \"antigravity\"\ndisplay_name = \"Antigravity\"\nbinaries = [\"antigravity\", \"ag\"]\n" +
+        "env_hints = [\"antigravity\", \"ANTIGRAVITY_AGENT\"]\nbottom_scan_rows = 12\n" +
+        "working_patterns = [\"Synthesizing plan...\", \"Verifying gates...\", \"Running subagent\", \"esc to cancel\"]\n" +
+        "blocked_permission_patterns = [\"Approve action?\", \"Confirm write scope\", \"Grant tool permission?\"]\n" +
+        "blocked_question_patterns = [\"Awaiting user decision:\", \"Select approach:\"]\n" +
+        "blocked_auth_patterns = [\"Re-authenticate workspace\", \"Token expired\"]\n" +
+        "idle_prompt_patterns = [\"antigravity> \", \"◆ \"]\n"
+    )
+    out.push(m3)
+
+    let (m4, _) = parse_agent_manifest_toml(
+        "id = \"opencode\"\ndisplay_name = \"OpenCode\"\nbinaries = [\"opencode\"]\n" +
+        "env_hints = [\"opencode\", \"OPENCODE_SESSION\"]\nbottom_scan_rows = 12\n" +
+        "working_patterns = [\"Generating response...\", \"esc interrupt\", \"Tool execution in progress\"]\n" +
+        "blocked_permission_patterns = [\"Permission required\", \"Allow tool call?\", \"[a]llow [d]eny\"]\n" +
+        "blocked_question_patterns = [\"Input required:\", \"Select choice:\"]\n" +
+        "blocked_auth_patterns = [\"Provider API key missing\", \"Authenticate provider\"]\n" +
+        "idle_prompt_patterns = [\"opencode> \", \"> \"]\n"
+    )
+    out.push(m4)
+
+    let (m5, _) = parse_agent_manifest_toml(
+        "id = \"cursor\"\ndisplay_name = \"Cursor Agent\"\nbinaries = [\"cursor-agent\", \"cursor\"]\n" +
+        "env_hints = [\"cursor\", \"cursor-agent\", \"CURSOR_AGENT\"]\nbottom_scan_rows = 12\n" +
+        "working_patterns = [\"Composer working...\", \"Running terminal tool\", \"Esc to stop\"]\n" +
+        "blocked_permission_patterns = [\"Run command in terminal?\", \"Accept file edit?\", \"Approve MCP tool?\"]\n" +
+        "blocked_question_patterns = [\"Follow-up question:\", \"Pick an option:\"]\n" +
+        "blocked_auth_patterns = [\"Cursor login required\", \"Session unauthorized\"]\n" +
+        "idle_prompt_patterns = [\"cursor> \", \"→ \"]\n"
+    )
+    out.push(m5)
+
+    let (m6, _) = parse_agent_manifest_toml(
+        "id = \"pi\"\ndisplay_name = \"Pi Agent\"\nbinaries = [\"pi\", \"pi-agent\"]\n" +
+        "env_hints = [\"pi\", \"PI_CODING_AGENT\"]\nbottom_scan_rows = 12\n" +
+        "working_patterns = [\"pi thinking...\", \"executing bash\", \"ctrl+c to abort\"]\n" +
+        "blocked_permission_patterns = [\"Allow bash command?\", \"Confirm destructive edit?\", \"[y/N]\"]\n" +
+        "blocked_question_patterns = [\"Question from pi:\", \"Your choice:\"]\n" +
+        "blocked_auth_patterns = [\"Anthropic/OpenAI credentials missing\", \"Login required\"]\n" +
+        "idle_prompt_patterns = [\"pi> \", \"π \"]\n"
+    )
+    out.push(m6)
+    return out
+}
+
+pub fn destroy_agent_manifests(manifests: Vec[AgentManifestSpec]) -> void {
+    let mut i: i64 = 0
+    while i < manifests.len() {
+        let mut m = manifests.get(i) ?? { break }
+        m.destroy()
+        i = i + 1
+    }
+    manifests.destroy()
+}
+
+// ============================================================================
+// 10Hz Title Spinner Stripper (Braille U+2800..U+28FF & Geometric Spinner Frames)
+// ============================================================================
+
+fn decode_utf8_cp_at(s: String, idx: i64) -> (u32, i64) {
+    let n = byte_len(s)
+    if idx >= n { return (0, 0) }
+    let b0 = builtin.truncate[u32](byte_at(s, idx))
+    if b0 < 0x80 {
+        return (b0, 1)
+    }
+    if (b0 & 0xe0) == 0xc0 && idx + 1 < n {
+        let b1 = builtin.truncate[u32](byte_at(s, idx + 1))
+        return (((b0 & 0x1f) << 6) | (b1 & 0x3f), 2)
+    }
+    if (b0 & 0xf0) == 0xe0 && idx + 2 < n {
+        let b1 = builtin.truncate[u32](byte_at(s, idx + 1))
+        let b2 = builtin.truncate[u32](byte_at(s, idx + 2))
+        return (((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f), 3)
+    }
+    if (b0 & 0xf8) == 0xf0 && idx + 3 < n {
+        let b1 = builtin.truncate[u32](byte_at(s, idx + 1))
+        let b2 = builtin.truncate[u32](byte_at(s, idx + 2))
+        let b3 = builtin.truncate[u32](byte_at(s, idx + 3))
+        return (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f), 4)
+    }
+    return (b0, 1)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_spinner_codepoint(cp: u32) -> bool {
+    // Braille spinner frames U+2800..U+28FF
+    if cp >= 0x2800 && cp <= 0x28ff { return true }
+    // Dingbat / star / circle / quarter-block spinner glyphs used by Claude Code / Codex / Ink TUIs
+    if cp >= 0x25d0 && cp <= 0x25d7 { return true } // ◐◓◑◒◔◕◖◗
+    if cp >= 0x25f4 && cp <= 0x25f7 { return true } // ◴◵◶◷
+    if cp >= 0x2722 && cp <= 0x274b { return true } // ✢✣✤✥✦✧...✳✴✵✶✷✸✹✺✻✼✽✾✿❀❁❂❃❄❅❆❇❈❉❊❋
+    if cp == 0x00b7 || cp == 0x2022 { return true } // · •
+    return false
+}
+
+/// Strips leading spinner frames (Braille `⠋..⣿`, stars `✳✶✻✽`, circles `◐◓`, or `[|]`/`[/]`/`[-]`)
+/// and adjacent whitespace so 10Hz title animations produce a stable semantic title.
+pub fn strip_terminal_title_spinners(raw_title: String) -> String {
+    let mut s = trim_ascii(raw_title)
+    // Strip bracketed ASCII spinner prefixes like `[|] `, `[/] `, `[-] `, `[\] `
+    if byte_len(s) >= 3 && byte_at(s, 0) == 91 && byte_at(s, 2) == 93 {
+        let mid = byte_at(s, 1)
+        if mid == 124 || mid == 47 || mid == 45 || mid == 92 {
+            s = trim_ascii(byte_slice(s, 3, byte_len(s)))
+        }
+    }
+    let mut pos: i64 = 0
+    let n = byte_len(s)
+    while pos < n {
+        let (cp, step) = decode_utf8_cp_at(s, pos)
+        if step <= 0 { break }
+        if is_spinner_codepoint(cp) || cp == 32 || cp == 9 {
+            pos = pos + step
+        } else {
+            break
+        }
+    }
+    return trim_ascii(byte_slice(s, pos, n))
+}
+
+/// Returns `true` ONLY when the spinner-stripped semantic title actually changed (suppressing 10Hz spinner redraws).
+pub fn should_redraw_semantic_title(prev_raw_title: String, next_raw_title: String) -> bool {
+    return strip_terminal_title_spinners(prev_raw_title) != strip_terminal_title_spinners(next_raw_title)
+}
+
+// ============================================================================
+// 3-Tier Agent Detection Arbiter & `explain` Diagnostics
+// ============================================================================
+
+pub struct AgentDetectionInputs {
+    // Tier 1 / Tier 2 authoritative signals
+    pub has_osc7501: bool = false,
+    pub osc7501_record: ProgramStatusRecord = ProgramStatusRecord {},
+    pub is_from_tier2_hook: bool = false,
+    pub has_rpc_report_agent: bool = false,
+    pub rpc_agent_id: String = "",
+    pub rpc_state: ProgramState = ProgramState.Idle,
+    pub rpc_blocked_kind: BlockedKind = BlockedKind.NoneKind,
+    pub rpc_summary: String = "",
+
+    // Process / Env / Scope signals
+    pub foreground_bin: String = "",
+    pub kova_term_agent_env: String = "",
+    pub suspended_background_agent_id: String = "",
+    pub scope_stack: PaneScopeStack,
+
+    // Tier 3 live bottom viewport lines ONLY (scrollback history MUST NOT be passed here!)
+    pub live_viewport_lines: Vec[String],
+    pub raw_window_title: String = "",
+}
+
+pub struct AgentDetectionResult {
+    pub detected: bool = false,
+    pub agent_id: String = "",
+    pub display_name: String = "",
+    pub tier: DetectionTier = DetectionTier.NoneDetected,
+    pub state: ProgramState = ProgramState.Idle,
+    pub blocked_kind: BlockedKind = BlockedKind.NoneKind,
+    pub summary: String = "",
+    pub matched_rule: String = "",
+    pub scanned_bottom_rows: i64 = 0,
+    pub retained_suspended: bool = false,
+    pub semantic_title: String = "",
+    pub raw_title: String = "",
+}
+
+fn find_manifest_for_agent(
+    manifests: Vec[AgentManifestSpec],
+    fg_bin: String,
+    env_hint: String,
+    scope_cmd: String,
+) -> i64 {
+    let fg_clean = to_lower(extract_command_head(fg_bin))
+    let env_clean = to_lower(trim_ascii(env_hint))
+    let sc_clean = to_lower(extract_command_head(scope_cmd))
+
+    let mut i: i64 = 0
+    while i < manifests.len() {
+        let m = manifests.get(i) ?? { break }
+        if byte_len(env_clean) > 0 {
+            if to_lower(m.id) == env_clean { return i }
+            let mut ei: i64 = 0
+            while ei < m.env_hints.len() {
+                if to_lower(m.env_hints.get(ei) ?? { "" }) == env_clean {
+                    return i
+                }
+                ei = ei + 1
+            }
+        }
+        let mut bi: i64 = 0
+        while bi < m.binaries.len() {
+            let b = to_lower(m.binaries.get(bi) ?? { "" })
+            if (byte_len(fg_clean) > 0 && fg_clean == b) || (byte_len(sc_clean) > 0 && sc_clean == b) {
+                return i
+            }
+            bi = bi + 1
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn match_any_pattern_in_bottom_window(
+    viewport_lines: Vec[String],
+    start_row: i64,
+    patterns: Vec[String],
+) -> String {
+    let total = viewport_lines.len()
+    let mut r = total - 1
+    while r >= start_row {
+        let ln = viewport_lines.get(r) ?? { "" }
+        let mut pi: i64 = 0
+        while pi < patterns.len() {
+            let pat = patterns.get(pi) ?? { "" }
+            if byte_len(pat) > 0 && contains(ln, pat) {
+                return pat
+            }
+            pi = pi + 1
+        }
+        r = r - 1
+    }
+    return ""
+}
+
+/// Arbitrates Agent state strictly in `Tier 1 (Protocol / RPC) > Tier 2 (Hook) > Tier 3 (TOML Live Bottom Manifest)` order.
+pub fn arbitrate_agent_detection(
+    inputs: AgentDetectionInputs,
+    manifests: Vec[AgentManifestSpec],
+) -> AgentDetectionResult {
+    let sem_title = strip_terminal_title_spinners(inputs.raw_window_title)
+
+    // 1. Tier 1 / Tier 2: Explicit RPC `report-agent` or Native `OSC 7501` overrides all screen heuristics!
+    if inputs.has_rpc_report_agent && byte_len(inputs.rpc_agent_id) > 0 {
+        let aid = to_lower(trim_ascii(inputs.rpc_agent_id))
+        return AgentDetectionResult {
+            detected: true,
+            agent_id: aid,
+            display_name: inputs.rpc_agent_id,
+            tier: if inputs.is_from_tier2_hook { DetectionTier.Tier2HookIntegration } else { DetectionTier.Tier1Protocol },
+            state: inputs.rpc_state,
+            blocked_kind: inputs.rpc_blocked_kind,
+            summary: if byte_len(inputs.rpc_summary) > 0 { inputs.rpc_summary } else { sem_title },
+            matched_rule: "rpc:report-agent",
+            scanned_bottom_rows: 0,
+            retained_suspended: false,
+            semantic_title: sem_title,
+            raw_title: inputs.raw_window_title,
+        }
+    }
+
+    if inputs.has_osc7501 {
+        let rec = inputs.osc7501_record
+        let aid = if byte_len(rec.app) > 0 {
+            to_lower(rec.app)
+        } else if byte_len(inputs.kova_term_agent_env) > 0 {
+            to_lower(inputs.kova_term_agent_env)
+        } else {
+            "agent"
+        }
+        let sum = if byte_len(rec.title) > 0 {
+            rec.title
+        } else if byte_len(rec.msg) > 0 {
+            rec.msg
+        } else {
+            sem_title
+        }
+        return AgentDetectionResult {
+            detected: true,
+            agent_id: aid,
+            display_name: if byte_len(rec.app) > 0 { rec.app } else { aid },
+            tier: if inputs.is_from_tier2_hook { DetectionTier.Tier2HookIntegration } else { DetectionTier.Tier1Protocol },
+            state: rec.state,
+            blocked_kind: rec.kind,
+            summary: sum,
+            matched_rule: "osc7501:state=" + program_state_name(rec.state),
+            scanned_bottom_rows: 0,
+            retained_suspended: false,
+            semantic_title: sem_title,
+            raw_title: inputs.raw_window_title,
+        }
+    }
+
+    // 2. Tier 3: Match foreground process / KOVA_TERM_AGENT / PaneScopeStack top against TOML manifests
+    let top_scope = inputs.scope_stack.top()
+    let scope_cmd = if top_scope.kind == ScopeKind.CodingAgent { top_scope.command_head } else { "" }
+    let midx = find_manifest_for_agent(manifests, inputs.foreground_bin, inputs.kova_term_agent_env, scope_cmd)
+    if midx >= 0 {
+        let m = manifests.get(midx) ?? { return AgentDetectionResult {} }
+        let total_rows = inputs.live_viewport_lines.len()
+        let window_rows = if m.bottom_scan_rows > 0 { m.bottom_scan_rows } else { 12 }
+        let start_row: i64 = if total_rows > window_rows { total_rows - window_rows } else { 0 }
+        let scanned_n = total_rows - start_row
+
+        // Priority inside live bottom window: blocked(auth > permission > question) > working > conservative idle
+        let hit_auth = match_any_pattern_in_bottom_window(inputs.live_viewport_lines, start_row, m.blocked_auth_patterns)
+        if byte_len(hit_auth) > 0 {
+            return AgentDetectionResult {
+                detected: true,
+                agent_id: m.id,
+                display_name: m.display_name,
+                tier: DetectionTier.Tier3TomlManifest,
+                state: ProgramState.Blocked,
+                blocked_kind: BlockedKind.Auth,
+                summary: sem_title,
+                matched_rule: "manifest:" + m.id + ":blocked_auth:" + hit_auth,
+                scanned_bottom_rows: scanned_n,
+                semantic_title: sem_title,
+                raw_title: inputs.raw_window_title,
+            }
+        }
+
+        let hit_perm = match_any_pattern_in_bottom_window(inputs.live_viewport_lines, start_row, m.blocked_permission_patterns)
+        if byte_len(hit_perm) > 0 {
+            return AgentDetectionResult {
+                detected: true,
+                agent_id: m.id,
+                display_name: m.display_name,
+                tier: DetectionTier.Tier3TomlManifest,
+                state: ProgramState.Blocked,
+                blocked_kind: BlockedKind.Permission,
+                summary: sem_title,
+                matched_rule: "manifest:" + m.id + ":blocked_permission:" + hit_perm,
+                scanned_bottom_rows: scanned_n,
+                semantic_title: sem_title,
+                raw_title: inputs.raw_window_title,
+            }
+        }
+
+        let hit_ques = match_any_pattern_in_bottom_window(inputs.live_viewport_lines, start_row, m.blocked_question_patterns)
+        if byte_len(hit_ques) > 0 {
+            return AgentDetectionResult {
+                detected: true,
+                agent_id: m.id,
+                display_name: m.display_name,
+                tier: DetectionTier.Tier3TomlManifest,
+                state: ProgramState.Blocked,
+                blocked_kind: BlockedKind.Question,
+                summary: sem_title,
+                matched_rule: "manifest:" + m.id + ":blocked_question:" + hit_ques,
+                scanned_bottom_rows: scanned_n,
+                semantic_title: sem_title,
+                raw_title: inputs.raw_window_title,
+            }
+        }
+
+        let hit_work = match_any_pattern_in_bottom_window(inputs.live_viewport_lines, start_row, m.working_patterns)
+        if byte_len(hit_work) > 0 {
+            return AgentDetectionResult {
+                detected: true,
+                agent_id: m.id,
+                display_name: m.display_name,
+                tier: DetectionTier.Tier3TomlManifest,
+                state: ProgramState.Working,
+                blocked_kind: BlockedKind.NoneKind,
+                summary: sem_title,
+                matched_rule: "manifest:" + m.id + ":working:" + hit_work,
+                scanned_bottom_rows: scanned_n,
+                semantic_title: sem_title,
+                raw_title: inputs.raw_window_title,
+            }
+        }
+
+        let hit_idle = match_any_pattern_in_bottom_window(inputs.live_viewport_lines, start_row, m.idle_prompt_patterns)
+        let rule_str = if byte_len(hit_idle) > 0 {
+            "manifest:" + m.id + ":idle_prompt:" + hit_idle
+        } else {
+            "manifest:" + m.id + ":conservative_idle_default"
+        }
+        return AgentDetectionResult {
+            detected: true,
+            agent_id: m.id,
+            display_name: m.display_name,
+            tier: DetectionTier.Tier3TomlManifest,
+            state: ProgramState.Idle,
+            blocked_kind: BlockedKind.NoneKind,
+            summary: sem_title,
+            matched_rule: rule_str,
+            scanned_bottom_rows: scanned_n,
+            semantic_title: sem_title,
+            raw_title: inputs.raw_window_title,
+        }
+    }
+
+    // 3. Ctrl+Z (`SIGTSTP`) background-suspended Agent retention
+    if byte_len(inputs.suspended_background_agent_id) > 0 {
+        let s_idx = find_manifest_for_agent(manifests, "", inputs.suspended_background_agent_id, "")
+        let s_id = to_lower(trim_ascii(inputs.suspended_background_agent_id))
+        let s_disp = if s_idx >= 0 {
+            (manifests.get(s_idx) ?? { AgentManifestSpec { binaries: Vec[String].new(), env_hints: Vec[String].new(), working_patterns: Vec[String].new(), blocked_permission_patterns: Vec[String].new(), blocked_question_patterns: Vec[String].new(), blocked_auth_patterns: Vec[String].new(), idle_prompt_patterns: Vec[String].new() } }).display_name
+        } else {
+            inputs.suspended_background_agent_id
+        }
+        return AgentDetectionResult {
+            detected: true,
+            agent_id: s_id,
+            display_name: s_disp,
+            tier: DetectionTier.Tier3TomlManifest,
+            state: ProgramState.Idle,
+            blocked_kind: BlockedKind.NoneKind,
+            summary: sem_title,
+            matched_rule: "job_control:suspended_ctrl_z_retention",
+            scanned_bottom_rows: 0,
+            retained_suspended: true,
+            semantic_title: sem_title,
+            raw_title: inputs.raw_window_title,
+        }
+    }
+
+    return AgentDetectionResult {
+        detected: false,
+        tier: DetectionTier.NoneDetected,
+        semantic_title: sem_title,
+        raw_title: inputs.raw_window_title,
+    }
+}
+
+fn json_esc(s: String) -> String {
+    let n = byte_len(s)
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b == 34 { out = out + "\\\"" }
+        else if b == 92 { out = out + "\\\\" }
+        else if b == 10 { out = out + "\\n" }
+        else if b == 13 { out = out + "\\r" }
+        else if b == 9 { out = out + "\\t" }
+        else if b >= 32 { out = out + byte_slice(s, i, i + 1) }
+        i = i + 1
+    }
+    return out
+}
+
+/// Produces structured JSON diagnostics for `kt agent explain`.
+pub fn explain_agent_detection_json(res: AgentDetectionResult, scope_stack: PaneScopeStack) -> String {
+    let top = scope_stack.top()
+    return "{\"detected\":" + (if res.detected { "true" } else { "false" }) +
+        ",\"agent_id\":\"" + json_esc(res.agent_id) +
+        "\",\"display_name\":\"" + json_esc(res.display_name) +
+        "\",\"tier\":\"" + detection_tier_name(res.tier) +
+        "\",\"state\":\"" + program_state_name(res.state) +
+        "\",\"blocked_kind\":\"" + blocked_kind_name(res.blocked_kind) +
+        "\",\"matched_rule\":\"" + json_esc(res.matched_rule) +
+        "\",\"scanned_bottom_rows\":" + fmt_i64(res.scanned_bottom_rows) +
+        ",\"retained_suspended\":" + (if res.retained_suspended { "true" } else { "false" }) +
+        ",\"semantic_title\":\"" + json_esc(res.semantic_title) +
+        "\",\"scope_top\":\"" + scope_kind_name(top.kind) + "\"}"
+}
