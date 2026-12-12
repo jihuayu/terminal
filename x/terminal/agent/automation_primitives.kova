@@ -1,0 +1,662 @@
+//! 3-Primitive Multi-Agent Orchestration Runtime (`Layout / Pane / Agent`, TERMINA-28).
+//! Enforces the 3 mandatory Herdr-grade safety guards:
+//! 1. Blocked-State Input Guard (`agent_blocked`, 0 bytes written to PTY when blocked)
+//! 2. 5000ms Activity Barrier + `completion_seq` + Bracketed Paste & separate Enter frame (`agent_prompt_stalled`)
+//! 3. Alternate-Screen Idle `recent-unwrapped` Reader (`agent_not_idle` while working; preserves human `seen_seq`)
+
+package x.terminal.agent.automation_primitives
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, contains, replace_all, trim_ascii}
+import x.terminal.agent.inbox_rollup.{AgenticInboxStore}
+import x.terminal.agent.pane_scope_stack.{PaneScopeStack, pane_scope_stack_to_json}
+import x.terminal.agent.program_resume.{constant_time_hex64_eq, sha256_hex}
+import x.terminal.agent.program_status.{BlockedKind, ProgramState, program_state_name}
+
+pub const KT_ACTIVITY_BARRIER_TIMEOUT_MS: u64 = 5000
+
+pub const KT_ERR_NONE: String = ""
+pub const KT_ERR_PANE_NOT_FOUND: String = "pane_not_found"
+pub const KT_ERR_INVALID_TOKEN: String = "invalid_pane_token"
+pub const KT_ERR_AGENT_BLOCKED: String = "agent_blocked"
+pub const KT_ERR_AGENT_PROMPT_STALLED: String = "agent_prompt_stalled"
+pub const KT_ERR_AGENT_NOT_IDLE: String = "agent_not_idle"
+
+pub struct LogicalTerminalRow {
+    pub text: String = "",
+    pub ansi_text: String = "",
+    pub wrapped_from_prev: bool = false,
+}
+
+pub struct ManagedPaneState {
+    pub pane_id: u32 = 0,
+    pub workspace_id: u32 = 1,
+    pub tab_id: u32 = 1,
+    pub parent_pane_id: u32 = 0,
+    pub host: String = "localhost",
+    pub cwd: String = "/workspace",
+    pub pane_token_sha256: String = "",
+    pub bracketed_paste_enabled: bool = true,
+    pub use_alternate_screen: bool = false,
+    pub agent_id: String = "",
+    pub agent_state: ProgramState = ProgramState.Idle,
+    pub blocked_kind: BlockedKind = BlockedKind.NoneKind,
+    pub summary: String = "",
+    pub saw_working_since_last_prompt: bool = false,
+    pub last_prompt_sent_ms: u64 = 0,
+    pub last_prompt_baseline_seq: u64 = 0,
+    pub pty_tx_bytes_written: u64 = 0,
+    pub pty_tx_frames: Vec[String],
+    pub screen_rows: Vec[LogicalTerminalRow],
+    pub scope_stack: PaneScopeStack,
+}
+
+impl ManagedPaneState {
+    pub fn destroy(self) -> void {
+        let ManagedPaneState { pty_tx_frames, screen_rows, scope_stack, .. } = self
+        pty_tx_frames.destroy()
+        screen_rows.destroy()
+        scope_stack.destroy()
+    }
+}
+
+pub struct PaneIdAliasEntry {
+    pub old_pane_id: u32 = 0,
+    pub target_pane_id: u32 = 0,
+}
+
+pub struct WorkspaceItem {
+    pub workspace_id: u32 = 0,
+    pub name: String = "",
+    pub active_tab_id: u32 = 0,
+}
+
+pub struct TabItem {
+    pub tab_id: u32 = 0,
+    pub workspace_id: u32 = 0,
+    pub title: String = "",
+}
+
+pub struct PromptWaitOutcome {
+    pub ok: bool = false,
+    pub error_code: String = "",
+    pub reached_state: ProgramState = ProgramState.Idle,
+    pub completion_seq: u64 = 0,
+}
+
+pub struct KtControlPlane {
+    pub workspaces: Vec[WorkspaceItem],
+    pub tabs: Vec[TabItem],
+    pub panes: Vec[ManagedPaneState],
+    pub aliases: Vec[PaneIdAliasEntry],
+    pub inbox: AgenticInboxStore,
+    pub focused_workspace_id: u32 = 1,
+    pub focused_tab_id: u32 = 1,
+    pub focused_pane_id: u32 = 1,
+    pub next_workspace_id: u32 = 2,
+    pub next_tab_id: u32 = 2,
+    pub next_pane_id: u32 = 2,
+    pub human_takeover_active: bool = false,
+}
+
+pub fn sanitize_bracketed_paste_body(text: String) -> String {
+    // Strip any embedded `\x1b[201~` end-paste escape sequence to prevent bracketed-paste breakout!
+    return replace_all(text, "\x1b[201~", "")
+}
+
+pub fn format_kt_report_envelope(sender_name: String, body: String) -> String {
+    if byte_len(trim_ascii(sender_name)) == 0 {
+        return body
+    }
+    return "<kt-report from=\"" + trim_ascii(sender_name) + "\">\n" + body + "\n</kt-report>"
+}
+
+pub fn encode_named_key_sequence(key_name: String) -> String {
+    let k = trim_ascii(key_name)
+    if k == "Enter" || k == "Return" { return "\r" }
+    if k == "Escape" || k == "Esc" { return "\x1b" }
+    if k == "Tab" { return "\t" }
+    if k == "Ctrl+C" || k == "C-c" { return "\x03" }
+    if k == "Ctrl+D" || k == "C-d" { return "\x04" }
+    if k == "Ctrl+Z" || k == "C-z" { return "\x1a" }
+    if k == "Up" { return "\x1b[A" }
+    if k == "Down" { return "\x1b[B" }
+    if k == "Right" { return "\x1b[C" }
+    if k == "Left" { return "\x1b[D" }
+    return k
+}
+
+/// Joins soft-wrapped terminal rows (`wrapped_from_prev == true`) into clean unwrapped logical lines (`recent-unwrapped`).
+pub fn extract_recent_unwrapped_lines(
+    rows: Vec[LogicalTerminalRow],
+    max_lines: i64,
+    keep_ansi: bool,
+) -> Vec[String] {
+    let mut joined = Vec[String].new()
+    let mut i: i64 = 0
+    while i < rows.len() {
+        let r = rows.get(i) ?? { break }
+        let piece = if keep_ansi && byte_len(r.ansi_text) > 0 { r.ansi_text } else { r.text }
+        if r.wrapped_from_prev && joined.len() > 0 {
+            let last_idx = joined.len() - 1
+            let prev_s = joined.get(last_idx) ?? { "" }
+            let _ = joined.set(last_idx, prev_s + piece)
+        } else {
+            joined.push(piece)
+        }
+        i = i + 1
+    }
+
+    let total = joined.len()
+    let limit = if max_lines > 0 { max_lines } else { total }
+    let start: i64 = if total > limit { total - limit } else { 0 }
+    let mut out = Vec[String].new()
+    let mut j = start
+    while j < total {
+        out.push(joined.get(j) ?? { "" })
+        j = j + 1
+    }
+    joined.destroy()
+    return out
+}
+
+fn kt_json_esc(s: String) -> String {
+    let n = byte_len(s)
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b == 34 { out = out + "\\\"" }
+        else if b == 92 { out = out + "\\\\" }
+        else if b == 10 { out = out + "\\n" }
+        else if b == 13 { out = out + "\\r" }
+        else if b == 9 { out = out + "\\t" }
+        else if b >= 32 { out = out + byte_slice(s, i, i + 1) }
+        i = i + 1
+    }
+    return out
+}
+
+impl KtControlPlane {
+    @io
+    pub fn create_with_default_pane(root_cwd: String, root_token: String) -> KtControlPlane {
+        let mut wss = Vec[WorkspaceItem].new()
+        wss.push(WorkspaceItem { workspace_id: 1, name: "default", active_tab_id: 1 })
+        let mut tbs = Vec[TabItem].new()
+        tbs.push(TabItem { tab_id: 1, workspace_id: 1, title: "main" })
+        let mut pns = Vec[ManagedPaneState].new()
+        pns.push(ManagedPaneState {
+            pane_id: 1,
+            workspace_id: 1,
+            tab_id: 1,
+            cwd: root_cwd,
+            pane_token_sha256: if byte_len(root_token) > 0 { sha256_hex(root_token) } else { "" },
+            pty_tx_frames: Vec[String].new(),
+            screen_rows: Vec[LogicalTerminalRow].new(),
+            scope_stack: PaneScopeStack.create_empty(),
+        })
+        return KtControlPlane {
+            workspaces: wss,
+            tabs: tbs,
+            panes: pns,
+            aliases: Vec[PaneIdAliasEntry].new(),
+            inbox: AgenticInboxStore.create(),
+            focused_workspace_id: 1,
+            focused_tab_id: 1,
+            focused_pane_id: 1,
+            next_workspace_id: 2,
+            next_tab_id: 2,
+            next_pane_id: 2,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let KtControlPlane { workspaces, tabs, panes, aliases, inbox, .. } = self
+        workspaces.destroy()
+        tabs.destroy()
+        let mut i: i64 = 0
+        while i < panes.len() {
+            let p = panes.get(i) ?? { break }
+            p.destroy()
+            i = i + 1
+        }
+        panes.destroy()
+        aliases.destroy()
+        inbox.destroy()
+    }
+
+    pub fn resolve_pane_id(self, requested_id: u32) -> u32 {
+        let mut cur = requested_id
+        let mut hops: u32 = 0
+        while hops < 8 {
+            let mut mapped = cur
+            let mut i: i64 = 0
+            while i < self.aliases.len() {
+                let a = self.aliases.get(i) ?? { break }
+                if a.old_pane_id == cur {
+                    mapped = a.target_pane_id
+                    break
+                }
+                i = i + 1
+            }
+            if mapped == cur { break }
+            cur = mapped
+            hops = hops + 1
+        }
+        return cur
+    }
+
+    pub fn find_pane_index(self, requested_id: u32) -> i64 {
+        let real_id = self.resolve_pane_id(requested_id)
+        let mut i: i64 = 0
+        while i < self.panes.len() {
+            let p = self.panes.get(i) ?? { break }
+            if p.pane_id == real_id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    // --- Primitive 1: Layout (`workspace`, `tab`, `pane split`, `pane move`) ---
+
+    pub fn create_workspace(mut self, name: String) -> (KtControlPlane, u32) {
+        let ws_id = self.next_workspace_id
+        self.next_workspace_id = ws_id + 1
+        let tab_id = self.next_tab_id
+        self.next_tab_id = tab_id + 1
+        self.workspaces.push(WorkspaceItem { workspace_id: ws_id, name: name, active_tab_id: tab_id })
+        self.tabs.push(TabItem { tab_id: tab_id, workspace_id: ws_id, title: name })
+        return (self, ws_id)
+    }
+
+    pub fn create_tab(mut self, workspace_id: u32, title: String) -> (KtControlPlane, u32) {
+        let tab_id = self.next_tab_id
+        self.next_tab_id = tab_id + 1
+        self.tabs.push(TabItem { tab_id: tab_id, workspace_id: workspace_id, title: title })
+        return (self, tab_id)
+    }
+
+    @io
+    pub fn split_pane(
+        mut self,
+        source_pane_id: u32,
+        no_focus: bool,
+        new_pane_token: String,
+    ) -> (KtControlPlane, u32) {
+        let sidx = self.find_pane_index(source_pane_id)
+        let mut ws_id: u32 = self.focused_workspace_id
+        let mut tab_id: u32 = self.focused_tab_id
+        let mut inherited_cwd = "/workspace"
+        if sidx >= 0 {
+            let sp = self.panes.get(sidx) ?? {
+                ManagedPaneState {
+                    pty_tx_frames: Vec[String].new(),
+                    screen_rows: Vec[LogicalTerminalRow].new(),
+                    scope_stack: PaneScopeStack.create_empty(),
+                }
+            }
+            ws_id = sp.workspace_id
+            tab_id = sp.tab_id
+            inherited_cwd = sp.cwd
+        }
+        let new_id = self.next_pane_id
+        self.next_pane_id = new_id + 1
+        self.panes.push(ManagedPaneState {
+            pane_id: new_id,
+            workspace_id: ws_id,
+            tab_id: tab_id,
+            cwd: inherited_cwd,
+            pane_token_sha256: if byte_len(new_pane_token) > 0 { sha256_hex(new_pane_token) } else { "" },
+            pty_tx_frames: Vec[String].new(),
+            screen_rows: Vec[LogicalTerminalRow].new(),
+            scope_stack: PaneScopeStack.create_empty(),
+        })
+        if !no_focus {
+            self.focused_workspace_id = ws_id
+            self.focused_tab_id = tab_id
+            self.focused_pane_id = new_id
+        }
+        return (self, new_id)
+    }
+
+    /// Moves a pane to another tab/workspace (or re-IDs across session attach) while registering
+    /// an alias from `old_pane_id -> new_canonical_id` so existing `KOVA_PANE_ID` env references keep working!
+    pub fn move_pane_with_alias(
+        mut self,
+        pane_id: u32,
+        target_workspace_id: u32,
+        target_tab_id: u32,
+        rebind_new_id: bool,
+    ) -> (KtControlPlane, u32, bool) {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return (self, 0, false) }
+        let mut p = self.panes.get(idx) ?? { return (self, 0, false) }
+        let old_id = p.pane_id
+        let final_id = if rebind_new_id {
+            let nid = self.next_pane_id
+            self.next_pane_id = nid + 1
+            self.aliases.push(PaneIdAliasEntry { old_pane_id: old_id, target_pane_id: nid })
+            nid
+        } else {
+            old_id
+        }
+        p.pane_id = final_id
+        p.workspace_id = target_workspace_id
+        p.tab_id = target_tab_id
+        let _ = self.panes.set(idx, p)
+        return (self, final_id, true)
+    }
+
+    // --- Primitive 2: Pane (`list --json`, `send-text`, `send-keys`, `read`, `wait-output`, `report-metadata`) ---
+
+    pub fn list_panes_json(self) -> String {
+        let mut out = "["
+        let mut i: i64 = 0
+        while i < self.panes.len() {
+            if i > 0 { out = out + "," }
+            let p = self.panes.get(i) ?? { break }
+            out = out + "{\"pane_id\":" + fmt_u64(p.pane_id as u64) +
+                ",\"workspace_id\":" + fmt_u64(p.workspace_id as u64) +
+                ",\"tab_id\":" + fmt_u64(p.tab_id as u64) +
+                ",\"parent_pane_id\":" + fmt_u64(p.parent_pane_id as u64) +
+                ",\"cwd\":\"" + kt_json_esc(p.cwd) +
+                "\",\"agent_id\":\"" + kt_json_esc(p.agent_id) +
+                "\",\"agent_state\":\"" + program_state_name(p.agent_state) +
+                "\",\"summary\":\"" + kt_json_esc(p.summary) +
+                "\",\"scope_stack\":" + pane_scope_stack_to_json(p.scope_stack) + "}"
+            i = i + 1
+        }
+        return out + "]"
+    }
+
+    pub fn pane_send_text(self, pane_id: u32, text: String) -> (KtControlPlane, bool) {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return (self, false) }
+        let mut p = self.panes.get(idx) ?? { return (self, false) }
+        let frame = if p.bracketed_paste_enabled {
+            "\x1b[200~" + sanitize_bracketed_paste_body(text) + "\x1b[201~"
+        } else {
+            text
+        }
+        p.pty_tx_bytes_written = p.pty_tx_bytes_written + builtin.bitcast[u64](byte_len(frame))
+        p.pty_tx_frames.push(frame)
+        let _ = self.panes.set(idx, p)
+        return (self, true)
+    }
+
+    pub fn pane_send_keys(self, pane_id: u32, key_name: String) -> (KtControlPlane, bool) {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return (self, false) }
+        let mut p = self.panes.get(idx) ?? { return (self, false) }
+        let seq = encode_named_key_sequence(key_name)
+        p.pty_tx_bytes_written = p.pty_tx_bytes_written + builtin.bitcast[u64](byte_len(seq))
+        p.pty_tx_frames.push(seq)
+        let _ = self.panes.set(idx, p)
+        return (self, true)
+    }
+
+    pub fn pane_append_screen_row(
+        self,
+        pane_id: u32,
+        plain_text: String,
+        ansi_text: String,
+        wrapped_from_prev: bool,
+    ) -> KtControlPlane {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return self }
+        let p = self.panes.get(idx) ?? { return self }
+        p.screen_rows.push(LogicalTerminalRow {
+            text: plain_text,
+            ansi_text: ansi_text,
+            wrapped_from_prev: wrapped_from_prev,
+        })
+        let _ = self.panes.set(idx, p)
+        return self
+    }
+
+    pub fn pane_wait_output_contains(self, pane_id: u32, needle: String) -> bool {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return false }
+        let p = self.panes.get(idx) ?? { return false }
+        let lines_unwrapped = extract_recent_unwrapped_lines(p.screen_rows, 0, false)
+        let mut matched = false
+        let mut i: i64 = 0
+        while i < lines_unwrapped.len() {
+            if contains(lines_unwrapped.get(i) ?? { "" }, needle) {
+                matched = true
+                break
+            }
+            i = i + 1
+        }
+        lines_unwrapped.destroy()
+        return matched
+    }
+
+    /// Authenticates `--token <OSC7577_TOKEN>` via constant-time SHA-256 hash check before accepting pane metadata!
+    @io
+    pub fn pane_report_metadata(
+        self,
+        pane_id: u32,
+        provided_token: String,
+        new_summary: String,
+    ) -> (KtControlPlane, String) {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return (self, KT_ERR_PANE_NOT_FOUND) }
+        let mut p = self.panes.get(idx) ?? { return (self, KT_ERR_PANE_NOT_FOUND) }
+        if byte_len(p.pane_token_sha256) == 0 || byte_len(provided_token) == 0 {
+            return (self, KT_ERR_INVALID_TOKEN)
+        }
+        let cand_hash = sha256_hex(provided_token)
+        if !constant_time_hex64_eq(cand_hash, p.pane_token_sha256) {
+            return (self, KT_ERR_INVALID_TOKEN)
+        }
+        p.summary = new_summary
+        let _ = self.panes.set(idx, p)
+        return (self, KT_ERR_NONE)
+    }
+
+    // --- Primitive 3: Agent (`start`, `prompt`, `wait`, `read`, `attach`) & 3 Hard Safety Guards ---
+
+    pub fn agent_start(
+        mut self,
+        pane_id: u32,
+        agent_id: String,
+        parent_pane_id: u32,
+        now_ms: u64,
+    ) -> (KtControlPlane, bool) {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return (self, false) }
+        let mut p = self.panes.get(idx) ?? { return (self, false) }
+        let resolved_parent = if parent_pane_id != 0 { self.resolve_pane_id(parent_pane_id) } else { 0 as u32 }
+        p.agent_id = agent_id
+        p.parent_pane_id = resolved_parent
+        p.agent_state = ProgramState.Idle
+        p.blocked_kind = BlockedKind.NoneKind
+        let _ = self.panes.set(idx, p)
+
+        let (ninbox, _) = self.inbox.upsert_pane_state(
+            p.workspace_id, p.tab_id, p.pane_id, resolved_parent,
+            p.host, p.cwd, agent_id, p.summary,
+            ProgramState.Idle, BlockedKind.NoneKind, false, 0, now_ms, false,
+        )
+        self.inbox = ninbox
+        return (self, true)
+    }
+
+    pub fn update_agent_runtime_state(
+        mut self,
+        pane_id: u32,
+        new_state: ProgramState,
+        blocked_kind: BlockedKind,
+        summary: String,
+        use_alt_screen: bool,
+        now_ms: u64,
+    ) -> KtControlPlane {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return self }
+        let mut p = self.panes.get(idx) ?? { return self }
+        p.agent_state = new_state
+        p.blocked_kind = blocked_kind
+        p.use_alternate_screen = use_alt_screen
+        if byte_len(summary) > 0 { p.summary = summary }
+        if new_state == ProgramState.Working {
+            p.saw_working_since_last_prompt = true
+        }
+        let _ = self.panes.set(idx, p)
+
+        let (ninbox, _) = self.inbox.upsert_pane_state(
+            p.workspace_id, p.tab_id, p.pane_id, p.parent_pane_id,
+            p.host, p.cwd, p.agent_id, p.summary,
+            new_state, blocked_kind, false, 0, now_ms, false,
+        )
+        self.inbox = ninbox
+        return self
+    }
+
+    /// Submits a prompt to a target Agent pane enforcing Safety Guards ① and ②:
+    /// - Guard ① (`Blocked-State Input Guard`): If `p.agent_state == ProgramState.Blocked`, returns `KT_ERR_AGENT_BLOCKED`
+    ///   and writes **0 bytes** to PTY!
+    /// - Guard ② (`Bracketed Paste + Distinct Enter Frame` + `baseline_completion_seq` snapshot for 5s Activity Barrier).
+    pub fn agent_prompt_submit(
+        self,
+        pane_id: u32,
+        sender_name: String,
+        prompt_text: String,
+        now_ms: u64,
+    ) -> (KtControlPlane, String) {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return (self, KT_ERR_PANE_NOT_FOUND) }
+        let mut p = self.panes.get(idx) ?? { return (self, KT_ERR_PANE_NOT_FOUND) }
+
+        // Guard ①: Hard Blocked-State Input Guard — write ZERO bytes when blocked!
+        if p.agent_state == ProgramState.Blocked {
+            return (self, KT_ERR_AGENT_BLOCKED)
+        }
+
+        let inbox_entry_opt = self.inbox.get_pane_entry(p.pane_id)
+        let base_seq: u64 = if inbox_entry_opt != None {
+            (inbox_entry_opt ?? { return (self, KT_ERR_PANE_NOT_FOUND) }).completion_seq
+        } else {
+            0
+        }
+
+        let wrapped_msg = format_kt_report_envelope(sender_name, prompt_text)
+        let paste_frame = if p.bracketed_paste_enabled {
+            "\x1b[200~" + sanitize_bracketed_paste_body(wrapped_msg) + "\x1b[201~"
+        } else {
+            sanitize_bracketed_paste_body(wrapped_msg)
+        }
+        let enter_frame = "\r"
+
+        // Frame 1: Bracketed Paste payload; Frame 2: Distinct `\r` Enter keystroke submission
+        p.pty_tx_frames.push(paste_frame)
+        p.pty_tx_frames.push(enter_frame)
+        p.pty_tx_bytes_written = p.pty_tx_bytes_written +
+            builtin.bitcast[u64](byte_len(paste_frame)) +
+            builtin.bitcast[u64](byte_len(enter_frame))
+        p.saw_working_since_last_prompt = false
+        p.last_prompt_sent_ms = now_ms
+        p.last_prompt_baseline_seq = base_seq
+        let _ = self.panes.set(idx, p)
+        return (self, KT_ERR_NONE)
+    }
+
+    /// Evaluates Guard ② (`5000ms Activity Barrier + completion_seq`):
+    /// - If `until_blocked` and `agent_state == Blocked`, resolves immediately with `ProgramState.Blocked`.
+    /// - If `completion_seq > last_prompt_baseline_seq` and `(Idle || Done)`, resolves cleanly!
+    /// - If `now_ms >= last_prompt_sent_ms + 5000` and `!saw_working_since_last_prompt`, returns `KT_ERR_AGENT_PROMPT_STALLED`!
+    pub fn agent_evaluate_prompt_wait(
+        self,
+        pane_id: u32,
+        until_blocked: bool,
+        now_ms: u64,
+    ) -> PromptWaitOutcome {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 {
+            return PromptWaitOutcome { ok: false, error_code: KT_ERR_PANE_NOT_FOUND }
+        }
+        let p = self.panes.get(idx) ?? {
+            return PromptWaitOutcome { ok: false, error_code: KT_ERR_PANE_NOT_FOUND }
+        }
+        let cur_seq: u64 = if self.inbox.get_pane_entry(p.pane_id) != None {
+            (self.inbox.get_pane_entry(p.pane_id) ?? { return PromptWaitOutcome {} }).completion_seq
+        } else {
+            0
+        }
+
+        if until_blocked && p.agent_state == ProgramState.Blocked {
+            return PromptWaitOutcome {
+                ok: true,
+                error_code: KT_ERR_NONE,
+                reached_state: ProgramState.Blocked,
+                completion_seq: cur_seq,
+            }
+        }
+        if cur_seq > p.last_prompt_baseline_seq &&
+            (p.agent_state == ProgramState.Idle || p.agent_state == ProgramState.Done) {
+            return PromptWaitOutcome {
+                ok: true,
+                error_code: KT_ERR_NONE,
+                reached_state: p.agent_state,
+                completion_seq: cur_seq,
+            }
+        }
+        if !p.saw_working_since_last_prompt &&
+            now_ms >= p.last_prompt_sent_ms + KT_ACTIVITY_BARRIER_TIMEOUT_MS {
+            return PromptWaitOutcome {
+                ok: false,
+                error_code: KT_ERR_AGENT_PROMPT_STALLED,
+                reached_state: p.agent_state,
+                completion_seq: cur_seq,
+            }
+        }
+        return PromptWaitOutcome {
+            ok: false,
+            error_code: "pending",
+            reached_state: p.agent_state,
+            completion_seq: cur_seq,
+        }
+    }
+
+    /// Guard ③ (`Alternate-Screen Idle recent-unwrapped Reader`):
+    /// - Rejects with `KT_ERR_AGENT_NOT_IDLE` while target agent is `Working` (preventing torn TUI reads).
+    /// - Joins soft-wrapped lines cleanly (even on Alternate Screen!) and marks programmatic read WITHOUT advancing human `seen_seq`.
+    pub fn agent_read_unwrapped(
+        mut self,
+        pane_id: u32,
+        max_lines: i64,
+        keep_ansi: bool,
+    ) -> (KtControlPlane, Vec[String], String) {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 {
+            return (self, Vec[String].new(), KT_ERR_PANE_NOT_FOUND)
+        }
+        let p = self.panes.get(idx) ?? {
+            return (self, Vec[String].new(), KT_ERR_PANE_NOT_FOUND)
+        }
+        if p.agent_state == ProgramState.Working {
+            return (self, Vec[String].new(), KT_ERR_AGENT_NOT_IDLE)
+        }
+        let lines_out = extract_recent_unwrapped_lines(p.screen_rows, max_lines, keep_ansi)
+        self.inbox = self.inbox.mark_programmatic_agent_read(p.pane_id)
+        return (self, lines_out, KT_ERR_NONE)
+    }
+
+    /// Human `kt agent attach <pane_id> [--takeover]`: focuses pane and (when `takeover` is true) marks human `seen_seq`.
+    pub fn agent_attach(mut self, pane_id: u32, takeover: bool) -> (KtControlPlane, bool) {
+        let idx = self.find_pane_index(pane_id)
+        if idx < 0 { return (self, false) }
+        let p = self.panes.get(idx) ?? { return (self, false) }
+        self.focused_workspace_id = p.workspace_id
+        self.focused_tab_id = p.tab_id
+        self.focused_pane_id = p.pane_id
+        if takeover {
+            self.human_takeover_active = true
+            self.inbox = self.inbox.mark_human_pane_focus_or_input(p.pane_id)
+        }
+        return (self, true)
+    }
+}
