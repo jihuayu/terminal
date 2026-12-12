@@ -1,0 +1,1009 @@
+//! Pure-Kova Cross-Platform PTY / ConPTY OS FFI Module (TERMINA-36).
+//! Replaces `src/pal/pty_pal_posix.c` (Linux/macOS `openpty` + `login_tty` + `termios`)
+//! and `src/pal/pty_pal_win32.c` (Win32 `CreatePseudoConsole` + 256 KiB SPSC reader thread)
+//! with 100% Pure-Kova FFI bindings and zero C source files.
+
+package x.terminal.pal.pty_pal
+
+import x.terminal.pal.pal_core.{
+    MEM_ACQUIRE, MEM_RELAXED, MEM_RELEASE, OS_MACOS, OS_WIN32,
+    pal_calloc, pal_free, keel_atomic_i64_load, keel_atomic_i64_store,
+    keel_os_thread_join, keel_os_thread_start, memcpy, memset,
+    pal_alloc_cstr, pal_dyn_fn, pal_is_eintr, pal_is_wouldblock,
+    pal_os_kind, pal_posix_errno, pal_sleep_ms, pal_sym, pal_utf8_to_wide_alloc, realloc,
+}
+
+pub const PAL_TTY_FLAG_ECHO: u32 = 1
+pub const PAL_TTY_FLAG_ICANON: u32 = 2
+pub const PAL_TTY_FLAG_KNOWN: u32 = 4
+
+const WIN32_PTY_SPSC_CAP: usize = 262144
+
+// Unified Pure-Kova PtyObject layout (allocated via pal_calloc):
+//   0:   os_kind (u32)
+//   4:   master_fd (i32)
+//   8:   child_pid (i32)
+//   12:  exit_code (i32)
+//   16:  exited (u8), child_done (u8), thread_joined (u8), pad (u8)
+//   24:  hpc (usize)
+//   32:  pipe_in_write (usize)
+//   40:  pipe_out_read (usize)
+//   48:  child_proc (usize)
+//   56:  reader_thread (usize)
+//   64:  rx_head (i64 atomic)
+//   72:  rx_tail (i64 atomic)
+//   80:  rx_eof (i64 atomic)
+//   88:  stop_flag (i64 atomic)
+//   96:  rx_ring_ptr (usize -> 262144 bytes on Win32, 0 on POSIX)
+const PTY_OFF_OS: usize = 0
+const PTY_OFF_MASTER_FD: usize = 4
+const PTY_OFF_CHILD_PID: usize = 8
+const PTY_OFF_EXIT_CODE: usize = 12
+const PTY_OFF_EXITED: usize = 16
+const PTY_OFF_CHILD_DONE: usize = 17
+const PTY_OFF_THR_JOINED: usize = 18
+const PTY_OFF_HPC: usize = 24
+const PTY_OFF_PIPE_IN_W: usize = 32
+const PTY_OFF_PIPE_OUT_R: usize = 40
+const PTY_OFF_CHILD_PROC: usize = 48
+const PTY_OFF_READER_THR: usize = 56
+const PTY_OFF_RX_HEAD: usize = 64
+const PTY_OFF_RX_TAIL: usize = 72
+const PTY_OFF_RX_EOF: usize = 80
+const PTY_OFF_STOP_FLAG: usize = 88
+const PTY_OFF_RX_RING: usize = 96
+const PTY_STRUCT_BYTES: usize = 128
+
+@io
+pub fn pal_pty_backend_kind() -> u32 {
+    return pal_os_kind()
+}
+
+// ============================================================================
+// POSIX (`openpty` + `login_tty` / `setsid` + non-variadic-safe macOS/Linux FFI)
+// ============================================================================
+
+@io
+fn posix_set_nonblock(fd: i32) -> void {
+    let os = pal_os_kind()
+    if os == OS_MACOS {
+        // Use Darwin non-variadic kernel wrapper `__fcntl` (or dual reg+stack 9-arg fallback).
+        let fc_nv = pal_sym("", "__fcntl")
+        if fc_nv != 0 {
+            let fn_fc = pal_dyn_fn[extern "C" fn(i32, i32, i64) -> i32](fc_nv)
+            let fl = unsafe { fn_fc(fd, 3, 0) } // F_GETFL = 3
+            if fl >= 0 {
+                let _ = unsafe { fn_fc(fd, 4, builtin.lossy_to[i64](fl | 4)) } // F_SETFL = 4, O_NONBLOCK = 0x0004 on macOS
+            }
+            return
+        }
+        let fc_var = pal_sym("", "fcntl")
+        if fc_var != 0 {
+            let fn_fc9 = pal_dyn_fn[extern "C" fn(i32, i32, i64, i64, i64, i64, i64, i64, i64) -> i32](fc_var)
+            let fl = unsafe { fn_fc9(fd, 3, 0, 0, 0, 0, 0, 0, 0) }
+            if fl >= 0 {
+                let nb = builtin.lossy_to[i64](fl | 4)
+                let _ = unsafe { fn_fc9(fd, 4, nb, 0, 0, 0, 0, 0, nb) }
+            }
+        }
+        return
+    }
+    let fc_addr = pal_sym("", "fcntl")
+    if fc_addr != 0 {
+        let fn_fc = pal_dyn_fn[extern "C" fn(i32, i32, i32) -> i32](fc_addr)
+        let fl = unsafe { fn_fc(fd, 3, 0) } // F_GETFL = 3
+        if fl >= 0 {
+            let _ = unsafe { fn_fc(fd, 4, fl | 0x800) } // F_SETFL = 4, O_NONBLOCK = 0x800 on Linux
+        }
+    }
+}
+
+@io
+fn posix_ioctl_winsz(fd: i32, ws_ptr: usize) -> bool {
+    let os = pal_os_kind()
+    if os == OS_MACOS {
+        let req: u64 = 0x80087467 // TIOCSWINSZ on Darwin
+        let io_nv = pal_sym("", "__ioctl")
+        if io_nv != 0 {
+            let fn_io = pal_dyn_fn[extern "C" fn(i32, u64, usize) -> i32](io_nv)
+            return (unsafe { fn_io(fd, req, ws_ptr) }) == 0
+        }
+        let io_var = pal_sym("", "ioctl")
+        if io_var == 0 { return false }
+        let fn_io9 = pal_dyn_fn[extern "C" fn(i32, u64, usize, usize, usize, usize, usize, usize, usize) -> i32](io_var)
+        return (unsafe { fn_io9(fd, req, ws_ptr, 0, 0, 0, 0, 0, ws_ptr) }) == 0
+    }
+    let io_addr = pal_sym("", "ioctl")
+    if io_addr == 0 { return false }
+    let fn_io = pal_dyn_fn[extern "C" fn(i32, u64, usize) -> i32](io_addr)
+    return (unsafe { fn_io(fd, 0x5414, ws_ptr) }) == 0 // TIOCSWINSZ = 0x5414 on Linux
+}
+
+@io
+fn posix_pty_spawn(prog: usize, argv: usize, cols: u16, rows: u16) -> usize {
+    let openpty_addr = pal_sym("util", "openpty")
+    let login_tty_addr = pal_sym("util", "login_tty")
+    let fork_addr = pal_sym("", "fork")
+    let close_addr = pal_sym("", "close")
+    let setsid_addr = pal_sym("", "setsid")
+    let dup2_addr = pal_sym("", "dup2")
+    let setenv_addr = pal_sym("", "setenv")
+    let execvp_addr = pal_sym("", "execvp")
+    let exit_addr = pal_sym("", "_exit")
+    let kill_addr = pal_sym("", "kill")
+    let waitpid_addr = pal_sym("", "waitpid")
+
+    if openpty_addr == 0 || fork_addr == 0 || close_addr == 0 || execvp_addr == 0 || exit_addr == 0 {
+        return 0
+    }
+
+    let fn_openpty = pal_dyn_fn[extern "C" fn(usize, usize, usize, usize, usize) -> i32](openpty_addr)
+    let fn_fork = pal_dyn_fn[extern "C" fn() -> i32](fork_addr)
+    let fn_close = pal_dyn_fn[extern "C" fn(i32) -> i32](close_addr)
+    let fn_execvp = pal_dyn_fn[extern "C" fn(usize, usize) -> i32](execvp_addr)
+    let fn_exit = pal_dyn_fn[extern "C" fn(i32) -> void](exit_addr)
+
+    let scratch = unsafe { pal_calloc(1, 64) }
+    if scratch == 0 { return 0 }
+    // scratch[0..8]: struct winsize { u16 ws_row, u16 ws_col, u16 ws_xpixel, u16 ws_ypixel }
+    // scratch[8..12]: master_fd (i32)
+    // scratch[12..16]: slave_fd (i32)
+    // scratch[16..32]: fallback_argv[2] = { prog, 0 }
+    let ws_ptr = scratch
+    let mfd_ptr = scratch.wrapping_add(8)
+    let sfd_ptr = scratch.wrapping_add(12)
+    let fb_argv = scratch.wrapping_add(16)
+    unsafe {
+        ptr_store[u16](builtin.bitcast[i64](ws_ptr), 0, rows)
+        ptr_store[u16](builtin.bitcast[i64](ws_ptr.wrapping_add(2)), 0, cols)
+        ptr_store[i32](builtin.bitcast[i64](mfd_ptr), 0, -1)
+        ptr_store[i32](builtin.bitcast[i64](sfd_ptr), 0, -1)
+        ptr_store[usize](builtin.bitcast[i64](fb_argv), 0, prog)
+        ptr_store[usize](builtin.bitcast[i64](fb_argv.wrapping_add(8)), 0, 0)
+    }
+
+    if (unsafe { fn_openpty(mfd_ptr, sfd_ptr, 0, 0, ws_ptr) }) != 0 {
+        unsafe { pal_free(scratch) }
+        return 0
+    }
+    let master_fd = unsafe { ptr_load[i32](builtin.bitcast[i64](mfd_ptr), 0) }
+    let slave_fd = unsafe { ptr_load[i32](builtin.bitcast[i64](sfd_ptr), 0) }
+
+    let term_k = pal_alloc_cstr("TERM")
+    let term_v = pal_alloc_cstr("xterm-256color")
+
+    let pid = unsafe { fn_fork() }
+    if pid < 0 {
+        let _ = unsafe { fn_close(master_fd) }
+        let _ = unsafe { fn_close(slave_fd) }
+        unsafe {
+            pal_free(term_k)
+            pal_free(term_v)
+            pal_free(scratch)
+        }
+        return 0
+    }
+    if pid == 0 {
+        let _ = unsafe { fn_close(master_fd) }
+        if login_tty_addr != 0 {
+            let fn_login_tty = pal_dyn_fn[extern "C" fn(i32) -> i32](login_tty_addr)
+            let _ = unsafe { fn_login_tty(slave_fd) }
+        } else {
+            if setsid_addr != 0 {
+                let fn_setsid = pal_dyn_fn[extern "C" fn() -> i32](setsid_addr)
+                let _ = unsafe { fn_setsid() }
+            }
+            if dup2_addr != 0 {
+                let fn_dup2 = pal_dyn_fn[extern "C" fn(i32, i32) -> i32](dup2_addr)
+                let _ = unsafe { fn_dup2(slave_fd, 0) }
+                let _ = unsafe { fn_dup2(slave_fd, 1) }
+                let _ = unsafe { fn_dup2(slave_fd, 2) }
+            }
+            if slave_fd > 2 {
+                let _ = unsafe { fn_close(slave_fd) }
+            }
+        }
+        if setenv_addr != 0 && term_k != 0 && term_v != 0 {
+            let fn_setenv = pal_dyn_fn[extern "C" fn(usize, usize, i32) -> i32](setenv_addr)
+            let _ = unsafe { fn_setenv(term_k, term_v, 1) }
+        }
+        let has_argv = argv != 0 && (unsafe { ptr_load[usize](builtin.bitcast[i64](argv), 0) }) != 0
+        let exec_args = if has_argv { argv } else { fb_argv }
+        let _ = unsafe { fn_execvp(prog, exec_args) }
+        unsafe { fn_exit(127) }
+    }
+
+    let _ = unsafe { fn_close(slave_fd) }
+    unsafe {
+        pal_free(term_k)
+        pal_free(term_v)
+        pal_free(scratch)
+    }
+    posix_set_nonblock(master_fd)
+
+    let p = unsafe { pal_calloc(1, PTY_STRUCT_BYTES) }
+    if p == 0 {
+        let _ = unsafe { fn_close(master_fd) }
+        if kill_addr != 0 {
+            let fn_kill = pal_dyn_fn[extern "C" fn(i32, i32) -> i32](kill_addr)
+            let _ = unsafe { fn_kill(pid, 9) }
+        }
+        if waitpid_addr != 0 {
+            let fn_waitpid = pal_dyn_fn[extern "C" fn(i32, usize, i32) -> i32](waitpid_addr)
+            let _ = unsafe { fn_waitpid(pid, 0, 0) }
+        }
+        return 0
+    }
+    unsafe {
+        ptr_store[u32](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_OS)), 0, pal_os_kind())
+        ptr_store[i32](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_MASTER_FD)), 0, master_fd)
+        ptr_store[i32](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_CHILD_PID)), 0, pid)
+    }
+    return p
+}
+
+// ============================================================================
+// Win32 ConPTY (`CreatePseudoConsole` + 256 KiB SPSC Lock-Free Reader Thread)
+// ============================================================================
+
+fn conpty_reader_entry(arg: usize) -> void {
+    if arg == 0 { return }
+    let rf_addr = unsafe { pal_sym("kernel32.dll", "ReadFile") }
+    let slp_addr = unsafe { pal_sym("kernel32.dll", "Sleep") }
+    if rf_addr == 0 { return }
+    let fn_read = unsafe { pal_dyn_fn[extern "C" fn(usize, usize, u32, usize, usize) -> i32](rf_addr) }
+    let mut woa_addr = unsafe { pal_sym("kernelbase.dll", "WaitOnAddress") }
+    if woa_addr == 0 {
+        woa_addr = unsafe { pal_sym("api-ms-win-core-synch-l1-2-0.dll", "WaitOnAddress") }
+    }
+
+    let pipe_out_r = unsafe { ptr_load[usize](builtin.bitcast[i64](arg.wrapping_add(PTY_OFF_PIPE_OUT_R)), 0) }
+    let ring_ptr = unsafe { ptr_load[usize](builtin.bitcast[i64](arg.wrapping_add(PTY_OFF_RX_RING)), 0) }
+    let chunk = unsafe { pal_calloc(1, 65544) }
+    if chunk == 0 || ring_ptr == 0 {
+        if chunk != 0 { unsafe { pal_free(chunk) } }
+        unsafe { keel_atomic_i64_store(arg.wrapping_add(PTY_OFF_RX_EOF), 1, MEM_RELEASE) }
+        return
+    }
+    let got_box = chunk.wrapping_add(65536)
+    let cmp_box = unsafe { pal_calloc(1, 8) }
+
+    while true {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](got_box), 0, 0) }
+        let ok = unsafe { fn_read(pipe_out_r, chunk, 65536, got_box, 0) }
+        let got = unsafe { ptr_load[u32](builtin.bitcast[i64](got_box), 0) }
+        if ok == 0 || got == 0 {
+            unsafe { keel_atomic_i64_store(arg.wrapping_add(PTY_OFF_RX_EOF), 1, MEM_RELEASE) }
+            break
+        }
+        if (unsafe { keel_atomic_i64_load(arg.wrapping_add(PTY_OFF_STOP_FLAG), MEM_ACQUIRE) }) != 0 {
+            continue
+        }
+        let mut off: usize = 0
+        let total = builtin.lossy_to[usize](got)
+        while off < total && (unsafe { keel_atomic_i64_load(arg.wrapping_add(PTY_OFF_STOP_FLAG), MEM_ACQUIRE) }) == 0 {
+            let head = builtin.lossy_to[usize](unsafe { keel_atomic_i64_load(arg.wrapping_add(PTY_OFF_RX_HEAD), MEM_RELAXED) })
+            let tail = builtin.lossy_to[usize](unsafe { keel_atomic_i64_load(arg.wrapping_add(PTY_OFF_RX_TAIL), MEM_ACQUIRE) })
+            let used = head.wrapping_sub(tail)
+            if used >= WIN32_PTY_SPSC_CAP {
+                if woa_addr != 0 && cmp_box != 0 {
+                    unsafe { ptr_store[i64](builtin.bitcast[i64](cmp_box), 0, builtin.lossy_to[i64](tail)) }
+                    let fn_woa = unsafe { pal_dyn_fn[extern "C" fn(usize, usize, usize, u32) -> i32](woa_addr) }
+                    let _ = unsafe { fn_woa(arg.wrapping_add(PTY_OFF_RX_TAIL), cmp_box, 8, 10) }
+                } else if slp_addr != 0 {
+                    let fn_sleep = unsafe { pal_dyn_fn[extern "C" fn(u32) -> void](slp_addr) }
+                    unsafe { fn_sleep(1) }
+                }
+                continue
+            }
+            let free_sp = WIN32_PTY_SPSC_CAP - used
+            let rem = total - off
+            let take = if rem < free_sp { rem } else { free_sp }
+            let idx = head & (WIN32_PTY_SPSC_CAP - 1)
+            let first = if WIN32_PTY_SPSC_CAP - idx > take { take } else { WIN32_PTY_SPSC_CAP - idx }
+            let _ = unsafe { memcpy(ring_ptr.wrapping_add(idx), chunk.wrapping_add(off), first) }
+            if take > first {
+                let _ = unsafe { memcpy(ring_ptr, chunk.wrapping_add(off + first), take - first) }
+            }
+            unsafe {
+                keel_atomic_i64_store(
+                    arg.wrapping_add(PTY_OFF_RX_HEAD),
+                    builtin.lossy_to[i64](head.wrapping_add(take)),
+                    MEM_RELEASE,
+                )
+            }
+            off = off + take
+        }
+    }
+    if cmp_box != 0 { unsafe { pal_free(cmp_box) } }
+    unsafe { pal_free(chunk) }
+}
+
+@io
+fn wlen_u16(wptr: usize) -> usize {
+    if wptr == 0 { return 0 }
+    let mut n: usize = 0
+    while (unsafe { ptr_load[u16](builtin.bitcast[i64](wptr.wrapping_add(n * 2)), 0) }) != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+@io
+fn is_term_env_w(p: usize) -> bool {
+    let c0 = unsafe { ptr_load[u16](builtin.bitcast[i64](p), 0) }
+    let c1 = unsafe { ptr_load[u16](builtin.bitcast[i64](p.wrapping_add(2)), 0) }
+    let c2 = unsafe { ptr_load[u16](builtin.bitcast[i64](p.wrapping_add(4)), 0) }
+    let c3 = unsafe { ptr_load[u16](builtin.bitcast[i64](p.wrapping_add(6)), 0) }
+    let c4 = unsafe { ptr_load[u16](builtin.bitcast[i64](p.wrapping_add(8)), 0) }
+    return (c0 == 84 || c0 == 116) && (c1 == 69 || c1 == 101) && (c2 == 82 || c2 == 114) && (c3 == 77 || c3 == 109) && c4 == 61
+}
+
+@io
+fn win32_build_env_with_term() -> usize {
+    let ges_addr = pal_sym("kernel32.dll", "GetEnvironmentStringsW")
+    let fes_addr = pal_sym("kernel32.dll", "FreeEnvironmentStringsW")
+    let term_cstr = pal_alloc_cstr("TERM=xterm-256color")
+    let (tw, _) = pal_utf8_to_wide_alloc(term_cstr, -1)
+    unsafe { pal_free(term_cstr) }
+    if tw == 0 { return 0 }
+    let tlen = wlen_u16(tw) + 1
+
+    let mut env: usize = 0
+    if ges_addr != 0 {
+        let fn_ges = pal_dyn_fn[extern "C" fn() -> usize](ges_addr)
+        env = unsafe { fn_ges() }
+    }
+    let mut total: usize = 0
+    if env != 0 {
+        let mut p = env
+        while (unsafe { ptr_load[u16](builtin.bitcast[i64](p), 0) }) != 0 {
+            let l = wlen_u16(p) + 1
+            if !is_term_env_w(p) { total = total + l }
+            p = p.wrapping_add(l * 2)
+        }
+    }
+    let out = unsafe { pal_calloc(total + tlen + 2, 2) }
+    if out != 0 {
+        let mut pos: usize = 0
+        if env != 0 {
+            let mut p = env
+            while (unsafe { ptr_load[u16](builtin.bitcast[i64](p), 0) }) != 0 {
+                let l = wlen_u16(p) + 1
+                if !is_term_env_w(p) {
+                    let _ = unsafe { memcpy(out.wrapping_add(pos * 2), p, l * 2) }
+                    pos = pos + l
+                }
+                p = p.wrapping_add(l * 2)
+            }
+        }
+        let _ = unsafe { memcpy(out.wrapping_add(pos * 2), tw, tlen * 2) }
+    }
+    unsafe { pal_free(tw) }
+    if env != 0 && fes_addr != 0 {
+        let fn_fes = pal_dyn_fn[extern "C" fn(usize) -> i32](fes_addr)
+        let _ = unsafe { fn_fes(env) }
+    }
+    return out
+}
+
+@io
+fn win32_append_quoted_w(buf_slot: usize, len_slot: usize, cap_slot: usize, arg_w: usize) -> void {
+    let alen = wlen_u16(arg_w)
+    let mut cur_buf = unsafe { ptr_load[usize](builtin.bitcast[i64](buf_slot), 0) }
+    let mut cur_len = unsafe { ptr_load[usize](builtin.bitcast[i64](len_slot), 0) }
+    let mut cur_cap = unsafe { ptr_load[usize](builtin.bitcast[i64](cap_slot), 0) }
+    let need = cur_len + alen * 2 + 8
+    if need > cur_cap {
+        let mut ncap: usize = if cur_cap == 0 { 256 } else { cur_cap }
+        while ncap < need { ncap = ncap * 2 }
+        let nb = unsafe { realloc(cur_buf, ncap * 2) }
+        if nb == 0 { return }
+        cur_buf = nb
+        cur_cap = ncap
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](buf_slot), 0, cur_buf)
+            ptr_store[usize](builtin.bitcast[i64](cap_slot), 0, cur_cap)
+        }
+    }
+    if cur_len > 0 {
+        unsafe { ptr_store[u16](builtin.bitcast[i64](cur_buf.wrapping_add(cur_len * 2)), 0, 32) }
+        cur_len = cur_len + 1
+    }
+    let mut quote = alen == 0
+    let mut i: usize = 0
+    while !quote && i < alen {
+        let ch = unsafe { ptr_load[u16](builtin.bitcast[i64](arg_w.wrapping_add(i * 2)), 0) }
+        if ch == 32 || ch == 9 || ch == 10 || ch == 11 || ch == 34 { quote = true }
+        i = i + 1
+    }
+    if !quote {
+        let _ = unsafe { memcpy(cur_buf.wrapping_add(cur_len * 2), arg_w, alen * 2) }
+        cur_len = cur_len + alen
+        unsafe {
+            ptr_store[u16](builtin.bitcast[i64](cur_buf.wrapping_add(cur_len * 2)), 0, 0)
+            ptr_store[usize](builtin.bitcast[i64](len_slot), 0, cur_len)
+        }
+        return
+    }
+    unsafe { ptr_store[u16](builtin.bitcast[i64](cur_buf.wrapping_add(cur_len * 2)), 0, 34) }
+    cur_len = cur_len + 1
+    let mut bs: usize = 0
+    i = 0
+    while i < alen {
+        let ch = unsafe { ptr_load[u16](builtin.bitcast[i64](arg_w.wrapping_add(i * 2)), 0) }
+        if ch == 92 {
+            bs = bs + 1
+            i = i + 1
+            continue
+        }
+        let nbs = if ch == 34 { bs * 2 + 1 } else { bs }
+        let mut k: usize = 0
+        while k < nbs {
+            unsafe { ptr_store[u16](builtin.bitcast[i64](cur_buf.wrapping_add(cur_len * 2)), 0, 92) }
+            cur_len = cur_len + 1
+            k = k + 1
+        }
+        bs = 0
+        unsafe { ptr_store[u16](builtin.bitcast[i64](cur_buf.wrapping_add(cur_len * 2)), 0, ch) }
+        cur_len = cur_len + 1
+        i = i + 1
+    }
+    let mut k2: usize = 0
+    while k2 < bs * 2 {
+        unsafe { ptr_store[u16](builtin.bitcast[i64](cur_buf.wrapping_add(cur_len * 2)), 0, 92) }
+        cur_len = cur_len + 1
+        k2 = k2 + 1
+    }
+    unsafe {
+        ptr_store[u16](builtin.bitcast[i64](cur_buf.wrapping_add(cur_len * 2)), 0, 34)
+        cur_len = cur_len + 1
+        ptr_store[u16](builtin.bitcast[i64](cur_buf.wrapping_add(cur_len * 2)), 0, 0)
+        ptr_store[usize](builtin.bitcast[i64](len_slot), 0, cur_len)
+    }
+}
+
+@io
+fn win32_lookup_conpty(sym: String) -> usize {
+    let a1 = pal_sym("conpty.dll", sym)
+    if a1 != 0 { return a1 }
+    return pal_sym("kernel32.dll", sym)
+}
+
+@io
+fn win32_close_conpty_and_join(p: usize, discard: bool) -> void {
+    let ch_addr = pal_sym("kernel32.dll", "CloseHandle")
+    let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_addr)
+    if discard {
+        unsafe { keel_atomic_i64_store(p.wrapping_add(PTY_OFF_STOP_FLAG), 1, MEM_RELEASE) }
+        let mut wake_addr = pal_sym("kernelbase.dll", "WakeByAddressSingle")
+        if wake_addr == 0 {
+            wake_addr = pal_sym("api-ms-win-core-synch-l1-2-0.dll", "WakeByAddressSingle")
+        }
+        if wake_addr != 0 {
+            let fn_wake = pal_dyn_fn[extern "C" fn(usize) -> void](wake_addr)
+            unsafe { fn_wake(p.wrapping_add(PTY_OFF_RX_TAIL)) }
+        }
+    }
+    let pipe_in = unsafe { ptr_load[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_PIPE_IN_W)), 0) }
+    if pipe_in != 0 && ch_addr != 0 {
+        let _ = unsafe { fn_close(pipe_in) }
+        unsafe { ptr_store[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_PIPE_IN_W)), 0, 0) }
+    }
+    let hpc = unsafe { ptr_load[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_HPC)), 0) }
+    let cpc_addr = win32_lookup_conpty("ClosePseudoConsole")
+    if hpc != 0 && cpc_addr != 0 {
+        let fn_cpc = pal_dyn_fn[extern "C" fn(usize) -> void](cpc_addr)
+        unsafe { fn_cpc(hpc) }
+        unsafe { ptr_store[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_HPC)), 0, 0) }
+    }
+    let joined = unsafe { ptr_load[u8](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_THR_JOINED)), 0) }
+    let thr = unsafe { ptr_load[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_READER_THR)), 0) }
+    if joined == 0 && thr != 0 {
+        unsafe {
+            keel_os_thread_join(thr)
+            ptr_store[u8](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_THR_JOINED)), 0, 1)
+            ptr_store[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_READER_THR)), 0, 0)
+        }
+    }
+    let pipe_out = unsafe { ptr_load[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_PIPE_OUT_R)), 0) }
+    if pipe_out != 0 && ch_addr != 0 {
+        let _ = unsafe { fn_close(pipe_out) }
+        unsafe { ptr_store[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_PIPE_OUT_R)), 0, 0) }
+    }
+}
+
+@io
+fn win32_pty_spawn(prog: usize, argv: usize, cols: u16, rows: u16) -> usize {
+    let cpc_create = win32_lookup_conpty("CreatePseudoConsole")
+    let cpc_close = win32_lookup_conpty("ClosePseudoConsole")
+    let pipe_addr = pal_sym("kernel32.dll", "CreatePipe")
+    let ch_addr = pal_sym("kernel32.dll", "CloseHandle")
+    let init_attr = pal_sym("kernel32.dll", "InitializeProcThreadAttributeList")
+    let upd_attr = pal_sym("kernel32.dll", "UpdateProcThreadAttribute")
+    let del_attr = pal_sym("kernel32.dll", "DeleteProcThreadAttributeList")
+    let cpw_addr = pal_sym("kernel32.dll", "CreateProcessW")
+    if cpc_create == 0 || cpc_close == 0 || pipe_addr == 0 || ch_addr == 0 || init_attr == 0 || upd_attr == 0 || del_attr == 0 || cpw_addr == 0 {
+        return 0
+    }
+
+    let fn_create_pc = pal_dyn_fn[extern "C" fn(u32, usize, usize, u32, usize) -> i32](cpc_create)
+    let fn_close_pc = pal_dyn_fn[extern "C" fn(usize) -> void](cpc_close)
+    let fn_pipe = pal_dyn_fn[extern "C" fn(usize, usize, usize, u32) -> i32](pipe_addr)
+    let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_addr)
+    let fn_init_attr = pal_dyn_fn[extern "C" fn(usize, u32, u32, usize) -> i32](init_attr)
+    let fn_upd_attr = pal_dyn_fn[extern "C" fn(usize, u32, usize, usize, usize, usize, usize) -> i32](upd_attr)
+    let fn_del_attr = pal_dyn_fn[extern "C" fn(usize) -> void](del_attr)
+    let fn_cpw = pal_dyn_fn[
+        extern "C" fn(usize, usize, usize, usize, i32, u32, usize, usize, usize, usize) -> i32
+    ](cpw_addr)
+
+    let boxes = unsafe { pal_calloc(8, 8) }
+    if boxes == 0 { return 0 }
+    let in_r_p = boxes
+    let in_w_p = boxes.wrapping_add(8)
+    let out_r_p = boxes.wrapping_add(16)
+    let out_w_p = boxes.wrapping_add(24)
+    let hpc_p = boxes.wrapping_add(32)
+    let attr_sz_p = boxes.wrapping_add(40)
+
+    if (unsafe { fn_pipe(in_r_p, in_w_p, 0, 65536) }) == 0 || (unsafe { fn_pipe(out_r_p, out_w_p, 0, 65536) }) == 0 {
+        let ir = unsafe { ptr_load[usize](builtin.bitcast[i64](in_r_p), 0) }
+        let iw = unsafe { ptr_load[usize](builtin.bitcast[i64](in_w_p), 0) }
+        if ir != 0 { let _ = unsafe { fn_close(ir) } }
+        if iw != 0 { let _ = unsafe { fn_close(iw) } }
+        unsafe { pal_free(boxes) }
+        return 0
+    }
+    let in_r = unsafe { ptr_load[usize](builtin.bitcast[i64](in_r_p), 0) }
+    let in_w = unsafe { ptr_load[usize](builtin.bitcast[i64](in_w_p), 0) }
+    let out_r = unsafe { ptr_load[usize](builtin.bitcast[i64](out_r_p), 0) }
+    let out_w = unsafe { ptr_load[usize](builtin.bitcast[i64](out_w_p), 0) }
+
+    let coord_u32: u32 = (builtin.lossy_to[u32](rows) << 16) | builtin.lossy_to[u32](cols)
+    let hr = unsafe { fn_create_pc(coord_u32, in_r, out_w, 0, hpc_p) }
+    let _ = unsafe { fn_close(in_r) }
+    let _ = unsafe { fn_close(out_w) }
+    let hpc = unsafe { ptr_load[usize](builtin.bitcast[i64](hpc_p), 0) }
+    if hr < 0 || hpc == 0 {
+        let _ = unsafe { fn_close(in_w) }
+        let _ = unsafe { fn_close(out_r) }
+        unsafe { pal_free(boxes) }
+        return 0
+    }
+
+    let _ = unsafe { fn_init_attr(0, 1, 0, attr_sz_p) }
+    let attr_sz = unsafe { ptr_load[usize](builtin.bitcast[i64](attr_sz_p), 0) }
+    let attr = unsafe { pal_calloc(1, if attr_sz > 0 { attr_sz } else { 64 }) }
+    // STARTUPINFOEXW on Win64: STARTUPINFOW (104 bytes) + lpAttributeList (8 bytes @ 104) = 112 bytes.
+    let si = unsafe { pal_calloc(1, 112) }
+    unsafe {
+        ptr_store[u32](builtin.bitcast[i64](si), 0, 112)
+        ptr_store[u32](builtin.bitcast[i64](si.wrapping_add(60)), 0, 0x00000100) // STARTF_USESTDHANDLES
+        ptr_store[usize](builtin.bitcast[i64](si.wrapping_add(104)), 0, attr)
+    }
+    let attr_ok = attr != 0 && (unsafe { fn_init_attr(attr, 1, 0, attr_sz_p) }) != 0
+    // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+    if !attr_ok || (unsafe { fn_upd_attr(attr, 0, 0x00020016, hpc, 8, 0, 0) }) == 0 {
+        if attr_ok { unsafe { fn_del_attr(attr) } }
+        unsafe {
+            pal_free(attr)
+            pal_free(si)
+            fn_close_pc(hpc)
+            let _ = fn_close(in_w)
+            let _ = fn_close(out_r)
+            pal_free(boxes)
+        }
+        return 0
+    }
+
+    let cmd_slots = unsafe { pal_calloc(3, 8) }
+    let (prog_w, _) = pal_utf8_to_wide_alloc(prog, -1)
+    if prog_w != 0 {
+        win32_append_quoted_w(cmd_slots, cmd_slots.wrapping_add(8), cmd_slots.wrapping_add(16), prog_w)
+        unsafe { pal_free(prog_w) }
+    }
+    if argv != 0 && (unsafe { ptr_load[usize](builtin.bitcast[i64](argv), 0) }) != 0 {
+        let mut idx: usize = 1
+        while true {
+            let ap = unsafe { ptr_load[usize](builtin.bitcast[i64](argv.wrapping_add(idx * 8)), 0) }
+            if ap == 0 { break }
+            let (aw, _) = pal_utf8_to_wide_alloc(ap, -1)
+            if aw != 0 {
+                win32_append_quoted_w(cmd_slots, cmd_slots.wrapping_add(8), cmd_slots.wrapping_add(16), aw)
+                unsafe { pal_free(aw) }
+            }
+            idx = idx + 1
+        }
+    }
+    let cmd_w = unsafe { ptr_load[usize](builtin.bitcast[i64](cmd_slots), 0) }
+    unsafe { pal_free(cmd_slots) }
+
+    let env_w = win32_build_env_with_term()
+    let pi = unsafe { pal_calloc(1, 32) }
+    // EXTENDED_STARTUPINFO_PRESENT (0x00080000) | CREATE_UNICODE_ENVIRONMENT (0x00000400)
+    let ok = cmd_w != 0 && (unsafe { fn_cpw(0, cmd_w, 0, 0, 0, 0x00080400, env_w, 0, si, pi) }) != 0
+    unsafe {
+        if env_w != 0 { pal_free(env_w) }
+        if cmd_w != 0 { pal_free(cmd_w) }
+        fn_del_attr(attr)
+        pal_free(attr)
+        pal_free(si)
+        pal_free(boxes)
+    }
+    if !ok {
+        unsafe {
+            pal_free(pi)
+            fn_close_pc(hpc)
+            let _ = fn_close(in_w)
+            let _ = fn_close(out_r)
+        }
+        return 0
+    }
+    let h_proc = unsafe { ptr_load[usize](builtin.bitcast[i64](pi), 0) }
+    let h_thr = unsafe { ptr_load[usize](builtin.bitcast[i64](pi.wrapping_add(8)), 0) }
+    let dw_pid = unsafe { ptr_load[u32](builtin.bitcast[i64](pi.wrapping_add(16)), 0) }
+    unsafe {
+        if h_thr != 0 { let _ = fn_close(h_thr) }
+        pal_free(pi)
+    }
+
+    let p = unsafe { pal_calloc(1, PTY_STRUCT_BYTES) }
+    let ring = unsafe { pal_calloc(1, WIN32_PTY_SPSC_CAP) }
+    if p == 0 || ring == 0 {
+        unsafe {
+            if p != 0 { pal_free(p) }
+            if ring != 0 { pal_free(ring) }
+            fn_close_pc(hpc)
+            let _ = fn_close(in_w)
+            let _ = fn_close(out_r)
+            let _ = fn_close(h_proc)
+        }
+        return 0
+    }
+    unsafe {
+        ptr_store[u32](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_OS)), 0, OS_WIN32)
+        ptr_store[i32](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_CHILD_PID)), 0, builtin.lossy_to[i32](dw_pid))
+        ptr_store[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_HPC)), 0, hpc)
+        ptr_store[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_PIPE_IN_W)), 0, in_w)
+        ptr_store[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_PIPE_OUT_R)), 0, out_r)
+        ptr_store[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_CHILD_PROC)), 0, h_proc)
+        ptr_store[usize](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_RX_RING)), 0, ring)
+    }
+    let started = unsafe { keel_os_thread_start(p.wrapping_add(PTY_OFF_READER_THR), conpty_reader_entry, p) }
+    if !started {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](p.wrapping_add(PTY_OFF_THR_JOINED)), 0, 1) }
+    }
+    return p
+}
+
+// ============================================================================
+// Public Pure-Kova PTY PAL API
+// ============================================================================
+
+@io
+pub fn pal_pty_spawn(prog: usize, argv: usize, cols: u16, rows: u16) -> usize {
+    if prog == 0 || cols == 0 || rows == 0 { return 0 }
+    if pal_os_kind() == OS_WIN32 {
+        return win32_pty_spawn(prog, argv, cols, rows)
+    }
+    return posix_pty_spawn(prog, argv, cols, rows)
+}
+
+@io
+pub fn pal_pty_destroy(pty: usize) -> void {
+    if pty == 0 { return }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        win32_close_conpty_and_join(pty, true)
+        let h_proc = unsafe { ptr_load[usize](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_CHILD_PROC)), 0) }
+        if h_proc != 0 {
+            let wf_addr = pal_sym("kernel32.dll", "WaitForSingleObject")
+            let tp_addr = pal_sym("kernel32.dll", "TerminateProcess")
+            let ch_addr = pal_sym("kernel32.dll", "CloseHandle")
+            if wf_addr != 0 {
+                let fn_wait = pal_dyn_fn[extern "C" fn(usize, u32) -> u32](wf_addr)
+                if (unsafe { fn_wait(h_proc, 100) }) == 258 && tp_addr != 0 { // WAIT_TIMEOUT = 258
+                    let fn_term = pal_dyn_fn[extern "C" fn(usize, u32) -> i32](tp_addr)
+                    let _ = unsafe { fn_term(h_proc, 1) }
+                    let _ = unsafe { fn_wait(h_proc, 1000) }
+                }
+            }
+            if ch_addr != 0 {
+                let fn_close = pal_dyn_fn[extern "C" fn(usize) -> i32](ch_addr)
+                let _ = unsafe { fn_close(h_proc) }
+            }
+        }
+        let ring = unsafe { ptr_load[usize](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_RX_RING)), 0) }
+        if ring != 0 { unsafe { pal_free(ring) } }
+        unsafe { pal_free(pty) }
+        return
+    }
+
+    let close_addr = pal_sym("", "close")
+    let kill_addr = pal_sym("", "kill")
+    let waitpid_addr = pal_sym("", "waitpid")
+    let mfd = unsafe { ptr_load[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_MASTER_FD)), 0) }
+    if mfd >= 0 && close_addr != 0 {
+        let fn_close = pal_dyn_fn[extern "C" fn(i32) -> i32](close_addr)
+        let _ = unsafe { fn_close(mfd) }
+        unsafe { ptr_store[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_MASTER_FD)), 0, -1) }
+    }
+    let pid = unsafe { ptr_load[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_CHILD_PID)), 0) }
+    let mut exited = (unsafe { ptr_load[u8](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_EXITED)), 0) }) != 0
+    if pid > 0 && !exited && kill_addr != 0 && waitpid_addr != 0 {
+        let fn_kill = pal_dyn_fn[extern "C" fn(i32, i32) -> i32](kill_addr)
+        let fn_waitpid = pal_dyn_fn[extern "C" fn(i32, usize, i32) -> i32](waitpid_addr)
+        let _ = unsafe { fn_kill(pid, 15) } // SIGTERM = 15
+        let st_box = unsafe { pal_calloc(1, 8) }
+        let mut i: i32 = 0
+        while i < 20 {
+            let r = unsafe { fn_waitpid(pid, st_box, 1) } // WNOHANG = 1
+            if r == pid || r < 0 {
+                exited = true
+                break
+            }
+            pal_sleep_ms(5)
+            i += 1
+        }
+        if !exited {
+            let _ = unsafe { fn_kill(pid, 9) } // SIGKILL = 9
+            let _ = unsafe { fn_waitpid(pid, st_box, 0) }
+        }
+        unsafe { pal_free(st_box) }
+    }
+    unsafe { pal_free(pty) }
+}
+
+@io
+pub fn pal_pty_read(pty: usize, out_buf: usize, max_len: usize) -> i64 {
+    if pty == 0 || out_buf == 0 || max_len == 0 { return -1 }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        let ring = unsafe { ptr_load[usize](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_RX_RING)), 0) }
+        if ring == 0 { return -1 }
+        let tail = builtin.lossy_to[usize](unsafe { keel_atomic_i64_load(pty.wrapping_add(PTY_OFF_RX_TAIL), MEM_RELAXED) })
+        let head = builtin.lossy_to[usize](unsafe { keel_atomic_i64_load(pty.wrapping_add(PTY_OFF_RX_HEAD), MEM_ACQUIRE) })
+        let avail = head.wrapping_sub(tail)
+        if avail == 0 {
+            let eof = unsafe { keel_atomic_i64_load(pty.wrapping_add(PTY_OFF_RX_EOF), MEM_ACQUIRE) }
+            return if eof != 0 { -1 } else { 0 }
+        }
+        let take = if max_len < avail { max_len } else { avail }
+        let idx = tail & (WIN32_PTY_SPSC_CAP - 1)
+        let first = if WIN32_PTY_SPSC_CAP - idx > take { take } else { WIN32_PTY_SPSC_CAP - idx }
+        let _ = unsafe { memcpy(out_buf, ring.wrapping_add(idx), first) }
+        if take > first {
+            let _ = unsafe { memcpy(out_buf.wrapping_add(first), ring, take - first) }
+        }
+        unsafe {
+            keel_atomic_i64_store(
+                pty.wrapping_add(PTY_OFF_RX_TAIL),
+                builtin.lossy_to[i64](tail.wrapping_add(take)),
+                MEM_RELEASE,
+            )
+        }
+        if avail >= (WIN32_PTY_SPSC_CAP - 65536) {
+            let mut wake_addr = pal_sym("kernelbase.dll", "WakeByAddressSingle")
+            if wake_addr == 0 {
+                wake_addr = pal_sym("api-ms-win-core-synch-l1-2-0.dll", "WakeByAddressSingle")
+            }
+            if wake_addr != 0 {
+                let fn_wake = pal_dyn_fn[extern "C" fn(usize) -> void](wake_addr)
+                unsafe { fn_wake(pty.wrapping_add(PTY_OFF_RX_TAIL)) }
+            }
+        }
+        return builtin.lossy_to[i64](take)
+    }
+
+    let mfd = unsafe { ptr_load[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_MASTER_FD)), 0) }
+    if mfd < 0 { return -1 }
+    let read_addr = pal_sym("", "read")
+    if read_addr == 0 { return -1 }
+    let fn_read = pal_dyn_fn[extern "C" fn(i32, usize, usize) -> i64](read_addr)
+    let n = unsafe { fn_read(mfd, out_buf, max_len) }
+    if n > 0 { return n }
+    if n < 0 {
+        let err = pal_posix_errno()
+        if pal_is_wouldblock(err) || pal_is_eintr(err) { return 0 }
+    }
+    return -1
+}
+
+@io
+pub fn pal_pty_write(pty: usize, buf: usize, len: usize) -> i64 {
+    if pty == 0 || (buf == 0 && len > 0) { return -1 }
+    if len == 0 { return 0 }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        let pipe_in = unsafe { ptr_load[usize](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_PIPE_IN_W)), 0) }
+        if pipe_in == 0 { return -1 }
+        let wf_addr = pal_sym("kernel32.dll", "WriteFile")
+        if wf_addr == 0 { return -1 }
+        let fn_write = pal_dyn_fn[extern "C" fn(usize, usize, u32, usize, usize) -> i32](wf_addr)
+        let wr_box = unsafe { pal_calloc(1, 8) }
+        let ok = unsafe { fn_write(pipe_in, buf, builtin.lossy_to[u32](len), wr_box, 0) }
+        let wr = unsafe { ptr_load[u32](builtin.bitcast[i64](wr_box), 0) }
+        unsafe { pal_free(wr_box) }
+        return if ok != 0 { builtin.lossy_to[i64](wr) } else { -1 }
+    }
+
+    let mfd = unsafe { ptr_load[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_MASTER_FD)), 0) }
+    if mfd < 0 { return -1 }
+    let write_addr = pal_sym("", "write")
+    if write_addr == 0 { return -1 }
+    let fn_write = pal_dyn_fn[extern "C" fn(i32, usize, usize) -> i64](write_addr)
+    let n = unsafe { fn_write(mfd, buf, len) }
+    if n >= 0 { return n }
+    let err = pal_posix_errno()
+    if pal_is_wouldblock(err) || pal_is_eintr(err) { return 0 }
+    return -1
+}
+
+@io
+pub fn pal_pty_resize(pty: usize, cols: u16, rows: u16) -> bool {
+    if pty == 0 || cols == 0 || rows == 0 { return false }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        let hpc = unsafe { ptr_load[usize](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_HPC)), 0) }
+        let rpc_addr = win32_lookup_conpty("ResizePseudoConsole")
+        if hpc == 0 || rpc_addr == 0 { return false }
+        let fn_rpc = pal_dyn_fn[extern "C" fn(usize, u32) -> i32](rpc_addr)
+        let coord_u32: u32 = (builtin.lossy_to[u32](rows) << 16) | builtin.lossy_to[u32](cols)
+        return (unsafe { fn_rpc(hpc, coord_u32) }) >= 0
+    }
+    let mfd = unsafe { ptr_load[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_MASTER_FD)), 0) }
+    if mfd < 0 { return false }
+    let ws = unsafe { pal_calloc(1, 8) }
+    if ws == 0 { return false }
+    unsafe {
+        ptr_store[u16](builtin.bitcast[i64](ws), 0, rows)
+        ptr_store[u16](builtin.bitcast[i64](ws.wrapping_add(2)), 0, cols)
+    }
+    let ok = posix_ioctl_winsz(mfd, ws)
+    unsafe { pal_free(ws) }
+    return ok
+}
+
+@io
+pub fn pal_pty_poll_exit(pty: usize, out_exit_code: usize) -> bool {
+    if pty == 0 { return true }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        let mut child_done = (unsafe { ptr_load[u8](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_CHILD_DONE)), 0) }) != 0
+        let h_proc = unsafe { ptr_load[usize](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_CHILD_PROC)), 0) }
+        if !child_done && h_proc != 0 {
+            let wf_addr = pal_sym("kernel32.dll", "WaitForSingleObject")
+            let gec_addr = pal_sym("kernel32.dll", "GetExitCodeProcess")
+            if wf_addr != 0 && gec_addr != 0 {
+                let fn_wait = pal_dyn_fn[extern "C" fn(usize, u32) -> u32](wf_addr)
+                if (unsafe { fn_wait(h_proc, 0) }) == 0 {
+                    let fn_gec = pal_dyn_fn[extern "C" fn(usize, usize) -> i32](gec_addr)
+                    let code_box = unsafe { pal_calloc(1, 8) }
+                    let _ = unsafe { fn_gec(h_proc, code_box) }
+                    let code = unsafe { ptr_load[u32](builtin.bitcast[i64](code_box), 0) }
+                    unsafe {
+                        pal_free(code_box)
+                        ptr_store[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_EXIT_CODE)), 0, builtin.lossy_to[i32](code))
+                        ptr_store[u8](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_CHILD_DONE)), 0, 1)
+                    }
+                    child_done = true
+                }
+            }
+        }
+        let mut exited = (unsafe { ptr_load[u8](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_EXITED)), 0) }) != 0
+        if child_done && !exited {
+            let head = builtin.lossy_to[usize](unsafe { keel_atomic_i64_load(pty.wrapping_add(PTY_OFF_RX_HEAD), MEM_ACQUIRE) })
+            let tail = builtin.lossy_to[usize](unsafe { keel_atomic_i64_load(pty.wrapping_add(PTY_OFF_RX_TAIL), MEM_RELAXED) })
+            if head.wrapping_sub(tail) < (WIN32_PTY_SPSC_CAP / 2) {
+                win32_close_conpty_and_join(pty, false)
+                unsafe { ptr_store[u8](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_EXITED)), 0, 1) }
+                exited = true
+            }
+        }
+        if exited && out_exit_code != 0 {
+            let ec = unsafe { ptr_load[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_EXIT_CODE)), 0) }
+            unsafe { ptr_store[i32](builtin.bitcast[i64](out_exit_code), 0, ec) }
+        }
+        return exited
+    }
+
+    let mut exited = (unsafe { ptr_load[u8](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_EXITED)), 0) }) != 0
+    let pid = unsafe { ptr_load[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_CHILD_PID)), 0) }
+    if !exited && pid > 0 {
+        let wp_addr = pal_sym("", "waitpid")
+        if wp_addr != 0 {
+            let fn_waitpid = pal_dyn_fn[extern "C" fn(i32, usize, i32) -> i32](wp_addr)
+            let st_box = unsafe { pal_calloc(1, 8) }
+            let r = unsafe { fn_waitpid(pid, st_box, 1) } // WNOHANG = 1
+            if r == pid {
+                let st = unsafe { ptr_load[i32](builtin.bitcast[i64](st_box), 0) }
+                let ec = if (st & 0x7f) == 0 { (st >> 8) & 0xff } else { 128 + (st & 0x7f) }
+                unsafe {
+                    ptr_store[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_EXIT_CODE)), 0, ec)
+                    ptr_store[u8](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_EXITED)), 0, 1)
+                }
+                exited = true
+            }
+            unsafe { pal_free(st_box) }
+        }
+    }
+    if exited && out_exit_code != 0 {
+        let ec = unsafe { ptr_load[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_EXIT_CODE)), 0) }
+        unsafe { ptr_store[i32](builtin.bitcast[i64](out_exit_code), 0, ec) }
+    }
+    return exited
+}
+
+@io
+pub fn pal_pty_query_tty_flags(pty: usize, flags_out: usize) -> bool {
+    if flags_out != 0 {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](flags_out), 0, 0) }
+    }
+    if pty == 0 { return false }
+    let os = unsafe { ptr_load[u32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_OS)), 0) }
+    if os == OS_WIN32 {
+        let h_proc = unsafe { ptr_load[usize](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_CHILD_PROC)), 0) }
+        let exited = (unsafe { ptr_load[u8](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_EXITED)), 0) }) != 0
+        if h_proc == 0 || exited { return false }
+        let wf_addr = pal_sym("kernel32.dll", "WaitForSingleObject")
+        if wf_addr == 0 { return false }
+        let fn_wait = pal_dyn_fn[extern "C" fn(usize, u32) -> u32](wf_addr)
+        let st = unsafe { fn_wait(h_proc, 0) }
+        if st != 258 { // != WAIT_TIMEOUT
+            if flags_out != 0 {
+                unsafe { ptr_store[u32](builtin.bitcast[i64](flags_out), 0, PAL_TTY_FLAG_KNOWN) }
+            }
+            return true
+        }
+        if flags_out != 0 {
+            unsafe {
+                ptr_store[u32](
+                    builtin.bitcast[i64](flags_out),
+                    0,
+                    PAL_TTY_FLAG_KNOWN | PAL_TTY_FLAG_ECHO | PAL_TTY_FLAG_ICANON,
+                )
+            }
+        }
+        return true
+    }
+
+    let mfd = unsafe { ptr_load[i32](builtin.bitcast[i64](pty.wrapping_add(PTY_OFF_MASTER_FD)), 0) }
+    if mfd < 0 { return false }
+    let tc_addr = pal_sym("", "tcgetattr")
+    if tc_addr == 0 { return false }
+    let fn_tcgetattr = pal_dyn_fn[extern "C" fn(i32, usize) -> i32](tc_addr)
+    let tio = unsafe { pal_calloc(1, 128) }
+    if tio == 0 { return false }
+    if (unsafe { fn_tcgetattr(mfd, tio) }) != 0 {
+        unsafe { pal_free(tio) }
+        return false
+    }
+    let mut flags = PAL_TTY_FLAG_KNOWN
+    if os == OS_MACOS {
+        // Darwin 64-bit struct termios: tcflag_t is u64; c_lflag @ offset 24; ECHO=0x8, ICANON=0x100
+        let lflag = unsafe { ptr_load[u64](builtin.bitcast[i64](tio.wrapping_add(24)), 0) }
+        if (lflag & 0x8) != 0 { flags = flags | PAL_TTY_FLAG_ECHO }
+        if (lflag & 0x100) != 0 { flags = flags | PAL_TTY_FLAG_ICANON }
+    } else {
+        // Linux struct termios: tcflag_t is u32; c_lflag @ offset 12; ECHO=0x8, ICANON=0x2
+        let lflag = unsafe { ptr_load[u32](builtin.bitcast[i64](tio.wrapping_add(12)), 0) }
+        if (lflag & 0x8) != 0 { flags = flags | PAL_TTY_FLAG_ECHO }
+        if (lflag & 0x2) != 0 { flags = flags | PAL_TTY_FLAG_ICANON }
+    }
+    unsafe { pal_free(tio) }
+    if flags_out != 0 {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](flags_out), 0, flags) }
+    }
+    return true
+}
+
+@io
+pub fn pal_pty_is_echo_enabled(pty: usize) -> bool {
+    let fl_box = unsafe { pal_calloc(1, 8) }
+    if fl_box == 0 { return false }
+    let ok = pal_pty_query_tty_flags(pty, fl_box)
+    let fl = unsafe { ptr_load[u32](builtin.bitcast[i64](fl_box), 0) }
+    unsafe { pal_free(fl_box) }
+    return ok && ((fl & PAL_TTY_FLAG_ECHO) != 0)
+}

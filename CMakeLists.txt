@@ -87,28 +87,19 @@ else()
     set(BUILD_TESTING ON CACHE BOOL "" FORCE)
 endif()
 
-# 1. Ultra-thin Pure C11 OS PTY / ConPTY PAL (0 C++ lines in repository).
-add_library(kova_terminal_pal STATIC
-    src/pal/pty_pal_posix.c
-    src/pal/pty_pal_win32.c
-    src/pal/clipboard_pal.c
-    src/pal/ssh_askpass_pal.c
-    src/pal/graphics_pal.c
-    src/pal/mux_ipc_pal.c
-)
-target_include_directories(kova_terminal_pal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-set_target_properties(kova_terminal_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# 1. Zero-C Terminal OS PAL: 100% Pure-Kova OS FFI (`x/terminal/pal/*.kova`, TERMINA-36).
 if(UNIX)
     find_package(Threads REQUIRED)
-    target_link_libraries(kova_terminal_pal PUBLIC Threads::Threads)
-    if(NOT APPLE)
-        target_link_libraries(kova_terminal_pal PUBLIC util rt)
-    endif()
-elseif(WIN32)
-    set_target_properties(kova_terminal_pal PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
-    if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
-        target_compile_options(kova_terminal_pal PRIVATE /experimental:c11atomics)
-    endif()
+endif()
+add_library(kova_ui_sys_pal OBJECT "${KOVA_UI_DIR}/src/pal/sys_pal.c")
+target_include_directories(kova_ui_sys_pal PRIVATE "${KOVA_UI_DIR}/include")
+set_target_properties(kova_ui_sys_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(WIN32)
+    set_target_properties(kova_ui_sys_pal PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+add_library(kova_ui_sys_pal_static STATIC $<TARGET_OBJECTS:kova_ui_sys_pal>)
+if(WIN32)
+    set_target_properties(kova_ui_sys_pal_static PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
 
 # 2. Pure-Kova Terminal Engine compiled via `kova build --emit-obj --export-only --release`.
@@ -132,27 +123,18 @@ set_source_files_properties("${KOVA_TERMINAL_PURE_OBJ}" PROPERTIES EXTERNAL_OBJE
 
 add_library(kova_terminal STATIC
     "${KOVA_TERMINAL_PURE_OBJ}"
-    src/pal/pty_pal_posix.c
-    src/pal/pty_pal_win32.c
-    src/pal/clipboard_pal.c
-    src/pal/ssh_askpass_pal.c
-    src/pal/graphics_pal.c
-    src/pal/mux_ipc_pal.c
 )
+set_target_properties(kova_terminal PROPERTIES LINKER_LANGUAGE CXX POSITION_INDEPENDENT_CODE ON)
 target_include_directories(kova_terminal
     PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${KOVA_UI_DIR}/include"
 )
 target_link_libraries(kova_terminal PUBLIC kova_ui kova_kview_rt kova_ui_runtime)
-set_target_properties(kova_terminal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(UNIX)
     target_link_libraries(kova_terminal PUBLIC Threads::Threads)
     if(NOT APPLE)
         target_link_libraries(kova_terminal PUBLIC util rt)
     endif()
-elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
-    target_compile_options(kova_terminal PRIVATE /experimental:c11atomics)
 endif()
 
 # 3. Native Desktop Host & CLI binary (`cmd/kova_terminal/main.kova` + `desktop_host_pal.c`).
@@ -189,16 +171,8 @@ if(WIN32)
     target_link_options(kova_terminal_cli PRIVATE "/SUBSYSTEM:WINDOWS" "/ENTRY:mainCRTStartup")
 endif()
 
-# 3b. Standalone OpenSSH SSH_ASKPASS IPC helper binary (TERMINA-18).
-add_executable(kova_ssh_askpass_helper src/pal/ssh_askpass_helper_main.c)
-set_target_properties(kova_ssh_askpass_helper PROPERTIES OUTPUT_NAME "kova-ssh-askpass")
-target_link_libraries(kova_ssh_askpass_helper PRIVATE kova_terminal_pal)
-if(WIN32)
-    set_target_properties(kova_ssh_askpass_helper PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
-endif()
-
 # Resolve platform system linker flags for Kova-driven (`kova build --system-libs`) executables.
-set(KOVA_MUX_LINK_ARGS "--link-lib=$<TARGET_FILE:kova_terminal_pal>")
+set(KOVA_MUX_LINK_ARGS "--link-lib=$<TARGET_FILE:kova_ui_sys_pal_static>")
 if(WIN32)
     list(APPEND KOVA_MUX_LINK_ARGS
         "--link-lib=ws2_32.lib"
@@ -220,9 +194,13 @@ set(KOVA_FULL_ENGINE_LINK_ARGS
     "--link-lib=$<TARGET_FILE:kova_terminal>"
     "--link-lib=$<TARGET_FILE:kova_ui>"
     "--link-lib=$<TARGET_FILE:kova_kview_rt>"
-    "--link-lib=$<TARGET_FILE:kova_yyjson>"
 )
-set(KOVA_FULL_ENGINE_DEPS kova_terminal kova_ui kova_kview_rt kova_yyjson)
+set(KOVA_FULL_ENGINE_DEPS kova_terminal kova_ui kova_kview_rt)
+# Older kova-pl/ui checkouts expose a separate JSON archive.
+if(TARGET kova_yyjson)
+    list(APPEND KOVA_FULL_ENGINE_LINK_ARGS "--link-lib=$<TARGET_FILE:kova_yyjson>")
+    list(APPEND KOVA_FULL_ENGINE_DEPS kova_yyjson)
+endif()
 if(WIN32)
     list(APPEND KOVA_FULL_ENGINE_LINK_ARGS
         "--link-lib=libcpmt.lib"
@@ -279,6 +257,25 @@ else()
     endif()
 endif()
 
+# 3b. Pure-Kova Standalone OpenSSH `SSH_ASKPASS` Helper (`kova-ssh-askpass`, TERMINA-36).
+set(KOVA_SSH_ASKPASS_EXE "${CMAKE_CURRENT_BINARY_DIR}/kova-ssh-askpass${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(
+    OUTPUT "${KOVA_SSH_ASKPASS_EXE}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-askpass"
+        "${KOVA_TERMINAL_KOVA_BIN}" build
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_ssh_askpass/main.kova"
+        --release --system-libs
+        ${KOVA_MUX_LINK_ARGS}
+        -o "${KOVA_SSH_ASKPASS_EXE}"
+    DEPENDS
+        kova_ui_sys_pal_static
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_ssh_askpass/main.kova"
+        ${KOVA_TERMINAL_PURE_SOURCES}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    VERBATIM
+)
+add_custom_target(kova_ssh_askpass_helper ALL DEPENDS "${KOVA_SSH_ASKPASS_EXE}")
+
 # 3c. Pure-Kova Local & Remote-Stdio Session Persistence Mux Daemon (`kova-terminal-mux`, TERMINA-20 / TERMINA-34).
 set(KOVA_TERMINAL_MUX_EXE "${CMAKE_CURRENT_BINARY_DIR}/kova-terminal-mux${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(
@@ -290,7 +287,7 @@ add_custom_command(
         ${KOVA_MUX_LINK_ARGS}
         -o "${KOVA_TERMINAL_MUX_EXE}"
     DEPENDS
-        kova_terminal_pal
+        kova_ui_sys_pal_static
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_mux/main.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/testing/process_args.kova"
         ${KOVA_TERMINAL_PURE_SOURCES}
@@ -445,7 +442,7 @@ if(BUILD_TESTING)
             ${KOVA_MUX_LINK_ARGS}
             -o "${KOVA_SSH_MOCK_CHILD_EXE}"
         DEPENDS
-            kova_terminal_pal
+            kova_ui_sys_pal_static
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/ssh/ssh_askpass_mock_child.kova"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         VERBATIM
@@ -457,7 +454,7 @@ if(BUILD_TESTING)
     add_test(
         NAME kova_terminal_ssh_e01_tests
         COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_ssh_e01_tests${CMAKE_EXECUTABLE_SUFFIX}"
-            "--askpass-helper=$<TARGET_FILE:kova_ssh_askpass_helper>"
+            "--askpass-helper=${KOVA_SSH_ASKPASS_EXE}"
             "--mock-child=${KOVA_SSH_MOCK_CHILD_EXE}"
     )
 

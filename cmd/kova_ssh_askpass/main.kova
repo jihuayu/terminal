@@ -1,0 +1,94 @@
+//! Pure-Kova Standalone OpenSSH `SSH_ASKPASS` Helper Binary (`kova-ssh-askpass`, TERMINA-36).
+//! Replaces `src/pal/ssh_askpass_helper_main.c`:
+//! Invoked by system `ssh` when `SSH_ASKPASS_REQUIRE=force` is set. Connects over local
+//! authenticated Named Pipe / Unix domain socket (0600), writes the secret to stdout
+//! only when `AP_DECISION_ALLOW` is returned (never on HostKey tampering), and zeroes
+//! all secret buffers before process exit.
+
+package main
+
+import std.process.{current_args, env_get, exit}
+import std.text.{byte_len}
+import x.terminal.pal.pal_core.{
+    OS_WIN32, pal_calloc, pal_free, pal_alloc_cstr, pal_dyn_fn, pal_os_kind,
+    pal_secure_zero, pal_sym,
+}
+import x.terminal.pal.ssh_askpass_pal.{
+    AP_DECISION_ALLOW, pal_ssh_askpass_client_exchange,
+}
+
+@io
+fn write_stdout_bytes(ptr: usize, len: usize) -> void {
+    if ptr == 0 || len == 0 { return }
+    if pal_os_kind() == OS_WIN32 {
+        let gsh_a = pal_sym("kernel32.dll", "GetStdHandle")
+        let wf_a = pal_sym("kernel32.dll", "WriteFile")
+        if gsh_a != 0 && wf_a != 0 {
+            let fn_gsh = pal_dyn_fn[extern "C" fn(u32) -> usize](gsh_a)
+            let fn_wf = pal_dyn_fn[extern "C" fn(usize, usize, u32, usize, usize) -> i32](wf_a)
+            let ho = unsafe { fn_gsh(0xFFFFFFF5) } // STD_OUTPUT_HANDLE
+            let wr_box = unsafe { pal_calloc(1, 8) }
+            let _ = unsafe { fn_wf(ho, ptr, builtin.lossy_to[u32](len), wr_box, 0) }
+            unsafe { pal_free(wr_box) }
+        }
+        return
+    }
+    let write_a = pal_sym("", "write")
+    if write_a != 0 {
+        let fn_write = pal_dyn_fn[extern "C" fn(i32, usize, usize) -> i64](write_a)
+        let mut off: usize = 0
+        while off < len {
+            let w = unsafe { fn_write(1, ptr.wrapping_add(off), len - off) }
+            if w <= 0 { break }
+            off = off + builtin.lossy_to[usize](w)
+        }
+    }
+}
+
+fn main() {
+    let endpoint = env_get("KOVA_SSH_ASKPASS_ENDPOINT") ?? ""
+    let token = env_get("KOVA_SSH_ASKPASS_TOKEN") ?? ""
+    if byte_len(endpoint) == 0 || byte_len(token) == 0 {
+        exit(1)
+    }
+    let args = current_args()
+    let prompt = if args.len() > 1 { args.get(1) ?? "" } else { "" }
+    args.destroy()
+
+    let ep_c = pal_alloc_cstr(endpoint)
+    let tok_c = pal_alloc_cstr(token)
+    let pr_c = pal_alloc_cstr(prompt)
+    let pr_len = builtin.lossy_to[usize](byte_len(prompt))
+
+    let secret_buf = unsafe { pal_calloc(1026, 1) }
+    let slen_box = unsafe { pal_calloc(1, 8) }
+
+    let decision = pal_ssh_askpass_client_exchange(
+        ep_c,
+        tok_c,
+        pr_c,
+        pr_len,
+        secret_buf,
+        1025,
+        slen_box,
+    )
+
+    let mut exit_code: i64 = 1
+    if decision == builtin.lossy_to[i32](AP_DECISION_ALLOW) {
+        let slen = unsafe { ptr_load[usize](builtin.bitcast[i64](slen_box), 0) }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](secret_buf.wrapping_add(slen)), 0, 10) } // '\n'
+        write_stdout_bytes(secret_buf, slen + 1)
+        exit_code = 0
+    }
+
+    pal_secure_zero(secret_buf, 1026)
+    pal_secure_zero(tok_c, builtin.lossy_to[usize](byte_len(token) + 1))
+    unsafe {
+        pal_free(slen_box)
+        pal_free(secret_buf)
+        pal_free(pr_c)
+        pal_free(tok_c)
+        pal_free(ep_c)
+    }
+    exit(exit_code)
+}

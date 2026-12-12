@@ -34,6 +34,7 @@ fi
 echo "=== 0. Kova-Driven Native Package Build (mod.kova + build.kova) ==="
 "${KOVA_BIN}" build --release
 "${ROOT_DIR}/kova-out/bin/kova-terminal-mux" --version
+test -x "${ROOT_DIR}/kova-out/bin/kova-ssh-askpass"
 
 echo "=== 1. Pure-Kova Engine + Kova-Linked Binaries, Warp Benchmarks & POSIX PTY E2E ==="
 cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build" \
@@ -51,7 +52,7 @@ while IFS= read -r f; do
     if [[ "$f" == x/terminal/workbench/* ]]; then
         WORKBENCH_COUNT=$((WORKBENCH_COUNT + 1))
     fi
-done < <(find x/terminal cmd/kova_terminal cmd/kova_terminal_mux cmd/kova_terminal_report -name '*.kova' | sort)
+done < <(find x/terminal cmd/kova_terminal cmd/kova_terminal_mux cmd/kova_terminal_report cmd/kova_ssh_askpass -name '*.kova' | sort)
 if [[ "${WORKBENCH_COUNT}" -eq 0 ]]; then
     echo "ERROR: expected x/terminal/workbench/*.kova modules to be discovered for kova check." >&2
     exit 1

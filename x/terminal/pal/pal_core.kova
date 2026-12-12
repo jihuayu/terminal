@@ -1,0 +1,493 @@
+//! Core Pure-Kova OS PAL FFI primitives, dynamic symbol resolver, process-wide
+//! singleton slots, CSPRNG, monotonic clock, and cross-platform UTF-8/UTF-16 helpers (TERMINA-36).
+
+package x.terminal.pal.pal_core
+
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    kova_pal_calloc, kova_pal_dynlib_open, kova_pal_dynlib_symbol,
+    kova_pal_free, kova_pal_sleep_ms,
+}
+
+pub extern "c" fn realloc(ptr: usize, size: usize) -> usize
+pub extern "c" fn memcpy(dst: usize, src: usize, n: usize) -> usize
+pub extern "c" fn memmove(dst: usize, src: usize, n: usize) -> usize
+pub extern "c" fn memset(dst: usize, c: i32, n: usize) -> usize
+pub extern "c" fn memcmp(a: usize, b: usize, n: usize) -> i32
+pub extern "c" fn memchr(s: usize, c: i32, n: usize) -> usize
+
+pub extern "C" fn fopen(path: usize, mode: usize) -> usize
+pub extern "C" fn fread(ptr: usize, size: usize, nmemb: usize, stream: usize) -> usize
+pub extern "C" fn fwrite(ptr: usize, size: usize, nmemb: usize, stream: usize) -> usize
+pub extern "C" fn fseek(stream: usize, offset: i64, whence: i32) -> i32
+pub extern "C" fn ftell(stream: usize) -> i64
+pub extern "C" fn rewind(stream: usize) -> void
+pub extern "C" fn fclose(stream: usize) -> i32
+pub extern "C" fn remove(path: usize) -> i32
+
+pub extern "c" fn kova_pal_global_slot(idx: u32) -> usize
+
+pub extern "C" fn keel_atomic_i64_load(addr: usize, order: i32) -> i64
+pub extern "C" fn keel_atomic_i64_store(addr: usize, val: i64, order: i32) -> void
+pub extern "C" fn keel_atomic_i64_fetch_add(addr: usize, delta: i64, order: i32) -> i64
+pub extern "C" fn keel_atomic_i64_cas(addr: usize, expected_ptr: usize, desired: i64, order: i32) -> bool
+
+pub extern "C" fn keel_os_mutex_init(mu: usize) -> bool
+pub extern "C" fn keel_os_mutex_lock(mu: usize) -> void
+pub extern "C" fn keel_os_mutex_unlock(mu: usize) -> void
+pub extern "C" fn keel_os_mutex_destroy(mu: usize) -> void
+
+pub extern "C" fn keel_os_thread_start(
+    out_thr: usize,
+    entry: extern "C" fn(usize) -> void,
+    arg: usize,
+) -> bool
+pub extern "C" fn keel_os_thread_join(thr: usize) -> void
+
+pub extern "C" fn keel_monotonic_now_ns() -> u64
+pub extern "C" fn keel_os_pid() -> i64
+pub extern "C" fn keel_crypto_random_bytes(out_buf: usize, len: usize) -> i32
+
+pub const MEM_RELAXED: i32 = 0
+pub const MEM_ACQUIRE: i32 = 1
+pub const MEM_RELEASE: i32 = 2
+pub const MEM_ACQ_REL: i32 = 3
+pub const MEM_SEQ_CST: i32 = 4
+
+pub const OS_LINUX: u32 = 1
+pub const OS_MACOS: u32 = 2
+pub const OS_WIN32: u32 = 3
+
+pub const PAL_OFF_OS_KIND: usize = 0
+pub const PAL_OFF_LIBC_H: usize = 8
+pub const PAL_OFF_LIBUTIL_H: usize = 16
+pub const PAL_OFF_LIBRT_H: usize = 24
+pub const PAL_OFF_CLIP_PTR: usize = 32
+pub const PAL_OFF_CLIP_LEN: usize = 40
+pub const PAL_OFF_CLIP_MU: usize = 48
+pub const PAL_OFF_FONT_HYGIENE: usize = 176
+pub const PAL_OFF_AP_SEQ: usize = 184
+pub const PAL_OFF_ENV_MU: usize = 192
+pub const PAL_OFF_SIGPIPE: usize = 320
+pub const PAL_OFF_EMPTY_CSTR: usize = 328
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pal_invalid_handle() -> usize {
+    let neg1: i64 = -1
+    return builtin.bitcast[usize](neg1)
+}
+
+@io
+pub fn pal_calloc(nmemb: usize, size: usize) -> usize {
+    return unsafe { kova_pal_calloc(nmemb, size) }
+}
+
+@io
+pub fn pal_malloc(size: usize) -> usize {
+    return unsafe { kova_pal_calloc(1, size) }
+}
+
+@io
+pub fn pal_free(ptr: usize) -> void {
+    if ptr != 0 {
+        unsafe { kova_pal_free(ptr) }
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn pal_strlen(s: usize) -> usize {
+    if s == 0 { return 0 }
+    let mut n: usize = 0
+    while (unsafe { ptr_load[u8](builtin.bitcast[i64](s.wrapping_add(n)), 0) }) != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+@io
+pub fn pal_alloc_cstr(s: String) -> usize {
+    let n = byte_len(s)
+    let cap = builtin.lossy_to[usize](n + 1)
+    let buf = pal_calloc(cap, 1)
+    if buf == 0 { return 0 }
+    let mut i: i64 = 0
+    while i < n {
+        let b = builtin.truncate[u8](byte_at(s, i))
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf), i, b) }
+        i += 1
+    }
+    unsafe { ptr_store[u8](builtin.bitcast[i64](buf), n, 0) }
+    return buf
+}
+
+@io
+fn open_dynlib_str(name: String) -> usize {
+    let c = pal_alloc_cstr(name)
+    if c == 0 { return 0 }
+    let h = unsafe { kova_pal_dynlib_open(c) }
+    pal_free(c)
+    return h
+}
+
+@io
+pub fn pal_global_state() -> usize {
+    let slot = unsafe { kova_pal_global_slot(14) }
+    let cur = unsafe { keel_atomic_i64_load(slot, MEM_ACQUIRE) }
+    if cur != 0 {
+        return builtin.bitcast[usize](cur)
+    }
+    let st = pal_calloc(1, 512)
+    if st == 0 { return 0 }
+
+    let mut os_kind: u32 = OS_LINUX
+    let mut libc_h: usize = 0
+    let mut util_h: usize = 0
+    let mut rt_h: usize = 0
+
+    let k32 = open_dynlib_str("kernel32.dll")
+    if k32 != 0 {
+        os_kind = OS_WIN32
+        libc_h = k32
+    } else {
+        let mac = open_dynlib_str("/usr/lib/libSystem.B.dylib")
+        if mac != 0 {
+            os_kind = OS_MACOS
+            libc_h = mac
+            util_h = mac
+            rt_h = mac
+        } else {
+            let mac2 = open_dynlib_str("libSystem.B.dylib")
+            if mac2 != 0 {
+                os_kind = OS_MACOS
+                libc_h = mac2
+                util_h = mac2
+                rt_h = mac2
+            } else {
+                os_kind = OS_LINUX
+                libc_h = open_dynlib_str("libc.so.6")
+                if libc_h == 0 { libc_h = open_dynlib_str("libc.so") }
+                util_h = open_dynlib_str("libutil.so.1")
+                if util_h == 0 { util_h = libc_h }
+                rt_h = open_dynlib_str("librt.so.1")
+                if rt_h == 0 { rt_h = libc_h }
+            }
+        }
+    }
+
+    unsafe {
+        ptr_store[i64](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_OS_KIND)), 0, builtin.lossy_to[i64](os_kind))
+        ptr_store[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_LIBC_H)), 0, libc_h)
+        ptr_store[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_LIBUTIL_H)), 0, util_h)
+        ptr_store[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_LIBRT_H)), 0, rt_h)
+        ptr_store[i64](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_AP_SEQ)), 0, 1)
+        let _ = keel_os_mutex_init(st.wrapping_add(PAL_OFF_CLIP_MU))
+        let _ = keel_os_mutex_init(st.wrapping_add(PAL_OFF_ENV_MU))
+    }
+
+    let exp_box = pal_calloc(1, 8)
+    let won = unsafe { keel_atomic_i64_cas(slot, exp_box, builtin.bitcast[i64](st), MEM_SEQ_CST) }
+    pal_free(exp_box)
+    if won {
+        return st
+    }
+    unsafe {
+        keel_os_mutex_destroy(st.wrapping_add(PAL_OFF_CLIP_MU))
+        keel_os_mutex_destroy(st.wrapping_add(PAL_OFF_ENV_MU))
+    }
+    pal_free(st)
+    return builtin.bitcast[usize](unsafe { keel_atomic_i64_load(slot, MEM_ACQUIRE) })
+}
+
+@io
+pub fn pal_os_kind() -> u32 {
+    let st = pal_global_state()
+    if st == 0 { return OS_LINUX }
+    let v = unsafe { ptr_load[i64](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_OS_KIND)), 0) }
+    return builtin.lossy_to[u32](v)
+}
+
+@io
+pub fn pal_dyn_fn[F](addr: usize) -> F {
+    let slot = pal_calloc(1, 8)
+    unsafe { ptr_store[usize](builtin.bitcast[i64](slot), 0, addr) }
+    let f = unsafe { ptr_load[F](builtin.bitcast[i64](slot), 0) }
+    pal_free(slot)
+    return f
+}
+
+@io
+fn lookup_in_handle(h: usize, sym_name: String) -> usize {
+    if h == 0 { return 0 }
+    let sc = pal_alloc_cstr(sym_name)
+    if sc == 0 { return 0 }
+    let addr = unsafe { kova_pal_dynlib_symbol(h, sc) }
+    pal_free(sc)
+    return addr
+}
+
+@io
+pub fn pal_sym(lib_name: String, sym_name: String) -> usize {
+    let st = pal_global_state()
+    if st == 0 { return 0 }
+    let libc_h = unsafe { ptr_load[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_LIBC_H)), 0) }
+    if byte_len(lib_name) == 0 {
+        return lookup_in_handle(libc_h, sym_name)
+    }
+    if lib_name == "util" {
+        let util_h = unsafe { ptr_load[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_LIBUTIL_H)), 0) }
+        let a1 = lookup_in_handle(util_h, sym_name)
+        if a1 != 0 { return a1 }
+        return lookup_in_handle(libc_h, sym_name)
+    }
+    if lib_name == "rt" {
+        let rt_h = unsafe { ptr_load[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_LIBRT_H)), 0) }
+        let a1 = lookup_in_handle(rt_h, sym_name)
+        if a1 != 0 { return a1 }
+        return lookup_in_handle(libc_h, sym_name)
+    }
+    let h = open_dynlib_str(lib_name)
+    if h == 0 { return 0 }
+    return lookup_in_handle(h, sym_name)
+}
+
+@io
+pub fn pal_getenv_alloc(name_cstr: usize) -> usize {
+    if name_cstr == 0 || (unsafe { ptr_load[u8](builtin.bitcast[i64](name_cstr), 0) }) == 0 {
+        return 0
+    }
+    if pal_os_kind() == OS_WIN32 {
+        let geva = pal_sym("kernel32.dll", "GetEnvironmentVariableA")
+        if geva == 0 { return 0 }
+        let fn_geva = pal_dyn_fn[extern "C" fn(usize, usize, u32) -> u32](geva)
+        let need = unsafe { fn_geva(name_cstr, 0, 0) }
+        if need == 0 { return 0 }
+        let buf = pal_calloc(builtin.lossy_to[usize](need + 2), 1)
+        if buf == 0 { return 0 }
+        let got = unsafe { fn_geva(name_cstr, buf, need + 1) }
+        if got == 0 {
+            pal_free(buf)
+            return 0
+        }
+        return buf
+    }
+    let ge = pal_sym("", "getenv")
+    if ge == 0 { return 0 }
+    let fn_ge = pal_dyn_fn[extern "C" fn(usize) -> usize](ge)
+    let raw = unsafe { fn_ge(name_cstr) }
+    if raw == 0 || (unsafe { ptr_load[u8](builtin.bitcast[i64](raw), 0) }) == 0 {
+        return 0
+    }
+    let n = pal_strlen(raw)
+    let out = pal_calloc(n + 1, 1)
+    if out == 0 { return 0 }
+    let _ = unsafe { memcpy(out, raw, n + 1) }
+    return out
+}
+
+@io
+pub fn pal_posix_errno() -> i32 {
+    let os = pal_os_kind()
+    if os == OS_WIN32 { return 0 }
+    let sym = if os == OS_MACOS { "__error" } else { "__errno_location" }
+    let addr = pal_sym("", sym)
+    if addr == 0 { return 0 }
+    let fn_err = pal_dyn_fn[extern "C" fn() -> usize](addr)
+    let ep = unsafe { fn_err() }
+    if ep == 0 { return 0 }
+    return unsafe { ptr_load[i32](builtin.bitcast[i64](ep), 0) }
+}
+
+@io
+pub fn pal_is_eintr(err: i32) -> bool {
+    return err == 4
+}
+
+@io
+pub fn pal_is_wouldblock(err: i32) -> bool {
+    if pal_os_kind() == OS_MACOS {
+        return err == 35
+    }
+    return err == 11
+}
+
+@io
+pub fn pal_ignore_sigpipe() -> void {
+    if pal_os_kind() == OS_WIN32 { return }
+    let st = pal_global_state()
+    if st == 0 { return }
+    let slot = st.wrapping_add(PAL_OFF_SIGPIPE)
+    if unsafe { keel_atomic_i64_load(slot, MEM_ACQUIRE) } != 0 { return }
+    let sig_addr = pal_sym("", "signal")
+    if sig_addr != 0 {
+        let fn_signal = pal_dyn_fn[extern "C" fn(i32, usize) -> usize](sig_addr)
+        let _ = unsafe { fn_signal(13, 1) }
+    }
+    unsafe { keel_atomic_i64_store(slot, 1, MEM_RELEASE) }
+}
+
+@io
+pub fn pal_utf8_to_wide_alloc(utf8_ptr: usize, utf8_len_or_neg1: i32) -> (usize, i32) {
+    if utf8_ptr == 0 { return (0, 0) }
+    let mb_addr = pal_sym("kernel32.dll", "MultiByteToWideChar")
+    if mb_addr == 0 { return (0, 0) }
+    let fn_mb = pal_dyn_fn[extern "C" fn(u32, u32, usize, i32, usize, i32) -> i32](mb_addr)
+    let need = unsafe { fn_mb(65001, 0, utf8_ptr, utf8_len_or_neg1, 0, 0) }
+    if need <= 0 { return (0, 0) }
+    let wbuf = pal_calloc(builtin.lossy_to[usize](need + 2), 2)
+    if wbuf == 0 { return (0, 0) }
+    let written = unsafe { fn_mb(65001, 0, utf8_ptr, utf8_len_or_neg1, wbuf, need) }
+    if written <= 0 {
+        pal_free(wbuf)
+        return (0, 0)
+    }
+    return (wbuf, written)
+}
+
+@io
+pub fn pal_wide_to_utf8_alloc(wide_ptr: usize, wide_len_or_neg1: i32) -> (usize, i32) {
+    if wide_ptr == 0 { return (0, 0) }
+    let wc_addr = pal_sym("kernel32.dll", "WideCharToMultiByte")
+    if wc_addr == 0 { return (0, 0) }
+    let fn_wc = pal_dyn_fn[extern "C" fn(u32, u32, usize, i32, usize, i32, usize, usize) -> i32](wc_addr)
+    let need = unsafe { fn_wc(65001, 0, wide_ptr, wide_len_or_neg1, 0, 0, 0, 0) }
+    if need <= 0 { return (0, 0) }
+    let ubuf = pal_calloc(builtin.lossy_to[usize](need + 2), 1)
+    if ubuf == 0 { return (0, 0) }
+    let written = unsafe { fn_wc(65001, 0, wide_ptr, wide_len_or_neg1, ubuf, need, 0, 0) }
+    if written <= 0 {
+        pal_free(ubuf)
+        return (0, 0)
+    }
+    return (ubuf, written)
+}
+
+@io
+pub fn pal_pty_calloc(nmemb: usize, size: usize) -> usize {
+    return pal_calloc(nmemb, size)
+}
+
+@io
+pub fn pal_pty_free(ptr: usize) -> void {
+    pal_free(ptr)
+}
+
+@io
+pub fn pal_secure_zero(ptr: usize, len: usize) -> void {
+    if ptr == 0 || len == 0 { return }
+    let mut i: usize = 0
+    while i < len {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](ptr.wrapping_add(i)), 0, 0) }
+        i = i + 1
+    }
+    let os = pal_os_kind()
+    if os == OS_WIN32 {
+        let rz = pal_sym("kernel32.dll", "RtlZeroMemory")
+        if rz != 0 {
+            let fn_rz = pal_dyn_fn[extern "C" fn(usize, usize) -> void](rz)
+            unsafe { fn_rz(ptr, len) }
+        }
+    } else {
+        let eb = pal_sym("", "explicit_bzero")
+        if eb != 0 {
+            let fn_eb = pal_dyn_fn[extern "C" fn(usize, usize) -> void](eb)
+            unsafe { fn_eb(ptr, len) }
+        } else {
+            let _ = unsafe { keel_atomic_i64_load(kova_pal_global_slot(14), MEM_SEQ_CST) }
+        }
+    }
+}
+
+@io
+pub fn pal_sleep_ms(ms: u32) -> void {
+    unsafe { kova_pal_sleep_ms(ms) }
+}
+
+@io
+pub fn pal_monotonic_ms() -> u64 {
+    return (unsafe { keel_monotonic_now_ns() }) / 1000000
+}
+
+@io
+pub fn pal_current_pid() -> u32 {
+    return builtin.lossy_to[u32](unsafe { keel_os_pid() })
+}
+
+@io
+pub fn pal_random_bytes(out_buf: usize, len: usize) -> bool {
+    if out_buf == 0 || len == 0 { return false }
+    return (unsafe { keel_crypto_random_bytes(out_buf, len) }) == 0
+}
+
+@io
+pub fn pal_random_hex(out_hex: usize, nbytes: usize) -> void {
+    let actual: usize = if nbytes > 32 { 32 } else { nbytes }
+    let rnd = pal_calloc(32, 1)
+    let ok = pal_random_bytes(rnd, actual)
+    if !ok {
+        let mut s: u64 = (pal_monotonic_ms() ^ (builtin.lossy_to[u64](pal_current_pid()) << 32) ^ (builtin.lossy_to[u64](out_hex))) | 1
+        let mut i: usize = 0
+        while i < actual {
+            s = s ^ (s << 13)
+            s = s ^ (s >> 7)
+            s = s ^ (s << 17)
+            unsafe { ptr_store[u8](builtin.bitcast[i64](rnd.wrapping_add(i)), 0, builtin.truncate[u8](s)) }
+            i = i + 1
+        }
+    }
+    let hex_digits = "0123456789abcdef"
+    let mut k: usize = 0
+    while k < actual {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](rnd.wrapping_add(k)), 0) }
+        let hi = builtin.truncate[u8](byte_at(hex_digits, builtin.lossy_to[i64]((b >> 4) & 0xF)))
+        let lo = builtin.truncate[u8](byte_at(hex_digits, builtin.lossy_to[i64](b & 0xF)))
+        unsafe {
+            ptr_store[u8](builtin.bitcast[i64](out_hex.wrapping_add(k * 2)), 0, hi)
+            ptr_store[u8](builtin.bitcast[i64](out_hex.wrapping_add(k * 2 + 1)), 0, lo)
+        }
+        k = k + 1
+    }
+    unsafe { ptr_store[u8](builtin.bitcast[i64](out_hex.wrapping_add(actual * 2)), 0, 0) }
+    pal_secure_zero(rnd, 32)
+    pal_free(rnd)
+}
+
+@io
+pub fn pal_getenv_copy(name: usize, out_buf: usize, buf_cap: usize) -> usize {
+    let v = pal_getenv_alloc(name)
+    if v == 0 {
+        if out_buf != 0 && buf_cap > 0 {
+            unsafe { ptr_store[u8](builtin.bitcast[i64](out_buf), 0, 0) }
+        }
+        return 0
+    }
+    let n = pal_strlen(v)
+    if out_buf != 0 && buf_cap > 0 {
+        let cp = if n >= buf_cap { buf_cap - 1 } else { n }
+        if cp > 0 {
+            let _ = unsafe { memcpy(out_buf, v, cp) }
+        }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](out_buf.wrapping_add(cp)), 0, 0) }
+    }
+    pal_free(v)
+    return n
+}
+
+@io
+pub fn pal_setenv_cstr(name: usize, value: usize) -> bool {
+    if name == 0 || unsafe { ptr_load[u8](builtin.bitcast[i64](name), 0) } == 0 || value == 0 {
+        return false
+    }
+    if pal_os_kind() == OS_WIN32 {
+        let sev = pal_sym("kernel32.dll", "SetEnvironmentVariableA")
+        if sev == 0 { return false }
+        let fn_sev = pal_dyn_fn[extern "C" fn(usize, usize) -> i32](sev)
+        return (unsafe { fn_sev(name, value) }) != 0
+    }
+    let sev = pal_sym("", "setenv")
+    if sev == 0 { return false }
+    let fn_sev = pal_dyn_fn[extern "C" fn(usize, usize, i32) -> i32](sev)
+    return (unsafe { fn_sev(name, value, 1) }) == 0
+}

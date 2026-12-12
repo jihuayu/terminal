@@ -1,0 +1,322 @@
+//! Pure-Kova Native OS Clipboard FFI Module (TERMINA-36).
+//! Replaces `src/pal/clipboard_pal.c`: supports Win32 `user32.dll` Unicode clipboard,
+//! macOS `pbcopy`/`pbpaste`, Linux `wl-copy`/`xclip`, and thread-safe in-memory fallback.
+
+package x.terminal.pal.clipboard_pal
+
+import std.text.{byte_len}
+import x.terminal.pal.pal_core.{
+    OS_MACOS, OS_WIN32, PAL_OFF_CLIP_LEN, PAL_OFF_CLIP_MU, PAL_OFF_CLIP_PTR,
+    pal_calloc, fread, pal_free, fwrite, pal_getenv_alloc, keel_os_mutex_lock, keel_os_mutex_unlock,
+    pal_malloc, memcpy, pal_alloc_cstr, pal_dyn_fn, pal_global_state, pal_os_kind,
+    pal_sleep_ms, pal_sym, realloc,
+}
+
+@io
+fn use_memory_only() -> bool {
+    let k = pal_alloc_cstr("KOVA_CLIPBOARD_MEMORY_ONLY")
+    if k == 0 { return false }
+    let v = pal_getenv_alloc(k)
+    pal_free(k)
+    let ok = v != 0 && (unsafe { ptr_load[u8](builtin.bitcast[i64](v), 0) }) == 49
+    if v != 0 { pal_free(v) }
+    return ok
+}
+
+@io
+fn mem_clip_set(utf8: usize, len: usize) -> bool {
+    let st = pal_global_state()
+    if st == 0 { return false }
+    let mut next: usize = 0
+    if len > 0 {
+        if utf8 == 0 { return false }
+        next = unsafe { pal_malloc(len) }
+        if next == 0 { return false }
+        let _ = unsafe { memcpy(next, utf8, len) }
+    }
+    let mu = st.wrapping_add(PAL_OFF_CLIP_MU)
+    unsafe { keel_os_mutex_lock(mu) }
+    let prev = unsafe { ptr_load[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_CLIP_PTR)), 0) }
+    if prev != 0 { unsafe { pal_free(prev) } }
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_CLIP_PTR)), 0, next)
+        ptr_store[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_CLIP_LEN)), 0, len)
+        keel_os_mutex_unlock(mu)
+    }
+    return true
+}
+
+@io
+fn mem_clip_get(out_buf: usize, buf_cap: usize) -> i64 {
+    let st = pal_global_state()
+    if st == 0 { return 0 }
+    let mu = st.wrapping_add(PAL_OFF_CLIP_MU)
+    unsafe { keel_os_mutex_lock(mu) }
+    let ptr = unsafe { ptr_load[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_CLIP_PTR)), 0) }
+    let len = unsafe { ptr_load[usize](builtin.bitcast[i64](st.wrapping_add(PAL_OFF_CLIP_LEN)), 0) }
+    if out_buf != 0 && buf_cap > 0 && ptr != 0 && len > 0 {
+        let copy_n = if len < buf_cap { len } else { buf_cap }
+        let _ = unsafe { memcpy(out_buf, ptr, copy_n) }
+    }
+    unsafe { keel_os_mutex_unlock(mu) }
+    return builtin.lossy_to[i64](len)
+}
+
+@io
+fn has_nonempty_env(name: String) -> bool {
+    let c = pal_alloc_cstr(name)
+    if c == 0 { return false }
+    let v = pal_getenv_alloc(c)
+    pal_free(c)
+    let ok = v != 0 && (unsafe { ptr_load[u8](builtin.bitcast[i64](v), 0) }) != 0
+    if v != 0 { pal_free(v) }
+    return ok
+}
+
+@io
+fn posix_copy_cmd() -> String {
+    if pal_os_kind() == OS_MACOS { return "pbcopy" }
+    if has_nonempty_env("WAYLAND_DISPLAY") { return "wl-copy" }
+    if has_nonempty_env("DISPLAY") { return "xclip -selection clipboard" }
+    return ""
+}
+
+@io
+fn posix_paste_cmd() -> String {
+    if pal_os_kind() == OS_MACOS { return "pbpaste" }
+    if has_nonempty_env("WAYLAND_DISPLAY") { return "wl-paste -n" }
+    if has_nonempty_env("DISPLAY") { return "xclip -selection clipboard -o" }
+    return ""
+}
+
+@io
+fn win32_open_clipboard_retry(fn_open: extern "C" fn(usize) -> i32) -> bool {
+    let mut i: i32 = 0
+    while i < 6 {
+        if (unsafe { fn_open(0) }) != 0 { return true }
+        pal_sleep_ms(2)
+        i += 1
+    }
+    return false
+}
+
+@io
+pub fn pal_clipboard_backend_kind() -> u32 {
+    if use_memory_only() { return 0 }
+    let os = pal_os_kind()
+    if os == OS_WIN32 {
+        let open_addr = pal_sym("user32.dll", "OpenClipboard")
+        let ga_addr = pal_sym("kernel32.dll", "GlobalAlloc")
+        return if open_addr != 0 && ga_addr != 0 { 3 } else { 0 }
+    }
+    if os == OS_MACOS { return 2 }
+    return if byte_len(posix_copy_cmd()) > 0 { 1 } else { 0 }
+}
+
+@io
+pub fn pal_clipboard_set_utf8(utf8: usize, len: usize) -> bool {
+    if use_memory_only() { return mem_clip_set(utf8, len) }
+    let os = pal_os_kind()
+    if os == OS_WIN32 {
+        let open_a = pal_sym("user32.dll", "OpenClipboard")
+        let close_a = pal_sym("user32.dll", "CloseClipboard")
+        let empty_a = pal_sym("user32.dll", "EmptyClipboard")
+        let set_a = pal_sym("user32.dll", "SetClipboardData")
+        let galloc_a = pal_sym("kernel32.dll", "GlobalAlloc")
+        let glock_a = pal_sym("kernel32.dll", "GlobalLock")
+        let gunlock_a = pal_sym("kernel32.dll", "GlobalUnlock")
+        let gfree_a = pal_sym("kernel32.dll", "GlobalFree")
+        let mb_a = pal_sym("kernel32.dll", "MultiByteToWideChar")
+        if open_a == 0 || close_a == 0 || empty_a == 0 || set_a == 0 || galloc_a == 0 || glock_a == 0 || gunlock_a == 0 || gfree_a == 0 || mb_a == 0 {
+            return mem_clip_set(utf8, len)
+        }
+        let fn_open = pal_dyn_fn[extern "C" fn(usize) -> i32](open_a)
+        let fn_close = pal_dyn_fn[extern "C" fn() -> i32](close_a)
+        let fn_empty = pal_dyn_fn[extern "C" fn() -> i32](empty_a)
+        let fn_set = pal_dyn_fn[extern "C" fn(u32, usize) -> usize](set_a)
+        let fn_galloc = pal_dyn_fn[extern "C" fn(u32, usize) -> usize](galloc_a)
+        let fn_glock = pal_dyn_fn[extern "C" fn(usize) -> usize](glock_a)
+        let fn_gunlock = pal_dyn_fn[extern "C" fn(usize) -> i32](gunlock_a)
+        let fn_gfree = pal_dyn_fn[extern "C" fn(usize) -> usize](gfree_a)
+        let fn_mb = pal_dyn_fn[extern "C" fn(u32, u32, usize, i32, usize, i32) -> i32](mb_a)
+
+        let mut wchars: i32 = 1
+        if len > 0 {
+            if utf8 == 0 { return false }
+            wchars = unsafe { fn_mb(65001, 0, utf8, builtin.lossy_to[i32](len), 0, 0) }
+            if wchars <= 0 { return false }
+            wchars += 1
+        }
+        let hmem = unsafe { fn_galloc(0x0002, builtin.lossy_to[usize](wchars) * 2) } // GMEM_MOVEABLE = 2
+        if hmem == 0 { return false }
+        let dst = unsafe { fn_glock(hmem) }
+        if dst == 0 {
+            let _ = unsafe { fn_gfree(hmem) }
+            return false
+        }
+        if len > 0 {
+            let wr = unsafe { fn_mb(65001, 0, utf8, builtin.lossy_to[i32](len), dst, wchars - 1) }
+            let nul_idx = if wr > 0 { builtin.lossy_to[usize](wr) } else { 0 }
+            unsafe { ptr_store[u16](builtin.bitcast[i64](dst.wrapping_add(nul_idx * 2)), 0, 0) }
+        } else {
+            unsafe { ptr_store[u16](builtin.bitcast[i64](dst), 0, 0) }
+        }
+        let _ = unsafe { fn_gunlock(hmem) }
+        if !win32_open_clipboard_retry(fn_open) {
+            let _ = unsafe { fn_gfree(hmem) }
+            return mem_clip_set(utf8, len)
+        }
+        let _ = unsafe { fn_empty() }
+        if (unsafe { fn_set(13, hmem) }) == 0 { // CF_UNICODETEXT = 13
+            let _ = unsafe { fn_close() }
+            let _ = unsafe { fn_gfree(hmem) }
+            return mem_clip_set(utf8, len)
+        }
+        let _ = unsafe { fn_close() }
+        return true
+    }
+
+    let cmd = posix_copy_cmd()
+    if byte_len(cmd) == 0 { return mem_clip_set(utf8, len) }
+    let popen_a = pal_sym("", "popen")
+    let pclose_a = pal_sym("", "pclose")
+    if popen_a == 0 || pclose_a == 0 { return mem_clip_set(utf8, len) }
+    let fn_popen = pal_dyn_fn[extern "C" fn(usize, usize) -> usize](popen_a)
+    let fn_pclose = pal_dyn_fn[extern "C" fn(usize) -> i32](pclose_a)
+
+    let cmd_c = pal_alloc_cstr(cmd)
+    let mode_c = pal_alloc_cstr("w")
+    let fp = unsafe { fn_popen(cmd_c, mode_c) }
+    unsafe {
+        pal_free(cmd_c)
+        pal_free(mode_c)
+    }
+    if fp == 0 { return mem_clip_set(utf8, len) }
+    let ok = len == 0 || (utf8 != 0 && (unsafe { fwrite(utf8, 1, len, fp) }) == len)
+    let rc = unsafe { fn_pclose(fp) }
+    if !ok || rc != 0 { return mem_clip_set(utf8, len) }
+    return true
+}
+
+@io
+pub fn pal_clipboard_get_utf8(out_buf: usize, buf_cap: usize) -> i64 {
+    if use_memory_only() { return mem_clip_get(out_buf, buf_cap) }
+    let os = pal_os_kind()
+    if os == OS_WIN32 {
+        let open_a = pal_sym("user32.dll", "OpenClipboard")
+        let close_a = pal_sym("user32.dll", "CloseClipboard")
+        let get_a = pal_sym("user32.dll", "GetClipboardData")
+        let has_a = pal_sym("user32.dll", "IsClipboardFormatAvailable")
+        let glock_a = pal_sym("kernel32.dll", "GlobalLock")
+        let gunlock_a = pal_sym("kernel32.dll", "GlobalUnlock")
+        let wc_a = pal_sym("kernel32.dll", "WideCharToMultiByte")
+        if open_a == 0 || close_a == 0 || get_a == 0 || has_a == 0 || glock_a == 0 || gunlock_a == 0 || wc_a == 0 {
+            return mem_clip_get(out_buf, buf_cap)
+        }
+        let fn_open = pal_dyn_fn[extern "C" fn(usize) -> i32](open_a)
+        let fn_close = pal_dyn_fn[extern "C" fn() -> i32](close_a)
+        let fn_get = pal_dyn_fn[extern "C" fn(u32) -> usize](get_a)
+        let fn_has = pal_dyn_fn[extern "C" fn(u32) -> i32](has_a)
+        let fn_glock = pal_dyn_fn[extern "C" fn(usize) -> usize](glock_a)
+        let fn_gunlock = pal_dyn_fn[extern "C" fn(usize) -> i32](gunlock_a)
+        let fn_wc = pal_dyn_fn[extern "C" fn(u32, u32, usize, i32, usize, i32, usize, usize) -> i32](wc_a)
+
+        if !win32_open_clipboard_retry(fn_open) { return mem_clip_get(out_buf, buf_cap) }
+        if (unsafe { fn_has(13) }) == 0 {
+            let _ = unsafe { fn_close() }
+            return 0
+        }
+        let hdata = unsafe { fn_get(13) }
+        if hdata == 0 {
+            let _ = unsafe { fn_close() }
+            return 0
+        }
+        let wsrc = unsafe { fn_glock(hdata) }
+        if wsrc == 0 {
+            let _ = unsafe { fn_close() }
+            return 0
+        }
+        let mut wlen: usize = 0
+        while (unsafe { ptr_load[u16](builtin.bitcast[i64](wsrc.wrapping_add(wlen * 2)), 0) }) != 0 {
+            wlen = wlen + 1
+        }
+        if wlen == 0 {
+            let _ = unsafe { fn_gunlock(hdata) }
+            let _ = unsafe { fn_close() }
+            return 0
+        }
+        let need = unsafe { fn_wc(65001, 0, wsrc, builtin.lossy_to[i32](wlen), 0, 0, 0, 0) }
+        if need <= 0 {
+            let _ = unsafe { fn_gunlock(hdata) }
+            let _ = unsafe { fn_close() }
+            return 0
+        }
+        let need_u = builtin.lossy_to[usize](need)
+        if out_buf != 0 && buf_cap > 0 {
+            if need_u <= buf_cap {
+                let _ = unsafe { fn_wc(65001, 0, wsrc, builtin.lossy_to[i32](wlen), out_buf, builtin.lossy_to[i32](buf_cap), 0, 0) }
+            } else {
+                let tmp = unsafe { pal_calloc(need_u + 1, 1) }
+                if tmp != 0 {
+                    let _ = unsafe { fn_wc(65001, 0, wsrc, builtin.lossy_to[i32](wlen), tmp, need, 0, 0) }
+                    let _ = unsafe { memcpy(out_buf, tmp, buf_cap) }
+                    unsafe { pal_free(tmp) }
+                }
+            }
+        }
+        let _ = unsafe { fn_gunlock(hdata) }
+        let _ = unsafe { fn_close() }
+        return builtin.lossy_to[i64](need)
+    }
+
+    let cmd = posix_paste_cmd()
+    if byte_len(cmd) == 0 { return mem_clip_get(out_buf, buf_cap) }
+    let popen_a = pal_sym("", "popen")
+    let pclose_a = pal_sym("", "pclose")
+    if popen_a == 0 || pclose_a == 0 { return mem_clip_get(out_buf, buf_cap) }
+    let fn_popen = pal_dyn_fn[extern "C" fn(usize, usize) -> usize](popen_a)
+    let fn_pclose = pal_dyn_fn[extern "C" fn(usize) -> i32](pclose_a)
+
+    let cmd_c = pal_alloc_cstr(cmd)
+    let mode_c = pal_alloc_cstr("r")
+    let fp = unsafe { fn_popen(cmd_c, mode_c) }
+    unsafe {
+        pal_free(cmd_c)
+        pal_free(mode_c)
+    }
+    if fp == 0 { return mem_clip_get(out_buf, buf_cap) }
+
+    let mut cap: usize = 4096
+    let mut len: usize = 0
+    let mut buf = unsafe { pal_malloc(cap) }
+    if buf == 0 {
+        let _ = unsafe { fn_pclose(fp) }
+        return -1
+    }
+    while true {
+        if len + 4096 > cap {
+            cap = cap * 2
+            let nb = unsafe { realloc(buf, cap) }
+            if nb == 0 {
+                unsafe { pal_free(buf) }
+                let _ = unsafe { fn_pclose(fp) }
+                return -1
+            }
+            buf = nb
+        }
+        let got = unsafe { fread(buf.wrapping_add(len), 1, 4096, fp) }
+        len = len + got
+        if got == 0 { break }
+    }
+    let rc = unsafe { fn_pclose(fp) }
+    if rc != 0 {
+        unsafe { pal_free(buf) }
+        return mem_clip_get(out_buf, buf_cap)
+    }
+    if out_buf != 0 && buf_cap > 0 && len > 0 {
+        let copy_n = if len < buf_cap { len } else { buf_cap }
+        let _ = unsafe { memcpy(out_buf, buf, copy_n) }
+    }
+    unsafe { pal_free(buf) }
+    return builtin.lossy_to[i64](len)
+}
