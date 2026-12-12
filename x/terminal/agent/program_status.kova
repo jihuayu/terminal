@@ -1,0 +1,1325 @@
+//! OSC 7501 Program Status Protocol (v0.4) & OSC 9;4 Progress Protocol (TERMINA-25).
+//! Self-contained @repr(c) VT-session-safe storage (256-slot LRU, ancestor app inheritance, subtree clear,
+//! strict Base64 UTF-8 + C0/C1 rejection + BiDi stripping, OSC 9;4 fallback lock) with zero PAL link coupling.
+
+package x.terminal.agent.program_status
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
+import std.text.{byte_address, byte_at, byte_len, byte_slice, find_byte_offset, split_vec, starts_with}
+
+extern "c" fn realloc(ptr: usize, size: usize) -> usize
+extern "c" fn memcpy(dst: usize, src: usize, n: usize) -> usize
+extern "c" fn memset(dst: usize, c: i32, n: usize) -> usize
+
+@io
+fn zalloc(nmemb: usize, size: usize) -> usize {
+    let total = nmemb * size
+    if total == 0 { return 0 }
+    let u = unsafe { realloc(0, total) }
+    if u == 0 { return 0 }
+    unsafe { let _ = memset(u, 0, total) }
+    return u
+}
+
+@io
+fn zfree(ptr: usize) -> void {
+    if ptr != 0 {
+        unsafe { let _ = realloc(ptr, 0) }
+    }
+}
+
+pub const MAX_OSC7501_PAYLOAD_BYTES: usize = 4096
+pub const MAX_PROGRAM_STATUS_RECORDS: usize = 256
+pub const MAX_APP_NAME_BYTES: i64 = 32
+pub const MAX_ID_TOTAL_BYTES: i64 = 128
+pub const MAX_ID_SEGMENTS: i64 = 8
+pub const MAX_ID_SEGMENT_BYTES: i64 = 32
+pub const MAX_TITLE_DECODED_BYTES: usize = 192
+pub const MAX_MSG_DECODED_BYTES: usize = 2048
+
+pub const OSC7501_CAPABILITY_REPLY: String =
+    "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
+
+pub const PROG_STATE_NONE: u8 = 0
+pub const PROG_STATE_IDLE: u8 = 1
+pub const PROG_STATE_WORKING: u8 = 2
+pub const PROG_STATE_DONE: u8 = 3
+pub const PROG_STATE_BLOCKED: u8 = 4
+pub const PROG_STATE_ERROR: u8 = 5
+pub const PROG_STATE_CLEAR: u8 = 6
+
+pub const BLOCKED_KIND_NONE: u8 = 0
+pub const BLOCKED_KIND_PERMISSION: u8 = 1
+pub const BLOCKED_KIND_QUESTION: u8 = 2
+pub const BLOCKED_KIND_AUTH: u8 = 3
+
+pub enum ProgramState {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+    Clear,
+}
+
+pub enum BlockedKind {
+    NoneKind,
+    Permission,
+    Question,
+    Auth,
+}
+
+pub struct ProgramStatusRecord {
+    pub id: String = "",
+    pub app: String = "",
+    pub state: ProgramState = ProgramState.Idle,
+    pub kind: BlockedKind = BlockedKind.NoneKind,
+    pub has_progress: bool = false,
+    pub progress: u8 = 0,
+    pub title: String = "",
+    pub msg: String = "",
+    pub from_osc9_4: bool = false,
+    pub updated_seq: u64 = 0,
+}
+
+@repr(c)
+pub struct StatusByteBufRaw {
+    pub ptr: usize = 0,
+    pub len: usize = 0,
+    pub cap: usize = 0,
+}
+
+@io
+fn sbuf_free(b: StatusByteBufRaw) -> StatusByteBufRaw {
+    if b.ptr != 0 {
+        zfree(b.ptr)
+    }
+    return StatusByteBufRaw {}
+}
+
+@io
+fn sbuf_reserve(mut b: StatusByteBufRaw, min_cap: usize) -> (StatusByteBufRaw, bool) {
+    if b.cap >= min_cap { return (b, true) }
+    let mut next: usize = if b.cap == 0 { 32 } else { b.cap * 2 }
+    if next < min_cap { next = min_cap }
+    let np = unsafe {
+        if b.ptr == 0 { zalloc(1, next) } else { realloc(b.ptr, next) }
+    }
+    if np == 0 { return (b, false) }
+    b.ptr = np
+    b.cap = next
+    return (b, true)
+}
+
+@io
+fn sbuf_push_u8(mut b: StatusByteBufRaw, v: u8) -> (StatusByteBufRaw, bool) {
+    let cur = b.len
+    if cur >= b.cap {
+        let (nb, ok) = sbuf_reserve(b, cur + 1)
+        b = nb
+        if !ok { return (b, false) }
+    }
+    unsafe { ptr_store[u8](builtin.bitcast[i64](b.ptr), builtin.bitcast[i64](cur), v) }
+    b.len = cur + 1
+    return (b, true)
+}
+
+@io
+fn sbuf_set_str(mut b: StatusByteBufRaw, s: String) -> StatusByteBufRaw {
+    b.len = 0
+    let n = byte_len(s)
+    if n <= 0 { return b }
+    let need = builtin.bitcast[usize](n)
+    let (nb, ok) = sbuf_reserve(b, need)
+    b = nb
+    if !ok { return b }
+    let src = builtin.bitcast[usize](byte_address(s))
+    unsafe { let _ = memcpy(b.ptr, src, need) }
+    b.len = need
+    return b
+}
+
+@io
+fn sbuf_append_utf8_cp(mut b: StatusByteBufRaw, cp: u32) -> StatusByteBufRaw {
+    if cp < 0x80 {
+        let (nb, _) = sbuf_push_u8(b, builtin.truncate[u8](cp))
+        return nb
+    }
+    if cp < 0x800 {
+        let (b1, _) = sbuf_push_u8(b, builtin.truncate[u8](0xc0 | (cp >> 6)))
+        let (b2, _) = sbuf_push_u8(b1, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+        return b2
+    }
+    if cp < 0x10000 {
+        let (b1, _) = sbuf_push_u8(b, builtin.truncate[u8](0xe0 | (cp >> 12)))
+        let (b2, _) = sbuf_push_u8(b1, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+        let (b3, _) = sbuf_push_u8(b2, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+        return b3
+    }
+    let (b1, _) = sbuf_push_u8(b, builtin.truncate[u8](0xf0 | (cp >> 18)))
+    let (b2, _) = sbuf_push_u8(b1, builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3f)))
+    let (b3, _) = sbuf_push_u8(b2, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+    let (b4, _) = sbuf_push_u8(b3, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    return b4
+}
+
+@io
+pub fn agent_cbytes_to_string(ptr: usize, len: usize) -> String {
+    if ptr == 0 || len == 0 { return "" }
+    let h = unsafe { keel_buf_new() }
+    let mut i: usize = 0
+    unsafe {
+        while i < len {
+            let b = ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](i))
+            keel_buf_push_byte(h, b as i64)
+            i = i + 1
+        }
+    }
+    let s = unsafe { keel_buf_as_str(h) } + ""
+    unsafe { keel_buf_free(h) }
+    return s
+}
+
+@io
+fn sbuf_to_string(b: StatusByteBufRaw) -> String {
+    return agent_cbytes_to_string(b.ptr, b.len)
+}
+
+@repr(c)
+pub struct ProgramStatusRecordRaw {
+    pub active: bool = false,
+    pub state: u8 = 0,
+    pub kind: u8 = 0,
+    pub has_progress: bool = false,
+    pub progress: u8 = 0,
+    pub from_osc9_4: bool = false,
+    pub updated_seq: u64 = 0,
+    pub id_buf: StatusByteBufRaw = StatusByteBufRaw {},
+    pub app_buf: StatusByteBufRaw = StatusByteBufRaw {},
+    pub title_buf: StatusByteBufRaw = StatusByteBufRaw {},
+    pub msg_buf: StatusByteBufRaw = StatusByteBufRaw {},
+}
+
+@repr(c)
+pub struct ProgramStatusTableRaw {
+    pub records_ptr: usize = 0,
+    pub records_len: usize = 0,
+    pub records_cap: usize = 0,
+    pub next_seq: u64 = 1,
+    pub last_query_rx_byte: u64 = 0,
+    pub native_osc7501_active: bool = false,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn state_code_to_enum(code: u8) -> ProgramState {
+    if code == PROG_STATE_WORKING { return ProgramState.Working }
+    if code == PROG_STATE_DONE { return ProgramState.Done }
+    if code == PROG_STATE_BLOCKED { return ProgramState.Blocked }
+    if code == PROG_STATE_ERROR { return ProgramState.Error }
+    if code == PROG_STATE_CLEAR { return ProgramState.Clear }
+    return ProgramState.Idle
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn state_enum_to_code(st: ProgramState) -> u8 {
+    if st == ProgramState.Idle { return PROG_STATE_IDLE }
+    if st == ProgramState.Working { return PROG_STATE_WORKING }
+    if st == ProgramState.Done { return PROG_STATE_DONE }
+    if st == ProgramState.Blocked { return PROG_STATE_BLOCKED }
+    if st == ProgramState.Error { return PROG_STATE_ERROR }
+    return PROG_STATE_CLEAR
+}
+
+@pure
+@no_suspend
+pub fn program_state_name(st: ProgramState) -> String {
+    if st == ProgramState.Working { return "working" }
+    if st == ProgramState.Done { return "done" }
+    if st == ProgramState.Blocked { return "blocked" }
+    if st == ProgramState.Error { return "error" }
+    if st == ProgramState.Clear { return "clear" }
+    return "idle"
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kind_code_to_enum(code: u8) -> BlockedKind {
+    if code == BLOCKED_KIND_PERMISSION { return BlockedKind.Permission }
+    if code == BLOCKED_KIND_QUESTION { return BlockedKind.Question }
+    if code == BLOCKED_KIND_AUTH { return BlockedKind.Auth }
+    return BlockedKind.NoneKind
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kind_enum_to_code(k: BlockedKind) -> u8 {
+    if k == BlockedKind.Permission { return BLOCKED_KIND_PERMISSION }
+    if k == BlockedKind.Question { return BLOCKED_KIND_QUESTION }
+    if k == BlockedKind.Auth { return BLOCKED_KIND_AUTH }
+    return BLOCKED_KIND_NONE
+}
+
+@pure
+@no_suspend
+pub fn blocked_kind_name(k: BlockedKind) -> String {
+    if k == BlockedKind.Permission { return "permission" }
+    if k == BlockedKind.Question { return "question" }
+    if k == BlockedKind.Auth { return "auth" }
+    return ""
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_token_char(b: i64) -> bool {
+    return (b >= 65 && b <= 90) ||
+        (b >= 97 && b <= 122) ||
+        (b >= 48 && b <= 57) ||
+        b == 46 || b == 95 || b == 45
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_key_char(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+pub fn validate_app_token(app: String) -> bool {
+    let n = byte_len(app)
+    if n <= 0 || n > MAX_APP_NAME_BYTES { return false }
+    let mut i: i64 = 0
+    while i < n {
+        if !is_token_char(byte_at(app, i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn validate_hierarchical_id(id: String) -> bool {
+    let n = byte_len(id)
+    if n == 0 { return true }
+    if n > MAX_ID_TOTAL_BYTES { return false }
+    let mut seg_count: i64 = 1
+    let mut seg_len: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(id, i)
+        if b == 47 { // '/'
+            if seg_len == 0 { return false }
+            seg_count = seg_count + 1
+            if seg_count > MAX_ID_SEGMENTS { return false }
+            seg_len = 0
+        } else {
+            if !is_token_char(b) { return false }
+            seg_len = seg_len + 1
+            if seg_len > MAX_ID_SEGMENT_BYTES { return false }
+        }
+        i = i + 1
+    }
+    return seg_len > 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_bidi_control_cp(cp: u32) -> bool {
+    return (cp >= 0x202a && cp <= 0x202e) ||
+        (cp >= 0x2066 && cp <= 0x2069) ||
+        cp == 0x200e ||
+        cp == 0x200f ||
+        cp == 0x061c
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b64_alphabet_byte(idx: u32) -> u8 {
+    if idx < 26 { return builtin.truncate[u8](65 + idx) }
+    if idx < 52 { return builtin.truncate[u8](97 + (idx - 26)) }
+    if idx < 62 { return builtin.truncate[u8](48 + (idx - 52)) }
+    if idx == 62 { return 43 }
+    return 47
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b64_decode_sextet(ch: i64) -> i32 {
+    if ch >= 65 && ch <= 90 { return builtin.truncate[i32](ch - 65) }
+    if ch >= 97 && ch <= 122 { return builtin.truncate[i32]((ch - 97) + 26) }
+    if ch >= 48 && ch <= 57 { return builtin.truncate[i32]((ch - 48) + 52) }
+    if ch == 43 { return 62 }
+    if ch == 47 { return 63 }
+    return -1
+}
+
+@io
+pub fn encode_base64_str(s: String) -> String {
+    let n = byte_len(s)
+    if n == 0 { return "" }
+    let h = unsafe { keel_buf_new() }
+    let mut i: i64 = 0
+    unsafe {
+        while i + 3 <= n {
+            let b0 = builtin.truncate[u32](byte_at(s, i))
+            let b1 = builtin.truncate[u32](byte_at(s, i + 1))
+            let b2 = builtin.truncate[u32](byte_at(s, i + 2))
+            let triple = (b0 << 16) | (b1 << 8) | b2
+            keel_buf_push_byte(h, (b64_alphabet_byte((triple >> 18) & 0x3f)) as i64)
+            keel_buf_push_byte(h, (b64_alphabet_byte((triple >> 12) & 0x3f)) as i64)
+            keel_buf_push_byte(h, (b64_alphabet_byte((triple >> 6) & 0x3f)) as i64)
+            keel_buf_push_byte(h, (b64_alphabet_byte(triple & 0x3f)) as i64)
+            i = i + 3
+        }
+        let rem = n - i
+        if rem == 1 {
+            let b0 = builtin.truncate[u32](byte_at(s, i))
+            keel_buf_push_byte(h, (b64_alphabet_byte((b0 >> 2) & 0x3f)) as i64)
+            keel_buf_push_byte(h, (b64_alphabet_byte((b0 & 0x03) << 4)) as i64)
+            keel_buf_push_byte(h, 61)
+            keel_buf_push_byte(h, 61)
+        } else if rem == 2 {
+            let b0 = builtin.truncate[u32](byte_at(s, i))
+            let b1 = builtin.truncate[u32](byte_at(s, i + 1))
+            let pair = (b0 << 8) | b1
+            keel_buf_push_byte(h, (b64_alphabet_byte((pair >> 10) & 0x3f)) as i64)
+            keel_buf_push_byte(h, (b64_alphabet_byte((pair >> 4) & 0x3f)) as i64)
+            keel_buf_push_byte(h, (b64_alphabet_byte((pair & 0x0f) << 2)) as i64)
+            keel_buf_push_byte(h, 61)
+        }
+    }
+    let out = unsafe { keel_buf_as_str(h) } + ""
+    unsafe { keel_buf_free(h) }
+    return out
+}
+
+@io
+pub fn decode_base64_bytes_strict(b64: String, max_decoded_bytes: usize) -> (StatusByteBufRaw, bool) {
+    let mut raw = StatusByteBufRaw {}
+    let n = byte_len(b64)
+    if n == 0 { return (raw, true) }
+    if (n % 4) == 1 { return (raw, false) }
+
+    let mut pad_count: i64 = 0
+    if n >= 1 && byte_at(b64, n - 1) == 61 {
+        if (n % 4) != 0 { return (raw, false) }
+        pad_count = 1
+        if n >= 2 && byte_at(b64, n - 2) == 61 {
+            pad_count = 2
+        }
+    }
+    let data_end = n - pad_count
+    let est = builtin.bitcast[usize]((data_end * 3) / 4 + 4)
+    let (r0, rok) = sbuf_reserve(raw, est)
+    raw = r0
+    if !rok { return (raw, false) }
+
+    let mut acc: u32 = 0
+    let mut bits: u32 = 0
+    let mut i: i64 = 0
+    while i < data_end {
+        let v = b64_decode_sextet(byte_at(b64, i))
+        if v < 0 {
+            let _ = sbuf_free(raw)
+            return (StatusByteBufRaw {}, false)
+        }
+        acc = (acc << 6) | builtin.bitcast[u32](v)
+        bits = bits + 6
+        if bits >= 8 {
+            bits = bits - 8
+            if raw.len >= max_decoded_bytes {
+                let _ = sbuf_free(raw)
+                return (StatusByteBufRaw {}, false)
+            }
+            let (nr, pok) = sbuf_push_u8(raw, builtin.truncate[u8]((acc >> bits) & 0xff))
+            raw = nr
+            if !pok {
+                let _ = sbuf_free(raw)
+                return (StatusByteBufRaw {}, false)
+            }
+        }
+        i = i + 1
+    }
+    if bits > 0 {
+        let one: u32 = 1
+        let mask: u32 = (one << bits) - one
+        if (acc & mask) != 0 {
+            let _ = sbuf_free(raw)
+            return (StatusByteBufRaw {}, false)
+        }
+    }
+    return (raw, true)
+}
+
+@io
+pub fn sanitize_utf8_no_controls_sbuf(raw: StatusByteBufRaw, strip_bidi: bool) -> (String, bool) {
+    if raw.len == 0 || raw.ptr == 0 { return ("", true) }
+    let mut out = StatusByteBufRaw {}
+    let (o0, ook) = sbuf_reserve(out, raw.len + 1)
+    out = o0
+    if !ook { return ("", false) }
+
+    let mut i: usize = 0
+    while i < raw.len {
+        let b0 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i)) } as u32
+        let mut cp: u32 = 0
+        let mut step: usize = 1
+        if b0 < 0x80 {
+            cp = b0
+            step = 1
+        } else if (b0 & 0xe0) == 0xc0 {
+            if i + 1 >= raw.len { let _ = sbuf_free(out); return ("", false) }
+            let b1 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 1)) } as u32
+            if (b1 & 0xc0) != 0x80 { let _ = sbuf_free(out); return ("", false) }
+            cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+            if cp < 0x80 { let _ = sbuf_free(out); return ("", false) }
+            step = 2
+        } else if (b0 & 0xf0) == 0xe0 {
+            if i + 2 >= raw.len { let _ = sbuf_free(out); return ("", false) }
+            let b1 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 1)) } as u32
+            let b2 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 2)) } as u32
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 { let _ = sbuf_free(out); return ("", false) }
+            cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+            if cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff) { let _ = sbuf_free(out); return ("", false) }
+            step = 3
+        } else if (b0 & 0xf8) == 0xf0 {
+            if i + 3 >= raw.len { let _ = sbuf_free(out); return ("", false) }
+            let b1 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 1)) } as u32
+            let b2 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 2)) } as u32
+            let b3 = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](i + 3)) } as u32
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+                let _ = sbuf_free(out)
+                return ("", false)
+            }
+            cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
+            if cp < 0x10000 || cp > 0x10ffff { let _ = sbuf_free(out); return ("", false) }
+            step = 4
+        } else {
+            let _ = sbuf_free(out)
+            return ("", false)
+        }
+
+        if cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f) {
+            let _ = sbuf_free(out)
+            return ("", false)
+        }
+        if !(strip_bidi && is_bidi_control_cp(cp)) {
+            out = sbuf_append_utf8_cp(out, cp)
+        }
+        i = i + step
+    }
+    let s = sbuf_to_string(out)
+    let _ = sbuf_free(out)
+    return (s, true)
+}
+
+@io
+pub fn decode_base64_utf8_sanitized(b64: String, max_decoded_bytes: usize, strip_bidi: bool) -> (String, bool) {
+    let (raw, ok) = decode_base64_bytes_strict(b64, max_decoded_bytes)
+    if !ok { return ("", false) }
+    let (res, uok) = sanitize_utf8_no_controls_sbuf(raw, strip_bidi)
+    let _ = sbuf_free(raw)
+    return (res, uok)
+}
+
+@io
+fn destroy_record_raw(rec: ProgramStatusRecordRaw) -> ProgramStatusRecordRaw {
+    let _ = sbuf_free(rec.id_buf)
+    let _ = sbuf_free(rec.app_buf)
+    let _ = sbuf_free(rec.title_buf)
+    let _ = sbuf_free(rec.msg_buf)
+    return ProgramStatusRecordRaw {}
+}
+
+@io
+pub fn prog_status_destroy_raw(mut tbl: ProgramStatusTableRaw) -> ProgramStatusTableRaw {
+    if tbl.records_ptr != 0 {
+        let mut i: usize = 0
+        unsafe {
+            while i < tbl.records_len {
+                let rec = ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](i))
+                let _ = destroy_record_raw(rec)
+                i = i + 1
+            }
+            zfree(tbl.records_ptr)
+        }
+    }
+    tbl.records_ptr = 0
+    tbl.records_len = 0
+    tbl.records_cap = 0
+    tbl.next_seq = 1
+    tbl.last_query_rx_byte = 0
+    tbl.native_osc7501_active = false
+    return tbl
+}
+
+@io
+pub fn prog_status_clear_all_records_raw(mut tbl: ProgramStatusTableRaw) -> ProgramStatusTableRaw {
+    if tbl.records_ptr != 0 {
+        let mut i: usize = 0
+        unsafe {
+            while i < tbl.records_len {
+                let rec = ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](i))
+                let cleared = destroy_record_raw(rec)
+                ptr_store[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](i), cleared)
+                i = i + 1
+            }
+        }
+    }
+    tbl.records_len = 0
+    return tbl
+}
+
+@io
+pub fn prog_status_reset_ris_raw(mut tbl: ProgramStatusTableRaw) -> ProgramStatusTableRaw {
+    tbl = prog_status_clear_all_records_raw(tbl)
+    tbl.native_osc7501_active = false
+    tbl.last_query_rx_byte = 0
+    return tbl
+}
+
+@io
+fn compact_remove_at_raw(mut tbl: ProgramStatusTableRaw, idx: usize) -> ProgramStatusTableRaw {
+    if tbl.records_ptr == 0 || idx >= tbl.records_len { return tbl }
+    unsafe {
+        let victim = ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](idx))
+        let _ = destroy_record_raw(victim)
+        let mut j = idx
+        while j + 1 < tbl.records_len {
+            let nxt = ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](j + 1))
+            ptr_store[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](j), nxt)
+            j = j + 1
+        }
+    }
+    tbl.records_len = tbl.records_len - 1
+    return tbl
+}
+
+@io
+pub fn prog_status_on_prompt_or_exit_raw(mut tbl: ProgramStatusTableRaw) -> ProgramStatusTableRaw {
+    let mut i: usize = 0
+    while i < tbl.records_len {
+        let rec = unsafe { ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](i)) }
+        if rec.state == PROG_STATE_WORKING || rec.state == PROG_STATE_BLOCKED {
+            tbl = compact_remove_at_raw(tbl, i)
+        } else {
+            i = i + 1
+        }
+    }
+    return tbl
+}
+
+@io
+pub fn prog_status_acknowledge_attention_raw(mut tbl: ProgramStatusTableRaw) -> ProgramStatusTableRaw {
+    let mut i: usize = 0
+    while i < tbl.records_len {
+        let rec = unsafe { ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](i)) }
+        if rec.state == PROG_STATE_DONE || rec.state == PROG_STATE_ERROR {
+            tbl = compact_remove_at_raw(tbl, i)
+        } else {
+            i = i + 1
+        }
+    }
+    return tbl
+}
+
+@io
+fn clear_subtree_raw(mut tbl: ProgramStatusTableRaw, target_id: String) -> ProgramStatusTableRaw {
+    if byte_len(target_id) == 0 {
+        return prog_status_clear_all_records_raw(tbl)
+    }
+    let prefix = target_id + "/"
+    let mut i: usize = 0
+    while i < tbl.records_len {
+        let rec = unsafe { ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](i)) }
+        let rid = sbuf_to_string(rec.id_buf)
+        if rid == target_id || starts_with(rid, prefix) {
+            tbl = compact_remove_at_raw(tbl, i)
+        } else {
+            i = i + 1
+        }
+    }
+    return tbl
+}
+
+@io
+fn find_record_index_raw(tbl: ProgramStatusTableRaw, id: String) -> i64 {
+    if tbl.records_ptr == 0 { return -1 }
+    let mut i: usize = 0
+    while i < tbl.records_len {
+        let rec = unsafe { ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](i)) }
+        if sbuf_to_string(rec.id_buf) == id {
+            return builtin.bitcast[i64](i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+@io
+fn inherit_ancestor_app_raw(tbl: ProgramStatusTableRaw, id: String) -> String {
+    if byte_len(id) == 0 { return "" }
+    let mut cur = id
+    while byte_len(cur) > 0 {
+        let mut last_slash: i64 = -1
+        let n = byte_len(cur)
+        let mut i: i64 = 0
+        while i < n {
+            if byte_at(cur, i) == 47 { last_slash = i }
+            i = i + 1
+        }
+        let parent = if last_slash < 0 { "" } else { byte_slice(cur, 0, last_slash) }
+        let pidx = find_record_index_raw(tbl, parent)
+        if pidx >= 0 {
+            let rec = unsafe { ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), pidx) }
+            let papp = sbuf_to_string(rec.app_buf)
+            if byte_len(papp) > 0 {
+                return papp
+            }
+        }
+        if last_slash < 0 { break }
+        cur = parent
+    }
+    return ""
+}
+
+@io
+fn upsert_record_raw(
+    mut tbl: ProgramStatusTableRaw,
+    id: String,
+    app: String,
+    state_code: u8,
+    kind_code: u8,
+    has_progress: bool,
+    progress: u8,
+    title: String,
+    msg: String,
+    from_osc9_4: bool,
+) -> ProgramStatusTableRaw {
+    if tbl.next_seq == 0 { tbl.next_seq = 1 }
+    let seq = tbl.next_seq
+    tbl.next_seq = seq + 1
+
+    let resolved_app = if byte_len(app) > 0 { app } else { inherit_ancestor_app_raw(tbl, id) }
+    let existing = find_record_index_raw(tbl, id)
+    if existing >= 0 {
+        let mut rec = unsafe { ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), existing) }
+        rec.active = true
+        rec.state = state_code
+        rec.kind = kind_code
+        rec.has_progress = has_progress
+        rec.progress = progress
+        rec.from_osc9_4 = from_osc9_4
+        rec.updated_seq = seq
+        let next_app = if byte_len(resolved_app) > 0 { sbuf_set_str(rec.app_buf, resolved_app) } else { rec.app_buf }
+        rec.app_buf = next_app
+        rec.title_buf = sbuf_set_str(rec.title_buf, title)
+        rec.msg_buf = sbuf_set_str(rec.msg_buf, msg)
+        unsafe { ptr_store[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), existing, rec) }
+        return tbl
+    }
+
+    if tbl.records_len >= MAX_PROGRAM_STATUS_RECORDS {
+        let mut oldest_idx: usize = 0
+        let mut oldest_seq: u64 = 0xffffffffffffffff
+        let mut k: usize = 0
+        while k < tbl.records_len {
+            let r = unsafe { ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](k)) }
+            if r.updated_seq < oldest_seq {
+                oldest_seq = r.updated_seq
+                oldest_idx = k
+            }
+            k = k + 1
+        }
+        tbl = compact_remove_at_raw(tbl, oldest_idx)
+    }
+
+    if tbl.records_len >= tbl.records_cap {
+        let mut next_cap: usize = if tbl.records_cap == 0 { 16 } else { tbl.records_cap * 2 }
+        if next_cap > MAX_PROGRAM_STATUS_RECORDS { next_cap = MAX_PROGRAM_STATUS_RECORDS }
+        let elem = builtin.bitcast[usize](sizeof[ProgramStatusRecordRaw]())
+        let np = unsafe {
+            if tbl.records_ptr == 0 {
+                zalloc(next_cap, elem)
+            } else {
+                realloc(tbl.records_ptr, next_cap * elem)
+            }
+        }
+        if np == 0 { return tbl }
+        tbl.records_ptr = np
+        tbl.records_cap = next_cap
+    }
+
+    let id_b = sbuf_set_str(StatusByteBufRaw {}, id)
+    let app_b = sbuf_set_str(StatusByteBufRaw {}, resolved_app)
+    let title_b = sbuf_set_str(StatusByteBufRaw {}, title)
+    let msg_b = sbuf_set_str(StatusByteBufRaw {}, msg)
+
+    let rec = ProgramStatusRecordRaw {
+        active: true,
+        state: state_code,
+        kind: kind_code,
+        has_progress: has_progress,
+        progress: progress,
+        from_osc9_4: from_osc9_4,
+        updated_seq: seq,
+        id_buf: id_b,
+        app_buf: app_b,
+        title_buf: title_b,
+        msg_buf: msg_b,
+    }
+    unsafe {
+        ptr_store[ProgramStatusRecordRaw](
+            builtin.bitcast[i64](tbl.records_ptr),
+            builtin.bitcast[i64](tbl.records_len),
+            rec,
+        )
+    }
+    tbl.records_len = tbl.records_len + 1
+    return tbl
+}
+
+fn parse_uint_range(s: String, min_v: i64, max_v: i64) -> (i64, bool) {
+    let n = byte_len(s)
+    if n <= 0 || n > 6 { return (0, false) }
+    let mut val: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return (0, false) }
+        val = val * 10 + (c - 48)
+        i = i + 1
+    }
+    if val < min_v || val > max_v { return (0, false) }
+    return (val, true)
+}
+
+/// Processes an `OSC 7501 ; <payload>` body string.
+/// Returns `(updated_table, reply_to_enqueue, accepted)`.
+@io
+pub fn prog_status_feed_osc7501_str(
+    mut tbl: ProgramStatusTableRaw,
+    payload: String,
+    total_rx_bytes: u64,
+) -> (ProgramStatusTableRaw, String, bool) {
+    let plen_bytes = byte_len(payload)
+    if plen_bytes <= 0 || builtin.bitcast[usize](plen_bytes) > MAX_OSC7501_PAYLOAD_BYTES {
+        return (tbl, "", false)
+    }
+    if payload == "?" {
+        if total_rx_bytes > tbl.last_query_rx_byte {
+            tbl.last_query_rx_byte = total_rx_bytes
+            return (tbl, OSC7501_CAPABILITY_REPLY, true)
+        }
+        return (tbl, "", true)
+    }
+
+    let mut has_state = false
+    let mut state_code: u8 = 0
+    let mut has_kind = false
+    let mut kind_code: u8 = 0
+    let mut has_progress = false
+    let mut progress_u8: u8 = 0
+    let mut has_app = false
+    let mut app_val = ""
+    let mut has_id = false
+    let mut id_val = ""
+    let mut has_title = false
+    let mut title_val = ""
+    let mut has_msg = false
+    let mut msg_val = ""
+
+    let parts = split_vec(payload, ":")
+    let plen = parts.len()
+    if plen == 0 {
+        parts.destroy()
+        return (tbl, "", false)
+    }
+
+    let mut pi: i64 = 0
+    while pi < plen {
+        let seg = parts.get(pi) ?? { "" }
+        let eq_opt = find_byte_offset(seg, "=", 0)
+        if eq_opt == None {
+            parts.destroy()
+            return (tbl, "", false)
+        }
+        let eq = eq_opt ?? { 0 }
+        if eq <= 0 {
+            parts.destroy()
+            return (tbl, "", false)
+        }
+        let key = byte_slice(seg, 0, eq)
+        let val = byte_slice(seg, eq + 1, byte_len(seg))
+        let klen = byte_len(key)
+        let mut ki: i64 = 0
+        while ki < klen {
+            if !is_key_char(byte_at(key, ki)) {
+                parts.destroy()
+                return (tbl, "", false)
+            }
+            ki = ki + 1
+        }
+
+        if key == "state" {
+            if has_state { parts.destroy(); return (tbl, "", false) }
+            has_state = true
+            if val == "idle" { state_code = PROG_STATE_IDLE }
+            else if val == "working" { state_code = PROG_STATE_WORKING }
+            else if val == "done" { state_code = PROG_STATE_DONE }
+            else if val == "blocked" { state_code = PROG_STATE_BLOCKED }
+            else if val == "error" { state_code = PROG_STATE_ERROR }
+            else if val == "clear" { state_code = PROG_STATE_CLEAR }
+            else { parts.destroy(); return (tbl, "", false) }
+        } else if key == "kind" {
+            if has_kind { parts.destroy(); return (tbl, "", false) }
+            has_kind = true
+            if val == "permission" { kind_code = BLOCKED_KIND_PERMISSION }
+            else if val == "question" { kind_code = BLOCKED_KIND_QUESTION }
+            else if val == "auth" { kind_code = BLOCKED_KIND_AUTH }
+            else { parts.destroy(); return (tbl, "", false) }
+        } else if key == "progress" {
+            if has_progress { parts.destroy(); return (tbl, "", false) }
+            let (pv, pok) = parse_uint_range(val, 0, 100)
+            if !pok { parts.destroy(); return (tbl, "", false) }
+            has_progress = true
+            progress_u8 = builtin.truncate[u8](pv)
+        } else if key == "app" {
+            if has_app || !validate_app_token(val) { parts.destroy(); return (tbl, "", false) }
+            has_app = true
+            app_val = val
+        } else if key == "id" {
+            if has_id || byte_len(val) == 0 || !validate_hierarchical_id(val) {
+                parts.destroy()
+                return (tbl, "", false)
+            }
+            has_id = true
+            id_val = val
+        } else if key == "title" {
+            if has_title { parts.destroy(); return (tbl, "", false) }
+            let (tdec, tok) = decode_base64_utf8_sanitized(val, MAX_TITLE_DECODED_BYTES, true)
+            if !tok { parts.destroy(); return (tbl, "", false) }
+            has_title = true
+            title_val = tdec
+        } else if key == "msg" {
+            if has_msg { parts.destroy(); return (tbl, "", false) }
+            let (mdec, mok) = decode_base64_utf8_sanitized(val, MAX_MSG_DECODED_BYTES, true)
+            if !mok { parts.destroy(); return (tbl, "", false) }
+            has_msg = true
+            msg_val = mdec
+        }
+        pi = pi + 1
+    }
+    parts.destroy()
+
+    if !has_state {
+        return (tbl, "", false)
+    }
+    if has_kind && state_code != PROG_STATE_BLOCKED {
+        return (tbl, "", false)
+    }
+
+    if !tbl.native_osc7501_active {
+        tbl.native_osc7501_active = true
+        let ridx = find_record_index_raw(tbl, "")
+        if ridx >= 0 {
+            let r = unsafe { ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), ridx) }
+            if r.from_osc9_4 {
+                tbl = compact_remove_at_raw(tbl, builtin.bitcast[usize](ridx))
+            }
+        }
+    }
+
+    if state_code == PROG_STATE_CLEAR {
+        tbl = clear_subtree_raw(tbl, id_val)
+        return (tbl, "", true)
+    }
+
+    tbl = upsert_record_raw(
+        tbl,
+        id_val,
+        app_val,
+        state_code,
+        kind_code,
+        has_progress,
+        progress_u8,
+        title_val,
+        msg_val,
+        false,
+    )
+    return (tbl, "", true)
+}
+
+@io
+pub fn prog_status_feed_osc7501_raw(
+    tbl: ProgramStatusTableRaw,
+    pay_ptr: usize,
+    pay_len: usize,
+    total_rx_bytes: u64,
+) -> (ProgramStatusTableRaw, String, bool) {
+    if pay_ptr == 0 || pay_len == 0 || pay_len > MAX_OSC7501_PAYLOAD_BYTES {
+        return (tbl, "", false)
+    }
+    return prog_status_feed_osc7501_str(tbl, agent_cbytes_to_string(pay_ptr, pay_len), total_rx_bytes)
+}
+
+@io
+pub fn prog_status_feed_osc9_str(
+    mut tbl: ProgramStatusTableRaw,
+    payload: String,
+) -> (ProgramStatusTableRaw, bool) {
+    let plen = byte_len(payload)
+    if plen < 3 || plen > 64 { return (tbl, false) }
+    if !starts_with(payload, "4;") {
+        return (tbl, false)
+    }
+    if tbl.native_osc7501_active {
+        return (tbl, false)
+    }
+    let rest = byte_slice(payload, 2, plen)
+    let parts = split_vec(rest, ";")
+    if parts.len() < 1 || parts.len() > 2 {
+        parts.destroy()
+        return (tbl, false)
+    }
+    let st_str = parts.get(0) ?? { "" }
+    let (st_num, st_ok) = parse_uint_range(st_str, 0, 4)
+    if !st_ok {
+        parts.destroy()
+        return (tbl, false)
+    }
+    let mut has_pct = false
+    let mut pct_u8: u8 = 0
+    if parts.len() == 2 {
+        let p_str = parts.get(1) ?? { "" }
+        if byte_len(p_str) > 0 {
+            let (pv, pok) = parse_uint_range(p_str, 0, 100)
+            if !pok {
+                parts.destroy()
+                return (tbl, false)
+            }
+            has_pct = true
+            pct_u8 = builtin.truncate[u8](pv)
+        }
+    }
+    parts.destroy()
+
+    if st_num == 0 {
+        let ridx = find_record_index_raw(tbl, "")
+        if ridx >= 0 {
+            tbl = compact_remove_at_raw(tbl, builtin.bitcast[usize](ridx))
+        }
+        return (tbl, true)
+    }
+
+    let mut mapped_state: u8 = PROG_STATE_WORKING
+    let mut use_progress = false
+    let mut prog_val: u8 = 0
+    let zero_u8: u8 = 0
+    if st_num == 1 {
+        mapped_state = PROG_STATE_WORKING
+        use_progress = true
+        prog_val = if has_pct { pct_u8 } else { zero_u8 }
+    } else if st_num == 2 {
+        mapped_state = PROG_STATE_ERROR
+        use_progress = has_pct
+        prog_val = pct_u8
+    } else if st_num == 3 {
+        mapped_state = PROG_STATE_WORKING
+        use_progress = false
+    } else {
+        mapped_state = PROG_STATE_BLOCKED
+        use_progress = has_pct
+        prog_val = pct_u8
+    }
+
+    tbl = upsert_record_raw(
+        tbl,
+        "",
+        "osc9_4",
+        mapped_state,
+        BLOCKED_KIND_NONE,
+        use_progress,
+        prog_val,
+        "",
+        "",
+        true,
+    )
+    return (tbl, true)
+}
+
+@io
+pub fn prog_status_feed_osc9_raw(
+    tbl: ProgramStatusTableRaw,
+    pay_ptr: usize,
+    pay_len: usize,
+) -> (ProgramStatusTableRaw, bool) {
+    if pay_ptr == 0 || pay_len < 3 || pay_len > 64 { return (tbl, false) }
+    return prog_status_feed_osc9_str(tbl, agent_cbytes_to_string(pay_ptr, pay_len))
+}
+
+@io
+fn raw_to_record(rec: ProgramStatusRecordRaw) -> ProgramStatusRecord {
+    return ProgramStatusRecord {
+        id: sbuf_to_string(rec.id_buf),
+        app: sbuf_to_string(rec.app_buf),
+        state: state_code_to_enum(rec.state),
+        kind: kind_code_to_enum(rec.kind),
+        has_progress: rec.has_progress,
+        progress: rec.progress,
+        title: sbuf_to_string(rec.title_buf),
+        msg: sbuf_to_string(rec.msg_buf),
+        from_osc9_4: rec.from_osc9_4,
+        updated_seq: rec.updated_seq,
+    }
+}
+
+@io
+pub fn prog_status_snapshot_records(tbl: ProgramStatusTableRaw) -> Vec[ProgramStatusRecord] {
+    let mut out = Vec[ProgramStatusRecord].new()
+    let mut i: usize = 0
+    while i < tbl.records_len {
+        let rec = unsafe { ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), builtin.bitcast[i64](i)) }
+        if rec.active {
+            out.push(raw_to_record(rec))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+@io
+pub fn prog_status_find_record(tbl: ProgramStatusTableRaw, id: String) -> Option[ProgramStatusRecord] {
+    let idx = find_record_index_raw(tbl, id)
+    if idx < 0 { return None }
+    let rec = unsafe { ptr_load[ProgramStatusRecordRaw](builtin.bitcast[i64](tbl.records_ptr), idx) }
+    return Some(raw_to_record(rec))
+}
+
+@io
+pub fn format_osc7501_packet(
+    state: ProgramState,
+    kind: BlockedKind,
+    app: String,
+    id: String,
+    has_progress: bool,
+    progress: u8,
+    title: String,
+    msg: String,
+) -> String {
+    let mut body = "state=" + program_state_name(state)
+    if state == ProgramState.Blocked && kind != BlockedKind.NoneKind {
+        body = body + ":kind=" + blocked_kind_name(kind)
+    }
+    if byte_len(app) > 0 {
+        body = body + ":app=" + app
+    }
+    if byte_len(id) > 0 {
+        body = body + ":id=" + id
+    }
+    if has_progress {
+        body = body + ":progress=" + fmt_u64(progress as u64)
+    }
+    if byte_len(title) > 0 {
+        body = body + ":title=" + encode_base64_str(title)
+    }
+    if byte_len(msg) > 0 {
+        body = body + ":msg=" + encode_base64_str(msg)
+    }
+    return "\x1b]7501;" + body + "\x1b\\"
+}
+
+/// Standalone VT escape-stream harness mirroring `vt_engine.kova` OSC 7501 / OSC 9;4 / OSC 133;A / Alt-Screen / DECSTR / RIS routing
+/// for zero-PAL `kova test` conformance suites. Uses a heap-allocated @repr(c) state block so handle methods are 100% place-safe.
+@repr(c)
+struct ProgramStatusVtHarnessRaw {
+    table: ProgramStatusTableRaw = ProgramStatusTableRaw { next_seq: 1 },
+    reply_buf: StatusByteBufRaw = StatusByteBufRaw {},
+    csi_buf: StatusByteBufRaw = StatusByteBufRaw {},
+    osc_buf: StatusByteBufRaw = StatusByteBufRaw {},
+    total_rx_bytes: u64 = 0,
+    use_alternate: bool = false,
+    parse_state: u8 = 0,
+}
+
+@io
+fn sbuf_append_str(mut b: StatusByteBufRaw, s: String) -> StatusByteBufRaw {
+    let n = byte_len(s)
+    if n <= 0 { return b }
+    let need = b.len + builtin.bitcast[usize](n)
+    let (nb, ok) = sbuf_reserve(b, need)
+    b = nb
+    if !ok { return b }
+    let src = builtin.bitcast[usize](byte_address(s))
+    unsafe { let _ = memcpy(b.ptr.wrapping_add(b.len), src, builtin.bitcast[usize](n)) }
+    b.len = need
+    return b
+}
+
+@io
+fn harness_raw_dispatch_osc(mut h: ProgramStatusVtHarnessRaw) -> ProgramStatusVtHarnessRaw {
+    let osc = sbuf_to_string(h.osc_buf)
+    h.osc_buf.len = 0
+    let sep_opt = find_byte_offset(osc, ";", 0)
+    if sep_opt == None { return h }
+    let sep = sep_opt ?? { 0 }
+    let code = byte_slice(osc, 0, sep)
+    let pay = byte_slice(osc, sep + 1, byte_len(osc))
+    if code == "7501" {
+        let (ntbl, rep, _) = prog_status_feed_osc7501_str(h.table, pay, h.total_rx_bytes)
+        h.table = ntbl
+        if byte_len(rep) > 0 {
+            h.reply_buf = sbuf_append_str(h.reply_buf, rep)
+        }
+    } else if code == "9" {
+        let (ntbl, _) = prog_status_feed_osc9_str(h.table, pay)
+        h.table = ntbl
+    } else if (code == "133" || code == "633") && !h.use_alternate {
+        if starts_with(pay, "A") {
+            h.table = prog_status_on_prompt_or_exit_raw(h.table)
+        }
+    }
+    return h
+}
+
+pub struct ProgramStatusVtHarness {
+    pub ptr: usize = 0,
+}
+
+impl ProgramStatusVtHarness {
+    @io
+    pub fn create() -> ProgramStatusVtHarness {
+        let p = zalloc(1, builtin.bitcast[usize](sizeof[ProgramStatusVtHarnessRaw]()))
+        if p != 0 {
+            unsafe {
+                ptr_store[ProgramStatusVtHarnessRaw](
+                    builtin.bitcast[i64](p),
+                    0,
+                    ProgramStatusVtHarnessRaw {
+                        table: ProgramStatusTableRaw { next_seq: 1 },
+                    },
+                )
+            }
+        }
+        return ProgramStatusVtHarness { ptr: p }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.ptr == 0 { return }
+        let mut h = unsafe { ptr_load[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        h.table = prog_status_destroy_raw(h.table)
+        h.reply_buf = sbuf_free(h.reply_buf)
+        h.csi_buf = sbuf_free(h.csi_buf)
+        h.osc_buf = sbuf_free(h.osc_buf)
+        zfree(self.ptr)
+    }
+
+    @io
+    pub fn feed(self, chunk: String) -> void {
+        if self.ptr == 0 { return }
+        let mut h = unsafe { ptr_load[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        let n = byte_len(chunk)
+        let mut i: i64 = 0
+        while i < n {
+            let b = builtin.truncate[u8](byte_at(chunk, i))
+            h.total_rx_bytes = h.total_rx_bytes + 1
+            if h.parse_state == 0 {
+                if b == 0x1b { h.parse_state = 1 }
+            } else if h.parse_state == 1 {
+                if b == 93 { // ']'
+                    h.osc_buf.len = 0
+                    h.parse_state = 3
+                } else if b == 91 { // '['
+                    h.csi_buf.len = 0
+                    h.parse_state = 2
+                } else if b == 99 { // 'c' RIS
+                    h.use_alternate = false
+                    h.table = prog_status_reset_ris_raw(h.table)
+                    h.parse_state = 0
+                } else {
+                    h.parse_state = 0
+                }
+            } else if h.parse_state == 2 {
+                let (nc, _) = sbuf_push_u8(h.csi_buf, b)
+                h.csi_buf = nc
+                if b >= 0x40 && b <= 0x7e {
+                    let csi_s = sbuf_to_string(h.csi_buf)
+                    if csi_s == "?1049h" { h.use_alternate = true }
+                    else if csi_s == "?1049l" { h.use_alternate = false }
+                    // "!p" (DECSTR) intentionally preserves h.table
+                    h.parse_state = 0
+                }
+            } else if h.parse_state == 3 {
+                if b == 0x07 {
+                    h = harness_raw_dispatch_osc(h)
+                    h.parse_state = 0
+                } else if b == 0x1b {
+                    h.parse_state = 4
+                } else if h.osc_buf.len < 8192 {
+                    let (nb, _) = sbuf_push_u8(h.osc_buf, b)
+                    h.osc_buf = nb
+                }
+            } else {
+                if b == 92 { // '\\' ST
+                    h = harness_raw_dispatch_osc(h)
+                    h.parse_state = 0
+                } else {
+                    h.osc_buf.len = 0
+                    h.parse_state = 0
+                }
+            }
+            i = i + 1
+        }
+        unsafe { ptr_store[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0, h) }
+    }
+
+    @io
+    pub fn take_reply(self) -> String {
+        if self.ptr == 0 { return "" }
+        let mut h = unsafe { ptr_load[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        let r = sbuf_to_string(h.reply_buf)
+        h.reply_buf.len = 0
+        unsafe { ptr_store[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0, h) }
+        return r
+    }
+
+    @io
+    pub fn on_process_exit(self) -> void {
+        if self.ptr == 0 { return }
+        let mut h = unsafe { ptr_load[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        h.table = prog_status_on_prompt_or_exit_raw(h.table)
+        unsafe { ptr_store[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0, h) }
+    }
+
+    @io
+    pub fn acknowledge_attention(self) -> void {
+        if self.ptr == 0 { return }
+        let mut h = unsafe { ptr_load[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        h.table = prog_status_acknowledge_attention_raw(h.table)
+        unsafe { ptr_store[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0, h) }
+    }
+
+    @io
+    pub fn find(self, id: String) -> Option[ProgramStatusRecord] {
+        if self.ptr == 0 { return None }
+        let h = unsafe { ptr_load[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        return prog_status_find_record(h.table, id)
+    }
+
+    @io
+    pub fn snapshot(self) -> Vec[ProgramStatusRecord] {
+        if self.ptr == 0 { return Vec[ProgramStatusRecord].new() }
+        let h = unsafe { ptr_load[ProgramStatusVtHarnessRaw](builtin.bitcast[i64](self.ptr), 0) }
+        return prog_status_snapshot_records(h.table)
+    }
+}

@@ -1,0 +1,175 @@
+package tests.agent_osc7501.test_osc7501
+
+import std.fmt.{fmt_u64}
+import x.terminal.agent.program_status.{
+    BlockedKind, OSC7501_CAPABILITY_REPLY, ProgramState, ProgramStatusVtHarness,
+    encode_base64_str, format_osc7501_packet,
+}
+
+@test("TERMINA-25: OSC 7501 capability query, hierarchical app inheritance, subtree clear & alt-screen survival")
+fn test_osc7501_core_lifecycle_and_hierarchy() {
+    let mut vt = ProgramStatusVtHarness.create()
+    defer vt.destroy()
+
+    // 1. Capability query `?` (ST = ESC \)
+    vt.feed("\x1b]7501;?\x1b\\")
+    let reply = vt.take_reply()
+    assert(reply == OSC7501_CAPABILITY_REPLY)
+
+    // 2. Root task with app=claude-code, then child task id=root/sub1 inheriting app=claude-code (BEL terminator)
+    let p_root = format_osc7501_packet(
+        ProgramState.Working,
+        BlockedKind.NoneKind,
+        "claude-code",
+        "root",
+        true,
+        42,
+        "Compiling crate",
+        "Building x/terminal/agent",
+    )
+    vt.feed(p_root)
+
+    let b64_sub = encode_base64_str("Subagent verify")
+    vt.feed("\x1b]7501;state=blocked:kind=permission:id=root/sub1:title=" + b64_sub + "\x07")
+
+    // 3. Switch to Alt-Screen (?1049h) and back (?1049l) + DECSTR (CSI ! p) — session-scoped records must survive!
+    vt.feed("\x1b[?1049h\x1b[!p\x1b[?1049l")
+
+    let r_root = vt.find("root") ?? { assert(false); return }
+    assert(r_root.state == ProgramState.Working)
+    assert(r_root.app == "claude-code")
+    assert(r_root.has_progress && r_root.progress == 42)
+    assert(r_root.title == "Compiling crate")
+    assert(r_root.msg == "Building x/terminal/agent")
+
+    let r_sub = vt.find("root/sub1") ?? { assert(false); return }
+    assert(r_sub.state == ProgramState.Blocked)
+    assert(r_sub.kind == BlockedKind.Permission)
+    assert(r_sub.app == "claude-code")
+    assert(r_sub.title == "Subagent verify")
+
+    // Sibling record `other` should survive `state=clear:id=root` subtree clear
+    vt.feed("\x1b]7501;state=done:app=codex:id=other\x1b\\")
+    vt.feed("\x1b]7501;state=clear:id=root\x1b\\")
+    assert(vt.find("root") == None)
+    assert(vt.find("root/sub1") == None)
+    assert(vt.find("other") != None)
+
+    // Global `state=clear` (no id) clears everything
+    vt.feed("\x1b]7501;state=clear\x1b\\")
+    let rem = vt.snapshot()
+    assert_eq(rem.len(), 0)
+    rem.destroy()
+}
+
+@test("TERMINA-25: OSC 133;A / process exit auto-clears working/blocked while done/error persist until ack")
+fn test_osc7501_prompt_exit_and_attention_ack() {
+    let mut vt = ProgramStatusVtHarness.create()
+    defer vt.destroy()
+
+    vt.feed("\x1b]7501;state=working:app=claude:id=w1\x1b\\")
+    vt.feed("\x1b]7501;state=blocked:kind=question:app=claude:id=b1\x1b\\")
+    vt.feed("\x1b]7501;state=done:app=claude:id=d1\x1b\\")
+    vt.feed("\x1b]7501;state=error:app=claude:id=e1\x1b\\")
+
+    // Shell prompt OSC 133;A clears working & blocked, keeps done & error
+    vt.feed("\x1b]133;A\x07")
+    assert(vt.find("w1") == None)
+    assert(vt.find("b1") == None)
+    assert(vt.find("d1") != None)
+    assert(vt.find("e1") != None)
+
+    // User attention acknowledgement (focus + keypress) clears done & error
+    vt.acknowledge_attention()
+    assert(vt.find("d1") == None)
+    assert(vt.find("e1") == None)
+
+    // Process exit also clears working/blocked
+    vt.feed("\x1b]7501;state=working:app=codex:id=w2\x1b\\")
+    vt.on_process_exit()
+    assert(vt.find("w2") == None)
+}
+
+@test("TERMINA-25: OSC 9;4 progress fallback locks out after first native OSC 7501 until RIS")
+fn test_osc9_4_fallback_and_ris_unlock() {
+    let mut vt = ProgramStatusVtHarness.create()
+    defer vt.destroy()
+
+    // Before native OSC 7501: OSC 9;4;1;65 maps to root working 65%
+    vt.feed("\x1b]9;4;1;65\x07")
+    let r0 = vt.find("") ?? { assert(false); return }
+    assert(r0.state == ProgramState.Working)
+    assert(r0.has_progress && r0.progress == 65)
+    assert(r0.from_osc9_4)
+
+    // Indeterminate (3) & Paused (4)
+    vt.feed("\x1b]9;4;3\x07")
+    let r_ind = vt.find("") ?? { assert(false); return }
+    assert(r_ind.state == ProgramState.Working && !r_ind.has_progress)
+
+    vt.feed("\x1b]9;4;4;80\x07")
+    let r_pause = vt.find("") ?? { assert(false); return }
+    assert(r_pause.state == ProgramState.Blocked && r_pause.progress == 80)
+
+    // Once native OSC 7501 arrives, OSC 9;4 fallback entry is evicted and subsequent OSC 9;4 packets are ignored
+    vt.feed("\x1b]7501;state=working:app=claude:id=agent\x1b\\")
+    assert(vt.find("") == None)
+    vt.feed("\x1b]9;4;2;99\x07")
+    assert(vt.find("") == None)
+
+    // Hard reset RIS (ESC c) clears all OSC 7501 records AND re-enables OSC 9;4
+    vt.feed("\x1bc")
+    assert(vt.find("agent") == None)
+    vt.feed("\x1b]9;4;2;15\x07")
+    let r_after_ris = vt.find("") ?? { assert(false); return }
+    assert(r_after_ris.state == ProgramState.Error && r_after_ris.progress == 15)
+}
+
+@test("TERMINA-25: 256-record LRU eviction & strict C0/C1/BiDi/kind security validation")
+fn test_osc7501_lru_256_and_security_sanitization() {
+    let mut vt = ProgramStatusVtHarness.create()
+    defer vt.destroy()
+
+    // Reject kind on non-blocked state
+    vt.feed("\x1b]7501;state=working:kind=permission:id=bad1\x1b\\")
+    assert(vt.find("bad1") == None)
+
+    // Reject C0 escape (\x1b) and C1 (\xc2\x9b CSI) inside Base64 title/msg atomically
+    let c0_b64 = encode_base64_str("Evil\x1b[2JTitle")
+    vt.feed("\x1b]7501;state=working:id=bad_c0:title=" + c0_b64 + "\x1b\\")
+    assert(vt.find("bad_c0") == None)
+
+    let c1_b64 = encode_base64_str("Evil\xc2\x9b31mMsg")
+    vt.feed("\x1b]7501;state=working:id=bad_c1:msg=" + c1_b64 + "\x1b\\")
+    assert(vt.find("bad_c1") == None)
+
+    // Strip BiDi override U+202E (\xe2\x80\xae) and U+2066 (\xe2\x81\xa6) while keeping valid UTF-8 text
+    let bidi_b64 = encode_base64_str("Safe\xe2\x80\xaeName\xe2\x81\xa6!")
+    vt.feed("\x1b]7501;state=done:id=ok_bidi:title=" + bidi_b64 + "\x1b\\")
+    let r_bidi = vt.find("ok_bidi") ?? { assert(false); return }
+    assert(r_bidi.title == "SafeName!")
+
+    // Clear and fill 256 slots, touch slot 0, insert 257th -> slot 1 must be evicted while slot 0 stays!
+    vt.feed("\x1b]7501;state=clear\x1b\\")
+    let mut i: u64 = 0
+    while i < 256 {
+        vt.feed("\x1b]7501;state=working:id=slot_" + fmt_u64(i) + "\x1b\\")
+        i = i + 1
+    }
+    vt.feed("\x1b]7501;state=done:id=slot_0\x1b\\")
+    vt.feed("\x1b]7501;state=working:id=slot_256\x1b\\")
+
+    let all = vt.snapshot()
+    assert_eq(all.len(), 256)
+    all.destroy()
+    assert(vt.find("slot_0") != None)
+    assert(vt.find("slot_1") == None)
+    assert(vt.find("slot_256") != None)
+}
+
+fn main() {
+    test_osc7501_core_lifecycle_and_hierarchy()
+    test_osc7501_prompt_exit_and_attention_ack()
+    test_osc9_4_fallback_and_ris_unlock()
+    test_osc7501_lru_256_and_security_sanitization()
+}
