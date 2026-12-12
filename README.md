@@ -27,9 +27,10 @@ The following inventory includes subsystem models. See the migration map for des
 
 ## Build & Test
 
+Follow the [locked build instructions](docs/build-baseline.md) before testing.
+
 ```bash
-# Clone public kova-pl/ui dependency (or set KOVA_UI_DIR=/path/to/kova-ui)
-git clone --depth 1 https://github.com/kova-pl/ui.git deps/kova-ui
+# Install the locked SDK and UI as documented in docs/build-baseline.md
 
 # Run CTest, real POSIX PTY E2E, Kova type check, and Stage 1–3 conformance
 bash scripts/test.sh
