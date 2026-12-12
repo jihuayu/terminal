@@ -1,8 +1,12 @@
 # Kova Terminal (`jihuayu/terminal`)
 
-Native GPU-accelerated VT/PTY/SSH terminal emulator and workbench written in Kova with a thin C11 ABI (`include/kova/ffi/kova_terminal_abi.h`), consuming public APIs from [`kova-pl/ui`](https://github.com/kova-pl/ui).
+A Kova terminal emulator and workbench using [Kova UI](https://github.com/kova-pl/ui).
 
 ## Architecture
+
+Read the [ownership rules](ARCHITECTURE.md) and [desktop migration map](docs/migration-map.md) before changing package boundaries. Run `python3 scripts/check_architecture.py` and `python3 scripts/test_architecture.py` without a Kova SDK.
+
+The following inventory includes subsystem models. See the migration map for desktop integration status.
 
 - **Pure-Kova Core (`x/terminal/core/`)**:
   - `vt_session.kova`: Streaming VT session state, screen modes, and display-width accounting.
@@ -19,8 +23,7 @@ Native GPU-accelerated VT/PTY/SSH terminal emulator and workbench written in Kov
 - **Pure-Kova Workbench (`x/terminal/workbench/`)**:
   - `block_index.kova`, `shortcut_router.kova`, `classic_workbench.kova`, `command_editor_blocks.kova`: OSC 133 command blocks, shortcut routing, and command editor.
   - `split_tabs_workbench.kova` & `remote_block_workflow.kova`: Multi-tab recursive binary-tree split panes, cross-session deduplicated history fuzzy search, 16-ANSI hot theme switching, remote host/RTT badges, and block actions.
-- **Thin C11 ABI & Native VT/PTY Engine (`include/kova/ffi/kova_terminal_abi.h`, `src/terminal/`)**:
-  - Consumes only the public `kova/ffi/kova_app_infra_abi.h` header from `kova-pl/ui` with zero dependency on private UI internals.
+- **Compatibility bridge** (`x/terminal/ffi/c_abi_exports.kova`): C ABI exports for the desktop executable and existing consumers.
 
 ## Build & Test
 
@@ -28,6 +31,6 @@ Native GPU-accelerated VT/PTY/SSH terminal emulator and workbench written in Kov
 # Clone public kova-pl/ui dependency (or set KOVA_UI_DIR=/path/to/kova-ui)
 git clone --depth 1 https://github.com/kova-pl/ui.git deps/kova-ui
 
-# Run full C++ CTest, real POSIX PTY E2E, Kova type check, and Stage 1–3 conformance
+# Run CTest, real POSIX PTY E2E, Kova type check, and Stage 1–3 conformance
 bash scripts/test.sh
 ```
