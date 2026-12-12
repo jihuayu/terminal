@@ -34,3 +34,7 @@ Windows uses pwsh -File scripts/test.ps1 in place of bash scripts/test.sh. Verif
 After the build, inspect build/terminal-provenance.json and build/Testing/Temporary/LastTest.log. The report requires the desktop executable, mux, askpass and SDK test binary. The POSIX PTY suite checks echo, exit and resize against real OS children. Those checks and headless smoke cannot certify native window presentation. Windows ConPTY evidence must be recorded separately.
 
 Upgrade both source pins and rehash all three files using SHA-256 in one PR. Require the compiler probe, three desktop CI jobs and a matching artifact report before promoting a candidate. Compare the same PTY fixtures and retain failing reports. Roll back to a previously validated lock as a unit, then rebuild from a clean checkout.
+
+## 0.5 migration
+
+The pinned UI commit is from kova-pl/ui#219. The compiler requires the C ABI spelling `extern "C"`, String and public std.bytes and std.task APIs. The obsolete inline hints were removed, retaining no_alloc, no_suspend and io checks. Vi mode imports key codes from the input encoder to avoid conflicting private declarations. On Linux the source compiler checked the command entry points and produced a desktop entry object. The OSC 7501 and 7577 suites passed seven cases. These are partial checks and do not establish desktop linking or frame timing.
