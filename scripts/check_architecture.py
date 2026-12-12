@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check working-tree boundaries without a compiler. Never update debt in CI."""
 import argparse
+import hashlib
 from collections import Counter
 import json
 from pathlib import Path
@@ -36,7 +37,12 @@ def scan(path, src):
             yield data.count('\n', 0, m.start()) + 1, 'build', m[0]
     if p.suffix not in NATIVE | {'.kova'}:
         return
-    if p.suffix in NATIVE:
+    # The sole reviewed, declaration-only plugin contract. Any edit requires
+    # renewed ABI review. Continue scanning the contents for platform symbols.
+    frozen_header = (path == 'include/terrim/plugin_v1.h' and
+                     hashlib.sha256(src.encode()).hexdigest() ==
+                     'bd81d93dd9476d00270c81bffc42f2a7726634a6065e934a8d63ee9555d93923')
+    if p.suffix in NATIVE and not frozen_header:
         yield 1, 'native-host', 'native-source'
     data = TOKEN.sub(blank, src)
     layer = p.parts[2] if path.startswith('x/terminal/') and len(p.parts) > 2 else ''
