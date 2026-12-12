@@ -1,0 +1,40 @@
+# Desktop migration map
+
+Source audit for [TERMINA-59](https://linear.app/jihuayu/issue/TERMINA-59) at [terminal 4857aaf](https://github.com/jihuayu/terminal/tree/4857aaf849fdb9b8ae7ecd6f7fcc3a4603eeae8a) and [UI 673e4da](https://github.com/kova-pl/ui/tree/673e4da894f5314f804700c48c59057d968a0a14). Recheck both SHAs when taking a task. [Target ownership](../ARCHITECTURE.md) applies to all new code.
+
+## What the executable reaches at this revision
+
+Paths are relative to `cmd/kova_terminal/` for the desktop shell and `x/terminal/` for packages. The exported functions below live in `ffi/c_abi_exports.kova` unless otherwise indicated. Wired means a source call exists. It does not certify a native run.
+
+| Flow | Entry, state and observable result | Evidence and shortfall |
+| --- | --- | --- |
+| Start | CMake links `desktop_host_pal.c:main` to `main.kova:kova_terminal_app_main`. It creates a native window, a separate UI host and canvas descriptor, a renderer and one PTY actor. The actor owns the VT session. Workbench opens pane 1 and binds the actor. | Win32 and AppKit have native branches. Linux allocates an in-memory window, sleeps and copies pixels. No mapped Linux window on this route. Standalone Kova `main()` runs a headless smoke test. |
+| Key and IME | Native queue → `kova_term_window_poll_event` → shortcut handling → `kova_vt_session_encode_kitty_key` or `kova_vt_session_encode_key` → `kova_terminal_workbench_v3_send_input_to_owner` → actor TX ring. `kova_term_window_poll_ime` updates preedit or forwards committed bytes. | Wired with divergent key tables. Win32 Home and End values overlap the core F1 and F2 constants. The old encoder omits navigation keys. Preedit is stored on the shared session. |
+| Paste | Shortcut or context menu → `paste_os_clipboard_to_pty` → `kova_vt_session_paste_clipboard_encoded` → two reads through `pal/clipboard_pal.kova` → `kova_terminal_encode_paste` → focused actor. | Synchronous. `core/raw_mem.kova:copy_to_cbuf_ret_full` reserves a NUL and returns the full length. The caller caps at 64 KiB, potentially sending the NUL and losing the closing marker. |
+| Scroll and present | Wheel selects mouse reporting, alternate-screen arrows or `kova_vt_session_scroll_viewport`. The desktop loop pumps PTY output into VT. `view/batch_renderer.kova:render_v2_incremental` draws dirty rows, then the shell reads back RGBA, swaps channels and calls `kova_term_window_present_bgra`. | Wired. The presented counter advances before readback and native submission. An image or counter cannot establish display time. |
+| Split and resize | `workbench/split_tabs_workbench.kova:RecursiveSplitWorkbench` models split geometry and focus. Desktop resize currently calls `frame_sync_plan_resize` and `kova_pty_actor_resize` for one actor. | Split model exists. No recursive desktop split action in this entry. `sdk.kova:feed_instance_bytes` takes a count and updates epochs, so it cannot verify byte delivery. |
+| Close | Child exit drains additional output and requests a final frame. Window close returns through `kova_term_window_wait_events`. Common teardown destroys the window, Workbench, actor, renderer, texture, atlas and UI host. Actor destruction frees VT state and rings. | Wired as whole-app teardown. Closing an independent mirror while retaining the session needs separate live evidence. |
+
+## Debt removal by owner
+
+Use the [machine inventory](../scripts/architecture-debt.tsv) for exact paths, symbols and counts. Each TSV record uses file, rule, symbol and occurrence count. Join the rule to [architecture-policy.json](../scripts/architecture-policy.json) for the responsible issue and replacement. The initial scan found 336 distinct edges and 781 occurrences including tests and benchmarks. These historical counts are informational. CI compares the current inventory.
+
+For test, report and benchmark call sites, migrate the fixture with the rule owner. Native host tests move to Kova UI, protocol tests consume deterministic events or byte streams, and application tests consume public SDK surfaces. Delete each legacy test reference when its replacement can reproduce both a passing case and a failure. Keep independent cold-render and actual desktop evidence separate.
+
+| Legacy site and behavior | Owner and replacement | Remove when |
+| --- | --- | --- |
+| CI, `mod.kova`, `build.kova`, CMake and test scripts linking UI internals or compiling `sys_pal.c` | TERMINA-60 pins a buildable pair. KOV-1571 exports desktop targets. TERMINA-37 owns the final build switch. | A clean checkout builds from installed exports, including helpers, without UI source links. |
+| `core/raw_mem`, `core/pty_actor`, `core/vt_engine` and the large ABI bridge | TERMINA-61 extracts portable feed, resize and drain operations and a transport interface. TERMINA-63 moves Agent interpretation out of core. | A graphics-free session replays arbitrarily chunked bytes with identical screens, standard replies and exit behavior. |
+| VT font pointer, destructor callback, render scratch, preedit, shared scroll and selection | TERMINA-62 isolates view and renderer resources. | Two font sizes on one real session retain distinct anchors and closing one view keeps the other alive. |
+| `view/batch_renderer` and `view/vi_hints_overlay` importing Workbench | TERMINA-63 publishes read-only decoration batches. | The view renders hints without importing mode objects. |
+| `desktop_host_pal.c`, `desktop_host_pal_macos.m`, duplicated host descriptors and `kova_term_window_*` | KOV-1572 Win32, KOV-1573 GTK4 and KOV-1576 AppKit implement public hosts. TERMINA-37 owns `main.kova` integration. | Each supported native backend maps, accepts input, resizes and closes. Native launch without a backend fails explicitly. |
+| `workbench/desktop_host_logic`, `command_editor_blocks`, `vi_hints_mode`, clipboard PAL and input ABI | KOV-1577 and KOV-1575 supply events and async transfer. TERMINA-65 owns VT translation and paste framing. | Final PTY bytes match across platforms, including focus loss, IME, short writes and pastes crossing 64 KiB. |
+| `view/*`, SDK and ABI references to private rectangles, drawn surfaces, fonts, GPU functions and `pal/graphics_pal` font overrides | KOV-1574 exposes surface damage and receipts. KOV-1579 isolates fonts. TERMINA-66 migrates drawing. | Measured and painted font instances agree. A cursor update needs no full readback. Other widgets retain their fonts. |
+| Helper, report, testing and PAL imports of `x.pal.sys` | TERMINA-37 replaces private system imports with public facilities or narrow non-UI adapters. TERMINA-64 audits remaining references. | Portable targets and helper tests run without a private UI source tree. |
+| Custom split math, fixed sidebar rows, model-only embedding | KOV-1581 delivers public Dock, list and accessibility primitives. TERMINA-40 and TERMINA-43 compose the workbench. | Live local and SSH panes switch correctly and only visible list rows plus bounded overscan are laid out. |
+
+## Integration sequence
+
+After TERMINA-59, run TERMINA-60 (build), TERMINA-61 (core), KOV-1571 (public SDK) and TERMINA-38 (plugin ABI) in parallel. Keep plugin contracts data-only. Capture TERMINA-39 measurements before switching hosts. Preserve the old build as a comparison artifact. TERMINA-37 integrates the input and rendering adapters after the platform jobs. TERMINA-40 verifies live sessions. TERMINA-42 separates foreground drawing from background consumption. TERMINA-64 checks independent embedding and removes residual UI exceptions before TERMINA-45 compares bare, sidebar and plugin configurations.
+
+Record OS, SDK, both revisions, command, backend, frame identity, timing origin, copied bytes, resource release and rollback pair. Separate model, headless and native results. Report Windows, macOS, X11 and Wayland individually. Missing native evidence remains unverified. The initial upstream [Terminal CI](https://github.com/jihuayu/terminal/actions/runs/48920807148) and [UI CI](https://github.com/kova-pl/ui/actions/runs/48981956204) report E0800 on `@io`. Architecture checks remain runnable during toolchain repair.
