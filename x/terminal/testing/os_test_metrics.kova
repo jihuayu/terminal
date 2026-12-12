@@ -1,0 +1,572 @@
+//! Shared Pure-Kova cross-platform OS process telemetry, dynamic symbol casting,
+//! sibling binary discovery, and background child-process helpers for Terminal test suites (TERMINA-35).
+
+package x.terminal.testing.os_test_metrics
+
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    alloc_cstr, cstr_to_string, kova_pal_calloc, kova_pal_dynlib_close, kova_pal_dynlib_open,
+    kova_pal_dynlib_symbol, kova_pal_free, kova_pal_fs_exists, kova_pal_fs_list_dir_lines,
+    kova_pal_fs_read_file, kova_pal_sleep_ms, ptr_to_string_len,
+}
+
+pub extern "c" fn kova_pal_pty_backend_kind() -> u32
+
+@repr(c)
+pub struct SoakOsMetricsC {
+    pub rss_bytes: u64,
+    pub private_bytes: u64,
+    pub handle_count: u32,
+    pub gdi_objects: u32,
+    pub user_objects: u32,
+    pub reserved: u32,
+}
+
+@io
+pub fn dyn_fn_from_addr[F](addr: usize) -> F {
+    let slot = unsafe { kova_pal_calloc(1, 8) }
+    unsafe { ptr_store[usize](builtin.bitcast[i64](slot), 0, addr) }
+    let f = unsafe { ptr_load[F](builtin.bitcast[i64](slot), 0) }
+    unsafe { kova_pal_free(slot) }
+    return f
+}
+
+@io
+fn dyn_open_single(path: String) -> usize {
+    let c = alloc_cstr(path)
+    let h = unsafe { kova_pal_dynlib_open(c) }
+    unsafe { kova_pal_free(c) }
+    return h
+}
+
+@io
+pub fn dyn_lookup_sym(lib_name: String, sym_name: String) -> usize {
+    let mut h: usize = 0
+    if byte_len(lib_name) > 0 {
+        h = dyn_open_single(lib_name)
+    } else {
+        let backend = unsafe { kova_pal_pty_backend_kind() }
+        if backend == 2 {
+            h = dyn_open_single("/usr/lib/libSystem.B.dylib")
+            if h == 0 { h = dyn_open_single("libSystem.B.dylib") }
+        } else {
+            h = dyn_open_single("libc.so.6")
+            if h == 0 { h = dyn_open_single("libc.so") }
+        }
+    }
+    if h == 0 { return 0 }
+    let sym_cstr = alloc_cstr(sym_name)
+    let addr = unsafe { kova_pal_dynlib_symbol(h, sym_cstr) }
+    unsafe { kova_pal_free(sym_cstr) }
+    return addr
+}
+
+fn parse_statm_second_u64(text: String) -> u64 {
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    while i < n && byte_at(text, i) <= 32 { i += 1 }
+    while i < n && byte_at(text, i) > 32 { i += 1 }
+    while i < n && byte_at(text, i) <= 32 { i += 1 }
+    let mut val: u64 = 0
+    let mut saw = false
+    while i < n {
+        let c = byte_at(text, i)
+        if c < 48 || c > 57 { break }
+        val = val * 10 + (builtin.lossy_to[u64](c - 48))
+        saw = true
+        i += 1
+    }
+    return if saw { val } else { 0 }
+}
+
+fn count_dir_entries(dir_path: String) -> u32 {
+    let p_cstr = alloc_cstr(dir_path)
+    let lines_ptr = unsafe { kova_pal_fs_list_dir_lines(p_cstr) }
+    unsafe { kova_pal_free(p_cstr) }
+    if lines_ptr == 0 { return 0 }
+    let listing = cstr_to_string(lines_ptr)
+    unsafe { kova_pal_free(lines_ptr) }
+    let n = byte_len(listing)
+    if n == 0 { return 0 }
+    let mut cnt: u32 = 0
+    let mut i: i64 = 0
+    let mut line_nonempty = false
+    while i < n {
+        let c = byte_at(listing, i)
+        if c == 10 {
+            if line_nonempty { cnt += 1 }
+            line_nonempty = false
+        } else if c != 13 {
+            line_nonempty = true
+        }
+        i += 1
+    }
+    if line_nonempty { cnt += 1 }
+    // Subtract the opendir descriptor itself opened during listing.
+    return if cnt > 0 { cnt - 1 } else { 0 }
+}
+
+@io
+pub fn sample_os_metrics() -> SoakOsMetricsC {
+    let mut out = SoakOsMetricsC {
+        rss_bytes: 0,
+        private_bytes: 0,
+        handle_count: 0,
+        gdi_objects: 0,
+        user_objects: 0,
+        reserved: 0,
+    }
+    let backend = unsafe { kova_pal_pty_backend_kind() }
+    if backend == 3 {
+        // Windows (ConPTY backend == 3): query WorkingSetSize, PrivateUsage, handles, GDI/USER objects.
+        let fn_cur_addr = dyn_lookup_sym("kernel32.dll", "GetCurrentProcess")
+        if fn_cur_addr != 0 {
+            let get_cur = dyn_fn_from_addr[extern "C" fn() -> usize](fn_cur_addr)
+            let proc = unsafe { get_cur() }
+            let mut pmc_addr = dyn_lookup_sym("kernel32.dll", "K32GetProcessMemoryInfo")
+            if pmc_addr == 0 {
+                pmc_addr = dyn_lookup_sym("psapi.dll", "GetProcessMemoryInfo")
+            }
+            if pmc_addr != 0 {
+                let get_mem = dyn_fn_from_addr[extern "C" fn(usize, usize, u32) -> i32](pmc_addr)
+                let pmc = unsafe { kova_pal_calloc(1, 80) }
+                unsafe { ptr_store[u32](builtin.bitcast[i64](pmc), 0, 80) }
+                if unsafe { get_mem(proc, pmc, 80) } != 0 {
+                    out.rss_bytes = unsafe { ptr_load[u64](builtin.bitcast[i64](pmc.wrapping_add(16)), 0) }
+                    out.private_bytes = unsafe { ptr_load[u64](builtin.bitcast[i64](pmc.wrapping_add(72)), 0) }
+                }
+                unsafe { kova_pal_free(pmc) }
+            }
+            let hcnt_addr = dyn_lookup_sym("kernel32.dll", "GetProcessHandleCount")
+            if hcnt_addr != 0 {
+                let get_hcnt = dyn_fn_from_addr[extern "C" fn(usize, usize) -> i32](hcnt_addr)
+                let hbox = unsafe { kova_pal_calloc(1, 8) }
+                if unsafe { get_hcnt(proc, hbox) } != 0 {
+                    out.handle_count = unsafe { ptr_load[u32](builtin.bitcast[i64](hbox), 0) }
+                }
+                unsafe { kova_pal_free(hbox) }
+            }
+            let gui_addr = dyn_lookup_sym("user32.dll", "GetGuiResources")
+            if gui_addr != 0 {
+                let get_gui = dyn_fn_from_addr[extern "C" fn(usize, u32) -> u32](gui_addr)
+                out.gdi_objects = unsafe { get_gui(proc, 0) }
+                out.user_objects = unsafe { get_gui(proc, 1) }
+            }
+        }
+        return out
+    }
+
+    if backend == 2 {
+        // macOS: mach task_info(mach_task_self_, MACH_TASK_BASIC_INFO=20, &info, &count=12)
+        let self_var_addr = dyn_lookup_sym("", "mach_task_self_")
+        let info_addr = dyn_lookup_sym("", "task_info")
+        if self_var_addr != 0 && info_addr != 0 {
+            let fn_info = dyn_fn_from_addr[extern "C" fn(u32, u32, usize, usize) -> i32](info_addr)
+            let info_buf = unsafe { kova_pal_calloc(1, 64) }
+            let cnt_box = unsafe { kova_pal_calloc(1, 8) }
+            unsafe { ptr_store[u32](builtin.bitcast[i64](cnt_box), 0, 12) }
+            let task = unsafe { ptr_load[u32](builtin.bitcast[i64](self_var_addr), 0) }
+            if unsafe { fn_info(task, 20, info_buf, cnt_box) } == 0 {
+                // mach_task_basic_info_data_t: virtual_size (u64 @ 0), resident_size (u64 @ 8)
+                let rss = unsafe { ptr_load[u64](builtin.bitcast[i64](info_buf.wrapping_add(8)), 0) }
+                out.rss_bytes = rss
+                out.private_bytes = rss
+            }
+            unsafe {
+                kova_pal_free(info_buf)
+                kova_pal_free(cnt_box)
+            }
+        }
+        out.handle_count = count_dir_entries("/dev/fd")
+    } else {
+        // Linux: /proc/self/statm current resident pages * page_size + /proc/self/fd count.
+        let statm_cstr = alloc_cstr("/proc/self/statm")
+        let len_box = unsafe { kova_pal_calloc(1, 8) }
+        let data_ptr = unsafe { kova_pal_fs_read_file(statm_cstr, len_box) }
+        unsafe { kova_pal_free(statm_cstr) }
+        if data_ptr != 0 {
+            let dlen = unsafe { ptr_load[usize](builtin.bitcast[i64](len_box), 0) }
+            let txt = ptr_to_string_len(data_ptr, dlen)
+            unsafe { kova_pal_free(data_ptr) }
+            let rss_pages = parse_statm_second_u64(txt)
+            let mut page_bytes: u64 = 4096
+            let sc_addr = dyn_lookup_sym("", "sysconf")
+            if sc_addr != 0 {
+                let fn_sc = dyn_fn_from_addr[extern "C" fn(i32) -> i64](sc_addr)
+                let pg = unsafe { fn_sc(30) } // _SC_PAGESIZE = 30 on Linux
+                if pg > 0 { page_bytes = builtin.lossy_to[u64](pg) }
+            }
+            out.rss_bytes = rss_pages * page_bytes
+            out.private_bytes = out.rss_bytes
+        }
+        unsafe { kova_pal_free(len_box) }
+        out.handle_count = count_dir_entries("/proc/self/fd")
+    }
+
+    // Fallback to getrusage(RUSAGE_SELF = 0) if statm/task_info was unavailable.
+    if out.rss_bytes == 0 {
+        let ru_addr = dyn_lookup_sym("", "getrusage")
+        if ru_addr != 0 {
+            let fn_ru = dyn_fn_from_addr[extern "C" fn(i32, usize) -> i32](ru_addr)
+            let ru_buf = unsafe { kova_pal_calloc(1, 160) }
+            if unsafe { fn_ru(0, ru_buf) } == 0 {
+                // struct rusage: ru_utime (16B), ru_stime (16B), ru_maxrss (i64 @ offset 32)
+                let maxrss = unsafe { ptr_load[i64](builtin.bitcast[i64](ru_buf.wrapping_add(32)), 0) }
+                if maxrss > 0 {
+                    out.rss_bytes = if backend == 2 { builtin.lossy_to[u64](maxrss) } else { (builtin.lossy_to[u64](maxrss)) * 1024 }
+                    out.private_bytes = out.rss_bytes
+                }
+            }
+            unsafe { kova_pal_free(ru_buf) }
+        }
+    }
+    return out
+}
+
+@io
+pub fn current_rss_bytes() -> u64 {
+    return sample_os_metrics().rss_bytes
+}
+
+@io
+pub fn current_handle_count() -> u64 {
+    return builtin.lossy_to[u64](sample_os_metrics().handle_count)
+}
+
+@io
+pub fn resolve_sibling_exe(argv0: String, base_name: String) -> String {
+    let n = byte_len(argv0)
+    let mut slash: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(argv0, i)
+        if b == 47 || b == 92 { slash = i }
+        i += 1
+    }
+    let dir = if slash >= 0 { argv0[0..(slash + 1)] + "" } else { "./" }
+    let is_win = unsafe { kova_pal_pty_backend_kind() } == 3
+    let cand1 = if is_win { dir + base_name + ".exe" } else { dir + base_name }
+    let c1 = alloc_cstr(cand1)
+    let e1 = unsafe { kova_pal_fs_exists(c1) }
+    unsafe { kova_pal_free(c1) }
+    if e1 == 1 { return cand1 }
+    let cand2 = dir + base_name
+    return cand2
+}
+
+// ============================================================================
+// Cross-Platform Background Subprocess Spawning (for Mux Daemon E2E Runner)
+// ============================================================================
+
+fn count_arg_lines(args_lines: String) -> i64 {
+    let n = byte_len(args_lines)
+    if n == 0 { return 0 }
+    let mut cnt: i64 = 1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(args_lines, i) == 10 { cnt += 1 }
+        i += 1
+    }
+    return cnt
+}
+
+fn build_win_cmdline(prog: String, args_lines: String) -> String {
+    let mut s = "\"" + prog + "\""
+    let n = byte_len(args_lines)
+    if n == 0 { return s }
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        if i == n || byte_at(args_lines, i) == 10 {
+            let item = if i > start { args_lines[start..i] + "" } else { "" }
+            s = s + " \"" + item + "\""
+            start = i + 1
+        }
+        i += 1
+    }
+    return s
+}
+
+fn pack_posix_argv(prog: String, args_lines: String) -> (usize, usize, usize) {
+    let arg_cnt = count_arg_lines(args_lines)
+    let argc = builtin.lossy_to[usize](arg_cnt + 1)
+    let argv_buf = unsafe { kova_pal_calloc(argc + 1, 8) }
+    let prog_cstr = alloc_cstr(prog)
+    unsafe { ptr_store[usize](builtin.bitcast[i64](argv_buf), 0, prog_cstr) }
+    let n = byte_len(args_lines)
+    if n > 0 {
+        let mut start: i64 = 0
+        let mut i: i64 = 0
+        let mut slot: i64 = 1
+        while i <= n {
+            if i == n || byte_at(args_lines, i) == 10 {
+                let item = if i > start { args_lines[start..i] + "" } else { "" }
+                let a_cstr = alloc_cstr(item)
+                unsafe { ptr_store[usize](builtin.bitcast[i64](argv_buf), slot, a_cstr) }
+                slot += 1
+                start = i + 1
+            }
+            i += 1
+        }
+    }
+    unsafe { ptr_store[usize](builtin.bitcast[i64](argv_buf), builtin.lossy_to[i64](argc), 0) }
+    return (prog_cstr, argv_buf, argc)
+}
+
+fn free_posix_argv(argv_buf: usize, argc: usize) -> void {
+    let mut k: i64 = 0
+    while k < builtin.lossy_to[i64](argc) {
+        let p = unsafe { ptr_load[usize](builtin.bitcast[i64](argv_buf), k) }
+        if p != 0 { unsafe { kova_pal_free(p) } }
+        k += 1
+    }
+    unsafe { kova_pal_free(argv_buf) }
+}
+
+@io
+pub fn chmod_owner_only_dir(path: String) -> bool {
+    if unsafe { kova_pal_pty_backend_kind() } == 3 { return true }
+    let chmod_addr = dyn_lookup_sym("", "chmod")
+    if chmod_addr == 0 { return false }
+    let fn_chmod = dyn_fn_from_addr[extern "C" fn(usize, u32) -> i32](chmod_addr)
+    let p = alloc_cstr(path)
+    let rc = unsafe { fn_chmod(p, 448) } // 0700
+    unsafe { kova_pal_free(p) }
+    return rc == 0
+}
+
+@io
+pub fn spawn_bg_process(prog: String, args: String) -> usize {
+    let win_cmd = build_win_cmdline(prog, args)
+    let (prog_cstr, argv_buf, argc) = pack_posix_argv(prog, args)
+    if unsafe { kova_pal_pty_backend_kind() } == 3 {
+        free_posix_argv(argv_buf, argc)
+        let cp_addr = dyn_lookup_sym("kernel32.dll", "CreateProcessA")
+        let ch_addr = dyn_lookup_sym("kernel32.dll", "CloseHandle")
+        if cp_addr == 0 || ch_addr == 0 { return 0 }
+        let create_proc = dyn_fn_from_addr[
+            extern "C" fn(usize, usize, usize, usize, i32, u32, usize, usize, usize, usize) -> i32
+        ](cp_addr)
+        let close_h = dyn_fn_from_addr[extern "C" fn(usize) -> i32](ch_addr)
+        let cmd_cstr = alloc_cstr(win_cmd)
+        let si = unsafe { kova_pal_calloc(1, 104) }
+        let pi = unsafe { kova_pal_calloc(1, 24) }
+        unsafe { ptr_store[u32](builtin.bitcast[i64](si), 0, 104) }
+        let ok = unsafe { create_proc(0, cmd_cstr, 0, 0, 0, 0x08000000, 0, 0, si, pi) }
+        let h_proc = unsafe { ptr_load[usize](builtin.bitcast[i64](pi), 0) }
+        let h_thr = unsafe { ptr_load[usize](builtin.bitcast[i64](pi.wrapping_add(8)), 0) }
+        if ok != 0 && h_thr != 0 {
+            let _ = unsafe { close_h(h_thr) }
+        }
+        unsafe {
+            kova_pal_free(cmd_cstr)
+            kova_pal_free(si)
+            kova_pal_free(pi)
+        }
+        return if ok != 0 { h_proc } else { 0 }
+    }
+
+    let fork_addr = dyn_lookup_sym("", "fork")
+    let execv_addr = dyn_lookup_sym("", "execv")
+    let exit_addr = dyn_lookup_sym("", "_exit")
+    if fork_addr == 0 || execv_addr == 0 || exit_addr == 0 {
+        free_posix_argv(argv_buf, argc)
+        return 0
+    }
+    let fn_fork = dyn_fn_from_addr[extern "C" fn() -> i32](fork_addr)
+    let fn_execv = dyn_fn_from_addr[extern "C" fn(usize, usize) -> i32](execv_addr)
+    let fn_exit = dyn_fn_from_addr[extern "C" fn(i32) -> void](exit_addr)
+
+    let pid = unsafe { fn_fork() }
+    if pid == 0 {
+        let _ = unsafe { fn_execv(prog_cstr, argv_buf) }
+        unsafe { fn_exit(127) }
+    }
+    free_posix_argv(argv_buf, argc)
+    return if pid > 0 { builtin.lossy_to[usize](pid) } else { 0 }
+}
+
+@io
+pub fn spawn_stdio_piped_process(prog: String, args: String) -> (usize, usize, usize) {
+    let win_cmd = build_win_cmdline(prog, args)
+    let (prog_cstr, argv_buf, argc) = pack_posix_argv(prog, args)
+    if unsafe { kova_pal_pty_backend_kind() } == 3 {
+        free_posix_argv(argv_buf, argc)
+        let cp_addr = dyn_lookup_sym("kernel32.dll", "CreateProcessA")
+        let pipe_addr = dyn_lookup_sym("kernel32.dll", "CreatePipe")
+        let shi_addr = dyn_lookup_sym("kernel32.dll", "SetHandleInformation")
+        let gsh_addr = dyn_lookup_sym("kernel32.dll", "GetStdHandle")
+        let ch_addr = dyn_lookup_sym("kernel32.dll", "CloseHandle")
+        if cp_addr == 0 || pipe_addr == 0 || shi_addr == 0 || gsh_addr == 0 || ch_addr == 0 {
+            return (0, 0, 0)
+        }
+        let create_proc = dyn_fn_from_addr[
+            extern "C" fn(usize, usize, usize, usize, i32, u32, usize, usize, usize, usize) -> i32
+        ](cp_addr)
+        let create_pipe = dyn_fn_from_addr[extern "C" fn(usize, usize, usize, u32) -> i32](pipe_addr)
+        let set_hinfo = dyn_fn_from_addr[extern "C" fn(usize, u32, u32) -> i32](shi_addr)
+        let get_std = dyn_fn_from_addr[extern "C" fn(u32) -> usize](gsh_addr)
+        let close_h = dyn_fn_from_addr[extern "C" fn(usize) -> i32](ch_addr)
+
+        let sa = unsafe { kova_pal_calloc(1, 24) }
+        unsafe {
+            ptr_store[u32](builtin.bitcast[i64](sa), 0, 24)
+            ptr_store[i32](builtin.bitcast[i64](sa.wrapping_add(16)), 0, 1)
+        }
+        let fds = unsafe { kova_pal_calloc(4, 8) }
+        let in_rd_p = fds
+        let in_wr_p = fds.wrapping_add(8)
+        let out_rd_p = fds.wrapping_add(16)
+        let out_wr_p = fds.wrapping_add(24)
+        let ok1 = unsafe { create_pipe(in_rd_p, in_wr_p, sa, 0) }
+        let ok2 = unsafe { create_pipe(out_rd_p, out_wr_p, sa, 0) }
+        let in_rd = unsafe { ptr_load[usize](builtin.bitcast[i64](in_rd_p), 0) }
+        let in_wr = unsafe { ptr_load[usize](builtin.bitcast[i64](in_wr_p), 0) }
+        let out_rd = unsafe { ptr_load[usize](builtin.bitcast[i64](out_rd_p), 0) }
+        let out_wr = unsafe { ptr_load[usize](builtin.bitcast[i64](out_wr_p), 0) }
+        unsafe {
+            kova_pal_free(sa)
+            kova_pal_free(fds)
+        }
+        if ok1 == 0 || ok2 == 0 { return (0, 0, 0) }
+        let _ = unsafe { set_hinfo(in_wr, 1, 0) }
+        let _ = unsafe { set_hinfo(out_rd, 1, 0) }
+
+        let cmd_cstr = alloc_cstr(win_cmd)
+        let si = unsafe { kova_pal_calloc(1, 104) }
+        let pi = unsafe { kova_pal_calloc(1, 24) }
+        unsafe {
+            ptr_store[u32](builtin.bitcast[i64](si), 0, 104)
+            ptr_store[u32](builtin.bitcast[i64](si.wrapping_add(60)), 0, 0x100)
+            ptr_store[usize](builtin.bitcast[i64](si.wrapping_add(80)), 0, in_rd)
+            ptr_store[usize](builtin.bitcast[i64](si.wrapping_add(88)), 0, out_wr)
+            ptr_store[usize](builtin.bitcast[i64](si.wrapping_add(96)), 0, get_std(0xFFFFFFF4))
+        }
+        let ok = unsafe { create_proc(0, cmd_cstr, 0, 0, 1, 0x08000000, 0, 0, si, pi) }
+        let _ = unsafe { close_h(in_rd) }
+        let _ = unsafe { close_h(out_wr) }
+        let h_proc = unsafe { ptr_load[usize](builtin.bitcast[i64](pi), 0) }
+        let h_thr = unsafe { ptr_load[usize](builtin.bitcast[i64](pi.wrapping_add(8)), 0) }
+        if ok != 0 && h_thr != 0 {
+            let _ = unsafe { close_h(h_thr) }
+        }
+        unsafe {
+            kova_pal_free(cmd_cstr)
+            kova_pal_free(si)
+            kova_pal_free(pi)
+        }
+        if ok == 0 {
+            let _ = unsafe { close_h(out_rd) }
+            let _ = unsafe { close_h(in_wr) }
+            return (0, 0, 0)
+        }
+        return (h_proc, out_rd, in_wr)
+    }
+
+    let pipe_addr = dyn_lookup_sym("", "pipe")
+    let fork_addr = dyn_lookup_sym("", "fork")
+    let dup2_addr = dyn_lookup_sym("", "dup2")
+    let close_addr = dyn_lookup_sym("", "close")
+    let execv_addr = dyn_lookup_sym("", "execv")
+    let exit_addr = dyn_lookup_sym("", "_exit")
+    if pipe_addr == 0 || fork_addr == 0 || dup2_addr == 0 || close_addr == 0 || execv_addr == 0 || exit_addr == 0 {
+        free_posix_argv(argv_buf, argc)
+        return (0, 0, 0)
+    }
+    let fn_pipe = dyn_fn_from_addr[extern "C" fn(usize) -> i32](pipe_addr)
+    let fn_fork = dyn_fn_from_addr[extern "C" fn() -> i32](fork_addr)
+    let fn_dup2 = dyn_fn_from_addr[extern "C" fn(i32, i32) -> i32](dup2_addr)
+    let fn_close = dyn_fn_from_addr[extern "C" fn(i32) -> i32](close_addr)
+    let fn_execv = dyn_fn_from_addr[extern "C" fn(usize, usize) -> i32](execv_addr)
+    let fn_exit = dyn_fn_from_addr[extern "C" fn(i32) -> void](exit_addr)
+
+    let fds = unsafe { kova_pal_calloc(4, 4) }
+    let ip_ptr = fds
+    let op_ptr = fds.wrapping_add(8)
+    if unsafe { fn_pipe(ip_ptr) } != 0 || unsafe { fn_pipe(op_ptr) } != 0 {
+        unsafe { kova_pal_free(fds) }
+        free_posix_argv(argv_buf, argc)
+        return (0, 0, 0)
+    }
+    let ip0 = unsafe { ptr_load[i32](builtin.bitcast[i64](ip_ptr), 0) }
+    let ip1 = unsafe { ptr_load[i32](builtin.bitcast[i64](ip_ptr), 1) }
+    let op0 = unsafe { ptr_load[i32](builtin.bitcast[i64](op_ptr), 0) }
+    let op1 = unsafe { ptr_load[i32](builtin.bitcast[i64](op_ptr), 1) }
+    unsafe { kova_pal_free(fds) }
+
+    let pid = unsafe { fn_fork() }
+    if pid == 0 {
+        let _ = unsafe { fn_dup2(ip0, 0) }
+        let _ = unsafe { fn_dup2(op1, 1) }
+        let _ = unsafe { fn_close(ip0) }
+        let _ = unsafe { fn_close(ip1) }
+        let _ = unsafe { fn_close(op0) }
+        let _ = unsafe { fn_close(op1) }
+        let _ = unsafe { fn_execv(prog_cstr, argv_buf) }
+        unsafe { fn_exit(127) }
+    }
+    let _ = unsafe { fn_close(ip0) }
+    let _ = unsafe { fn_close(op1) }
+    free_posix_argv(argv_buf, argc)
+    if pid <= 0 {
+        let _ = unsafe { fn_close(op0) }
+        let _ = unsafe { fn_close(ip1) }
+        return (0, 0, 0)
+    }
+    return (builtin.lossy_to[usize](pid), builtin.lossy_to[usize](op0), builtin.lossy_to[usize](ip1))
+}
+
+@io
+pub fn wait_bg_process(handle: usize, timeout_ms: u32) -> (bool, i32) {
+    if handle == 0 { return (false, -1) }
+    if unsafe { kova_pal_pty_backend_kind() } == 3 {
+        let wait_addr = dyn_lookup_sym("kernel32.dll", "WaitForSingleObject")
+        let term_addr = dyn_lookup_sym("kernel32.dll", "TerminateProcess")
+        let gec_addr = dyn_lookup_sym("kernel32.dll", "GetExitCodeProcess")
+        let ch_addr = dyn_lookup_sym("kernel32.dll", "CloseHandle")
+        if wait_addr == 0 || term_addr == 0 || gec_addr == 0 || ch_addr == 0 { return (false, -1) }
+        let fn_wait = dyn_fn_from_addr[extern "C" fn(usize, u32) -> u32](wait_addr)
+        let fn_term = dyn_fn_from_addr[extern "C" fn(usize, u32) -> i32](term_addr)
+        let fn_gec = dyn_fn_from_addr[extern "C" fn(usize, usize) -> i32](gec_addr)
+        let fn_close = dyn_fn_from_addr[extern "C" fn(usize) -> i32](ch_addr)
+        if unsafe { fn_wait(handle, timeout_ms) } != 0 {
+            let _ = unsafe { fn_term(handle, 99) }
+            let _ = unsafe { fn_close(handle) }
+            return (false, 99)
+        }
+        let ec_box = unsafe { kova_pal_calloc(1, 8) }
+        let _ = unsafe { fn_gec(handle, ec_box) }
+        let ec = unsafe { ptr_load[u32](builtin.bitcast[i64](ec_box), 0) }
+        unsafe { kova_pal_free(ec_box) }
+        let _ = unsafe { fn_close(handle) }
+        return (true, builtin.lossy_to[i32](ec))
+    }
+
+    let wp_addr = dyn_lookup_sym("", "waitpid")
+    let kill_addr = dyn_lookup_sym("", "kill")
+    if wp_addr == 0 || kill_addr == 0 { return (false, -1) }
+    let fn_waitpid = dyn_fn_from_addr[extern "C" fn(i32, usize, i32) -> i32](wp_addr)
+    let fn_kill = dyn_fn_from_addr[extern "C" fn(i32, i32) -> i32](kill_addr)
+    let st_box = unsafe { kova_pal_calloc(1, 8) }
+    let pid = builtin.lossy_to[i32](handle)
+    let mut waited: u32 = 0
+    while true {
+        unsafe { ptr_store[i32](builtin.bitcast[i64](st_box), 0, 0) }
+        let r = unsafe { fn_waitpid(pid, st_box, 1) } // WNOHANG = 1
+        if r == pid {
+            let st = unsafe { ptr_load[i32](builtin.bitcast[i64](st_box), 0) }
+            unsafe { kova_pal_free(st_box) }
+            let code = if (st & 0x7f) == 0 { (st >> 8) & 0xff } else { 128 + (st & 0x7f) }
+            return (true, code)
+        }
+        if waited >= timeout_ms {
+            let _ = unsafe { fn_kill(pid, 9) } // SIGKILL = 9
+            let _ = unsafe { fn_waitpid(pid, st_box, 0) }
+            unsafe { kova_pal_free(st_box) }
+            return (false, 137)
+        }
+        unsafe { kova_pal_sleep_ms(5) }
+        waited += 5
+    }
+    return (false, -1)
+}

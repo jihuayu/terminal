@@ -1,0 +1,1371 @@
+//! Pure-Kova Warp-Grade Performance Benchmark & Gate Suite (TERMINA-35).
+//! Migrated from `benchmarks/bench_terminal_warp.cpp` (KOV-1469 / TERMINA-21) with 0 C/C++.
+//! Preserves all 12 benchmark cases, `--suite=default|core|all|render_pal`, `--filter=<pat[,pat2]>`,
+//! `--json` (`kova.terminal.warp_bench.v2`), `--list`, and `--no-gates`/`--report-only`.
+
+package benchmarks.bench_terminal_warp
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.process.{current_args, exit}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free, kova_pal_monotonic_ns, sb_byte, sb_finish, sb_new, sb_str}
+import x.terminal.testing.vt_test_abi.{
+    GpuTextureHandleC, PTY_BACKEND_MACOS_OPENPTY, PTY_BACKEND_WINDOWS_CONPTY, SEARCH_CANCELED,
+    SEARCH_COMPLETED, SEARCH_RUNNING, TerminalRenderOptsC, TerminalRenderStatsC,
+    TerminalRenderV2StatsC, VtSearchMatchC, kova_glyph_atlas_create, kova_glyph_atlas_destroy,
+    kova_gpu_device_create_for_host, kova_gpu_device_destroy, kova_gpu_texture_create,
+    kova_gpu_texture_release, kova_pty_pal_free, kova_pty_platform_backend_kind,
+    kova_terminal_render_to_texture, kova_terminal_renderer_v2_create,
+    kova_terminal_renderer_v2_destroy, kova_terminal_renderer_v2_render_incremental,
+    kova_ui_host_create, kova_ui_host_destroy, kova_vt_search_create, kova_vt_search_destroy,
+    kova_vt_search_get_match, kova_vt_search_match_count, kova_vt_search_tick,
+    kova_vt_session_create, kova_vt_session_destroy, kova_vt_session_encode_key,
+    kova_vt_session_feed, kova_vt_session_idle_compress_scrollback, kova_vt_session_resize,
+    kova_vt_session_set_scrollback_budget, scrollback_stats, str_to_cbuf,
+}
+
+struct CliOptions {
+    json_output: bool,
+    list_only: bool,
+    enforce_gates: bool,
+    suite: String,
+    filters_raw: String,
+}
+
+struct BenchResult {
+    id: String,
+    title: String,
+    gate_group: String,
+    unit: String,
+    gate_op: String,
+    value: f64,
+    gate: f64,
+    gate_passed: bool,
+    gate_desc: String,
+    detail: String,
+    extra_json: String,
+}
+
+fn platform_name() -> String {
+    let b = unsafe { kova_pty_platform_backend_kind() }
+    if b == PTY_BACKEND_WINDOWS_CONPTY { return "windows" }
+    if b == PTY_BACKEND_MACOS_OPENPTY { return "macos" }
+    return "linux"
+}
+
+fn require_setup(cond: bool, msg: String) -> void {
+    if !cond {
+        println("[SETUP FAIL] " + msg)
+        exit(1)
+    }
+}
+
+fn str_starts_with(s: String, prefix: String) -> bool {
+    let sl = byte_len(s)
+    let pl = byte_len(prefix)
+    if pl > sl { return false }
+    let mut i: i64 = 0
+    while i < pl {
+        if byte_at(s, i) != byte_at(prefix, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn str_contains(hay: String, needle: String) -> bool {
+    let hl = byte_len(hay)
+    let nl = byte_len(needle)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let mut i: i64 = 0
+    while i <= (hl - nl) {
+        let mut ok = true
+        let mut j: i64 = 0
+        while j < nl {
+            if byte_at(hay, i + j) != byte_at(needle, j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn pad2(n: i64) -> String {
+    if n < 10 { return "0" + fmt_i64(n) }
+    return fmt_i64(n)
+}
+
+fn pad3(n: i64) -> String {
+    if n < 10 { return "00" + fmt_i64(n) }
+    if n < 100 { return "0" + fmt_i64(n) }
+    return fmt_i64(n)
+}
+
+fn pad6(n: i64) -> String {
+    if n < 10 { return "00000" + fmt_i64(n) }
+    if n < 100 { return "0000" + fmt_i64(n) }
+    if n < 1000 { return "000" + fmt_i64(n) }
+    if n < 10000 { return "00" + fmt_i64(n) }
+    if n < 100000 { return "0" + fmt_i64(n) }
+    return fmt_i64(n)
+}
+
+fn fmt_f64_3(v: f64) -> String {
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let scaled = builtin.lossy_to[i64](av * 1000.0 + 0.5)
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    return (if neg { "-" } else { "" }) + fmt_i64(whole) + "." + pad3(frac)
+}
+
+fn fmt_f64_4(v: f64) -> String {
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let scaled = builtin.lossy_to[i64](av * 10000.0 + 0.5)
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    let fstr = if frac < 10 {
+        "000" + fmt_i64(frac)
+    } else if frac < 100 {
+        "00" + fmt_i64(frac)
+    } else if frac < 1000 {
+        "0" + fmt_i64(frac)
+    } else {
+        fmt_i64(frac)
+    }
+    return (if neg { "-" } else { "" }) + fmt_i64(whole) + "." + fstr
+}
+
+fn pad_right(s: String, width: i64) -> String {
+    let mut out = s
+    let mut n = byte_len(s)
+    while n < width {
+        out = out + " "
+        n += 1
+    }
+    return out
+}
+
+fn pad_left(s: String, width: i64) -> String {
+    let mut pad = ""
+    let mut n = byte_len(s)
+    while n < width {
+        pad = pad + " "
+        n += 1
+    }
+    return pad + s
+}
+
+fn json_escape(s: String) -> String {
+    let sb = sb_new()
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c == 92 {
+            sb_str(sb, "\\\\")
+        } else if c == 34 {
+            sb_str(sb, "\\\"")
+        } else if c == 10 {
+            sb_str(sb, "\\n")
+        } else if c == 13 {
+            sb_str(sb, "\\r")
+        } else if c == 9 {
+            sb_str(sb, "\\t")
+        } else {
+            sb_byte(sb, builtin.truncate[u8](c))
+        }
+        i += 1
+    }
+    return sb_finish(sb)
+}
+
+fn sort_f64_buf(buf: usize, count: i64) -> void {
+    let mut i: i64 = 1
+    while i < count {
+        let key = unsafe { ptr_load[f64](builtin.bitcast[i64](buf), i) }
+        let mut j = i - 1
+        while j >= 0 {
+            let cur = unsafe { ptr_load[f64](builtin.bitcast[i64](buf), j) }
+            if cur <= key { break }
+            unsafe { ptr_store[f64](builtin.bitcast[i64](buf), j + 1, cur) }
+            j -= 1
+        }
+        unsafe { ptr_store[f64](builtin.bitcast[i64](buf), j + 1, key) }
+        i += 1
+    }
+}
+
+fn percentile_f64_buf(buf: usize, count: i64, pct: f64) -> f64 {
+    if count <= 0 { return 0.0 }
+    let idx_f = (pct / 100.0) * (builtin.lossy_to[f64](count - 1))
+    let mut idx = builtin.lossy_to[i64](idx_f + 0.999999)
+    if idx >= count { idx = count - 1 }
+    if idx < 0 { idx = 0 }
+    return unsafe { ptr_load[f64](builtin.bitcast[i64](buf), idx) }
+}
+
+fn append_filter_raw(cur: String, raw: String) -> String {
+    if byte_len(raw) == 0 { return cur }
+    if byte_len(cur) == 0 { return raw }
+    return cur + "," + raw
+}
+
+fn parse_cli() -> CliOptions {
+    let args = current_args()
+    defer args.destroy()
+    let argv0 = if args.len() > 0 { args.get(0) ?? "kova_terminal_warp_bench" } else { "kova_terminal_warp_bench" }
+    let mut json_output = false
+    let mut list_only = false
+    let mut enforce_gates = true
+    let mut suite = "default"
+    let mut filters_raw = ""
+
+    let mut i: i64 = 1
+    while i < args.len() {
+        let arg = args.get(i) ?? ""
+        if arg == "--json" {
+            json_output = true
+        } else if arg == "--list" {
+            list_only = true
+        } else if arg == "--no-gates" || arg == "--report-only" {
+            enforce_gates = false
+        } else if arg == "--help" || arg == "-h" {
+            println("Usage: " + argv0 + " [--suite=default|core|all|render_pal] [--filter=<pat[,pat2]>] [--json] [--list] [--no-gates|--report-only]")
+            exit(0)
+        } else if str_starts_with(arg, "--suite=") {
+            suite = arg[8..byte_len(arg)] + ""
+        } else if arg == "--suite" && (i + 1) < args.len() {
+            i += 1
+            suite = args.get(i) ?? ""
+        } else if str_starts_with(arg, "--filter=") {
+            filters_raw = append_filter_raw(filters_raw, arg[9..byte_len(arg)] + "")
+        } else if arg == "--filter" && (i + 1) < args.len() {
+            i += 1
+            filters_raw = append_filter_raw(filters_raw, args.get(i) ?? "")
+        } else {
+            println("Unknown argument: " + arg)
+            exit(2)
+        }
+        i += 1
+    }
+    if suite != "default" && suite != "all" && suite != "core" && suite != "render_pal" {
+        println("Invalid --suite=" + suite + " (expected: default, core, all, render_pal)")
+        exit(2)
+    }
+    return CliOptions {
+        json_output: json_output,
+        list_only: list_only,
+        enforce_gates: enforce_gates,
+        suite: suite,
+        filters_raw: filters_raw,
+    }
+}
+
+fn matches_suite(suite: String, id: String) -> bool {
+    if suite == "default" || suite == "all" || suite == "core" { return true }
+    if suite == "render_pal" {
+        return id == "render_4k_2x_incremental" || id == "render_4k_2x_scroll"
+    }
+    return false
+}
+
+fn matches_filter(cli: CliOptions, id: String) -> bool {
+    if !matches_suite(cli.suite, id) { return false }
+    let n = byte_len(cli.filters_raw)
+    if n == 0 { return true }
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        if i == n || byte_at(cli.filters_raw, i) == 44 {
+            if i > start {
+                let pat = cli.filters_raw[start..i] + ""
+                if str_contains(id, pat) { return true }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+fn is_gate_enforced(cli: CliOptions, r: BenchResult) -> bool {
+    if !cli.enforce_gates { return false }
+    if r.gate_group == "kov-1470" {
+        return cli.suite == "all" || cli.suite == "render_pal" || byte_len(cli.filters_raw) > 0
+    }
+    return true
+}
+
+fn bench_render_160x48(dev: usize, atlas: usize) -> BenchResult {
+    let tex_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    require_setup(unsafe { kova_gpu_texture_create(dev, 1300, 840, tex_p) }, "create 160x48 texture")
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_p), 0) }
+    unsafe { kova_pal_free(tex_p) }
+
+    let s_grid = unsafe { kova_vt_session_create(160, 48) }
+    require_setup(s_grid != 0, "create 160x48 vt session")
+    let sb = sb_new()
+    let mut r: i64 = 0
+    while r < 48 {
+        sb_str(
+            sb,
+            "\x1b[1;32m[2026-12-10 15:30:" + pad2(r % 60) + "]\x1b[0m \x1b[44;97m INFO \x1b[0m " +
+                "kova::terminal::batch_renderer row=" + pad2(r) +
+                " throughput_ok=true latency_sub_ms=1 cols=160_fill_padding_xyz_0123456789\r\n",
+        )
+        r += 1
+    }
+    let (p_buf, p_len) = str_to_cbuf(sb_finish(sb))
+    require_setup(unsafe { kova_vt_session_feed(s_grid, p_buf, p_len) }, "feed 160x48 screen")
+    unsafe { kova_pty_pal_free(p_buf) }
+
+    let opts_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](
+            builtin.bitcast[i64](opts_p),
+            0,
+            TerminalRenderOptsC {
+                cell_width_px: 8.0,
+                cell_height_px: 17.0,
+                font_size_px: 13.0,
+                padding_px: 6.0,
+                sel_start_col: 0,
+                sel_start_row: 2,
+                sel_end_col: 40,
+                sel_end_row: 2,
+            },
+        )
+    }
+    let rstats_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderStatsC]())) }
+    let mut w = 0
+    while w < 2 {
+        require_setup(unsafe { kova_terminal_render_to_texture(dev, tex, atlas, s_grid, opts_p, rstats_p) }, "warmup 160x48")
+        w += 1
+    }
+    let frames: i64 = 40
+    let samples = unsafe { kova_pal_calloc(builtin.lossy_to[usize](frames), 8) }
+    let mut sum_ms = 0.0
+    let mut f: i64 = 0
+    while f < frames {
+        let t0 = unsafe { kova_pal_monotonic_ns() }
+        let _ = unsafe { kova_terminal_render_to_texture(dev, tex, atlas, s_grid, opts_p, rstats_p) }
+        let dt = builtin.lossy_to[f64](unsafe { kova_pal_monotonic_ns() } - t0) / 1000000.0
+        unsafe { ptr_store[f64](builtin.bitcast[i64](samples), f, dt) }
+        sum_ms = sum_ms + dt
+        f += 1
+    }
+    sort_f64_buf(samples, frames)
+    let render_ms = unsafe { ptr_load[f64](builtin.bitcast[i64](samples), frames / 2) }
+    let mean_ms = sum_ms / (builtin.lossy_to[f64](frames))
+    let p95_ms = unsafe { ptr_load[f64](builtin.bitcast[i64](samples), (frames * 95) / 100) }
+    let rstats = unsafe { ptr_load[TerminalRenderStatsC](builtin.bitcast[i64](rstats_p), 0) }
+    unsafe {
+        kova_pal_free(samples)
+        kova_pal_free(rstats_p)
+        kova_pal_free(opts_p)
+        kova_vt_session_destroy(s_grid)
+        let _ = kova_gpu_texture_release(dev, tex)
+    }
+    let extra = "\"frames\":40,\"median_ms\":" + fmt_f64_4(render_ms) +
+        ",\"mean_ms\":" + fmt_f64_4(mean_ms) +
+        ",\"p95_ms\":" + fmt_f64_4(p95_ms) +
+        ",\"glyph_draws\":" + fmt_u64(builtin.lossy_to[u64](rstats.glyph_draws)) +
+        ",\"bg_span_draws\":" + fmt_u64(builtin.lossy_to[u64](rstats.bg_span_draws))
+    return BenchResult {
+        id: "render_160x48",
+        title: "160x48 Full-Screen Frame Batch Render",
+        gate_group: "core",
+        unit: "ms/frame",
+        gate_op: "<",
+        value: render_ms,
+        gate: 2.0,
+        gate_passed: render_ms < 2.0,
+        gate_desc: "160x48 render latency must be < 2.0 ms/frame",
+        detail: "",
+        extra_json: extra,
+    }
+}
+
+fn build_repeated_chunk(line_sample: String, max_bytes: i64) -> (usize, usize) {
+    let sb = sb_new()
+    let lbytes = byte_len(line_sample)
+    let mut cur: i64 = 0
+    while (cur + lbytes) <= max_bytes {
+        sb_str(sb, line_sample)
+        cur += lbytes
+    }
+    return str_to_cbuf(sb_finish(sb))
+}
+
+fn bench_vt_alt_screen() -> BenchResult {
+    let s_vt = unsafe { kova_vt_session_create(120, 40) }
+    require_setup(s_vt != 0, "create alt-screen vt session")
+    let (alt_p, alt_l) = str_to_cbuf("\x1b[?1049h")
+    require_setup(unsafe { kova_vt_session_feed(s_vt, alt_p, alt_l) }, "enter alt screen")
+    unsafe { kova_pty_pal_free(alt_p) }
+
+    let line_sample = "\x1b[1;1H\x1b[32mbuild/release/kova_terminal\x1b[0m compiling pure-kova fast ASCII span path 0123456789ABCDEF " +
+        "x86_64-unknown-linux-gnu [OK]\r\n" +
+        "warning_count=0 errors=0 elapsed=0.42ms simd_span_coalesced=true arena_slab=64KiB______________________\r\n"
+    let (ch_p, ch_l) = build_repeated_chunk(line_sample, 65536)
+    let chunks: usize = 512
+    let total_bytes = ch_l * chunks
+    let t0 = unsafe { kova_pal_monotonic_ns() }
+    let mut i: usize = 0
+    while i < chunks {
+        let _ = unsafe { kova_vt_session_feed(s_vt, ch_p, ch_l) }
+        i += 1
+    }
+    let elapsed_ns = unsafe { kova_pal_monotonic_ns() } - t0
+    unsafe {
+        kova_pty_pal_free(ch_p)
+        kova_vt_session_destroy(s_vt)
+    }
+    let sec = (builtin.lossy_to[f64](elapsed_ns)) / 1000000000.0
+    let mb_s = ((builtin.lossy_to[f64](total_bytes)) / (1024.0 * 1024.0)) / sec
+    let extra = "\"total_bytes\":" + fmt_u64(builtin.lossy_to[u64](total_bytes)) + ",\"elapsed_ms\":" + fmt_f64_3(sec * 1000.0)
+    return BenchResult {
+        id: "vt_alt_screen",
+        title: "Pure-Kova VT Stream Parse (Alt-Screen ASCII)",
+        gate_group: "core",
+        unit: "MB/s",
+        gate_op: ">=",
+        value: mb_s,
+        gate: 350.0,
+        gate_passed: mb_s >= 350.0,
+        gate_desc: "VT alt-screen throughput must be >= 350.0 MB/s",
+        detail: "",
+        extra_json: extra,
+    }
+}
+
+fn bench_vt_primary_scroll() -> BenchResult {
+    let s = unsafe { kova_vt_session_create(120, 40) }
+    require_setup(s != 0, "create primary-scroll vt session")
+    require_setup(unsafe { kova_vt_session_set_scrollback_budget(s, 100000, 64 * 1024 * 1024) }, "primary budget")
+
+    let line = "2026-12-11T12:00:00Z [INFO] kova::terminal::scroll worker=07 ring_row=ok payload=0123456789abcdef_xyz\r\n"
+    let (ch_p, ch_l) = build_repeated_chunk(line, 65536)
+    let chunks: usize = 256
+    let total_bytes = ch_l * chunks
+    let t0 = unsafe { kova_pal_monotonic_ns() }
+    let mut i: usize = 0
+    while i < chunks {
+        let _ = unsafe { kova_vt_session_feed(s, ch_p, ch_l) }
+        i += 1
+    }
+    let elapsed_ns = unsafe { kova_pal_monotonic_ns() } - t0
+    let sb_st = scrollback_stats(s)
+    unsafe {
+        kova_pty_pal_free(ch_p)
+        kova_vt_session_destroy(s)
+    }
+    let sec = (builtin.lossy_to[f64](elapsed_ns)) / 1000000000.0
+    let mb_s = ((builtin.lossy_to[f64](total_bytes)) / (1024.0 * 1024.0)) / sec
+    let det = "active_lines=" + fmt_u64(builtin.lossy_to[u64](sb_st.active_lines)) + ", evicted=" + fmt_u64(sb_st.evicted_lines)
+    let extra = "\"total_bytes\":" + fmt_u64(builtin.lossy_to[u64](total_bytes)) +
+        ",\"elapsed_ms\":" + fmt_f64_3(sec * 1000.0) +
+        ",\"active_lines\":" + fmt_u64(builtin.lossy_to[u64](sb_st.active_lines)) +
+        ",\"evicted_lines\":" + fmt_u64(sb_st.evicted_lines)
+    return BenchResult {
+        id: "vt_primary_scroll",
+        title: "Pure-Kova VT Stream Parse (Primary Scrolling ASCII)",
+        gate_group: "core",
+        unit: "MB/s",
+        gate_op: ">=",
+        value: mb_s,
+        gate: 250.0,
+        gate_passed: mb_s >= 250.0 && sb_st.active_lines == 100000,
+        gate_desc: "Primary-screen scrolling ASCII throughput must be >= 250.0 MB/s",
+        detail: det,
+        extra_json: extra,
+    }
+}
+
+fn bench_vt_truecolor_cjk() -> BenchResult {
+    let s = unsafe { kova_vt_session_create(120, 40) }
+    require_setup(s != 0, "create truecolor+cjk vt session")
+    require_setup(unsafe { kova_vt_session_set_scrollback_budget(s, 100000, 64 * 1024 * 1024) }, "truecolor budget")
+
+    let line = "\x1b[38;2;88;166;255m[中文日志]\x1b[0m \x1b[48;2;22;27;34m\x1b[38;2;63;185;80m ✓ OK \x1b[0m \x1b[38;5;214m性能指标\x1b[0m → truecolor_sgr=24bit utf8=你好 latency=310µs\r\n"
+    let (ch_p, ch_l) = build_repeated_chunk(line, 65536)
+    let chunks: usize = 128
+    let total_bytes = ch_l * chunks
+    let t0 = unsafe { kova_pal_monotonic_ns() }
+    let mut i: usize = 0
+    while i < chunks {
+        let _ = unsafe { kova_vt_session_feed(s, ch_p, ch_l) }
+        i += 1
+    }
+    let elapsed_ns = unsafe { kova_pal_monotonic_ns() } - t0
+    unsafe {
+        kova_pty_pal_free(ch_p)
+        kova_vt_session_destroy(s)
+    }
+    let sec = (builtin.lossy_to[f64](elapsed_ns)) / 1000000000.0
+    let mb_s = ((builtin.lossy_to[f64](total_bytes)) / (1024.0 * 1024.0)) / sec
+    let extra = "\"total_bytes\":" + fmt_u64(builtin.lossy_to[u64](total_bytes)) + ",\"elapsed_ms\":" + fmt_f64_3(sec * 1000.0)
+    return BenchResult {
+        id: "vt_truecolor_cjk",
+        title: "Pure-Kova VT Stream Parse (24-bit TrueColor + UTF-8/CJK)",
+        gate_group: "core",
+        unit: "MB/s",
+        gate_op: ">=",
+        value: mb_s,
+        gate: 150.0,
+        gate_passed: mb_s >= 150.0,
+        gate_desc: "24-bit TrueColor + UTF-8/CJK throughput must be >= 150.0 MB/s",
+        detail: "",
+        extra_json: extra,
+    }
+}
+
+fn create_100k_scrollback_session(cjk_prefix: bool) -> usize {
+    let s_sb = unsafe { kova_vt_session_create(80, 24) }
+    require_setup(s_sb != 0, "create 100k scrollback session")
+    require_setup(unsafe { kova_vt_session_set_scrollback_budget(s_sb, 100000, 64 * 1024 * 1024) }, "100k budget")
+
+    let mut sb = sb_new()
+    let mut batched: i64 = 0
+    let mut i: i64 = 0
+    while i < 100024 {
+        let is_match = (i % 2500 == 1234) || (cjk_prefix && i == 100010)
+        if is_match {
+            if cjk_prefix {
+                sb_str(sb, "2026-12-10 [中文日志] req=" + pad6(i) + " WARP_NEEDLE_你好 trace\r\n")
+            } else {
+                sb_str(sb, "2026-12-10T15:00:00Z [WARN] req=" + pad6(i) + " WARP_NEEDLE_你好 trace_ok\r\n")
+            }
+        } else {
+            sb_str(sb, "2026-12-10T15:00:00Z [INFO] req=" + pad6(i) + " worker=04 status=200 ok\r\n")
+        }
+        batched += 1
+        if batched >= 900 {
+            let (bp, bl) = str_to_cbuf(sb_finish(sb))
+            let _ = unsafe { kova_vt_session_feed(s_sb, bp, bl) }
+            unsafe { kova_pty_pal_free(bp) }
+            sb = sb_new()
+            batched = 0
+        }
+        i += 1
+    }
+    if batched > 0 {
+        let (bp, bl) = str_to_cbuf(sb_finish(sb))
+        let _ = unsafe { kova_vt_session_feed(s_sb, bp, bl) }
+        unsafe { kova_pty_pal_free(bp) }
+    } else {
+        let _ = sb_finish(sb)
+    }
+    let _ = unsafe { kova_vt_session_idle_compress_scrollback(s_sb) }
+    return s_sb
+}
+
+fn bench_scrollback_and_utf8_search(want_mem: bool, want_search: bool, out: Vec[BenchResult]) -> Vec[BenchResult] {
+    let s_sb = create_100k_scrollback_session(false)
+    if want_mem {
+        let st = scrollback_stats(s_sb)
+        let sb_mib = (builtin.lossy_to[f64](st.active_bytes)) / (1024.0 * 1024.0)
+        let det = "lines=" + fmt_u64(builtin.lossy_to[u64](st.active_lines)) + ", compressed=" + fmt_u64(builtin.lossy_to[u64](st.compressed_lines))
+        let extra = "\"active_lines\":" + fmt_u64(builtin.lossy_to[u64](st.active_lines)) +
+            ",\"compressed_lines\":" + fmt_u64(builtin.lossy_to[u64](st.compressed_lines)) +
+            ",\"active_bytes\":" + fmt_u64(st.active_bytes)
+        out.push(BenchResult {
+            id: "scrollback_100k_mem",
+            title: "100k-Line Compact Arena Scrollback Memory",
+            gate_group: "core",
+            unit: "MiB",
+            gate_op: "<=",
+            value: sb_mib,
+            gate: 25.0,
+            gate_passed: st.active_lines == 100000 && sb_mib <= 25.0,
+            gate_desc: "100k scrollback must hold 100,000 lines in <= 25.0 MiB",
+            detail: det,
+            extra_json: extra,
+        })
+    }
+    if want_search {
+        let (nd_p, nd_l) = str_to_cbuf("WARP_NEEDLE_你好")
+        let t0 = unsafe { kova_pal_monotonic_ns() }
+        let q = unsafe { kova_vt_search_create(s_sb, nd_p, nd_l) }
+        require_setup(q != 0, "create 100k utf8 search")
+        while unsafe { kova_vt_search_tick(q, 25000) } == SEARCH_RUNNING {}
+        let search_ms = builtin.lossy_to[f64](unsafe { kova_pal_monotonic_ns() } - t0) / 1000000.0
+        let hits = unsafe { kova_vt_search_match_count(q) }
+        unsafe {
+            kova_vt_search_destroy(q)
+            kova_pty_pal_free(nd_p)
+        }
+        out.push(BenchResult {
+            id: "search_100k_utf8",
+            title: "100k-Line Zero-Alloc UTF-8 Search",
+            gate_group: "core",
+            unit: "ms",
+            gate_op: "<",
+            value: search_ms,
+            gate: 15.0,
+            gate_passed: hits == 40 && search_ms < 15.0,
+            gate_desc: "100k UTF-8 search must find 40 hits in < 15.0 ms",
+            detail: "hits=" + fmt_u64(builtin.lossy_to[u64](hits)),
+            extra_json: "\"hits\":" + fmt_u64(builtin.lossy_to[u64](hits)),
+        })
+    }
+    unsafe { kova_vt_session_destroy(s_sb) }
+    return out
+}
+
+fn bench_search_100k_cjk_cols() -> BenchResult {
+    let s = create_100k_scrollback_session(true)
+    let (nd_p, nd_l) = str_to_cbuf("WARP_NEEDLE_你好")
+    let t0 = unsafe { kova_pal_monotonic_ns() }
+    let q = unsafe { kova_vt_search_create(s, nd_p, nd_l) }
+    require_setup(q != 0, "create 100k cjk search")
+    while unsafe { kova_vt_search_tick(q, 25000) } == SEARCH_RUNNING {}
+    let search_ms = builtin.lossy_to[f64](unsafe { kova_pal_monotonic_ns() } - t0) / 1000000.0
+    let hits = unsafe { kova_vt_search_match_count(q) }
+
+    let mut col_mismatches: usize = 0
+    let mut scrollback_hits: usize = 0
+    let mut primary_hits: usize = 0
+    let mut sample_start: u32 = 0
+    let mut sample_end: u32 = 0
+    let m_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[VtSearchMatchC]())) }
+    let mut i: usize = 0
+    while i < hits {
+        require_setup(unsafe { kova_vt_search_get_match(q, i, m_p) }, "get cjk search match")
+        let m = unsafe { ptr_load[VtSearchMatchC](builtin.bitcast[i64](m_p), 0) }
+        if i == 0 {
+            sample_start = m.col_start
+            sample_end = m.col_end
+        }
+        if m.row_index < 0 {
+            scrollback_hits += 1
+        } else {
+            primary_hits += 1
+        }
+        if m.col_start != 33 || m.col_end != 49 {
+            col_mismatches += 1
+        }
+        i += 1
+    }
+    unsafe {
+        kova_pal_free(m_p)
+        kova_vt_search_destroy(q)
+    }
+
+    let q_conc = unsafe { kova_vt_search_create(s, nd_p, nd_l) }
+    require_setup(q_conc != 0, "create concurrent-feed search")
+    let st1 = unsafe { kova_vt_search_tick(q_conc, 10000) }
+    let ev_sb = sb_new()
+    let mut ei = 0
+    while ei < 2048 {
+        sb_str(ev_sb, "2026-12-11T12:01:00Z [INFO] concurrent_evict_line_padding_0123456789abcdef\r\n")
+        ei += 1
+    }
+    let (ev_p, ev_l) = str_to_cbuf(sb_finish(ev_sb))
+    require_setup(unsafe { kova_vt_session_feed(s, ev_p, ev_l) }, "feed concurrent eviction burst")
+    unsafe { kova_pty_pal_free(ev_p) }
+
+    let mut st_final = st1
+    let mut guard_iters = 0
+    while st_final == SEARCH_RUNNING && guard_iters < 32 {
+        st_final = unsafe { kova_vt_search_tick(q_conc, 25000) }
+        guard_iters += 1
+    }
+    let concurrent_safe = st_final == SEARCH_COMPLETED || st_final == SEARCH_CANCELED
+    unsafe {
+        kova_vt_search_destroy(q_conc)
+        kova_pty_pal_free(nd_p)
+        kova_vt_session_destroy(s)
+    }
+
+    let cs_str = if concurrent_safe { "true" } else { "false" }
+    let det = "hits=" + fmt_u64(builtin.lossy_to[u64](hits)) +
+        " (sb=" + fmt_u64(builtin.lossy_to[u64](scrollback_hits)) + ", pri=" + fmt_u64(builtin.lossy_to[u64](primary_hits)) +
+        "), sample=[" + fmt_u64(builtin.lossy_to[u64](sample_start)) + ".." + fmt_u64(builtin.lossy_to[u64](sample_end)) +
+        ") exp=[33..49), mismatches=" + fmt_u64(builtin.lossy_to[u64](col_mismatches)) + ", conc_safe=" + cs_str
+    let extra = "\"hits\":" + fmt_u64(builtin.lossy_to[u64](hits)) +
+        ",\"scrollback_hits\":" + fmt_u64(builtin.lossy_to[u64](scrollback_hits)) +
+        ",\"primary_hits\":" + fmt_u64(builtin.lossy_to[u64](primary_hits)) +
+        ",\"expected_col_start\":33,\"expected_col_end\":49" +
+        ",\"sample_col_start\":" + fmt_u64(builtin.lossy_to[u64](sample_start)) +
+        ",\"sample_col_end\":" + fmt_u64(builtin.lossy_to[u64](sample_end)) +
+        ",\"col_mismatches\":" + fmt_u64(builtin.lossy_to[u64](col_mismatches)) +
+        ",\"concurrent_feed_safe\":" + cs_str
+    return BenchResult {
+        id: "search_100k_cjk_cols",
+        title: "100k-Line CJK Search Cols & Concurrent-Feed",
+        gate_group: "core",
+        unit: "ms",
+        gate_op: "<",
+        value: search_ms,
+        gate: 15.0,
+        gate_passed: hits == 41 && scrollback_hits == 40 && primary_hits == 1 &&
+            col_mismatches == 0 && concurrent_safe && search_ms < 15.0,
+        gate_desc: "100k CJK search must find 41 hits with exact display cols [33..49), concurrent-feed safe, in < 15.0 ms",
+        detail: det,
+        extra_json: extra,
+    }
+}
+
+fn bench_burst_512k_render(dev: usize, atlas: usize) -> BenchResult {
+    let tex_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    require_setup(unsafe { kova_gpu_texture_create(dev, 1300, 840, tex_p) }, "create 512k burst texture")
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_p), 0) }
+    unsafe { kova_pal_free(tex_p) }
+
+    let s_grid = unsafe { kova_vt_session_create(160, 48) }
+    require_setup(s_grid != 0, "create 512k burst session")
+
+    let opts_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](
+            builtin.bitcast[i64](opts_p),
+            0,
+            TerminalRenderOptsC {
+                cell_width_px: 8.0,
+                cell_height_px: 17.0,
+                font_size_px: 13.0,
+                padding_px: 6.0,
+                sel_start_col: -1,
+                sel_start_row: -1,
+                sel_end_col: -1,
+                sel_end_row: -1,
+            },
+        )
+    }
+    let rstats_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderStatsC]())) }
+    let (wp, wl) = str_to_cbuf("warmup line 0123456789abcdef\r\n")
+    let _ = unsafe { kova_vt_session_feed(s_grid, wp, wl) }
+    unsafe { kova_pty_pal_free(wp) }
+    require_setup(unsafe { kova_terminal_render_to_texture(dev, tex, atlas, s_grid, opts_p, rstats_p) }, "warmup burst")
+
+    let burst_len: usize = 512 * 1024
+    let burst_buf = unsafe { kova_pal_calloc(burst_len + 1, 1) }
+    let mut bi: i64 = 0
+    while bi < (builtin.lossy_to[i64](burst_len)) {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](burst_buf), bi, 120) }
+        bi += 1
+    }
+    let mut off: i64 = 79
+    while off < (builtin.lossy_to[i64](burst_len)) {
+        unsafe {
+            ptr_store[u8](builtin.bitcast[i64](burst_buf), off - 1, 13)
+            ptr_store[u8](builtin.bitcast[i64](burst_buf), off, 10)
+        }
+        off += 80
+    }
+
+    let runs: i64 = 5
+    let samples = unsafe { kova_pal_calloc(builtin.lossy_to[usize](runs), 8) }
+    let mut r: i64 = 0
+    while r < runs {
+        let t0 = unsafe { kova_pal_monotonic_ns() }
+        require_setup(unsafe { kova_vt_session_feed(s_grid, burst_buf, burst_len) }, "feed 512k burst")
+        require_setup(unsafe { kova_terminal_render_to_texture(dev, tex, atlas, s_grid, opts_p, rstats_p) }, "render burst")
+        let dt = builtin.lossy_to[f64](unsafe { kova_pal_monotonic_ns() } - t0) / 1000000.0
+        unsafe { ptr_store[f64](builtin.bitcast[i64](samples), r, dt) }
+        r += 1
+    }
+    sort_f64_buf(samples, runs)
+    let burst_ms = unsafe { ptr_load[f64](builtin.bitcast[i64](samples), runs / 2) }
+    let min_ms = unsafe { ptr_load[f64](builtin.bitcast[i64](samples), 0) }
+    let max_ms = unsafe { ptr_load[f64](builtin.bitcast[i64](samples), runs - 1) }
+    let rstats = unsafe { ptr_load[TerminalRenderStatsC](builtin.bitcast[i64](rstats_p), 0) }
+    unsafe {
+        kova_pal_free(samples)
+        kova_pal_free(burst_buf)
+        kova_pal_free(rstats_p)
+        kova_pal_free(opts_p)
+        kova_vt_session_destroy(s_grid)
+        let _ = kova_gpu_texture_release(dev, tex)
+    }
+    let extra = "\"runs\":5,\"median_ms\":" + fmt_f64_4(burst_ms) +
+        ",\"min_ms\":" + fmt_f64_4(min_ms) +
+        ",\"max_ms\":" + fmt_f64_4(max_ms) +
+        ",\"burst_bytes\":" + fmt_u64(builtin.lossy_to[u64](burst_len)) +
+        ",\"glyph_draws\":" + fmt_u64(builtin.lossy_to[u64](rstats.glyph_draws))
+    return BenchResult {
+        id: "burst_512k_render",
+        title: "512 KiB Coalesced Scrolling Burst + 1 Render",
+        gate_group: "core",
+        unit: "ms",
+        gate_op: "<",
+        value: burst_ms,
+        gate: 3.0,
+        gate_passed: burst_ms < 3.0,
+        gate_desc: "512 KiB scrolling burst + 1 render must complete in < 3.0 ms",
+        detail: "",
+        extra_json: extra,
+    }
+}
+
+fn bench_resize_100k_reflow() -> BenchResult {
+    let s = unsafe { kova_vt_session_create(80, 24) }
+    require_setup(s != 0, "create 100k resize session")
+    require_setup(unsafe { kova_vt_session_set_scrollback_budget(s, 100000, 64 * 1024 * 1024) }, "100k resize budget")
+
+    let mut sb = sb_new()
+    let mut batched: i64 = 0
+    let mut i: i64 = 0
+    while i < 100024 {
+        if (i % 10) == 0 {
+            sb_str(
+                sb,
+                "2026-12-11T12:00:00Z [WRAPPED] req=" + pad6(i) +
+                    " long_payload_segment_alpha_beta_gamma_delta_epsilon_zeta_eta_theta_0123456\r\n",
+            )
+        } else {
+            sb_str(sb, "2026-12-11T12:00:00Z [INFO] req=" + pad6(i) + " short_unwrapped_ok\r\n")
+        }
+        batched += 1
+        if batched >= 800 {
+            let (bp, bl) = str_to_cbuf(sb_finish(sb))
+            let _ = unsafe { kova_vt_session_feed(s, bp, bl) }
+            unsafe { kova_pty_pal_free(bp) }
+            sb = sb_new()
+            batched = 0
+        }
+        i += 1
+    }
+    if batched > 0 {
+        let (bp, bl) = str_to_cbuf(sb_finish(sb))
+        let _ = unsafe { kova_vt_session_feed(s, bp, bl) }
+        unsafe { kova_pty_pal_free(bp) }
+    } else {
+        let _ = sb_finish(sb)
+    }
+
+    let tw0 = unsafe { kova_pal_monotonic_ns() }
+    require_setup(unsafe { kova_vt_session_resize(s, 100, 30) }, "resize 80x24 -> 100x30")
+    let widen_ms = builtin.lossy_to[f64](unsafe { kova_pal_monotonic_ns() } - tw0) / 1000000.0
+
+    let tn0 = unsafe { kova_pal_monotonic_ns() }
+    require_setup(unsafe { kova_vt_session_resize(s, 60, 30) }, "resize 100x30 -> 60x30")
+    let narrow_ms = builtin.lossy_to[f64](unsafe { kova_pal_monotonic_ns() } - tn0) / 1000000.0
+
+    unsafe { kova_vt_session_destroy(s) }
+    let max_ms = if widen_ms >= narrow_ms { widen_ms } else { narrow_ms }
+    let det = "widen_80_to_100=" + fmt_f64_3(widen_ms) + " ms, narrow_100_to_60=" + fmt_f64_3(narrow_ms) + " ms"
+    let extra = "\"widen_ms\":" + fmt_f64_3(widen_ms) + ",\"narrow_ms\":" + fmt_f64_3(narrow_ms)
+    return BenchResult {
+        id: "resize_100k_reflow",
+        title: "100k-Line Resize Viewport Reflow Latency",
+        gate_group: "core",
+        unit: "ms",
+        gate_op: "<",
+        value: max_ms,
+        gate: 2.0,
+        gate_passed: max_ms < 2.0,
+        gate_desc: "100k-line viewport resize reflow must complete in < 2.0 ms",
+        detail: det,
+        extra_json: extra,
+    }
+}
+
+fn bench_input_to_present(dev: usize, atlas: usize) -> BenchResult {
+    let tex_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    require_setup(unsafe { kova_gpu_texture_create(dev, 1300, 840, tex_p) }, "create input_to_present texture")
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_p), 0) }
+    unsafe { kova_pal_free(tex_p) }
+
+    let s = unsafe { kova_vt_session_create(160, 48) }
+    let r2 = unsafe { kova_terminal_renderer_v2_create() }
+    require_setup(s != 0 && r2 != 0, "create input_to_present session & renderer_v2")
+
+    let sb = sb_new()
+    let mut r: i64 = 0
+    while r < 47 {
+        sb_str(sb, "\x1b[32mkova@workstation\x1b[0m:\x1b[34m~/terminal\x1b[0m$ log_row=" + pad2(r) + " ready=true\r\n")
+        r += 1
+    }
+    sb_str(sb, "$ ")
+    let (ip_p, ip_l) = str_to_cbuf(sb_finish(sb))
+    require_setup(unsafe { kova_vt_session_feed(s, ip_p, ip_l) }, "feed input_to_present initial screen")
+    unsafe { kova_pty_pal_free(ip_p) }
+
+    let opts_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](
+            builtin.bitcast[i64](opts_p),
+            0,
+            TerminalRenderOptsC {
+                cell_width_px: 8.0,
+                cell_height_px: 17.0,
+                font_size_px: 13.0,
+                padding_px: 6.0,
+                sel_start_col: -1,
+                sel_start_row: -1,
+                sel_end_col: -1,
+                sel_end_row: -1,
+            },
+        )
+    }
+    let st_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+    let mut fence: u64 = 1
+    let mut now_ms: u64 = 1000
+    require_setup(
+        unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, s, opts_p, now_ms, 100, fence - 1, fence, st_p) },
+        "initial input_to_present render",
+    )
+    fence += 1
+    now_ms += 16
+
+    let enc_buf = unsafe { kova_pal_calloc(32, 1) }
+    let ch_box = unsafe { kova_pal_calloc(1, 8) }
+    let (rst_p, rst_l) = str_to_cbuf("\x1b[48;1H$ \x1b[K")
+
+    let mut w = 0
+    while w < 10 {
+        let key_cp = builtin.lossy_to[u32](97 + (w % 26))
+        let n = unsafe { kova_vt_session_encode_key(s, key_cp, 0, enc_buf, 32) }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](ch_box), 0, builtin.lossy_to[u8](key_cp)) }
+        let fp = if n > 0 { enc_buf } else { ch_box }
+        let fl: usize = if n > 0 { n } else { 1 }
+        let _ = unsafe { kova_vt_session_feed(s, fp, fl) }
+        let _ = unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, s, opts_p, now_ms, 100, fence - 1, fence, st_p) }
+        fence += 1
+        now_ms += 16
+        w += 1
+    }
+
+    let n_samples: i64 = 200
+    let samples = unsafe { kova_pal_calloc(builtin.lossy_to[usize](n_samples), 8) }
+    let mut sum_ms = 0.0
+    let mut max_dirty_rows: u32 = 0
+    let mut i: i64 = 0
+    while i < n_samples {
+        if (i % 100) == 0 {
+            let _ = unsafe { kova_vt_session_feed(s, rst_p, rst_l) }
+            let _ = unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, s, opts_p, now_ms, 100, fence - 1, fence, st_p) }
+            fence += 1
+            now_ms += 16
+        }
+        let key_cp = builtin.lossy_to[u32](97 + (i % 26))
+        let t0 = unsafe { kova_pal_monotonic_ns() }
+        let n = unsafe { kova_vt_session_encode_key(s, key_cp, 0, enc_buf, 32) }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](ch_box), 0, builtin.lossy_to[u8](key_cp)) }
+        let fp = if n > 0 { enc_buf } else { ch_box }
+        let fl: usize = if n > 0 { n } else { 1 }
+        let _ = unsafe { kova_vt_session_feed(s, fp, fl) }
+        require_setup(
+            unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, s, opts_p, now_ms, 100, fence - 1, fence, st_p) },
+            "input_to_present render",
+        )
+        let dt = builtin.lossy_to[f64](unsafe { kova_pal_monotonic_ns() } - t0) / 1000000.0
+        unsafe { ptr_store[f64](builtin.bitcast[i64](samples), i, dt) }
+        sum_ms = sum_ms + dt
+        let dr = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }.dirty_rows_painted
+        if dr > max_dirty_rows { max_dirty_rows = dr }
+        fence += 1
+        now_ms += 16
+        i += 1
+    }
+
+    sort_f64_buf(samples, n_samples)
+    let p50_ms = percentile_f64_buf(samples, n_samples, 50.0)
+    let p95_ms = percentile_f64_buf(samples, n_samples, 95.0)
+    let p99_ms = percentile_f64_buf(samples, n_samples, 99.0)
+    let mean_ms = sum_ms / (builtin.lossy_to[f64](n_samples))
+    let max_ms = unsafe { ptr_load[f64](builtin.bitcast[i64](samples), n_samples - 1) }
+
+    unsafe {
+        kova_pty_pal_free(rst_p)
+        kova_pal_free(samples)
+        kova_pal_free(enc_buf)
+        kova_pal_free(ch_box)
+        kova_pal_free(st_p)
+        kova_pal_free(opts_p)
+        kova_terminal_renderer_v2_destroy(r2)
+        kova_vt_session_destroy(s)
+        let _ = kova_gpu_texture_release(dev, tex)
+    }
+
+    let det = "p50=" + fmt_f64_3(p50_ms) + " ms, p95=" + fmt_f64_3(p95_ms) +
+        " ms, p99=" + fmt_f64_3(p99_ms) + " ms, max=" + fmt_f64_3(max_ms) + " ms"
+    let extra = "\"samples\":200,\"p50_ms\":" + fmt_f64_4(p50_ms) +
+        ",\"p95_ms\":" + fmt_f64_4(p95_ms) +
+        ",\"p99_ms\":" + fmt_f64_4(p99_ms) +
+        ",\"mean_ms\":" + fmt_f64_4(mean_ms) +
+        ",\"max_ms\":" + fmt_f64_4(max_ms) +
+        ",\"max_dirty_rows\":" + fmt_u64(builtin.lossy_to[u64](max_dirty_rows))
+    return BenchResult {
+        id: "input_to_present",
+        title: "Input-to-Present Latency (Encode->Feed->Render P99)",
+        gate_group: "core",
+        unit: "ms",
+        gate_op: "<",
+        value: p99_ms,
+        gate: 2.0,
+        gate_passed: p99_ms < 2.0 && max_dirty_rows <= 1,
+        gate_desc: "Input-to-Present P99 latency must be < 2.0 ms with <= 1 dirty row painted",
+        detail: det,
+        extra_json: extra,
+    }
+}
+
+fn bench_render_4k_2x(dev: usize, atlas: usize, want_inc: bool, want_scroll: bool, out: Vec[BenchResult]) -> Vec[BenchResult] {
+    let tex_w: u32 = 3864
+    let tex_h: u32 = 2744
+    let tex_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    require_setup(unsafe { kova_gpu_texture_create(dev, tex_w, tex_h, tex_p) }, "create 4K 2x texture")
+    let tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](tex_p), 0) }
+    unsafe { kova_pal_free(tex_p) }
+
+    let s = unsafe { kova_vt_session_create(240, 80) }
+    let r2 = unsafe { kova_terminal_renderer_v2_create() }
+    require_setup(s != 0 && r2 != 0, "create 240x80 session & renderer_v2")
+
+    let sb = sb_new()
+    let mut r: i64 = 0
+    while r < 80 {
+        sb_str(
+            sb,
+            "\x1b[38;2;88;166;255m[4K-2X row=" + pad2(r) + "]\x1b[0m \x1b[48;2;22;27;34m\x1b[38;2;126;231;135m OK \x1b[0m " +
+                "kova::terminal::hidpi_4k_renderer cols=240 rows=80 scale=2.0x " +
+                "padding_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789\r\n",
+        )
+        r += 1
+    }
+    let (ip_p, ip_l) = str_to_cbuf(sb_finish(sb))
+    require_setup(unsafe { kova_vt_session_feed(s, ip_p, ip_l) }, "feed 240x80 initial screen")
+    unsafe { kova_pty_pal_free(ip_p) }
+
+    let opts_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](
+            builtin.bitcast[i64](opts_p),
+            0,
+            TerminalRenderOptsC {
+                cell_width_px: 16.0,
+                cell_height_px: 34.0,
+                font_size_px: 26.0,
+                padding_px: 12.0,
+                sel_start_col: -1,
+                sel_start_row: -1,
+                sel_end_col: -1,
+                sel_end_row: -1,
+            },
+        )
+    }
+    let st_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+    let mut fence: u64 = 1
+    let mut now_ms: u64 = 1000
+    let mut w = 0
+    while w < 2 {
+        require_setup(
+            unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, s, opts_p, now_ms, 100, fence - 1, fence, st_p) },
+            "warmup 4K 2x render",
+        )
+        fence += 1
+        now_ms += 16
+        w += 1
+    }
+
+    if want_inc {
+        let mut total_ms = 0.0
+        let mut last_dirty: u32 = 0
+        let mut last_glyphs: u32 = 0
+        let mut f: i64 = 0
+        while f < 20 {
+            let (up_p, up_l) = str_to_cbuf(
+                "\x1b[40;1H\x1b[38;2;255;210;102m[INC frame=" + pad3(f) + "]\x1b[0m interactive_typing_4k_2x_hidpi_row_update_0123456789\x1b[K",
+            )
+            let _ = unsafe { kova_vt_session_feed(s, up_p, up_l) }
+            unsafe { kova_pty_pal_free(up_p) }
+            let t0 = unsafe { kova_pal_monotonic_ns() }
+            require_setup(
+                unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, s, opts_p, now_ms, 100, fence - 1, fence, st_p) },
+                "4K 2x incremental render",
+            )
+            total_ms = total_ms + builtin.lossy_to[f64](unsafe { kova_pal_monotonic_ns() } - t0) / 1000000.0
+            let st = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }
+            last_dirty = st.dirty_rows_painted
+            last_glyphs = st.glyph_draws
+            fence += 1
+            now_ms += 16
+            f += 1
+        }
+        let inc_ms = total_ms / 20.0
+        let det = "dirty_rows=" + fmt_u64(builtin.lossy_to[u64](last_dirty)) + ", glyphs=" + fmt_u64(builtin.lossy_to[u64](last_glyphs)) + ", tex=3864x2744"
+        let extra = "\"frames\":20,\"tex_w\":3864,\"tex_h\":2744,\"dirty_rows_painted\":" +
+            fmt_u64(builtin.lossy_to[u64](last_dirty)) + ",\"glyph_draws\":" + fmt_u64(builtin.lossy_to[u64](last_glyphs))
+        out.push(BenchResult {
+            id: "render_4k_2x_incremental",
+            title: "4K 2x (240x80 @ 2x) Incremental 1-Row Render",
+            gate_group: "core",
+            unit: "ms/frame",
+            gate_op: "<=",
+            value: inc_ms,
+            gate: 0.35,
+            gate_passed: inc_ms <= 0.35,
+            gate_desc: "4K 2x (240x80 @ 2x) 1-row incremental render must be <= 0.35 ms/frame",
+            detail: det,
+            extra_json: extra,
+        })
+    }
+
+    if want_scroll {
+        let mut total_ms = 0.0
+        let mut last_dirty: u32 = 0
+        let mut last_glyphs: u32 = 0
+        let mut f: i64 = 0
+        while f < 20 {
+            let (up_p, up_l) = str_to_cbuf(
+                "\x1b[80;1H\r\n\x1b[38;2;88;166;255m[SCROLL frame=" + pad3(f) + "]\x1b[0m " +
+                    "kova::terminal::4k_2x_scroll_blit_line_0123456789abcdef_0123456789abcdef_0123456789abcdef",
+            )
+            let _ = unsafe { kova_vt_session_feed(s, up_p, up_l) }
+            unsafe { kova_pty_pal_free(up_p) }
+            let t0 = unsafe { kova_pal_monotonic_ns() }
+            require_setup(
+                unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex, atlas, s, opts_p, now_ms, 100, fence - 1, fence, st_p) },
+                "4K 2x scroll render",
+            )
+            total_ms = total_ms + builtin.lossy_to[f64](unsafe { kova_pal_monotonic_ns() } - t0) / 1000000.0
+            let st = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }
+            last_dirty = st.dirty_rows_painted
+            last_glyphs = st.glyph_draws
+            fence += 1
+            now_ms += 16
+            f += 1
+        }
+        let scroll_ms = total_ms / 20.0
+        let det = "dirty_rows=" + fmt_u64(builtin.lossy_to[u64](last_dirty)) + ", glyphs=" + fmt_u64(builtin.lossy_to[u64](last_glyphs)) + ", tex=3864x2744, scroll_blit=ring"
+        let extra = "\"frames\":20,\"tex_w\":3864,\"tex_h\":2744,\"dirty_rows_painted\":" +
+            fmt_u64(builtin.lossy_to[u64](last_dirty)) + ",\"glyph_draws\":" + fmt_u64(builtin.lossy_to[u64](last_glyphs)) + ",\"scroll_blit\":\"ring\""
+        out.push(BenchResult {
+            id: "render_4k_2x_scroll",
+            title: "4K 2x (240x80 @ 2x) 1-Row Scroll Render",
+            gate_group: "core",
+            unit: "ms/frame",
+            gate_op: "<=",
+            value: scroll_ms,
+            gate: 0.35,
+            gate_passed: scroll_ms <= 0.35,
+            gate_desc: "4K 2x (240x80 @ 2x) 1-row scroll render must be <= 0.35 ms/frame (KOV-1470 + TERMINA-13)",
+            detail: det,
+            extra_json: extra,
+        })
+    }
+
+    unsafe {
+        kova_pal_free(st_p)
+        kova_pal_free(opts_p)
+        kova_terminal_renderer_v2_destroy(r2)
+        kova_vt_session_destroy(s)
+        let _ = kova_gpu_texture_release(dev, tex)
+    }
+    return out
+}
+
+fn print_list_only() {
+    println(pad_right("render_160x48", 26) + " [core    ] 160x48 Full-Screen Frame Batch Render")
+    println(pad_right("vt_alt_screen", 26) + " [core    ] Pure-Kova VT Stream Parse (Alt-Screen ASCII)")
+    println(pad_right("vt_primary_scroll", 26) + " [core    ] Pure-Kova VT Stream Parse (Primary Scrolling ASCII)")
+    println(pad_right("vt_truecolor_cjk", 26) + " [core    ] Pure-Kova VT Stream Parse (24-bit TrueColor + UTF-8/CJK)")
+    println(pad_right("scrollback_100k_mem", 26) + " [core    ] 100k-Line Compact Arena Scrollback Memory")
+    println(pad_right("search_100k_utf8", 26) + " [core    ] 100k-Line Zero-Alloc UTF-8 Search")
+    println(pad_right("search_100k_cjk_cols", 26) + " [core    ] 100k-Line CJK Search Cols & Concurrent-Feed")
+    println(pad_right("burst_512k_render", 26) + " [core    ] 512 KiB Coalesced Scrolling Burst + 1 Render")
+    println(pad_right("resize_100k_reflow", 26) + " [core    ] 100k-Line Resize Viewport Reflow Latency")
+    println(pad_right("input_to_present", 26) + " [core    ] Input-to-Present Latency (Encode->Feed->Render P99)")
+    println(pad_right("render_4k_2x_incremental", 26) + " [core    ] 4K 2x (240x80 @ 2x) Incremental 1-Row Render")
+    println(pad_right("render_4k_2x_scroll", 26) + " [core    ] 4K 2x (240x80 @ 2x) 1-Row Scroll Render")
+}
+
+fn print_text_report(cli: CliOptions, results: Vec[BenchResult]) -> Vec[BenchResult] {
+    println("=== Kova Terminal Warp-Grade Benchmark Report (KOV-1469 / TERMINA-21) ===")
+    println(
+        "  Platform: " + platform_name() + " | Suite: " + cli.suite +
+            " | Gates: " + (if cli.enforce_gates { "enforced" } else { "report-only" }),
+    )
+    let mut i: i64 = 0
+    while i < results.len() {
+        let Some(r) = results.get(i) else { break }
+        let enforced = is_gate_enforced(cli, r)
+        let status = if r.gate_passed {
+            "PASS"
+        } else if enforced || !cli.enforce_gates {
+            "FAIL"
+        } else {
+            "DEFERRED"
+        }
+        let idx_str = pad_left(fmt_i64(i + 1), 2)
+        let val_str = pad_left(fmt_f64_3(r.value), 9)
+        let unit_str = pad_right(r.unit, 8)
+        let title_str = pad_right(r.title, 56)
+        if byte_len(r.detail) == 0 {
+            println(
+                "  " + idx_str + ". " + title_str + " : " + val_str + " " + unit_str +
+                    " (gate " + r.gate_op + " " + fmt_f64_3(r.gate) + ") [" + status + "]",
+            )
+        } else {
+            println(
+                "  " + idx_str + ". " + title_str + " : " + val_str + " " + unit_str +
+                    " (gate " + r.gate_op + " " + fmt_f64_3(r.gate) + ", " + r.detail + ") [" + status + "]",
+            )
+        }
+        i += 1
+    }
+    return results
+}
+
+fn print_json_report(cli: CliOptions, results: Vec[BenchResult], enforced_failed: i64, deferred_failed: i64) -> Vec[BenchResult] {
+    let sb = sb_new()
+    sb_str(sb, "{\n")
+    sb_str(sb, "  \"schema\": \"kova.terminal.warp_bench.v2\",\n")
+    sb_str(sb, "  \"platform\": \"" + platform_name() + "\",\n")
+    sb_str(sb, "  \"suite\": \"" + json_escape(cli.suite) + "\",\n")
+    sb_str(sb, "  \"enforce_gates\": " + (if cli.enforce_gates { "true" } else { "false" }) + ",\n")
+    sb_str(sb, "  \"filters\": [")
+    let fn_len = byte_len(cli.filters_raw)
+    if fn_len > 0 {
+        let mut fstart: i64 = 0
+        let mut fi: i64 = 0
+        let mut fcount: i64 = 0
+        while fi <= fn_len {
+            if fi == fn_len || byte_at(cli.filters_raw, fi) == 44 {
+                if fi > fstart {
+                    if fcount > 0 { sb_str(sb, ", ") }
+                    sb_str(sb, "\"" + json_escape(cli.filters_raw[fstart..fi] + "") + "\"")
+                    fcount += 1
+                }
+                fstart = fi + 1
+            }
+            fi += 1
+        }
+    }
+    sb_str(sb, "],\n  \"cases\": [\n")
+    let mut i: i64 = 0
+    while i < results.len() {
+        let Some(r) = results.get(i) else { break }
+        let enforced = is_gate_enforced(cli, r)
+        sb_str(
+            sb,
+            "    {\"id\": \"" + json_escape(r.id) + "\", \"title\": \"" + json_escape(r.title) +
+                "\", \"gate_group\": \"" + json_escape(r.gate_group) + "\", \"gate_enforced\": " +
+                (if enforced { "true" } else { "false" }) + ", \"value\": " + fmt_f64_4(r.value) +
+                ", \"unit\": \"" + json_escape(r.unit) + "\", \"gate_op\": \"" + json_escape(r.gate_op) +
+                "\", \"gate\": " + fmt_f64_4(r.gate) + ", \"passed\": " +
+                (if r.gate_passed { "true" } else { "false" }),
+        )
+        if byte_len(r.detail) > 0 {
+            sb_str(sb, ", \"detail\": \"" + json_escape(r.detail) + "\"")
+        }
+        if byte_len(r.extra_json) > 0 {
+            sb_str(sb, ", " + r.extra_json)
+        }
+        sb_str(sb, if (i + 1) < results.len() { "},\n" } else { "}\n" })
+        i += 1
+    }
+    let total = results.len()
+    let passed = total - (enforced_failed + deferred_failed)
+    sb_str(sb, "  ],\n")
+    sb_str(
+        sb,
+        "  \"summary\": {\"total\": " + fmt_i64(total) + ", \"passed\": " + fmt_i64(passed) +
+            ", \"failed\": " + fmt_i64(enforced_failed) + ", \"deferred\": " + fmt_i64(deferred_failed) +
+            ", \"enforced_gates_passed\": " + (if enforced_failed == 0 { "true" } else { "false" }) +
+            ", \"all_gates_passed\": " + (if enforced_failed == 0 && deferred_failed == 0 { "true" } else { "false" }) + "}\n}",
+    )
+    println(sb_finish(sb))
+    return results
+}
+
+fn main() {
+    let cli = parse_cli()
+    if cli.list_only {
+        print_list_only()
+        exit(0)
+    }
+
+    let run_render_160x48 = matches_filter(cli, "render_160x48")
+    let run_vt_alt = matches_filter(cli, "vt_alt_screen")
+    let run_vt_primary = matches_filter(cli, "vt_primary_scroll")
+    let run_vt_tc_cjk = matches_filter(cli, "vt_truecolor_cjk")
+    let run_sb_mem = matches_filter(cli, "scrollback_100k_mem")
+    let run_search_utf8 = matches_filter(cli, "search_100k_utf8")
+    let run_search_cjk = matches_filter(cli, "search_100k_cjk_cols")
+    let run_burst = matches_filter(cli, "burst_512k_render")
+    let run_resize = matches_filter(cli, "resize_100k_reflow")
+    let run_input_present = matches_filter(cli, "input_to_present")
+    let run_4k_inc = matches_filter(cli, "render_4k_2x_incremental")
+    let run_4k_scroll = matches_filter(cli, "render_4k_2x_scroll")
+
+    let any_selected = run_render_160x48 || run_vt_alt || run_vt_primary || run_vt_tc_cjk ||
+        run_sb_mem || run_search_utf8 || run_search_cjk || run_burst ||
+        run_resize || run_input_present || run_4k_inc || run_4k_scroll
+    if !any_selected {
+        println("No benchmarks matched --suite/--filter. Use --list to see available cases.")
+        exit(2)
+    }
+
+    let need_gpu = run_render_160x48 || run_burst || run_input_present || run_4k_inc || run_4k_scroll
+    let mut host: usize = 0
+    let mut dev: usize = 0
+    let mut atlas: usize = 0
+    if need_gpu {
+        host = unsafe { kova_ui_host_create(1400.0, 900.0) }
+        dev = unsafe { kova_gpu_device_create_for_host(host) }
+        atlas = unsafe { kova_glyph_atlas_create(1024, 1024) }
+        require_setup(host != 0 && dev != 0 && atlas != 0, "init GPU host/device/atlas")
+    }
+
+    let mut results = Vec[BenchResult].new()
+    if run_render_160x48 { results.push(bench_render_160x48(dev, atlas)) }
+    if run_vt_alt { results.push(bench_vt_alt_screen()) }
+    if run_vt_primary { results.push(bench_vt_primary_scroll()) }
+    if run_vt_tc_cjk { results.push(bench_vt_truecolor_cjk()) }
+    if run_sb_mem || run_search_utf8 { results = bench_scrollback_and_utf8_search(run_sb_mem, run_search_utf8, results) }
+    if run_search_cjk { results.push(bench_search_100k_cjk_cols()) }
+    if run_burst { results.push(bench_burst_512k_render(dev, atlas)) }
+    if run_resize { results.push(bench_resize_100k_reflow()) }
+    if run_input_present { results.push(bench_input_to_present(dev, atlas)) }
+    if run_4k_inc || run_4k_scroll { results = bench_render_4k_2x(dev, atlas, run_4k_inc, run_4k_scroll, results) }
+
+    let mut enforced_failed: i64 = 0
+    let mut deferred_failed: i64 = 0
+    let mut i: i64 = 0
+    while i < results.len() {
+        let Some(r) = results.get(i) else { break }
+        if is_gate_enforced(cli, r) {
+            if !r.gate_passed {
+                enforced_failed += 1
+                if !cli.json_output {
+                    println("[GATE FAIL] " + r.gate_desc)
+                }
+            }
+        } else if !r.gate_passed {
+            deferred_failed += 1
+        }
+        i += 1
+    }
+
+    if cli.json_output {
+        results = print_json_report(cli, results, enforced_failed, deferred_failed)
+    } else {
+        results = print_text_report(cli, results)
+    }
+
+    if need_gpu {
+        unsafe {
+            kova_glyph_atlas_destroy(atlas)
+            kova_gpu_device_destroy(dev)
+            kova_ui_host_destroy(host)
+        }
+    }
+
+    let failed = cli.enforce_gates && enforced_failed > 0
+    results.destroy()
+    if failed {
+        exit(1)
+    }
+    exit(0)
+}

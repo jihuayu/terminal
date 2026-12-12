@@ -8,7 +8,12 @@
 package tests.soak.terminal_soak_workload
 
 import std.fmt.{fmt_i64, fmt_u64}
+import std.process.{current_args, exit}
 import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    alloc_cstr, kova_pal_free, kova_pal_fs_write_file, kova_pal_monotonic_ns, kova_pal_sleep_ms,
+}
+import x.terminal.testing.os_test_metrics.{SoakOsMetricsC, kova_pal_pty_backend_kind, resolve_sibling_exe, sample_os_metrics}
 
 const MAX_KITTY_CACHE_BYTES: u64 = 67108864 // 64 MiB
 const MAX_GRAPHEME_SLOTS: u32 = 16384
@@ -25,15 +30,7 @@ const MAX_SAMPLES: usize = 4096
 const SCRATCH_CAP: usize = 131072
 const SNAP_CAP: usize = 524288
 
-@repr(c)
-struct SoakOsMetricsC {
-    rss_bytes: u64,
-    private_bytes: u64,
-    handle_count: u32,
-    gdi_objects: u32,
-    user_objects: u32,
-    reserved: u32,
-}
+
 
 @repr(c)
 struct SoakSampleRecord {
@@ -102,12 +99,87 @@ struct SnapshotRestoreInfoC {
     restored_scrollback_rows: u32,
 }
 
-// Thin C11 OS telemetry & file helpers (test_terminal_soak_runner.c)
-extern "c" fn kova_soak_now_us() -> u64
-extern "c" fn kova_soak_sleep_ms(ms: u32) -> void
-extern "c" fn kova_soak_sample_os_metrics(out_metrics: usize) -> bool
-extern "c" fn kova_soak_write_file(path_cstr: usize, data_ptr: usize, data_len: usize) -> bool
-extern "c" fn kova_soak_spawn_pty_child() -> usize
+extern "c" fn kova_pty_actor_spawn(
+    prog: usize,
+    argv: usize,
+    cols: u16,
+    rows: u16,
+    ring_cap: usize,
+) -> usize
+
+fn kova_soak_now_us() -> u64 {
+    let ns = unsafe { kova_pal_monotonic_ns() }
+    return if ns > 0 { builtin.lossy_to[u64](ns) / 1000 } else { 0 }
+}
+
+fn kova_soak_sleep_ms(ms: u32) -> void {
+    unsafe { kova_pal_sleep_ms(ms) }
+}
+
+fn kova_soak_sample_os_metrics(out_metrics: usize) -> bool {
+    if out_metrics == 0 { return false }
+    let m = sample_os_metrics()
+    unsafe { ptr_store[SoakOsMetricsC](builtin.bitcast[i64](out_metrics), 0, m) }
+    return true
+}
+
+fn kova_soak_write_file(path_cstr: usize, data_ptr: usize, data_len: usize) -> bool {
+    if path_cstr == 0 { return false }
+    return unsafe { kova_pal_fs_write_file(path_cstr, data_ptr, data_len, false) }
+}
+
+fn kova_soak_spawn_pty_child() -> usize {
+    if unsafe { kova_pal_pty_backend_kind() } == 3 {
+        let args = current_args()
+        let argv0 = if args.len() > 0 { args.get(0) ?? "" } else { "" }
+        let mut child_path = ""
+        let mut i: i64 = 1
+        while i < args.len() {
+            let a = args.get(i) ?? ""
+            if byte_len(a) > 12 && (a[0..12] + "") == "--pty-child=" {
+                child_path = a[12..byte_len(a)] + ""
+            }
+            i += 1
+        }
+        args.destroy()
+        if byte_len(child_path) == 0 {
+            child_path = resolve_sibling_exe(argv0, "kova_terminal_pty_test_child")
+        }
+        let prog_c = alloc_cstr(child_path)
+        let mode_c = alloc_cstr("echo_stdin")
+        let argv_buf = unsafe { kova_pty_pal_calloc(3, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_buf), 0, prog_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_buf), 1, mode_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_buf), 2, 0)
+        }
+        let actor = unsafe { kova_pty_actor_spawn(prog_c, argv_buf, 80, 24, 65536) }
+        unsafe {
+            kova_pty_pal_free(argv_buf)
+            kova_pal_free(mode_c)
+            kova_pal_free(prog_c)
+        }
+        return actor
+    }
+    let prog_c = alloc_cstr("/bin/sh")
+    let flag_c = alloc_cstr("-c")
+    let cmd_c = alloc_cstr("read line; printf 'SOAK:%s\\n' \"$line\"")
+    let argv_buf = unsafe { kova_pty_pal_calloc(4, 8) }
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](argv_buf), 0, prog_c)
+        ptr_store[usize](builtin.bitcast[i64](argv_buf), 1, flag_c)
+        ptr_store[usize](builtin.bitcast[i64](argv_buf), 2, cmd_c)
+        ptr_store[usize](builtin.bitcast[i64](argv_buf), 3, 0)
+    }
+    let actor = unsafe { kova_pty_actor_spawn(prog_c, argv_buf, 80, 24, 65536) }
+    unsafe {
+        kova_pty_pal_free(argv_buf)
+        kova_pal_free(cmd_c)
+        kova_pal_free(flag_c)
+        kova_pal_free(prog_c)
+    }
+    return actor
+}
 
 // Terminal Engine & UI Host C ABI (linked from kova_terminal.lib)
 extern "c" fn kova_pty_pal_calloc(nmemb: usize, size: usize) -> usize
@@ -199,7 +271,6 @@ fn xorshift64(mut x: u64) -> u64 {
     return x.wrapping_mul(0x2545f4914f6cdd1d)
 }
 
-@io
 fn write_str_to_buf(buf_ptr: usize, cap: usize, s: String) -> usize {
     let n_i64 = byte_len(s)
     if n_i64 <= 0 || buf_ptr == 0 || cap == 0 { return 0 }
@@ -214,7 +285,6 @@ fn write_str_to_buf(buf_ptr: usize, cap: usize, s: String) -> usize {
     return n
 }
 
-@io
 fn buf_append_lit(buf_ptr: usize, cap: usize, cur_len: usize, s: String) -> usize {
     let n_i64 = byte_len(s)
     if n_i64 <= 0 || buf_ptr == 0 || cur_len >= cap { return cur_len }
@@ -229,7 +299,6 @@ fn buf_append_lit(buf_ptr: usize, cap: usize, cur_len: usize, s: String) -> usiz
     return cur_len + n
 }
 
-@io
 fn buf_append_u64(buf_ptr: usize, cap: usize, cur_len: usize, val: u64) -> usize {
     if buf_ptr == 0 || cur_len >= cap { return cur_len }
     if val == 0 {
@@ -260,14 +329,12 @@ fn buf_append_u64(buf_ptr: usize, cap: usize, cur_len: usize, val: u64) -> usize
     return len
 }
 
-@io
 fn feed_lit(vt: usize, scratch: usize, s: String) -> bool {
     let n = write_str_to_buf(scratch, SCRATCH_CAP, s)
     if n == 0 { return true }
     return unsafe { kova_vt_session_feed(vt, scratch, n) }
 }
 
-@io
 fn write_report_string(path_cstr: usize, content: String) -> bool {
     if path_cstr == 0 { return true }
     let n_i64 = byte_len(content)
@@ -276,7 +343,7 @@ fn write_report_string(path_cstr: usize, content: String) -> bool {
     let buf = unsafe { kova_pty_pal_calloc(n + 1, 1) }
     if buf == 0 { return false }
     let written = write_str_to_buf(buf, n, content)
-    let ok = unsafe { kova_soak_write_file(path_cstr, buf, written) }
+    let ok = kova_soak_write_file(path_cstr, buf, written)
     unsafe { kova_pty_pal_free(buf) }
     return ok
 }
@@ -303,7 +370,6 @@ fn fmt_f64_3(v: f64) -> String {
     return sign + fmt_i64(whole) + "." + pad + fmt_i64(frac)
 }
 
-@io
 fn sort_u64_slice(ptr: usize, n: usize) -> void {
     // Simple shell sort — O(N log N) worst-case tiny for N <= 4096
     let mut gap = n / 2
@@ -325,7 +391,6 @@ fn sort_u64_slice(ptr: usize, n: usize) -> void {
     }
 }
 
-@io
 fn compute_percentiles(ring_ptr: usize, count: usize, scratch_sort: usize) -> (u64, u64) {
     if count == 0 { return (0, 0) }
     let n = if count < LAT_RING_CAP { count } else { LAT_RING_CAP }
@@ -344,7 +409,6 @@ fn compute_percentiles(ring_ptr: usize, count: usize, scratch_sort: usize) -> (u
     return (p50, p99)
 }
 
-@io
 fn run_one_soak_wave(
     wave_idx: u64,
     frame_seq: u64,
@@ -442,14 +506,14 @@ fn run_one_soak_wave(
         let _ = unsafe { kova_terminal_renderer_v2_set_quick_hints(renderer, hints) }
     }
 
-    let t0 = unsafe { kova_soak_now_us() }
+    let t0 = kova_soak_now_us()
     let ok_r = unsafe {
         kova_terminal_renderer_v2_render_incremental(
             renderer, dev, tex, atlas, vt, opts_ptr,
             now_ms, 50, frame_seq, frame_seq + 1, stats_ptr,
         )
     }
-    let t1 = unsafe { kova_soak_now_us() }
+    let t1 = kova_soak_now_us()
     render_us = if t1 >= t0 { t1 - t0 } else { 0 }
     if !ok_r {
         inv_fails = inv_fails + 1
@@ -544,7 +608,7 @@ fn run_one_soak_wave(
     // Wave 5: Real OS ConPTY / PTY Child Lifecycle Churn
     // ------------------------------------------------------------------------
     if do_pty_cycle {
-        let actor = unsafe { kova_soak_spawn_pty_child() }
+        let actor = kova_soak_spawn_pty_child()
         if actor == 0 {
             inv_fails = inv_fails + 1
         } else {
@@ -554,7 +618,7 @@ fn run_one_soak_wave(
             while tries < 25 {
                 let _ = unsafe { kova_pty_actor_pump(actor, 8192) }
                 if unsafe { kova_pty_actor_has_exited(actor, misc_buf) } { break }
-                unsafe { kova_soak_sleep_ms(4) }
+                kova_soak_sleep_ms(4)
                 tries = tries + 1
             }
             unsafe { kova_pty_actor_destroy(actor) }
@@ -575,7 +639,6 @@ fn run_one_soak_wave(
     return (r, inv_fails, pty_done, builtin.truncate[u32](render_us))
 }
 
-@io
 fn compute_linear_slope_mib_per_min(samples_ptr: usize, n: usize, use_private: bool) -> f64 {
     let mut cnt: i64 = 0
     let mut sum_x: f64 = 0.0
@@ -632,9 +695,9 @@ pub fn kova_soak_run(
     if warmup_s > 30 { warmup_s = 30 }
 
     println("=== Kova Terminal Complex Soak & Memory-Stability Gate ===")
-    println("  duration_sec=" + fmt_u64(dur_s as u64) +
-        " | sample_interval_sec=" + fmt_u64(intv_s as u64) +
-        " | warmup_sec=" + fmt_u64(warmup_s as u64) +
+    println("  duration_sec=" + fmt_u64(builtin.lossy_to[u64](dur_s)) +
+        " | sample_interval_sec=" + fmt_u64(builtin.lossy_to[u64](intv_s)) +
+        " | warmup_sec=" + fmt_u64(builtin.lossy_to[u64](warmup_s)) +
         " | seed=" + fmt_u64(seed) +
         " | skip_mux=" + (if skip_mux { "true" } else { "false" }))
 
@@ -730,10 +793,10 @@ pub fn kova_soak_run(
     // Restore canonical 120x36 size before timed soak begins
     let _ = unsafe { kova_vt_session_resize(vt, 120, 36) }
 
-    let start_us = unsafe { kova_soak_now_us() }
-    let dur_us: u64 = (dur_s as u64) * 1000000
-    let warmup_us: u64 = (warmup_s as u64) * 1000000
-    let intv_us: u64 = (intv_s as u64) * 1000000
+    let start_us = kova_soak_now_us()
+    let dur_us: u64 = builtin.lossy_to[u64](dur_s) * 1000000
+    let warmup_us: u64 = builtin.lossy_to[u64](warmup_s) * 1000000
+    let intv_us: u64 = builtin.lossy_to[u64](intv_s) * 1000000
 
     let mut next_sample_us: u64 = 0
     let mut next_pty_us: u64 = 500000
@@ -757,7 +820,7 @@ pub fn kova_soak_run(
     let mut max_steady_usr_delta: i64 = 0
 
     while true {
-        let now_us = unsafe { kova_soak_now_us() }
+        let now_us = kova_soak_now_us()
         let elapsed_us = if now_us >= start_us { now_us - start_us } else { 0 }
         let do_pty = elapsed_us >= next_pty_us
         if do_pty { next_pty_us = elapsed_us + 750000 }
@@ -782,12 +845,12 @@ pub fn kova_soak_run(
         if kb > max_kitty_bytes { max_kitty_bytes = kb }
         if gn > max_grapheme_slots { max_grapheme_slots = gn }
 
-        let post_us = unsafe { kova_soak_now_us() }
+        let post_us = kova_soak_now_us()
         let post_elapsed_us = if post_us >= start_us { post_us - start_us } else { 0 }
         let done_now = post_elapsed_us >= dur_us
 
         if post_elapsed_us >= next_sample_us || done_now {
-            if unsafe { kova_soak_sample_os_metrics(metrics_ptr) } {
+            if kova_soak_sample_os_metrics(metrics_ptr) {
                 let m = unsafe { ptr_load[SoakOsMetricsC](builtin.bitcast[i64](metrics_ptr), 0) }
                 let (p50_us, p99_us) = compute_percentiles(lat_ring, lat_count, lat_sort)
                 let steady = post_elapsed_us >= warmup_us
@@ -802,9 +865,9 @@ pub fn kova_soak_run(
                     }
                     let drss = builtin.bitcast[i64](m.rss_bytes) - builtin.bitcast[i64](base_rss)
                     let dpriv = builtin.bitcast[i64](m.private_bytes) - builtin.bitcast[i64](base_priv)
-                    let dhnd = (m.handle_count as i64) - (base_handles as i64)
-                    let dgdi = (m.gdi_objects as i64) - (base_gdi as i64)
-                    let dusr = (m.user_objects as i64) - (base_user as i64)
+                    let dhnd = (m.handle_count as i64) - builtin.lossy_to[i64](base_handles)
+                    let dgdi = (m.gdi_objects as i64) - builtin.lossy_to[i64](base_gdi)
+                    let dusr = (m.user_objects as i64) - builtin.lossy_to[i64](base_user)
                     if drss > max_steady_rss_delta { max_steady_rss_delta = drss }
                     if dpriv > max_steady_priv_delta { max_steady_priv_delta = dpriv }
                     if dhnd > max_steady_hnd_delta { max_steady_hnd_delta = dhnd }
@@ -850,7 +913,7 @@ pub fn kova_soak_run(
                     " | usr=" + fmt_u64(m.user_objects as u64) +
                     " | p99=" + fmt_f64_3(p99_ms) + " ms" +
                     " | kitty=" + fmt_u64(kb / 1024) + " KiB" +
-                    " | graph=" + fmt_u64(gn as u64) +
+                    " | graph=" + fmt_u64(builtin.lossy_to[u64](gn)) +
                     (if steady { " [steady]" } else { " [warmup]" }))
             }
             next_sample_us = post_elapsed_us + intv_us
@@ -912,7 +975,7 @@ pub fn kova_soak_run(
 
     println("--- Soak Stability Gate Verdicts ---")
     println("  1. zero_crash_and_invariants : inv_fails=" + fmt_u64(inv_fails) +
-        ", max_kitty=" + fmt_u64(max_kitty_bytes) + "B, max_graph=" + fmt_u64(max_grapheme_slots as u64) +
+        ", max_kitty=" + fmt_u64(max_kitty_bytes) + "B, max_graph=" + fmt_u64(builtin.lossy_to[u64](max_grapheme_slots)) +
         (if g1 { " [PASS]" } else { " [FAIL]" }))
     println("  2. steady_memory_delta       : rss_delta=" + fmt_f64_2(steady_rss_delta_mib) +
         " MiB, priv_delta=" + fmt_f64_2(steady_priv_delta_mib) + " MiB (gate <= 32.00 MiB)" +
@@ -929,7 +992,7 @@ pub fn kova_soak_run(
     println("  6. render_p99_latency        : p50=" + fmt_f64_3(final_p50_ms) +
         " ms, p99=" + fmt_f64_3(final_p99_ms) + " ms (gate <= 8.330 ms)" +
         (if g6 { " [PASS]" } else { " [FAIL]" }))
-    println("SOAK GATES: " + fmt_u64(passed_gates as u64) + "/6 " + (if passed_gates == 6 { "PASS" } else { "FAIL" }))
+    println("SOAK GATES: " + fmt_u64(builtin.lossy_to[u64](passed_gates)) + "/6 " + (if passed_gates == 6 { "PASS" } else { "FAIL" }))
 
     // Optional CSV report export
     if csv_path_cstr != 0 {
@@ -951,19 +1014,19 @@ pub fn kova_soak_run(
     // Optional JSON report export
     if json_path_cstr != 0 {
         let mut js = "{\n"
-        js = js + "  \"duration_sec\": " + fmt_u64(dur_s as u64) + ",\n"
-        js = js + "  \"sample_interval_sec\": " + fmt_u64(intv_s as u64) + ",\n"
-        js = js + "  \"warmup_sec\": " + fmt_u64(warmup_s as u64) + ",\n"
+        js = js + "  \"duration_sec\": " + fmt_u64(builtin.lossy_to[u64](dur_s)) + ",\n"
+        js = js + "  \"sample_interval_sec\": " + fmt_u64(builtin.lossy_to[u64](intv_s)) + ",\n"
+        js = js + "  \"warmup_sec\": " + fmt_u64(builtin.lossy_to[u64](warmup_s)) + ",\n"
         js = js + "  \"seed\": " + fmt_u64(seed) + ",\n"
         js = js + "  \"total_waves\": " + fmt_u64(waves) + ",\n"
         js = js + "  \"total_pty_cycles\": " + fmt_u64(pty_cycles) + ",\n"
-        js = js + "  \"passed_gates\": " + fmt_u64(passed_gates as u64) + ",\n"
+        js = js + "  \"passed_gates\": " + fmt_u64(builtin.lossy_to[u64](passed_gates)) + ",\n"
         js = js + "  \"total_gates\": 6,\n"
         js = js + "  \"all_passed\": " + (if passed_gates == 6 { "true" } else { "false" }) + ",\n"
         js = js + "  \"metrics\": {\n"
         js = js + "    \"invariant_failures\": " + fmt_u64(inv_fails) + ",\n"
         js = js + "    \"max_kitty_bytes\": " + fmt_u64(max_kitty_bytes) + ",\n"
-        js = js + "    \"max_grapheme_slots\": " + fmt_u64(max_grapheme_slots as u64) + ",\n"
+        js = js + "    \"max_grapheme_slots\": " + fmt_u64(builtin.lossy_to[u64](max_grapheme_slots)) + ",\n"
         js = js + "    \"steady_rss_delta_mib\": " + fmt_f64_3(steady_rss_delta_mib) + ",\n"
         js = js + "    \"steady_private_delta_mib\": " + fmt_f64_3(steady_priv_delta_mib) + ",\n"
         js = js + "    \"rss_slope_mib_per_min\": " + fmt_f64_3(rss_slope) + ",\n"
@@ -982,7 +1045,7 @@ pub fn kova_soak_run(
         js = js + "    \"steady_gdi_user_delta\": " + (if g5 { "true" } else { "false" }) + ",\n"
         js = js + "    \"render_p99_latency\": " + (if g6 { "true" } else { "false" }) + "\n"
         js = js + "  },\n"
-        js = js + "  \"sample_count\": " + fmt_u64(sample_count as u64) + "\n"
+        js = js + "  \"sample_count\": " + fmt_u64(builtin.lossy_to[u64](sample_count)) + "\n"
         js = js + "}\n"
         let _ = write_report_string(json_path_cstr, js)
     }
@@ -1014,4 +1077,121 @@ pub fn kova_soak_run(
     }
 
     return if passed_gates == 6 { 0 } else { 1 }
+}
+
+fn parse_u64_auto(s: String) -> u64 {
+    let n = byte_len(s)
+    if n <= 0 { return 0 }
+    if n > 2 && byte_at(s, 0) == 48 && (byte_at(s, 1) == 120 || byte_at(s, 1) == 88) {
+        let mut v: u64 = 0
+        let mut i: i64 = 2
+        while i < n {
+            let c = byte_at(s, i)
+            let d: u64 = if c >= 48 && c <= 57 {
+                builtin.lossy_to[u64](c - 48)
+            } else if c >= 97 && c <= 102 {
+                builtin.lossy_to[u64](10 + c - 97)
+            } else if c >= 65 && c <= 70 {
+                builtin.lossy_to[u64](10 + c - 65)
+            } else {
+                break
+            }
+            v = (v << 4) | d
+            i += 1
+        }
+        return v
+    }
+    let mut v: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { break }
+        v = v * 10 + (builtin.lossy_to[u64](c - 48))
+        i += 1
+    }
+    return v
+}
+
+fn soak_starts_with(s: String, prefix: String) -> bool {
+    let sl = byte_len(s)
+    let pl = byte_len(prefix)
+    if pl > sl { return false }
+    let mut i: i64 = 0
+    while i < pl {
+        if byte_at(s, i) != byte_at(prefix, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn print_soak_usage() {
+    println("Usage: kova_terminal_soak_tests [options]")
+    println("  --duration-sec=<N>         Soak duration in seconds (default: 2)")
+    println("  --sample-interval-sec=<N>  Sampling period in seconds (default: 5, clamped to 1 if duration < 10)")
+    println("  --seed=<u64>               Deterministic PRNG seed (default: 0x50A4C0DE)")
+    println("  --report-csv=<path>        Export per-sample telemetry CSV")
+    println("  --report-json=<path>       Export final gate summary JSON")
+    println("  --skip-mux                 Skip optional mux child probe")
+}
+
+fn main() {
+    let args = current_args()
+    defer args.destroy()
+    let mut duration_sec: u32 = 2
+    let mut sample_interval_sec: u32 = 5
+    let mut seed: u64 = 0x50A4C0DE
+    let mut skip_mux = false
+    let mut csv_path = ""
+    let mut json_path = ""
+
+    let mut i: i64 = 1
+    while i < args.len() {
+        let a = args.get(i) ?? ""
+        if a == "--help" || a == "-h" {
+            print_soak_usage()
+            exit(0)
+        } else if a == "--skip-mux" {
+            skip_mux = true
+        } else if soak_starts_with(a, "--pty-child=") {
+            // Consumed on Windows when spawning ConPTY child
+        } else if soak_starts_with(a, "--duration-sec=") {
+            duration_sec = builtin.lossy_to[u32](parse_u64_auto(a[15..byte_len(a)] + ""))
+        } else if a == "--duration-sec" && (i + 1) < args.len() {
+            i += 1
+            duration_sec = builtin.lossy_to[u32](parse_u64_auto(args.get(i) ?? "2"))
+        } else if soak_starts_with(a, "--sample-interval-sec=") {
+            sample_interval_sec = builtin.lossy_to[u32](parse_u64_auto(a[22..byte_len(a)] + ""))
+        } else if a == "--sample-interval-sec" && (i + 1) < args.len() {
+            i += 1
+            sample_interval_sec = builtin.lossy_to[u32](parse_u64_auto(args.get(i) ?? "5"))
+        } else if soak_starts_with(a, "--seed=") {
+            seed = parse_u64_auto(a[7..byte_len(a)] + "")
+        } else if a == "--seed" && (i + 1) < args.len() {
+            i += 1
+            seed = parse_u64_auto(args.get(i) ?? "0")
+        } else if soak_starts_with(a, "--report-csv=") {
+            csv_path = a[13..byte_len(a)] + ""
+        } else if a == "--report-csv" && (i + 1) < args.len() {
+            i += 1
+            csv_path = args.get(i) ?? ""
+        } else if soak_starts_with(a, "--report-json=") {
+            json_path = a[14..byte_len(a)] + ""
+        } else if a == "--report-json" && (i + 1) < args.len() {
+            i += 1
+            json_path = args.get(i) ?? ""
+        } else {
+            println("Unknown option: " + a)
+            print_soak_usage()
+            exit(2)
+        }
+        i += 1
+    }
+
+    let z: usize = 0
+    let csv_c: usize = if byte_len(csv_path) > 0 { alloc_cstr(csv_path) } else { z }
+    let json_c: usize = if byte_len(json_path) > 0 { alloc_cstr(json_path) } else { z }
+    let rc = kova_soak_run(duration_sec, sample_interval_sec, seed, skip_mux, csv_c, json_c)
+    if csv_c != 0 { unsafe { kova_pal_free(csv_c) } }
+    if json_c != 0 { unsafe { kova_pal_free(json_c) } }
+    exit(builtin.lossy_to[i64](rc))
 }

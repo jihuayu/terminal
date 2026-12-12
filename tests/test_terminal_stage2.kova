@@ -1,0 +1,905 @@
+//! Pure-Kova Stage 2 End-to-End VT/PTY Daily-Driver, Dirty-Row GPU Renderer, Reflow, Search & Blocks Suite (TERMINA-35).
+//! Migrated from `tests/test_terminal_stage2.cpp` (KOV-1004..1006, 1008..1010, 1468) with 0 C/C++.
+
+package tests.test_terminal_stage2
+
+import std.fmt.{fmt_i64}
+import std.process.{current_args, exit}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    alloc_cstr, cstr_to_string, kova_pal_calloc, kova_pal_free, kova_pal_monotonic_ns,
+    kova_pal_sleep_ms, ptr_to_string_len, sb_byte, sb_finish, sb_new, sb_str,
+}
+import x.terminal.testing.os_test_metrics.{resolve_sibling_exe}
+import x.terminal.testing.vt_test_abi.{
+    GpuTextureHandleC, MOUSE_ACT_PRESS, MOUSE_ACT_RELEASE, MOUSE_ACT_WHEEL_UP,
+    PTY_BACKEND_LINUX_OPENPTY, PTY_BACKEND_MACOS_OPENPTY, PTY_BACKEND_WINDOWS_CONPTY,
+    SEARCH_CANCELED, SEARCH_COMPLETED, SEARCH_RUNNING, SHELL_PHASE_COMMAND_IDLE,
+    SHELL_PHASE_RAW_FALLBACK, TerminalRenderOptsC, TerminalRenderV2StatsC, UiRectC, VtCellC,
+    VtSearchMatchC, bufs_equal, cell_at, check, feed_str, kova_glyph_atlas_create,
+    kova_glyph_atlas_destroy, kova_gpu_device_create_for_host, kova_gpu_device_destroy,
+    kova_gpu_texture_create, kova_gpu_texture_readback_rgba, kova_pty_actor_destroy,
+    kova_pty_actor_has_exited, kova_pty_actor_is_echo_enabled, kova_pty_actor_pump,
+    kova_pty_actor_spawn, kova_pty_actor_vt_session, kova_pty_actor_write, kova_pty_pal_calloc,
+    kova_pty_pal_free, kova_pty_platform_backend_kind, kova_terminal_detect_url_at,
+    kova_terminal_hit_test_cell, kova_terminal_ime_anchor_rect, kova_terminal_project_a11y_row,
+    kova_terminal_render_to_texture, kova_terminal_renderer_v2_create,
+    kova_terminal_renderer_v2_destroy, kova_terminal_renderer_v2_render_incremental,
+    kova_terminal_set_ime_preedit, kova_ui_host_create, kova_ui_host_destroy,
+    kova_vt_search_cancel, kova_vt_search_create, kova_vt_search_destroy, kova_vt_search_get_match,
+    kova_vt_search_match_count, kova_vt_search_status, kova_vt_search_tick,
+    kova_vt_session_block_count, kova_vt_session_blocked_effects_count,
+    kova_vt_session_can_use_native_editor, kova_vt_session_cell_hyperlink, kova_vt_session_create,
+    kova_vt_session_current_cwd, kova_vt_session_destroy, kova_vt_session_encode_focus,
+    kova_vt_session_encode_key, kova_vt_session_encode_mouse_sgr, kova_vt_session_encode_paste,
+    kova_vt_session_feed, kova_vt_session_get_block, kova_vt_session_get_tracked_selection,
+    kova_vt_session_idle_compress_scrollback, kova_vt_session_last_authorized_clipboard,
+    kova_vt_session_read_scrollback_row, kova_vt_session_resize, kova_vt_session_set_block_collapsed,
+    kova_vt_session_set_clock_ms, kova_vt_session_set_scrollback_budget,
+    kova_vt_session_set_shell_integration, kova_vt_session_set_tracked_selection,
+    kova_vt_session_shell_phase, read_row_cells_buf, read_row_text, scrollback_stats,
+    snapshot_state, str_to_cbuf,
+}
+
+fn pad2(n: i64) -> String {
+    if n < 10 { return "0" + fmt_i64(n) }
+    return fmt_i64(n)
+}
+
+fn pad3(n: i64) -> String {
+    if n < 10 { return "00" + fmt_i64(n) }
+    if n < 100 { return "0" + fmt_i64(n) }
+    return fmt_i64(n)
+}
+
+fn resolve_pty_child_arg() -> String {
+    let args = current_args()
+    let argv0 = if args.len() > 0 { args.get(0) ?? "" } else { "" }
+    let mut child = ""
+    let mut i: i64 = 1
+    while i < args.len() {
+        let a = args.get(i) ?? ""
+        if byte_len(a) > 12 && (a[0..12] + "") == "--pty-child=" {
+            child = a[12..byte_len(a)] + ""
+        }
+        i += 1
+    }
+    args.destroy()
+    if byte_len(child) == 0 {
+        child = resolve_sibling_exe(argv0, "kova_terminal_pty_test_child")
+    }
+    return child
+}
+
+// 1. KOV-1004: Real PTY DSR (\x1b[6n) single-reply roundtrip + SGR 1006 mouse/focus/paste/key encoders
+fn test_pty_dsr_reply_and_owner_encoders() {
+    let backend = unsafe { kova_pty_platform_backend_kind() }
+    check(
+        backend == PTY_BACKEND_LINUX_OPENPTY ||
+            backend == PTY_BACKEND_MACOS_OPENPTY ||
+            backend == PTY_BACKEND_WINDOWS_CONPTY,
+        "recognized cross-platform PTY backend",
+    )
+
+    let s = unsafe { kova_vt_session_create(80, 24) }
+    let buf = unsafe { kova_pal_calloc(128, 1) }
+    check(unsafe { kova_vt_session_encode_mouse_sgr(s, 0, MOUSE_ACT_PRESS, 9, 4, 0, buf, 128) } == 0, "mouse silent when ?1006l")
+    check(unsafe { kova_vt_session_encode_focus(s, true, buf, 128) } == 0, "focus silent when ?1004l")
+
+    feed_str(s, "\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?1h")
+    let m_len = unsafe { kova_vt_session_encode_mouse_sgr(s, 0, MOUSE_ACT_PRESS, 9, 4, 0, buf, 128) }
+    check(ptr_to_string_len(buf, m_len) == "\x1b[<0;10;5M", "SGR 1006 press 1-based encoding")
+    let rel_len = unsafe { kova_vt_session_encode_mouse_sgr(s, 0, MOUSE_ACT_RELEASE, 9, 4, 0, buf, 128) }
+    check(ptr_to_string_len(buf, rel_len) == "\x1b[<0;10;5m", "SGR 1006 release encoding")
+    let wh_len = unsafe { kova_vt_session_encode_mouse_sgr(s, 0, MOUSE_ACT_WHEEL_UP, 3, 2, 0, buf, 128) }
+    check(ptr_to_string_len(buf, wh_len) == "\x1b[<64;4;3M", "SGR 1006 wheel up encoding")
+
+    let f_len = unsafe { kova_vt_session_encode_focus(s, true, buf, 128) }
+    check(f_len == 3 && ptr_to_string_len(buf, f_len) == "\x1b[I", "focus-in encoded")
+    let k_len = unsafe { kova_vt_session_encode_key(s, 0x11000b, 0x02, buf, 128) }
+    check(ptr_to_string_len(buf, k_len) == "\x1b[1;5C", "Ctrl+ArrowRight xterm modifier encoding")
+
+    let (up_p, up_l) = str_to_cbuf("你好\x1b[201~;rm")
+    let p_len = unsafe { kova_vt_session_encode_paste(s, up_p, up_l, buf, 128) }
+    unsafe { kova_pty_pal_free(up_p) }
+    check(ptr_to_string_len(buf, p_len) == "\x1b[200~你好[201~;rm\x1b[201~", "UTF-8 bracketed paste strips ESC breakout")
+    unsafe {
+        kova_pal_free(buf)
+        kova_vt_session_destroy(s)
+    }
+
+    let is_win = backend == PTY_BACKEND_WINDOWS_CONPTY
+    let mut actor: usize = 0
+    if is_win {
+        let child = resolve_pty_child_arg()
+        let p_c = alloc_cstr(child)
+        let m_c = alloc_cstr("dsr")
+        let argv_b = unsafe { kova_pal_calloc(3, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 0, p_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 1, m_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 2, 0)
+        }
+        actor = unsafe { kova_pty_actor_spawn(p_c, argv_b, 80, 24, 4096) }
+        unsafe {
+            kova_pal_free(argv_b)
+            kova_pal_free(m_c)
+            kova_pal_free(p_c)
+        }
+    } else {
+        let p_c = alloc_cstr("/bin/sh")
+        let f_c = alloc_cstr("-c")
+        let s_c = alloc_cstr("stty -echo raw; printf 'HI\\033[6n'; dd bs=1 count=6 2>/dev/null | tr '\\033' '^'; printf '\\r\\n'")
+        let argv_b = unsafe { kova_pal_calloc(4, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 0, p_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 1, f_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 2, s_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 3, 0)
+        }
+        actor = unsafe { kova_pty_actor_spawn(p_c, argv_b, 80, 24, 4096) }
+        unsafe {
+            kova_pal_free(argv_b)
+            kova_pal_free(s_c)
+            kova_pal_free(f_c)
+            kova_pal_free(p_c)
+        }
+    }
+    check(actor != 0, "spawn real PTY for DSR query roundtrip")
+
+    let ec_box = unsafe { kova_pal_calloc(1, 8) }
+    unsafe { ptr_store[i32](builtin.bitcast[i64](ec_box), 0, -1) }
+    let deadline = unsafe { kova_pal_monotonic_ns() } + 5000000000
+    while unsafe { kova_pal_monotonic_ns() } < deadline {
+        let _ = unsafe { kova_pty_actor_pump(actor, 64) }
+        if unsafe { kova_pty_actor_has_exited(actor, ec_box) } {
+            let mut d = 0
+            while d < 4 {
+                let _ = unsafe { kova_pty_actor_pump(actor, 512) }
+                d += 1
+            }
+            break
+        }
+        unsafe { kova_pal_sleep_ms(10) }
+    }
+    let ec = unsafe { ptr_load[i32](builtin.bitcast[i64](ec_box), 0) }
+    unsafe { kova_pal_free(ec_box) }
+    check(ec == 0, "DSR child exited cleanly with 0")
+    let row0_txt = read_row_text(unsafe { kova_pty_actor_vt_session(actor) }, 0)
+    check(row0_txt == "HI^[1;3R", "PTY received single exact DSR cursor position reply \\x1b[1;3R")
+    unsafe { kova_pty_actor_destroy(actor) }
+}
+
+// 2. KOV-1008: Dual-budget scrollback, idle compression, column-reflow selection, cancelable search & OSC fuzz
+fn test_scrollback_reflow_search_and_osc_security() {
+    let s = unsafe { kova_vt_session_create(40, 5) }
+    check(unsafe { kova_vt_session_set_scrollback_budget(s, 50, 6400) }, "set dual scrollback budget")
+
+    let mut i: i64 = 0
+    while i < 30 {
+        feed_str(s, "LOG_" + pad2(i) + "_ target_你好\r\n")
+        i += 1
+    }
+
+    let sb1 = scrollback_stats(s)
+    check(sb1.active_lines == 10 && sb1.active_bytes <= 6400 && sb1.evicted_lines >= 15, "byte budget enforced")
+
+    let saved = unsafe { kova_vt_session_idle_compress_scrollback(s) }
+    check(saved > 1000, "idle RLE compression significantly reduced scrollback RAM")
+    let sb2 = scrollback_stats(s)
+    check(sb2.compressed_lines == 10, "all 10 scrollback lines compressed")
+
+    let sb_row = unsafe { kova_pty_pal_calloc(40, builtin.bitcast[usize](sizeof[VtCellC]())) }
+    check(
+        unsafe { kova_vt_session_read_scrollback_row(s, 0, sb_row, 40) } &&
+            cell_at(sb_row, 0).codepoint == 76 &&
+            cell_at(sb_row, 1).codepoint == 79 &&
+            cell_at(sb_row, 2).codepoint == 71,
+        "compressed scrollback row materializes losslessly",
+    )
+    unsafe { kova_pty_pal_free(sb_row) }
+
+    let (nh_p, nh_l) = str_to_cbuf("你好")
+    let canceled_q = unsafe { kova_vt_search_create(s, nh_p, nh_l) }
+    check(canceled_q != 0, "create incremental search")
+    check(unsafe { kova_vt_search_tick(canceled_q, 3) } == SEARCH_RUNNING, "chunked search yields RUNNING")
+    unsafe { kova_vt_search_cancel(canceled_q) }
+    check(unsafe { kova_vt_search_status(canceled_q) } == SEARCH_CANCELED, "search canceled cleanly mid-scan")
+    unsafe { kova_vt_search_destroy(canceled_q) }
+
+    let full_q = unsafe { kova_vt_search_create(s, nh_p, nh_l) }
+    while unsafe { kova_vt_search_tick(full_q, 4) } == SEARCH_RUNNING {}
+    check(
+        unsafe { kova_vt_search_status(full_q) } == SEARCH_COMPLETED &&
+            unsafe { kova_vt_search_match_count(full_q) } >= 14,
+        "incremental search matched UTF-8 CJK across compressed scrollback & viewport",
+    )
+    unsafe {
+        kova_vt_search_destroy(full_q)
+        kova_pty_pal_free(nh_p)
+        kova_vt_session_destroy(s)
+    }
+
+    let rf = unsafe { kova_vt_session_create(80, 8) }
+    feed_str(rf, "01234567890123456789012345678901234567890123456789TOKEN_HERE")
+    check(unsafe { kova_vt_session_set_tracked_selection(rf, 0, 50, 0, 60) }, "track selection on cols 50..60")
+
+    check(unsafe { kova_vt_session_resize(rf, 40, 8) }, "resize down to 40 cols")
+    let sel_box = unsafe { kova_pal_calloc(4, 4) }
+    let sr_p = sel_box
+    let sc_p = sel_box.wrapping_add(4)
+    let er_p = sel_box.wrapping_add(8)
+    let ec_p = sel_box.wrapping_add(12)
+    check(unsafe { kova_vt_session_get_tracked_selection(rf, sr_p, sc_p, er_p, ec_p) }, "get reflowed selection")
+    check(
+        unsafe { ptr_load[u32](builtin.bitcast[i64](sr_p), 0) } == 1 &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](sc_p), 0) } == 10 &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](er_p), 0) } == 1 &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](ec_p), 0) } == 20,
+        "selection reflowed onto row 1 cols 10..20",
+    )
+
+    check(unsafe { kova_vt_session_resize(rf, 80, 8) }, "resize back to 80 cols")
+    check(
+        unsafe { kova_vt_session_get_tracked_selection(rf, sr_p, sc_p, er_p, ec_p) } &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](sr_p), 0) } == 0 &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](sc_p), 0) } == 50 &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](er_p), 0) } == 0 &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](ec_p), 0) } == 60,
+        "selection unwrapped back to row 0 cols 50..60",
+    )
+    unsafe { kova_pal_free(sel_box) }
+
+    feed_str(
+        rf,
+        "\x1b]52;c;SGVsbG8=\x07\x1b]52;c;?\x07\x1b]8;;javascript:alert(1)\x07XSS\x1b]8;;\x07 \x1b]8;;https://kova.dev/docs\x07DOCS\x1b]8;;\x07",
+    )
+    let giant_len: usize = 6 + 100000 + 1
+    let giant = unsafe { kova_pal_calloc(giant_len + 1, 1) }
+    unsafe {
+        ptr_store[u8](builtin.bitcast[i64](giant), 0, 0x1b)
+        ptr_store[u8](builtin.bitcast[i64](giant), 1, 93)
+        ptr_store[u8](builtin.bitcast[i64](giant), 2, 57)
+        ptr_store[u8](builtin.bitcast[i64](giant), 3, 57)
+        ptr_store[u8](builtin.bitcast[i64](giant), 4, 57)
+        ptr_store[u8](builtin.bitcast[i64](giant), 5, 59)
+    }
+    let mut gi: i64 = 0
+    while gi < 100000 {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](giant), 6 + gi, 65) }
+        gi += 1
+    }
+    unsafe { ptr_store[u8](builtin.bitcast[i64](giant), 100006, 7) }
+    check(unsafe { kova_vt_session_feed(rf, giant, giant_len) }, "feed 100 KB malicious OSC payload")
+    unsafe { kova_pal_free(giant) }
+
+    let clip_buf = unsafe { kova_pal_calloc(64, 1) }
+    check(unsafe { kova_vt_session_last_authorized_clipboard(rf, clip_buf, 32) } == 0, "OSC 52 write rejected by default")
+    check(unsafe { kova_vt_session_blocked_effects_count(rf) } == 4, "all 4 malicious OSC payloads blocked")
+    check(
+        unsafe { kova_vt_session_cell_hyperlink(rf, 64, 0, clip_buf, 64) } > 0 &&
+            cstr_to_string(clip_buf) == "https://kova.dev/docs",
+        "whitelisted https:// OSC 8 hyperlink preserved",
+    )
+    unsafe {
+        kova_pal_free(clip_buf)
+        kova_vt_session_destroy(rf)
+    }
+}
+
+// 3. KOV-1005: Dirty-row incremental GPU repaint pixel-identical to full repaint + DEC 2026
+fn test_incremental_dirty_row_renderer_and_dec2026() {
+    let host = unsafe { kova_ui_host_create(640.0, 360.0) }
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    let atlas = unsafe { kova_glyph_atlas_create(512, 512) }
+
+    let t_sz = builtin.bitcast[usize](sizeof[GpuTextureHandleC]())
+    let t_box = unsafe { kova_pal_calloc(2, t_sz) }
+    check(unsafe { kova_gpu_texture_create(dev, 360, 220, t_box) }, "create inc tex")
+    check(unsafe { kova_gpu_texture_create(dev, 360, 220, t_box.wrapping_add(t_sz)) }, "create full tex")
+    let tex_inc = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](t_box), 0) }
+    let tex_full = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](t_box.wrapping_add(t_sz)), 0) }
+    unsafe { kova_pal_free(t_box) }
+
+    let s = unsafe { kova_vt_session_create(40, 10) }
+    feed_str(s, "\x1b[44;97m KOVA V2 \x1b[0m\r\nrow1 static\r\nrow2 static\r\nrow3 old")
+
+    let opts_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](
+            builtin.bitcast[i64](opts_p),
+            0,
+            TerminalRenderOptsC {
+                cell_width_px: 8.0,
+                cell_height_px: 20.0,
+                font_size_px: 12.0,
+                padding_px: 6.0,
+                sel_start_col: -1,
+                sel_start_row: -1,
+                sel_end_col: -1,
+                sel_end_row: -1,
+            },
+        )
+    }
+    let r2 = unsafe { kova_terminal_renderer_v2_create() }
+    let st_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
+
+    check(
+        unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s, opts_p, 1000, 100, 0, 1, st_p) },
+        "frame 1 initial render",
+    )
+    let st1 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }
+    check(st1.dirty_rows_painted == 10 && !st1.skipped_idle, "frame 1 painted all 10 rows")
+
+    check(
+        unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s, opts_p, 1016, 100, 1, 2, st_p) },
+        "frame 2 idle render",
+    )
+    let st2 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }
+    check(st2.skipped_idle && st2.dirty_rows_painted == 0 && st2.glyph_draws == 0, "idle terminal zero GPU draws")
+
+    unsafe { kova_vt_session_set_clock_ms(s, 2000) }
+    feed_str(s, "\x1b[?2026h\x1b[4;1H\x1b[32mROW3_UPDATED_你好\x1b[0m\x1b[K")
+    check(
+        unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s, opts_p, 2040, 100, 2, 3, st_p) },
+        "frame 3 during DEC 2026 hold",
+    )
+    let st3 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }
+    check(st3.held_by_sync_2026 && st3.dirty_rows_painted == 0, "DEC 2026 holds mid-update frame")
+
+    check(
+        unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s, opts_p, 2125, 100, 2, 3, st_p) },
+        "frame 4 after DEC 2026 timeout",
+    )
+    let st4 = unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }
+    check(!st4.held_by_sync_2026 && st4.dirty_rows_painted == 1, "DEC 2026 timeout repainted 1 dirty row")
+
+    feed_str(s, "\x1b[?25l")
+    check(
+        unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s, opts_p, 2600, 100, 3, 4, st_p) } &&
+            unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }.dirty_rows_painted == 1,
+        "cursor blink off repaints only cursor row",
+    )
+    feed_str(s, "\x1b[?25h")
+    check(
+        unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s, opts_p, 3100, 100, 4, 5, st_p) } &&
+            unsafe { ptr_load[TerminalRenderV2StatsC](builtin.bitcast[i64](st_p), 0) }.dirty_rows_painted == 1,
+        "cursor blink on repaints only cursor row",
+    )
+
+    check(unsafe { kova_terminal_render_to_texture(dev, tex_full, atlas, s, opts_p, 0) }, "full reference render")
+    let px_bytes: usize = 360 * 220 * 4
+    let rgba_inc = unsafe { kova_pal_calloc(px_bytes, 1) }
+    let rgba_full = unsafe { kova_pal_calloc(px_bytes, 1) }
+    check(
+        unsafe { kova_gpu_texture_readback_rgba(dev, tex_inc, rgba_inc, px_bytes) } &&
+            unsafe { kova_gpu_texture_readback_rgba(dev, tex_full, rgba_full, px_bytes) },
+        "readback both textures",
+    )
+    check(bufs_equal(rgba_inc, rgba_full, px_bytes), "incremental dirty-row texture is pixel-identical to full repaint")
+
+    unsafe {
+        kova_pal_free(rgba_inc)
+        kova_pal_free(rgba_full)
+        kova_pal_free(st_p)
+        kova_pal_free(opts_p)
+        kova_terminal_renderer_v2_destroy(r2)
+        kova_vt_session_destroy(s)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+    }
+}
+
+// 4. KOV-1009: Layout cell hit-test, URL detection, Chinese IME preedit & on-demand virtual a11y
+fn test_layout_hit_test_url_ime_and_a11y() {
+    let bounds = UiRectC { x: 20.0, y: 40.0, w: 400.0, h: 300.0 }
+    let clip = UiRectC { x: 0.0, y: 0.0, w: 200.0, h: 300.0 }
+    let out_box = unsafe { kova_pal_calloc(3, 8) }
+    let col_p = out_box
+    let row_p = out_box.wrapping_add(8)
+    let rh_p = out_box.wrapping_add(16)
+    check(
+        unsafe { kova_terminal_hit_test_cell(bounds, clip, 6.0, 8.0, 17.0, 80, 24, 47.0, 65.0, col_p, row_p, rh_p) },
+        "hit-test inside clipped TerminalView",
+    )
+    check(
+        unsafe { ptr_load[u32](builtin.bitcast[i64](col_p), 0) } == 2 &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](row_p), 0) } == 1 &&
+            unsafe { ptr_load[bool](builtin.bitcast[i64](rh_p), 0) },
+        "accurate cell col/row/right-half mapping",
+    )
+    check(
+        !unsafe { kova_terminal_hit_test_cell(bounds, clip, 6.0, 8.0, 17.0, 80, 24, 240.0, 65.0, col_p, row_p, rh_p) },
+        "clipped point rejected",
+    )
+    unsafe { kova_pal_free(out_box) }
+
+    let s = unsafe { kova_vt_session_create(60, 6) }
+    let content = "See (https://github.com/kova-pl/ui/pull/193). 你好"
+    feed_str(s, content)
+
+    let url_buf = unsafe { kova_pal_calloc(128, 1) }
+    check(
+        unsafe { kova_terminal_detect_url_at(s, 12, 0, url_buf, 128) } > 0 &&
+            cstr_to_string(url_buf) == "https://github.com/kova-pl/ui/pull/193",
+        "detected inline HTTPS URL while stripping parens and period",
+    )
+    unsafe { kova_pal_free(url_buf) }
+
+    let a11y = read_row_text(s, 0)
+    check(a11y == content, "on-demand virtual a11y projected exact UTF-8 + CJK visible row")
+
+    let (ime_p, ime_l) = str_to_cbuf("zhong'wen")
+    check(unsafe { kova_terminal_set_ime_preedit(s, ime_p, ime_l) }, "set IME preedit")
+    unsafe { kova_pty_pal_free(ime_p) }
+
+    let rect_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[UiRectC]())) }
+    check(unsafe { kova_terminal_ime_anchor_rect(s, bounds, 6.0, 8.0, 17.0, rect_p) }, "ime anchor rect")
+    let ime_rect = unsafe { ptr_load[UiRectC](builtin.bitcast[i64](rect_p), 0) }
+    unsafe {
+        kova_pal_free(rect_p)
+        kova_vt_session_destroy(s)
+    }
+    check(ime_rect.x > bounds.x && ime_rect.y == 46.0, "computed terminal IME candidate anchor from live cursor cell")
+}
+
+// 5. KOV-1006 & KOV-1010: Real POSIX PTY / ConPTY shell integration blocks, password stty -echo disable & TUI fallback
+fn test_real_pty_shell_integration_blocks_and_native_editor_gating() {
+    let is_win = unsafe { kova_pty_platform_backend_kind() } == PTY_BACKEND_WINDOWS_CONPTY
+    let mut actor: usize = 0
+    let mut cmd1 = "kova build\n"
+    let mut pw = "secret\n"
+    let mut finish = "q\n"
+    if is_win {
+        let child = resolve_pty_child_arg()
+        let p_c = alloc_cstr(child)
+        let m_c = alloc_cstr("shell")
+        let argv_b = unsafe { kova_pal_calloc(3, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 0, p_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 1, m_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 2, 0)
+        }
+        actor = unsafe { kova_pty_actor_spawn(p_c, argv_b, 80, 24, 8192) }
+        unsafe {
+            kova_pal_free(argv_b)
+            kova_pal_free(m_c)
+            kova_pal_free(p_c)
+        }
+        cmd1 = "kova build\r"
+        pw = "secret\r"
+        finish = "q\r"
+    } else {
+        let p_c = alloc_cstr("/bin/sh")
+        let f_c = alloc_cstr("-c")
+        let script = "printf '\\033]7;file://localhost/workspace/kova-ui\\007\\033]133;A\\007$ \\033]133;B\\007'; " +
+            "IFS= read -r cmd1; " +
+            "printf '\\033]633;E;%s\\007\\033]133;C\\007OUT:%s\\n\\033]133;D;0\\007' \"$cmd1\" \"$cmd1\"; " +
+            "stty -echo; " +
+            "printf '\\033]133;A\\007Password: \\033]133;B\\007'; " +
+            "IFS= read -r pw; " +
+            "stty echo; " +
+            "printf '\\033]133;C\\007\\033]133;D;42\\007\\033[?1049hTUI'; " +
+            "IFS= read -r done_line"
+        let s_c = alloc_cstr(script)
+        let argv_b = unsafe { kova_pal_calloc(4, 8) }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 0, p_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 1, f_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 2, s_c)
+            ptr_store[usize](builtin.bitcast[i64](argv_b), 3, 0)
+        }
+        actor = unsafe { kova_pty_actor_spawn(p_c, argv_b, 80, 24, 8192) }
+        unsafe {
+            kova_pal_free(argv_b)
+            kova_pal_free(s_c)
+            kova_pal_free(f_c)
+            kova_pal_free(p_c)
+        }
+    }
+    check(actor != 0, "spawn real PTY for OSC 133/633 & native editor test")
+
+    let vt = unsafe { kova_pty_actor_vt_session(actor) }
+    unsafe {
+        kova_vt_session_set_shell_integration(vt, true)
+        kova_vt_session_set_clock_ms(vt, 5000)
+    }
+
+    let deadline = unsafe { kova_pal_monotonic_ns() } + 5000000000
+    while unsafe { kova_pal_monotonic_ns() } < deadline {
+        let _ = unsafe { kova_pty_actor_pump(actor, 256) }
+        if unsafe { kova_vt_session_shell_phase(vt) } == SHELL_PHASE_COMMAND_IDLE { break }
+        unsafe { kova_pal_sleep_ms(10) }
+    }
+
+    let cwd_buf = unsafe { kova_pal_calloc(128, 1) }
+    let _ = unsafe { kova_vt_session_current_cwd(vt, cwd_buf, 128) }
+    check(cstr_to_string(cwd_buf) == "/workspace/kova-ui", "OSC 7 cwd parsed from live PTY")
+    unsafe { kova_pal_free(cwd_buf) }
+    check(unsafe { kova_pty_actor_is_echo_enabled(actor) }, "kernel PTY ECHO enabled at normal prompt")
+    check(
+        unsafe { kova_vt_session_can_use_native_editor(vt, kova_pty_actor_is_echo_enabled(actor)) },
+        "native command editor enabled when shell idle and ECHO on",
+    )
+
+    unsafe { kova_vt_session_set_clock_ms(vt, 5050) }
+    let (c1_p, c1_l) = str_to_cbuf(cmd1)
+    check(unsafe { kova_pty_actor_write(actor, c1_p, c1_l) }, "submit command 1 to PTY")
+    unsafe { kova_pty_pal_free(c1_p) }
+
+    while unsafe { kova_pal_monotonic_ns() } < deadline {
+        unsafe { kova_vt_session_set_clock_ms(vt, 5180) }
+        let _ = unsafe { kova_pty_actor_pump(actor, 256) }
+        if unsafe { kova_vt_session_block_count(vt) } == 2 &&
+            unsafe { kova_vt_session_shell_phase(vt) } == SHELL_PHASE_COMMAND_IDLE {
+            break
+        }
+        unsafe { kova_pal_sleep_ms(10) }
+    }
+
+    let blk_buf = unsafe { kova_pal_calloc(1, 440) }
+    check(unsafe { kova_vt_session_get_block(vt, 0, blk_buf) }, "get block 0")
+    let b0_id = unsafe { ptr_load[u64](builtin.bitcast[i64](blk_buf), 0) }
+    let b0_ec = unsafe { ptr_load[i32](builtin.bitcast[i64](blk_buf.wrapping_add(40)), 0) }
+    let b0_fin = unsafe { ptr_load[bool](builtin.bitcast[i64](blk_buf.wrapping_add(44)), 0) }
+    let b0_cwd = cstr_to_string(blk_buf.wrapping_add(56))
+    let b0_cmd = cstr_to_string(blk_buf.wrapping_add(184))
+    check(b0_fin && b0_ec == 0, "Block #1 completed with exit code 0")
+    check(b0_cmd == "kova build" && b0_cwd == "/workspace/kova-ui", "Block #1 preserved OSC 633 command & OSC 7 cwd")
+    check(unsafe { kova_vt_session_set_block_collapsed(vt, b0_id, true) }, "non-destructive block collapse")
+
+    check(!unsafe { kova_pty_actor_is_echo_enabled(actor) }, "kernel PTY detected stty -echo password prompt")
+    check(
+        !unsafe { kova_vt_session_can_use_native_editor(vt, kova_pty_actor_is_echo_enabled(actor)) },
+        "native command editor disabled during no-echo password prompt",
+    )
+
+    let (pw_p, pw_l) = str_to_cbuf(pw)
+    let _ = unsafe { kova_pty_actor_write(actor, pw_p, pw_l) }
+    unsafe { kova_pty_pal_free(pw_p) }
+
+    while unsafe { kova_pal_monotonic_ns() } < deadline {
+        unsafe { kova_vt_session_set_clock_ms(vt, 5300) }
+        let _ = unsafe { kova_pty_actor_pump(actor, 256) }
+        if snapshot_state(vt).alternate_screen { break }
+        unsafe { kova_pal_sleep_ms(10) }
+    }
+
+    check(unsafe { kova_vt_session_get_block(vt, 1, blk_buf) }, "get block 1")
+    let b1_ec = unsafe { ptr_load[i32](builtin.bitcast[i64](blk_buf.wrapping_add(40)), 0) }
+    let b1_fin = unsafe { ptr_load[bool](builtin.bitcast[i64](blk_buf.wrapping_add(44)), 0) }
+    unsafe { kova_pal_free(blk_buf) }
+    check(b1_fin && b1_ec == 42, "Block #2 recorded failing exit code 42")
+    check(
+        unsafe { kova_vt_session_shell_phase(vt) } == SHELL_PHASE_RAW_FALLBACK &&
+            !unsafe { kova_vt_session_can_use_native_editor(vt, true) },
+        "entering ?1049h TUI falls back to raw terminal mode",
+    )
+
+    let (fn_p, fn_l) = str_to_cbuf(finish)
+    let _ = unsafe { kova_pty_actor_write(actor, fn_p, fn_l) }
+    unsafe { kova_pty_pal_free(fn_p) }
+
+    let ec_box = unsafe { kova_pal_calloc(1, 8) }
+    unsafe { ptr_store[i32](builtin.bitcast[i64](ec_box), 0, -1) }
+    while unsafe { kova_pal_monotonic_ns() } < deadline {
+        let _ = unsafe { kova_pty_actor_pump(actor, 256) }
+        if unsafe { kova_pty_actor_has_exited(actor, ec_box) } { break }
+        unsafe { kova_pal_sleep_ms(10) }
+    }
+    let ec = unsafe { ptr_load[i32](builtin.bitcast[i64](ec_box), 0) }
+    unsafe {
+        kova_pal_free(ec_box)
+        kova_pty_actor_destroy(actor)
+    }
+    check(ec == 0, "shell integration PTY subprocess exited cleanly")
+}
+
+// 6. KOV-1468: O(1) ring-top scrolling, exact CJK search display columns, concurrent-feed search safety,
+//    20k-line lazy resize reflow, and bulk styled bypass exact cell parity
+fn verify_cjk_search_matches(s: usize, needle_p: usize, needle_l: usize, phase: String) {
+    let q = unsafe { kova_vt_search_create(s, needle_p, needle_l) }
+    check(q != 0, phase)
+    while unsafe { kova_vt_search_tick(q, 16) } == SEARCH_RUNNING {}
+    check(unsafe { kova_vt_search_status(q) } == SEARCH_COMPLETED, phase)
+    let mc = unsafe { kova_vt_search_match_count(q) }
+    check(mc == 80, phase)
+    let m_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[VtSearchMatchC]())) }
+    let mut i: usize = 0
+    while i < mc {
+        check(unsafe { kova_vt_search_get_match(q, i, m_p) }, phase)
+        let m = unsafe { ptr_load[VtSearchMatchC](builtin.bitcast[i64](m_p), 0) }
+        check(m.col_start == 14 && m.col_end == 27, "CJK search match exact display columns [14..27)")
+        i += 1
+    }
+    unsafe {
+        kova_pal_free(m_p)
+        kova_vt_search_destroy(q)
+    }
+}
+
+fn test_kov1468_ring_scroll_cjk_search_concurrent_and_lazy_reflow() {
+    // 1. Multi-wrap O(1) ring_top scrolling parity
+    let s1 = unsafe { kova_vt_session_create(80, 12) }
+    let mut i: i64 = 0
+    while i < 60 {
+        let p = pad3(i)
+        feed_str(s1, "\x1b[38;2;255;128;64m\x1b[48;5;25mROW_" + p + "\x1b[0m https://kova.dev/r/" + p + " 你好\r\n")
+        i += 1
+    }
+    check(read_row_text(s1, 0) == "ROW_049 https://kova.dev/r/049 你好", "ring-wrapped row 0 a11y")
+    let r10 = read_row_cells_buf(s1, 10, 80)
+    check(
+        cell_at(r10, 0).codepoint == 82 &&
+            cell_at(r10, 5).codepoint == 53 &&
+            cell_at(r10, 6).codepoint == 57 &&
+            cell_at(r10, 0).fg_rgb == 0x00ff8040,
+        "ring-wrapped row 10 TrueColor fg_rgb",
+    )
+    unsafe { kova_pty_pal_free(r10) }
+
+    let url_buf = unsafe { kova_pal_calloc(128, 1) }
+    check(
+        unsafe { kova_terminal_detect_url_at(s1, 12, 10, url_buf, 128) } > 0 &&
+            cstr_to_string(url_buf) == "https://kova.dev/r/059",
+        "URL detection maps through ring_top",
+    )
+    unsafe { kova_pal_free(url_buf) }
+
+    feed_str(s1, "\x1b[11;8H\x1b[K")
+    check(read_row_text(s1, 10) == "ROW_059", "CSI K clears right portion of logical row 10 after ring wrap")
+
+    let host = unsafe { kova_ui_host_create(640.0, 320.0) }
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    let atlas = unsafe { kova_glyph_atlas_create(512, 512) }
+    let t_sz = builtin.bitcast[usize](sizeof[GpuTextureHandleC]())
+    let t_box = unsafe { kova_pal_calloc(2, t_sz) }
+    check(unsafe { kova_gpu_texture_create(dev, 360, 220, t_box) }, "ring inc tex")
+    check(unsafe { kova_gpu_texture_create(dev, 360, 220, t_box.wrapping_add(t_sz)) }, "ring full tex")
+    let tex_inc = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](t_box), 0) }
+    let tex_full = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](t_box.wrapping_add(t_sz)), 0) }
+    unsafe { kova_pal_free(t_box) }
+
+    let opts_p = unsafe { kova_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
+    unsafe {
+        ptr_store[TerminalRenderOptsC](
+            builtin.bitcast[i64](opts_p),
+            0,
+            TerminalRenderOptsC {
+                cell_width_px: 8.0,
+                cell_height_px: 18.0,
+                font_size_px: 12.0,
+                padding_px: 4.0,
+                sel_start_col: -1,
+                sel_start_row: -1,
+                sel_end_col: -1,
+                sel_end_row: -1,
+            },
+        )
+    }
+    let r2 = unsafe { kova_terminal_renderer_v2_create() }
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s1, opts_p, 1000, 100, 0, 1, 0) }, "ring inc 1")
+    feed_str(s1, "\x1b[12;1HSCROLL_EXTRA_LINE\r\n")
+    check(unsafe { kova_terminal_renderer_v2_render_incremental(r2, dev, tex_inc, atlas, s1, opts_p, 1016, 100, 1, 2, 0) }, "ring inc 2")
+    check(unsafe { kova_terminal_render_to_texture(dev, tex_full, atlas, s1, opts_p, 0) }, "ring full")
+    let px_bytes: usize = 360 * 220 * 4
+    let px_inc = unsafe { kova_pal_calloc(px_bytes, 1) }
+    let px_full = unsafe { kova_pal_calloc(px_bytes, 1) }
+    check(
+        unsafe { kova_gpu_texture_readback_rgba(dev, tex_inc, px_inc, px_bytes) } &&
+            unsafe { kova_gpu_texture_readback_rgba(dev, tex_full, px_full, px_bytes) } &&
+            bufs_equal(px_inc, px_full, px_bytes),
+        "ring-wrapped incremental render pixel-identical to full render",
+    )
+    unsafe {
+        kova_pal_free(px_inc)
+        kova_pal_free(px_full)
+        kova_pal_free(opts_p)
+        kova_terminal_renderer_v2_destroy(r2)
+        kova_glyph_atlas_destroy(atlas)
+        kova_gpu_device_destroy(dev)
+        kova_ui_host_destroy(host)
+        kova_vt_session_destroy(s1)
+    }
+
+    // 2. CJK search exact display-column col_start/col_end
+    let s2 = unsafe { kova_vt_session_create(80, 6) }
+    i = 0
+    while i < 80 {
+        feed_str(s2, "ID=" + pad3(i) + " [日志] 中文_KEY_你好 tail\r\n")
+        i += 1
+    }
+    let (nd_p, nd_l) = str_to_cbuf("中文_KEY_你好")
+    verify_cjk_search_matches(s2, nd_p, nd_l, "CJK search hot + arena")
+    let _ = unsafe { kova_vt_session_idle_compress_scrollback(s2) }
+    verify_cjk_search_matches(s2, nd_p, nd_l, "CJK search after idle compression")
+    unsafe {
+        kova_pty_pal_free(nd_p)
+        kova_vt_session_destroy(s2)
+    }
+
+    // 3. Concurrent feed & concurrent resize during incremental search
+    let s3 = unsafe { kova_vt_session_create(40, 5) }
+    check(unsafe { kova_vt_session_set_scrollback_budget(s3, 80, 16384) }, "tight budget")
+    i = 0
+    while i < 120 {
+        feed_str(s3, "CONC_" + pad3(i) + " NEEDLE_OK\r\n")
+        i += 1
+    }
+    let (nk_p, nk_l) = str_to_cbuf("NEEDLE_OK")
+    let q1 = unsafe { kova_vt_search_create(s3, nk_p, nk_l) }
+    check(q1 != 0 && unsafe { kova_vt_search_tick(q1, 8) } == SEARCH_RUNNING, "q1 initial tick")
+    let mut feed_seq: i64 = 120
+    while unsafe { kova_vt_search_status(q1) } == SEARCH_RUNNING {
+        let mut k = 0
+        while k < 25 {
+            feed_str(s3, "LIVE_" + pad3(feed_seq) + " NEEDLE_OK\r\n")
+            feed_seq += 1
+            k += 1
+        }
+        let _ = unsafe { kova_vt_search_tick(q1, 12) }
+    }
+    check(
+        unsafe { kova_vt_search_status(q1) } == SEARCH_COMPLETED && unsafe { kova_vt_search_match_count(q1) } > 0,
+        "concurrent-feed incremental search completed safely",
+    )
+    unsafe { kova_vt_search_destroy(q1) }
+
+    let q2 = unsafe { kova_vt_search_create(s3, nk_p, nk_l) }
+    check(unsafe { kova_vt_search_tick(q2, 4) } == SEARCH_RUNNING, "q2 running before resize")
+    check(unsafe { kova_vt_session_resize(s3, 60, 8) }, "resize during active search")
+    check(unsafe { kova_vt_search_tick(q2, 8) } == SEARCH_CANCELED, "concurrent resize cancels active search")
+    unsafe {
+        kova_vt_search_destroy(q2)
+        kova_pty_pal_free(nk_p)
+        kova_vt_session_destroy(s3)
+    }
+
+    // 4. Viewport-first lazy resize reflow over 20k scrollback lines
+    let s4 = unsafe { kova_vt_session_create(100, 12) }
+    check(unsafe { kova_vt_session_set_scrollback_budget(s4, 25000, 64 * 1024 * 1024) }, "25k budget")
+    let line_sample = "HIST_ROW_00000_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789\r\n"
+    let chunk_sb = sb_new()
+    let mut ci = 0
+    while ci < 1000 {
+        sb_str(chunk_sb, line_sample)
+        ci += 1
+    }
+    let chunk_1k = sb_finish(chunk_sb)
+    let (ch_p, ch_l) = str_to_cbuf(chunk_1k)
+    let mut bi = 0
+    while bi < 20 {
+        check(unsafe { kova_vt_session_feed(s4, ch_p, ch_l) }, "feed 1k lines")
+        bi += 1
+    }
+    unsafe { kova_pty_pal_free(ch_p) }
+
+    feed_str(s4, "01234567890123456789012345678901234567890123456789SELECT_ME")
+    check(unsafe { kova_vt_session_set_tracked_selection(s4, 11, 50, 11, 59) }, "track selection bottom row")
+    check(unsafe { kova_vt_session_resize(s4, 40, 12) }, "lazy resize 100 -> 40")
+    let sel_box = unsafe { kova_pal_calloc(4, 4) }
+    let sr_p = sel_box
+    let sc_p = sel_box.wrapping_add(4)
+    let er_p = sel_box.wrapping_add(8)
+    let ec_p = sel_box.wrapping_add(12)
+    check(unsafe { kova_vt_session_get_tracked_selection(s4, sr_p, sc_p, er_p, ec_p) }, "selection after lazy reflow")
+    check(
+        unsafe { ptr_load[u32](builtin.bitcast[i64](sc_p), 0) } == 10 &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](ec_p), 0) } == 19 &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](sr_p), 0) } == unsafe { ptr_load[u32](builtin.bitcast[i64](er_p), 0) },
+        "selection wrapped to [10..19)",
+    )
+    check(unsafe { kova_vt_session_resize(s4, 100, 12) }, "lazy resize 40 -> 100")
+    check(
+        unsafe { kova_vt_session_get_tracked_selection(s4, sr_p, sc_p, er_p, ec_p) } &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](sc_p), 0) } == 50 &&
+            unsafe { ptr_load[u32](builtin.bitcast[i64](ec_p), 0) } == 59,
+        "selection unwrapped back to [50..59)",
+    )
+    unsafe { kova_pal_free(sel_box) }
+    check(scrollback_stats(s4).active_lines >= 19900, "lazy resize preserved untouched historical rows")
+    let old_row = unsafe { kova_pty_pal_calloc(100, builtin.bitcast[usize](sizeof[VtCellC]())) }
+    check(
+        unsafe { kova_vt_session_read_scrollback_row(s4, 0, old_row, 100) } &&
+            cell_at(old_row, 0).codepoint == 72 &&
+            cell_at(old_row, 4).codepoint == 95,
+        "oldest scrollback row readable after lazy resize",
+    )
+    unsafe {
+        kova_pty_pal_free(old_row)
+        kova_vt_session_destroy(s4)
+    }
+
+    // 5. Bulk styled TrueColor + UTF-8/CJK bypass exact cell-for-cell parity vs 32-byte chunked feed
+    let styled_sb = sb_new()
+    i = 0
+    while i < 80 {
+        sb_str(styled_sb, "\x1b[38;2;88;166;255m[" + pad3(i) + ":中文日志]\x1b[0m \x1b[48;2;22;27;34m\x1b[38;2;63;185;80m ✓ OK \x1b[0m \x1b[38;5;214m性能测试\x1b[0m → 310µs   \r\n")
+        i += 1
+    }
+    let styled_stream = sb_finish(styled_sb)
+    let bulk_s = unsafe { kova_vt_session_create(100, 10) }
+    let ref_s = unsafe { kova_vt_session_create(100, 10) }
+    i = 0
+    while i < 12 {
+        let p = "PRIME_" + fmt_i64(i) + "\r\n"
+        feed_str(bulk_s, p)
+        feed_str(ref_s, p)
+        i += 1
+    }
+    let (st_buf, st_len) = str_to_cbuf(styled_stream)
+    check(unsafe { kova_vt_session_feed(bulk_s, st_buf, st_len) }, "feed bulk styled stream")
+    let mut off: usize = 0
+    while off < st_len {
+        let rem = st_len - off
+        let step: usize = if rem < 32 { rem } else { 32 }
+        check(unsafe { kova_vt_session_feed(ref_s, st_buf.wrapping_add(off), step) }, "feed chunked ref stream")
+        off += step
+    }
+    unsafe { kova_pty_pal_free(st_buf) }
+
+    let st_b = scrollback_stats(bulk_s)
+    let st_r = scrollback_stats(ref_s)
+    check(st_b.active_lines == st_r.active_lines && st_b.active_lines >= 80, "bulk styled scrollback line parity")
+    let row_b = unsafe { kova_pty_pal_calloc(100, builtin.bitcast[usize](sizeof[VtCellC]())) }
+    let row_r = unsafe { kova_pty_pal_calloc(100, builtin.bitcast[usize](sizeof[VtCellC]())) }
+    let mut rr: u32 = 0
+    while rr < 10 {
+        let rb = read_row_cells_buf(bulk_s, rr, 100)
+        let rref = read_row_cells_buf(ref_s, rr, 100)
+        let mut cc: u32 = 0
+        while cc < 100 {
+            let a = cell_at(rb, cc)
+            let b = cell_at(rref, cc)
+            check(
+                a.codepoint == b.codepoint && a.fg_rgb == b.fg_rgb && a.bg_rgb == b.bg_rgb &&
+                    a.width == b.width && a.attrs == b.attrs && a.reserved == b.reserved,
+                "primary cell parity vs chunked reference",
+            )
+            cc += 1
+        }
+        unsafe {
+            kova_pty_pal_free(rb)
+            kova_pty_pal_free(rref)
+        }
+        rr += 1
+    }
+    let mut sidx: u32 = 0
+    while sidx < st_b.active_lines {
+        check(
+            unsafe { kova_vt_session_read_scrollback_row(bulk_s, sidx, row_b, 100) } &&
+                unsafe { kova_vt_session_read_scrollback_row(ref_s, sidx, row_r, 100) },
+            "read scrollback parity row",
+        )
+        let mut cc: u32 = 0
+        while cc < 100 {
+            let a = cell_at(row_b, cc)
+            let b = cell_at(row_r, cc)
+            check(
+                a.codepoint == b.codepoint && a.fg_rgb == b.fg_rgb && a.bg_rgb == b.bg_rgb &&
+                    a.width == b.width && a.attrs == b.attrs && a.reserved == b.reserved,
+                "scrollback cell parity vs chunked reference",
+            )
+            cc += 1
+        }
+        sidx += 1
+    }
+    unsafe {
+        kova_pty_pal_free(row_b)
+        kova_pty_pal_free(row_r)
+        kova_vt_session_destroy(bulk_s)
+        kova_vt_session_destroy(ref_s)
+    }
+}
+
+fn main() {
+    test_pty_dsr_reply_and_owner_encoders()
+    test_scrollback_reflow_search_and_osc_security()
+    test_incremental_dirty_row_renderer_and_dec2026()
+    test_layout_hit_test_url_ime_and_a11y()
+    test_real_pty_shell_integration_blocks_and_native_editor_gating()
+    test_kov1468_ring_scroll_cjk_search_concurrent_and_lazy_reflow()
+    println("PASS: Kova Terminal Stage 2 (KOV-1004, 1005, 1006, 1008, 1009, 1010, 1468) all tests passed")
+    exit(0)
+}
