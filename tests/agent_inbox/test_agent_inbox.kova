@@ -1,0 +1,141 @@
+package tests.agent_inbox.test_agent_inbox
+
+import std.text.{contains}
+import x.terminal.agent.inbox_rollup.{
+    ATTENTION_RING_BLOCKED_RGB, ATTENTION_RING_UNSEEN_DONE_RGB, AgenticInboxStore, InboxUrgencyLevel,
+}
+import x.terminal.agent.program_status.{BlockedKind, ProgramState}
+import x.terminal.workbench.agent_sidebar.{
+    AgentSidebarViewProps, AgenticInboxSidebar, format_agent_card_line, format_inbox_badge_chip,
+}
+import x.terminal.workbench.split_tabs_workbench.{
+    SplitTabsWorkbenchWithAgentInbox, SplitWorkbenchViewProps,
+}
+
+@test("TERMINA-27: hierarchical Pane->Tab->Workspace->Dock rollups, completion_seq vs human seen_seq & jump arbiter")
+fn test_inbox_rollups_completion_seq_and_jump_arbiter() {
+    let mut store = AgenticInboxStore.create()
+
+    // 1. Snapshot restore of an already-done pane MUST NOT bump completion_seq or light UnseenDone!
+    let (s0, d0) = store.upsert_pane_state(
+        1, 10, 101, 0, "localhost", "/repo", "claude", "Restored session",
+        ProgramState.Done, BlockedKind.NoneKind, false, 0, 1000, true,
+    )
+    store = s0
+    assert(!d0.should_notify)
+    let e101_init = store.get_pane_entry(101) ?? { assert(false); return }
+    assert_eq(e101_init.completion_seq, 0)
+    assert(store.rollup_for_tab(1, 10).highest_urgency == InboxUrgencyLevel.Idle)
+
+    // 2. Pane 101 transitions Working -> Done on localhost; Pane 202 transitions Working -> Done on prod-gpu-01 (newer)
+    let (s1, _) = store.upsert_pane_state(
+        1, 10, 101, 0, "localhost", "/repo", "claude", "Running unit tests",
+        ProgramState.Working, BlockedKind.NoneKind, true, 50, 2000, false,
+    )
+    let (s2, d_done1) = s1.upsert_pane_state(
+        1, 10, 101, 0, "localhost", "/repo", "claude", "Unit tests passed",
+        ProgramState.Done, BlockedKind.NoneKind, false, 0, 5000, false,
+    )
+    assert(d_done1.should_notify)
+
+    let (s3, _) = s2.upsert_pane_state(
+        2, 20, 202, 0, "prod-gpu-01", "/srv/train", "codex", "Training epoch",
+        ProgramState.Working, BlockedKind.NoneKind, false, 0, 5500, false,
+    )
+    let (s4, d_done2) = s3.upsert_pane_state(
+        2, 20, 202, 0, "prod-gpu-01", "/srv/train", "codex", "Training finished",
+        ProgramState.Idle, BlockedKind.NoneKind, false, 0, 9000, false,
+    )
+    store = s4
+    assert(d_done2.should_notify)
+
+    // Both panes are UnseenDone; Jump-to-Urgent must pick newest UnseenDone (Pane 202, completion_seq=2 > 1)
+    let j_unseen = store.find_most_urgent_jump_target()
+    assert(j_unseen.found && j_unseen.pane_id == 202 && j_unseen.urgency == InboxUrgencyLevel.UnseenDone)
+
+    // 3. Programmatic `kt agent read` on Pane 202 MUST NOT advance human `seen_seq`!
+    store = store.mark_programmatic_agent_read(202)
+    let e202_prog = store.get_pane_entry(202) ?? { assert(false); return }
+    assert_eq(e202_prog.last_programmatic_read_seq, 2)
+    assert_eq(e202_prog.seen_seq, 0)
+    assert(store.rollup_for_workspace(2).highest_urgency == InboxUrgencyLevel.UnseenDone)
+    assert_eq(store.rollup_for_workspace(2).attention_ring_rgb, ATTENTION_RING_UNSEEN_DONE_RGB)
+
+    // 4. Pane 303 in Workspace 1 Tab 11 enters Blocked(Permission) -> overrides UnseenDone in Workspace 1 & Global Dock!
+    let (s5, d_blk) = store.upsert_pane_state(
+        1, 11, 303, 0, "devbox-02", "/app", "antigravity", "Allow git push?",
+        ProgramState.Blocked, BlockedKind.Permission, false, 0, 10000, false,
+    )
+    store = s5
+    assert(d_blk.should_notify)
+
+    let dock = store.rollup_global_dock()
+    assert(dock.highest_urgency == InboxUrgencyLevel.Blocked)
+    assert_eq(dock.attention_ring_rgb, ATTENTION_RING_BLOCKED_RGB)
+    assert_eq(dock.blocked_count, 1)
+    assert_eq(dock.unseen_done_count, 2)
+
+    let j_blk = store.find_most_urgent_jump_target()
+    assert(j_blk.found && j_blk.pane_id == 303 && j_blk.urgency == InboxUrgencyLevel.Blocked)
+
+    // 5. Human focuses Pane 202 -> clears Pane 202's UnseenDone!
+    store = store.mark_human_pane_focus_or_input(202)
+    assert(store.rollup_for_workspace(2).highest_urgency == InboxUrgencyLevel.Idle)
+    store.destroy()
+}
+
+@test("TERMINA-27: subagent completion noise suppression, 2000ms debounce & x.ui AgenticInboxSidebar composition")
+fn test_subagent_suppression_debounce_and_sidebar_ui() {
+    let mut store = AgenticInboxStore.create()
+
+    // Subagent pane 502 (parent_pane_id = 501):
+    // - Entering Blocked(Permission) MUST notify!
+    let (s1, d_sub_blk) = store.upsert_pane_state(
+        1, 1, 502, 501, "localhost", "/repo", "claude", "Subagent needs bash approval",
+        ProgramState.Blocked, BlockedKind.Permission, false, 0, 1000, false,
+    )
+    assert(d_sub_blk.should_notify && !d_sub_blk.suppressed_subagent_completion)
+
+    // - Subagent transitions Working -> Done at t=5000ms: completion toast MUST be suppressed!
+    let (s2, _) = s1.upsert_pane_state(
+        1, 1, 502, 501, "localhost", "/repo", "claude", "Subagent running",
+        ProgramState.Working, BlockedKind.NoneKind, false, 0, 3500, false,
+    )
+    let (s3, d_sub_done) = s2.upsert_pane_state(
+        1, 1, 502, 501, "localhost", "/repo", "claude", "Subagent finished",
+        ProgramState.Done, BlockedKind.NoneKind, false, 0, 5000, false,
+    )
+    assert(!d_sub_done.should_notify && d_sub_done.suppressed_subagent_completion)
+
+    // Top-level parent pane 501: test 2000ms per-pane debounce on rapid notifications
+    let (s4, d_p1) = s3.upsert_pane_state(
+        1, 1, 501, 0, "localhost", "/repo", "claude", "Parent blocked #1",
+        ProgramState.Blocked, BlockedKind.Question, false, 0, 6000, false,
+    )
+    assert(d_p1.should_notify)
+    let (s5, _) = s4.upsert_pane_state(
+        1, 1, 501, 0, "localhost", "/repo", "claude", "Parent resumed",
+        ProgramState.Working, BlockedKind.NoneKind, false, 0, 6500, false,
+    )
+    // Completes at 7200ms (1200ms < 2000ms since last notification at 6000ms) -> debounced!
+    let (s6, d_debounced) = s5.upsert_pane_state(
+        1, 1, 501, 0, "localhost", "/repo", "claude", "Parent done fast",
+        ProgramState.Done, BlockedKind.NoneKind, false, 0, 7200, false,
+    )
+    assert(!d_debounced.should_notify && d_debounced.suppressed_by_debounce)
+
+    // Verify x.ui Sidebar & SplitTabsWorkbenchWithAgentInbox composition
+    store = s6
+    let e502 = store.get_pane_entry(502) ?? { assert(false); return }
+    assert(contains(format_agent_card_line(e502), "└─"))
+    assert(contains(format_inbox_badge_chip(store.rollup_global_dock()), "Unseen:2"))
+
+    let sb_node = AgenticInboxSidebar(store, AgentSidebarViewProps {})
+    assert_eq(sb_node.children.len(), 2)
+    store.destroy()
+}
+
+fn main() {
+    test_inbox_rollups_completion_seq_and_jump_arbiter()
+    test_subagent_suppression_debounce_and_sidebar_ui()
+}
