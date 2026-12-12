@@ -41,6 +41,10 @@ cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build" \
     -DCMAKE_BUILD_TYPE=Release \
     -DKOVA_UI_DIR="${KOVA_UI_DIR}" \
     -DKOVA_TERMINAL_KOVA_BIN="${KOVA_BIN}"
+if [[ "$(uname -s)" == "Linux" ]]; then
+    cmake --build "${ROOT_DIR}/build" --target kova_ui_sys_pal_static
+    KOVA_BIN="$KOVA_BIN" bash scripts/test_session_linux.sh
+fi
 cmake --build "${ROOT_DIR}/build" --parallel
 ctest --test-dir "${ROOT_DIR}/build" --output-on-failure
 
