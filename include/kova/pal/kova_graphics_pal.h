@@ -22,6 +22,12 @@ bool kova_pal_read_sandboxed_transfer(
 
 void kova_pal_graphics_free(void* ptr);
 
+/* Ensures Linux Fontconfig/Pango does not route bare ASCII Emoji-Keycap base characters
+ * ('#', '*', '0'..'9') to color emoji fallback fonts (e.g. Noto Color Emoji) when present in a
+ * monospace fallback chain, while preserving full color emoji rendering for real emoji codepoints
+ * and ZWJ clusters. Thread-safe idempotent no-op on Windows and macOS. */
+void kova_pal_ensure_mono_font_hygiene(void);
+
 #ifdef __cplusplus
 }
 #endif

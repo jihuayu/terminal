@@ -13,10 +13,11 @@ import x.terminal.core.raw_mem.{
     TerminalRenderOptsC, TerminalRenderStatsC, TerminalRenderV2StatsC, TerminalV3LayerStatsC, VtCellC,
     VtSearchMatchC,
     kova_pty_pal_calloc, kova_pal_draw_mono_grid_to_texture, kova_pal_scroll_blit_mono_grid_to_texture, kova_pty_pal_free,
-    kova_pal_mono_font_create, kova_pal_mono_font_destroy, make_blank_cell, memset, realloc,
+    kova_pal_ensure_mono_font_hygiene, kova_pal_mono_font_create, kova_pal_mono_font_destroy, make_blank_cell, memset, realloc,
 }
 import x.terminal.core.vt_engine.{KittyImageRaw, ScreenPlaneRaw, VtSessionObj, plane_phys_row, total_scrollback_pushed_abs}
-import x.terminal.view.custom_glyphs.{match_ligature_run_cells}
+import x.terminal.view.custom_glyphs.{is_custom_drawn_glyph, match_ligature_run_cells, rasterize_custom_glyph_alpha}
+import x.terminal.workbench.vi_hints_mode.{QuickHintEntryC, QuickHintsStateObj}
 import x.terminal.view.ime_overlay.{emit_ime_preedit_overlay, hash_ime_preedit_bytes}
 import x.terminal.view.vi_hints_overlay.{emit_quick_hints_overlay, quick_hints_overlay_gen}
 import x.terminal.view.sticky_header.{compute_sticky_header_hash, emit_sticky_header_overlay}
@@ -85,6 +86,15 @@ pub struct RendererV2Obj {
     pub prev_kitty_hash: u64,
     pub prev_had_images: bool,
     pub prev_bell_q8: u32,
+    pub prev_bell_count: u32,
+    pub prev_frame_ms: u64,
+    pub custom_cache_keys_ptr: usize,
+    pub custom_cache_rgba_ptr: usize,
+    pub custom_cache_alpha_ptr: usize,
+    pub custom_cache_len: u32,
+    pub custom_cache_cap: u32,
+    pub custom_cache_cw: u32,
+    pub custom_cache_ch: u32,
 }
 
 @io
@@ -156,6 +166,9 @@ pub fn renderer_v2_destroy_obj(p: usize) -> void {
         if r.presented_row_gens_ptr != 0 { kova_pty_pal_free(r.presented_row_gens_ptr) }
         if r.batch_mem_ptr != 0 { kova_pty_pal_free(r.batch_mem_ptr) }
         if r.aux_px_ptr != 0 { kova_pty_pal_free(r.aux_px_ptr) }
+        if r.custom_cache_keys_ptr != 0 { kova_pty_pal_free(r.custom_cache_keys_ptr) }
+        if r.custom_cache_rgba_ptr != 0 { kova_pty_pal_free(r.custom_cache_rgba_ptr) }
+        if r.custom_cache_alpha_ptr != 0 { kova_pty_pal_free(r.custom_cache_alpha_ptr) }
         kova_pty_pal_free(p)
     }
 }
@@ -166,6 +179,7 @@ fn ensure_mono_font_and_scratch(mut s: VtSessionObj, font_px: f32, include_image
         if s.mono_font_ptr != 0 {
             unsafe { kova_pal_mono_font_destroy(s.mono_font_ptr) }
         }
+        unsafe { kova_pal_ensure_mono_font_hygiene() }
         // Pass NULL family -> defaults to "monospace" / "Cascadia Mono" in PAL
         s.mono_font_ptr = unsafe { kova_pal_mono_font_create(0, font_px, 1.0) }
         s.mono_font_px_q6 = q6
@@ -190,7 +204,7 @@ fn ensure_mono_font_and_scratch(mut s: VtSessionObj, font_px: f32, include_image
         let np = unsafe { if s.render_bitset_ptr == 0 { kova_pty_pal_calloc(cap, 8) } else { realloc(s.render_bitset_ptr, cap * 8) } }
         if np != 0 { s.render_bitset_ptr = np; s.render_bitset_cap = cap }
     }
-    let min_im = s.kitty_images_len + 32
+    let min_im = max_cells + s.kitty_images_len + 32
     if include_images && s.render_im_cap < min_im {
         let cap = min_im + 8
         let elem = builtin.bitcast[usize](sizeof[MonoImageQuadC]())
@@ -475,12 +489,13 @@ fn collect_visible_image_quads(
     cw: f32,
     ch: f32,
     pad: f32,
+    start_quads: u32,
 ) -> (VtSessionObj, u32, u32, u32) {
     if s.kitty_images_len == 0 || s.kitty_images_ptr == 0 || s.render_im_ptr == 0 {
-        return (s, 0, 0, 0)
+        return (s, start_quads, 0, 0)
     }
     let total_sb = total_scrollback_pushed_abs(s)
-    let mut img_quads: u32 = 0
+    let mut img_quads: u32 = start_quads
     let mut under_imgs: u32 = 0
     let mut above_imgs: u32 = 0
     let mut ki: usize = 0
@@ -649,6 +664,206 @@ fn draw_cursor_bar_overlay(
     let _ = unsafe { kova_render_2d_fill_rounded_rect(dev, target_tex, rect, 0.0, rgba) }
 }
 
+@no_alloc
+@no_suspend
+fn is_cell_covered_by_quick_hint(hints_ptr: usize, cols: u32, rows: u32, v_row: u32, col: u32) -> bool {
+    if hints_ptr == 0 || v_row >= rows || col >= cols { return false }
+    let st = unsafe { ptr_load[QuickHintsStateObj](builtin.bitcast[i64](hints_ptr), 0) }
+    if !st.active || st.hint_count == 0 || st.hints_ptr == 0 { return false }
+    let mut i: u32 = 0
+    unsafe {
+        while i < st.hint_count {
+            let e = ptr_load[QuickHintEntryC](builtin.bitcast[i64](st.hints_ptr), i as i64)
+            let visible = (st.prefix_char == 0) || (e.label_len == 2 && e.label0 == st.prefix_char)
+            if visible && e.viewport_row == v_row && e.start_col < cols && e.label_len > 0 {
+                let mut span_w: u32 = e.label_len as u32
+                if (e.start_col + span_w) > cols {
+                    span_w = cols - e.start_col
+                }
+                if col >= e.start_col && col < (e.start_col + span_w) {
+                    return true
+                }
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@io
+fn ensure_custom_glyph_cache(mut r2: RendererV2Obj, cw_px: u32, ch_px: u32) -> RendererV2Obj {
+    if cw_px == 0 || ch_px == 0 { return r2 }
+    if r2.custom_cache_cw == cw_px && r2.custom_cache_ch == ch_px && r2.custom_cache_cap > 0 &&
+       r2.custom_cache_keys_ptr != 0 && r2.custom_cache_rgba_ptr != 0 && r2.custom_cache_alpha_ptr != 0 {
+        if r2.custom_cache_len > 2048 {
+            r2.custom_cache_len = 0
+        }
+        return r2
+    }
+    unsafe {
+        if r2.custom_cache_keys_ptr != 0 { kova_pty_pal_free(r2.custom_cache_keys_ptr) }
+        if r2.custom_cache_rgba_ptr != 0 { kova_pty_pal_free(r2.custom_cache_rgba_ptr) }
+        if r2.custom_cache_alpha_ptr != 0 { kova_pty_pal_free(r2.custom_cache_alpha_ptr) }
+    }
+    let init_cap: u32 = 128
+    let px_count: usize = (cw_px as usize) * (ch_px as usize)
+    let glyph_bytes: usize = px_count * 4
+    let keys_p = unsafe { kova_pty_pal_calloc(init_cap as usize, 8) }
+    let rgba_p = unsafe { kova_pty_pal_calloc(init_cap as usize, glyph_bytes) }
+    let alpha_p = unsafe { kova_pty_pal_calloc(px_count, 1) }
+    if keys_p == 0 || rgba_p == 0 || alpha_p == 0 {
+        unsafe {
+            if keys_p != 0 { kova_pty_pal_free(keys_p) }
+            if rgba_p != 0 { kova_pty_pal_free(rgba_p) }
+            if alpha_p != 0 { kova_pty_pal_free(alpha_p) }
+        }
+        r2.custom_cache_keys_ptr = 0
+        r2.custom_cache_rgba_ptr = 0
+        r2.custom_cache_alpha_ptr = 0
+        r2.custom_cache_len = 0
+        r2.custom_cache_cap = 0
+        return r2
+    }
+    r2.custom_cache_keys_ptr = keys_p
+    r2.custom_cache_rgba_ptr = rgba_p
+    r2.custom_cache_alpha_ptr = alpha_p
+    r2.custom_cache_len = 0
+    r2.custom_cache_cap = init_cap
+    r2.custom_cache_cw = cw_px
+    r2.custom_cache_ch = ch_px
+    return r2
+}
+
+@io
+fn intern_custom_glyph_slot(
+    mut r2: RendererV2Obj,
+    cp: u32,
+    fg_rgba8: u32,
+    cw_px: u32,
+    ch_px: u32,
+) -> (RendererV2Obj, u32, bool) {
+    if r2.custom_cache_keys_ptr == 0 || r2.custom_cache_rgba_ptr == 0 || r2.custom_cache_alpha_ptr == 0 {
+        return (r2, 0, false)
+    }
+    let key: u64 = ((cp as u64) << 32) | (fg_rgba8 as u64)
+    let mut i: u32 = 0
+    unsafe {
+        while i < r2.custom_cache_len {
+            let k = ptr_load[u64](builtin.bitcast[i64](r2.custom_cache_keys_ptr), i as i64)
+            if k == key {
+                return (r2, i, true)
+            }
+            i = i + 1
+        }
+    }
+    let px_count: usize = (cw_px as usize) * (ch_px as usize)
+    let glyph_bytes: usize = px_count * 4
+    if r2.custom_cache_len >= r2.custom_cache_cap {
+        let new_cap: u32 = r2.custom_cache_cap * 2
+        let nk = unsafe { realloc(r2.custom_cache_keys_ptr, (new_cap as usize) * 8) }
+        if nk == 0 { return (r2, 0, false) }
+        r2.custom_cache_keys_ptr = nk
+        let nr = unsafe { realloc(r2.custom_cache_rgba_ptr, (new_cap as usize) * glyph_bytes) }
+        if nr == 0 { return (r2, 0, false) }
+        r2.custom_cache_rgba_ptr = nr
+        r2.custom_cache_cap = new_cap
+    }
+    if !rasterize_custom_glyph_alpha(cp, cw_px, ch_px, 1.0, r2.custom_cache_alpha_ptr, px_count) {
+        return (r2, 0, false)
+    }
+    let slot = r2.custom_cache_len
+    let dst_rgba = r2.custom_cache_rgba_ptr.wrapping_add((slot as usize) * glyph_bytes)
+    let fg_r = builtin.truncate[u8]((fg_rgba8 >> 24) & 0xff)
+    let fg_g = builtin.truncate[u8]((fg_rgba8 >> 16) & 0xff)
+    let fg_b = builtin.truncate[u8]((fg_rgba8 >> 8) & 0xff)
+    let fg_a = builtin.truncate[u8](fg_rgba8 & 0xff)
+    let mut p: usize = 0
+    unsafe {
+        while p < px_count {
+            let cov = ptr_load[u8](builtin.bitcast[i64](r2.custom_cache_alpha_ptr), builtin.bitcast[i64](p))
+            let eff_a: u8 = if fg_a == 255 {
+                cov
+            } else {
+                builtin.truncate[u8]((((cov as u32) * (fg_a as u32)) + 127) / 255)
+            }
+            let out_p = dst_rgba.wrapping_add(p * 4)
+            if eff_a == 0 {
+                store_rgba_px(out_p, 0, 0, 0, 0)
+            } else {
+                store_rgba_px(out_p, fg_r, fg_g, fg_b, eff_a)
+            }
+            p = p + 1
+        }
+        ptr_store[u64](builtin.bitcast[i64](r2.custom_cache_keys_ptr), slot as i64, key)
+    }
+    r2.custom_cache_len = slot + 1
+    return (r2, slot, true)
+}
+
+@io
+fn emit_row_custom_glyph_quads(
+    s: VtSessionObj,
+    mut r2: RendererV2Obj,
+    row_ptr: usize,
+    r: u32,
+    cw: f32,
+    ch: f32,
+    pad: f32,
+    cw_px: u32,
+    ch_px: u32,
+    cur_hints_gen: u64,
+    mut img_quads: u32,
+    mut custom_draws: u32,
+) -> (RendererV2Obj, u32, u32) {
+    if s.render_im_ptr == 0 || row_ptr == 0 {
+        return (r2, img_quads, custom_draws)
+    }
+    let mut c: u32 = 0
+    while c < s.cols {
+        if (img_quads as usize) >= s.render_im_cap { break }
+        let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row_ptr), c as i64) }
+        if (cell.attrs & ATTR_WIDE_CONT) == 0 &&
+           (cell.attrs & ATTR_HIDDEN) == 0 &&
+           cell.codepoint > 32 &&
+           (cell.codepoint & GRAPHEME_TAG) == 0 &&
+           is_custom_drawn_glyph(cell.codepoint) {
+            let covered_hint = (cur_hints_gen != 0) && is_cell_covered_by_quick_hint(r2.quick_hints_ptr, s.cols, s.rows, r, c)
+            if !covered_hint {
+                let rev = (cell.attrs & ATTR_REVERSE) != 0
+                let raw_fg = if rev { cell.bg_rgb } else { cell.fg_rgb }
+                let raw_bg = if rev { cell.fg_rgb } else { cell.bg_rgb }
+                let eff_fg = if (cell.attrs & ATTR_DIM) != 0 { blend_dim_rgb(raw_fg, raw_bg) } else { raw_fg }
+                let fg_rgba8 = (eff_fg << 8) | 0xff
+                let (r2_next, slot, ok) = intern_custom_glyph_slot(r2, cell.codepoint, fg_rgba8, cw_px, ch_px)
+                r2 = r2_next
+                if ok {
+                    // Store `slot` temporarily in `rgba_ptr`; resolved after all row reallocs complete!
+                    unsafe {
+                        ptr_store[MonoImageQuadC](builtin.bitcast[i64](s.render_im_ptr), img_quads as i64, MonoImageQuadC {
+                            image_id: 0xfe000000 | slot,
+                            z_index: 0,
+                            dst_px: HostRectC {
+                                x: pad + (builtin.lossy_to[f32](c)) * cw,
+                                y: pad + (builtin.lossy_to[f32](r)) * ch,
+                                w: cw,
+                                h: ch,
+                            },
+                            rgba_ptr: slot as usize,
+                            width_px: cw_px,
+                            height_px: ch_px,
+                            generation: 1,
+                        })
+                    }
+                    img_quads = img_quads + 1
+                    custom_draws = custom_draws + 1
+                }
+            }
+        }
+        c = c + 1
+    }
+    return (r2, img_quads, custom_draws)
+}
+
 fn emit_row_spans_and_glyphs(
     mut s: VtSessionObj,
     row_ptr: usize,
@@ -660,6 +875,7 @@ fn emit_row_spans_and_glyphs(
     sel_er: i32,
     sel_ec: i32,
     opt_in_ligatures: bool,
+    skip_custom_glyphs: bool,
     mut bg_total: u32,
     mut bg_cell_draws: u32,
     mut sel_draws: u32,
@@ -801,6 +1017,10 @@ fn emit_row_spans_and_glyphs(
         while c < s.cols {
             let cell = ptr_load[VtCellC](builtin.bitcast[i64](row_ptr), c as i64)
             if (cell.attrs & ATTR_WIDE_CONT) != 0 || (cell.attrs & ATTR_HIDDEN) != 0 || cell.codepoint <= 32 || cell.codepoint == UNICODE_IMAGE_PLACEHOLDER_CP {
+                c = c + 1
+                continue
+            }
+            if skip_custom_glyphs && (cell.codepoint & GRAPHEME_TAG) == 0 && is_custom_drawn_glyph(cell.codepoint) {
                 c = c + 1
                 continue
             }
@@ -949,7 +1169,7 @@ pub fn render_full_to_texture(
         if is_d || eff_offset > 0 { dirty_painted = dirty_painted + 1 }
         let (s0, row_ptr, hist_row) = materialize_viewport_row_ptr(s, active_plane, r, eff_offset)
         let (s1, bt, bd, sd, gd, rd) = emit_row_spans_and_glyphs(
-            s0, row_ptr, r, hist_row, eff_bg_rgb, sel_sr, sel_sc, sel_er, sel_ec, false,
+            s0, row_ptr, r, hist_row, eff_bg_rgb, sel_sr, sel_sc, sel_er, sel_ec, false, false,
             bg_total, bg_draws, sel_draws, glyph_draws,
         )
         s = s1
@@ -961,7 +1181,7 @@ pub fn render_full_to_texture(
         r = r + 1
     }
 
-    let (s_img, mut img_quads, _u_img, _a_img) = collect_visible_image_quads(s, active_plane, eff_offset, cw, ch, pad)
+    let (s_img, mut img_quads, _u_img, _a_img) = collect_visible_image_quads(s, active_plane, eff_offset, cw, ch, pad, 0)
     s = s_img
 
     let mut sb_px_tmp: usize = 0
@@ -1077,11 +1297,25 @@ pub fn render_v2_incremental(
     let mut r2 = unsafe { ptr_load[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0) }
     let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
 
+    if s.bell_count != r2.prev_bell_count {
+        if s.visual_bell_active {
+            let dur: u64 = if s.visual_bell_duration_ms > 0 { s.visual_bell_duration_ms } else { 180 }
+            if s.visual_bell_started_ms == 0 ||
+               s.visual_bell_started_ms < r2.prev_frame_ms ||
+               now_ms < s.visual_bell_started_ms ||
+               (now_ms - s.visual_bell_started_ms) >= dur {
+                s.visual_bell_started_ms = now_ms
+            }
+        }
+        r2.prev_bell_count = s.bell_count
+    }
     s.clock_now_ms = now_ms
+    r2.prev_frame_ms = now_ms
     if s.sync_output_2026 {
         let elapsed: u64 = if now_ms >= s.sync_2026_started_ms { now_ms - s.sync_2026_started_ms } else { 0 }
         if elapsed < sync_timeout_ms {
             unsafe {
+                ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
                 ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
                 if out_stats_ptr != 0 {
                     ptr_store[TerminalRenderV2StatsC](builtin.bitcast[i64](out_stats_ptr), 0, TerminalRenderV2StatsC {
@@ -1398,7 +1632,7 @@ pub fn render_v2_incremental(
         if is_dirty {
             let (s0, row_ptr, hist_row) = materialize_viewport_row_ptr(s, active_plane, r, eff_offset)
             let (s1, bt, bd, sd, gd, rd) = emit_row_spans_and_glyphs(
-                s0, row_ptr, r, hist_row, eff_bg_rgb, sel_sr, sel_sc, sel_er, sel_ec, r2.ligatures_enabled,
+                s0, row_ptr, r, hist_row, eff_bg_rgb, sel_sr, sel_sc, sel_er, sel_ec, r2.ligatures_enabled, r2.custom_glyphs_enabled,
                 bg_total, bg_draws, sel_draws, glyph_draws,
             )
             s = s1
@@ -1447,8 +1681,49 @@ pub fn render_v2_incremental(
     }
 
     let mut img_quads: u32 = 0
+    let mut custom_glyph_draws: u32 = 0
+    if r2.custom_glyphs_enabled {
+        let raw_cw_px = builtin.lossy_to[u32](cw + 0.5)
+        let raw_ch_px = builtin.lossy_to[u32](ch + 0.5)
+        let cw_px: u32 = if raw_cw_px > 0 { raw_cw_px } else { 1 }
+        let ch_px: u32 = if raw_ch_px > 0 { raw_ch_px } else { 1 }
+        r2 = ensure_custom_glyph_cache(r2, cw_px, ch_px)
+        if r2.custom_cache_rgba_ptr != 0 {
+            let custom_quad_start = img_quads
+            let mut cr: u32 = 0
+            while cr < s.rows {
+                let skip_sticky_row = (cur_sticky_hash != 0) && (cr == 0)
+                if !skip_sticky_row {
+                    let cw_idx = (cr >> 6) as i64
+                    let cbit = (builtin.bitcast[u64](1)) << ((cr & 63) as u64)
+                    let row_painted = full_invalidate || (unsafe { ptr_load[u64](builtin.bitcast[i64](s.render_bitset_ptr), cw_idx) } & cbit) != 0
+                    if row_painted {
+                        let (s_cr, row_ptr_cr, _hr_cr) = materialize_viewport_row_ptr(s, active_plane, cr, eff_offset)
+                        s = s_cr
+                        let (r2_cr, iq_cr, cd_cr) = emit_row_custom_glyph_quads(
+                            s, r2, row_ptr_cr, cr, cw, ch, pad, cw_px, ch_px, cur_hints_gen, img_quads, custom_glyph_draws,
+                        )
+                        r2 = r2_cr
+                        img_quads = iq_cr
+                        custom_glyph_draws = cd_cr
+                    }
+                }
+                cr = cr + 1
+            }
+            let glyph_bytes: usize = (cw_px as usize) * (ch_px as usize) * 4
+            let mut qi = custom_quad_start
+            unsafe {
+                while qi < img_quads {
+                    let mut q = ptr_load[MonoImageQuadC](builtin.bitcast[i64](s.render_im_ptr), qi as i64)
+                    q.rgba_ptr = r2.custom_cache_rgba_ptr.wrapping_add(q.rgba_ptr * glyph_bytes)
+                    ptr_store[MonoImageQuadC](builtin.bitcast[i64](s.render_im_ptr), qi as i64, q)
+                    qi = qi + 1
+                }
+            }
+        }
+    }
     if has_images {
-        let (s_img, iq, _ui, _ai) = collect_visible_image_quads(s, active_plane, eff_offset, cw, ch, pad)
+        let (s_img, iq, _ui, _ai) = collect_visible_image_quads(s, active_plane, eff_offset, cw, ch, pad, img_quads)
         s = s_img
         img_quads = iq
     }
@@ -1598,10 +1873,10 @@ pub fn render_v2_incremental(
         r2.sb_strip_visible = sb_vis
     }
 
-    // Subtle non-flashing visual bell top accent bar (max 33% opacity, smooth 180ms decay)
+    // Crisp non-flashing visual bell top 3px accent bar (max ~67% opacity, smooth 180ms decay)
     if bell_q8 > 0 && r2.aux_px_ptr != 0 {
         let bell_ptr = r2.aux_px_ptr.wrapping_add(16)
-        let alpha_u8 = builtin.truncate[u8](bell_q8 / 3)
+        let alpha_u8 = builtin.truncate[u8]((bell_q8 * 2) / 3)
         store_rgba_px(bell_ptr, 88, 166, 255, alpha_u8)
         img_quads = emit_solid_quad(s, img_quads, 0xfffffff1, 101, 0.0, 0.0, builtin.lossy_to[f32](target_tex.width), 3.0, bell_ptr, now_ms)
     }
@@ -1731,7 +2006,7 @@ pub fn render_v2_incremental(
         if out_stats_ptr != 0 {
             ptr_store[TerminalRenderV2StatsC](builtin.bitcast[i64](out_stats_ptr), 0, TerminalRenderV2StatsC {
                 bg_span_draws: bg_draws,
-                glyph_draws: glyph_draws,
+                glyph_draws: glyph_draws + custom_glyph_draws,
                 dirty_rows_painted: dirty_count,
                 staging_slot_used: chosen_slot,
                 skipped_idle: false,
@@ -1805,7 +2080,7 @@ pub fn render_v3_layers_to_texture(
     while r < s.rows {
         let (s0, row_ptr, hist_row) = materialize_viewport_row_ptr(s, active_plane, r, eff_offset)
         let (s1, bt, bd, sd, gd, rd) = emit_row_spans_and_glyphs(
-            s0, row_ptr, r, hist_row, eff_bg3, sel_sr, sel_sc, sel_er, sel_ec, opt_in_ligatures,
+            s0, row_ptr, r, hist_row, eff_bg3, sel_sr, sel_sc, sel_er, sel_ec, opt_in_ligatures, false,
             bg_total, bg_draws, sel_draws, glyph_draws,
         )
         s = s1
@@ -1817,7 +2092,7 @@ pub fn render_v3_layers_to_texture(
         r = r + 1
     }
 
-    let (s_img3, mut img_quads, ui3, ai3) = collect_visible_image_quads(s, active_plane, eff_offset, cw, ch, pad)
+    let (s_img3, mut img_quads, ui3, ai3) = collect_visible_image_quads(s, active_plane, eff_offset, cw, ch, pad, 0)
     s = s_img3
     under_imgs = ui3
     above_imgs = ai3
