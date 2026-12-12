@@ -369,7 +369,7 @@ if(BUILD_TESTING)
 
     kova_add_pure_kova_test(kova_terminal_stage1_tests tests/test_terminal_stage1.kova)
     if(WIN32)
-        add_dependencies(kova_terminal_stage1_tests_bin kova_terminal_pty_test_child)
+        add_dependencies(kova_terminal_stage1_tests_bin kova_terminal_pty_test_child_bin)
         add_test(NAME kova_terminal_stage1_tests
             COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_stage1_tests${CMAKE_EXECUTABLE_SUFFIX}" "--pty-child=${KOVA_PTY_TEST_CHILD_EXE}")
     else()
@@ -378,7 +378,7 @@ if(BUILD_TESTING)
 
     kova_add_pure_kova_test(kova_terminal_stage2_tests tests/test_terminal_stage2.kova)
     if(WIN32)
-        add_dependencies(kova_terminal_stage2_tests_bin kova_terminal_pty_test_child)
+        add_dependencies(kova_terminal_stage2_tests_bin kova_terminal_pty_test_child_bin)
         add_test(NAME kova_terminal_stage2_tests
             COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_stage2_tests${CMAKE_EXECUTABLE_SUFFIX}" "--pty-child=${KOVA_PTY_TEST_CHILD_EXE}")
     else()
@@ -469,7 +469,7 @@ if(BUILD_TESTING)
 
     kova_add_pure_kova_test(kova_terminal_command_editor_tests tests/command_editor/test_command_editor.kova)
     if(WIN32)
-        add_dependencies(kova_terminal_command_editor_tests_bin kova_terminal_pty_test_child)
+        add_dependencies(kova_terminal_command_editor_tests_bin kova_terminal_pty_test_child_bin)
         add_test(NAME kova_terminal_command_editor_tests
             COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_command_editor_tests${CMAKE_EXECUTABLE_SUFFIX}" "--pty-child=${KOVA_PTY_TEST_CHILD_EXE}")
     else()
@@ -498,7 +498,7 @@ if(BUILD_TESTING)
     kova_add_pure_kova_test(kova_terminal_mux_daemon_tests tests/mux_daemon/test_mux_daemon_runner.kova)
     add_dependencies(kova_terminal_mux_daemon_tests_bin kova_terminal_mux)
     if(WIN32)
-        add_dependencies(kova_terminal_mux_daemon_tests_bin kova_terminal_pty_test_child)
+        add_dependencies(kova_terminal_mux_daemon_tests_bin kova_terminal_pty_test_child_bin)
         add_test(
             NAME kova_terminal_mux_daemon_tests
             COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_mux_daemon_tests${CMAKE_EXECUTABLE_SUFFIX}"
@@ -516,7 +516,7 @@ if(BUILD_TESTING)
 
     kova_add_pure_kova_test(kova_terminal_soak_tests tests/soak/terminal_soak_workload.kova)
     if(WIN32)
-        add_dependencies(kova_terminal_soak_tests_bin kova_terminal_pty_test_child)
+        add_dependencies(kova_terminal_soak_tests_bin kova_terminal_pty_test_child_bin)
         add_test(
             NAME kova_terminal_soak_smoke
             COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_soak_tests${CMAKE_EXECUTABLE_SUFFIX}"
