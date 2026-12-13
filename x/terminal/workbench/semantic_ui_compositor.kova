@@ -1,0 +1,1196 @@
+//! Semantic Kova UI & `x.ui.kit` Root Layout, Hit-Testing & Public `Painter` Surface Compositor.
+//!
+//! Consumes 100% public `x.ui`, `x.ui.hybrid`, `x.ui.paint`, and `x.ui.surfaces.types` contracts
+//! (`UiNode`, `UiControl`, `PrimitiveKind`, `Role`, `Style`, `ColorToken`, `FontToken`, `FlexDir`,
+//! `AccessibilityBounds`, `BoundedSurfacePresenter`, `Painter`, `Paint`, `RRect`, `SurfaceRect`,
+//! `emit_draw_text_to_tape`) — ZERO `x.infra.*` / `x.pal.*` private package imports!
+//!
+//! Capabilities:
+//!   1. Expands live semantic `UiNode` trees built with canonical `x.ui` & `x.ui.kit` controls
+//!      (`KitSurface`, `KitNestedSurface`, `KitStack`, `KitCluster`, `KitSplit`, `KitActionButton`,
+//!      `AsyncBoundary`, `SubgridCard`, `TrackGrid`, `KitDataGrid`, `VisualIsland`, `Button`,
+//!      `Switch`, `Field`, `Tree`, `VirtualList`, `Tabs`, `DockArea`, `DockGroup`, `TerminalView`).
+//!   2. Measures exact UTF-8 glyph runs via Pango/CoreText/DirectWrite text metrics and solves
+//!      recursive Flexbox bounds (`AccessibilityBounds`) + interactive hit-test targets.
+//!   3. Records a real `x.ui.paint.Painter` vector/text `RenderTape`, replays anti-aliased shapes
+//!      and shaped typography onto RGBA8, composites embedded `TerminalView` (`PrimitiveKind.Canvas`)
+//!      framebuffers at their exact layout slots, and submits through `BoundedSurfacePresenter`.
+
+package x.terminal.workbench.semantic_ui_compositor
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice, contains, starts_with}
+import x.terminal.core.png_zlib_codec.{decode_png_rgba_raw}
+import x.terminal.pal.pal_core.{
+    pal_alloc_cstr, pal_calloc, pal_encode_rgba8_to_png_bytes, pal_free,
+}
+import x.ui.{
+    AccessibilityBounds, Align, ChangeMeta, ChangeReason, ChangeSource, ColorToken, FlexDir,
+    FontToken, Justify, PrimitiveKind, PresentClockSource, Role, Style, UiControl, UiNode,
+}
+import x.ui.hybrid.{
+    BoundedSurfacePresenter, DamageRectPx, ScrollBlitDesc, SurfaceBackendCaps, SurfacePixelFormat,
+}
+import x.ui.paint.{
+    Paint, Painter, RRect, emit_draw_text_to_tape, rgba8_to_channels,
+}
+import x.ui.surfaces.types.{SurfaceRect}
+
+extern "C" fn kova_pal_measure_canvas_text(
+    utf8_ptr: usize,
+    utf8_len: usize,
+    family_ptr: usize,
+    family_len: usize,
+    font_size_px: f32,
+    tabular_nums: u32,
+    out_width: usize,
+    out_ascent: usize,
+    out_descent: usize,
+) -> bool
+
+extern "C" fn kova_pal_render_tape_replay_rgba(
+    rgba_ptr: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    tape_bytes: usize,
+    tape_len: usize,
+    anim_slots: usize,
+    slot_count: usize,
+    clip_rects: usize,
+    clip_count: usize,
+    clear_clips: bool,
+) -> bool
+
+pub struct PaneCanvasBitmap {
+    pub role_tag: String = "",
+    pub png_bytes: Bytes,
+}
+
+pub struct SemanticNodeBox {
+    pub kind: PrimitiveKind,
+    pub role: Role,
+    pub role_description: String,
+    pub text: String,
+    pub placeholder: String,
+    pub font: FontToken,
+    pub fg_rgba: u32,
+    pub bg_rgba: u32,
+    pub border_rgba: u32,
+    pub border_width: i32,
+    pub radius: i32,
+    pub padding_left: i32,
+    pub center_text: bool,
+    pub accent_left_bar: bool,
+    pub bounds: AccessibilityBounds,
+    pub interactive: bool,
+    pub node: UiNode,
+}
+
+pub struct SemanticSceneInspection {
+    pub boxes: Vec[SemanticNodeBox],
+    pub total_nodes: u32 = 0,
+    pub canvas_count: u32 = 0,
+    pub button_count: u32 = 0,
+    pub tab_count: u32 = 0,
+    pub list_item_count: u32 = 0,
+    pub tree_item_count: u32 = 0,
+    pub virtual_list_count: u32 = 0,
+}
+
+impl SemanticSceneInspection {
+    pub fn destroy(self) -> void {
+        let SemanticSceneInspection { boxes, .. } = self
+        boxes.destroy()
+    }
+}
+
+pub fn resolve_color_rgba8(tok: ColorToken) -> u32 {
+    return match tok {
+        .Transparent => 0x00000000,
+        .Surface => 0x0B0F16FF,       // Deep desktop canvas (`SurfaceTone.Canvas`)
+        .SurfaceCard => 0x151C27FF,   // Raised workbench chrome (`SurfaceTone.Raised`)
+        .CodeSurface => 0x101722FF,   // Sunken card/row surface (`SurfaceTone.Sunken`)
+        .BorderSubtle => 0x2A3649FF,  // Crisp 1px hairline border
+        .FgPrimary => 0xEEF4FCFF,     // High-contrast primary ink
+        .FgSecondary => 0x94A3B8FF,   // Secondary label ink
+        .Accent => 0x38BDF8FF,        // Sky primary accent
+        .Success => 0x34D399FF,       // Emerald ready status
+        .Warning => 0xFBBF24FF,       // Amber pending badge
+        .Danger => 0xF87171FF,        // Coral danger alert
+        .Info => 0x60A5FAFF,          // Info blue
+        .DiffAdded => 0x17304AFF,     // High-contrast dark sky-navy (`SurfaceTone.AccentSubtle`)
+        .DiffRemoved => 0x331820FF,   // Subtle dark danger surface (`SurfaceTone.DangerSubtle`)
+        .CodeKeyword => 0xC084FCFF,
+    }
+}
+
+pub fn normalize_ui_text(raw: String) -> String {
+    let n = byte_len(raw)
+    if n <= 0 { return raw }
+    let mut s = raw
+    if starts_with(s, "[📌") {
+        s = "[" + byte_slice(s, 5, byte_len(s))
+    } else if starts_with(s, "📌") {
+        s = byte_slice(s, 4, byte_len(s))
+    } else if starts_with(s, "⚡ ") {
+        s = "● " + byte_slice(s, 4, byte_len(s))
+    }
+    // Deduplicate "就绪 · 就绪 · " -> "就绪 · " when status_note repeats Ready badge
+    let dup = "就绪 · 就绪 · "
+    let dn = byte_len(dup)
+    let sn = byte_len(s)
+    if contains(s, dup) && sn >= dn {
+        let mut idx: i64 = 0
+        while idx + dn <= sn {
+            if byte_slice(s, idx, idx + dn) == dup {
+                s = byte_slice(s, 0, idx) + "就绪 · " + byte_slice(s, idx + dn, sn)
+                break
+            }
+            idx = idx + 1
+        }
+    }
+    return s
+}
+
+pub fn resolve_font_px(tok: FontToken) -> f32 {
+    return match tok {
+        .TitleLg => 16.0,
+        .TitleMd => 13.5,
+        .Body => 12.5,
+        .Caption => 11.5,
+        .Mono => 12.0,
+        .TabularNums => 11.5,
+    }
+}
+
+pub fn resolve_font_family(tok: FontToken) -> String {
+    return match tok {
+        .Mono | .TabularNums => "JetBrains Mono, Noto Sans CJK SC, monospace",
+        _ => "IBM Plex Sans, DejaVu Sans, Noto Sans CJK SC, sans-serif",
+    }
+}
+
+@io
+pub fn measure_text_exact_px(txt: String, ftok: FontToken) -> (f32, f32, f32) {
+    let n = byte_len(txt)
+    let sz = resolve_font_px(ftok)
+    if n <= 0 {
+        return (0.0, sz * 0.80, sz * 0.25)
+    }
+    let fam = resolve_font_family(ftok)
+    let tp = pal_alloc_cstr(txt)
+    let fp = pal_alloc_cstr(fam)
+    let out_p = pal_calloc(3, 4)
+    if tp != 0 && fp != 0 && out_p != 0 {
+        let tab: u32 = match ftok { .TabularNums => 1, _ => 0 }
+        let ok = unsafe {
+            kova_pal_measure_canvas_text(
+                tp,
+                builtin.lossy_to[usize](n),
+                fp,
+                builtin.lossy_to[usize](byte_len(fam)),
+                sz,
+                tab,
+                out_p,
+                out_p.wrapping_add(4),
+                out_p.wrapping_add(8),
+            )
+        }
+        if ok {
+            let w = unsafe { ptr_load[f32](builtin.lossy_to[i64](out_p), 0) }
+            let asc = unsafe { ptr_load[f32](builtin.lossy_to[i64](out_p.wrapping_add(4)), 0) }
+            let desc = unsafe { ptr_load[f32](builtin.lossy_to[i64](out_p.wrapping_add(8)), 0) }
+            pal_free(out_p)
+            pal_free(fp)
+            pal_free(tp)
+            if w > 0.0 {
+                return (w, if asc > 1.0 { asc } else { sz * 0.80 }, if desc > 0.5 { desc } else { sz * 0.25 })
+            }
+        }
+    }
+    if out_p != 0 { pal_free(out_p) }
+    if fp != 0 { pal_free(fp) }
+    if tp != 0 { pal_free(tp) }
+    return (estimate_utf8_px(txt, ftok), sz * 0.80, sz * 0.25)
+}
+
+pub fn estimate_utf8_px(txt: String, ftok: FontToken) -> f32 {
+    let n = byte_len(txt)
+    if n <= 0 { return 0.0 }
+    let sz = resolve_font_px(ftok)
+    let mut cols: f32 = 0.0
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(txt, i)
+        if b < 128 {
+            cols = cols + 1.0
+            i = i + 1
+        } else if b >= 240 {
+            cols = cols + 2.0
+            i = i + 4
+        } else if b >= 224 {
+            cols = cols + 1.85
+            i = i + 3
+        } else {
+            cols = cols + 1.15
+            i = i + 2
+        }
+    }
+    return cols * (sz * 0.60) + 2.0
+}
+
+@io
+fn fit_text_to_width(txt: String, ftok: FontToken, max_w: f32) -> String {
+    let n = byte_len(txt)
+    if n <= 0 || max_w <= 6.0 { return "" }
+    let (full_w, _, _) = measure_text_exact_px(txt, ftok)
+    if full_w <= max_w + 1.5 {
+        return txt
+    }
+    let mut end = n
+    while end > 0 {
+        end = end - 1
+        while end > 0 && (byte_at(txt, end) & 0xC0) == 0x80 {
+            end = end - 1
+        }
+        if end <= 0 { break }
+        let cand = byte_slice(txt, 0, end) + "…"
+        let (cw, _, _) = measure_text_exact_px(cand, ftok)
+        if cw <= max_w {
+            return cand
+        }
+    }
+    return ""
+}
+
+@io
+fn collect_effective_children(node: UiNode, out: Vec[UiNode]) -> void {
+    // Note: `VirtualList` carries `.Keyed(ulist)` on the VirtualList container itself, so expand
+    // its rows as children of the VirtualList box rather than flattening VirtualList away!
+    match node.control {
+        .Conditional(wp) => {
+            let branch = wp.select(wp.cond.peek_once())
+            collect_flattened_control(branch, out)
+            return
+        },
+        .Keyed(ulist) => {
+            let mut i: i64 = 0
+            while i < ulist.len {
+                collect_flattened_control(ulist.row_at(i), out)
+                i = i + 1
+            }
+            return
+        },
+        .Plain => {},
+    }
+    let n = node.children.len()
+    let mut i: i64 = 0
+    while i < n {
+        if let Some(ch) = node.children.get(i) {
+            collect_flattened_control(ch, out)
+        }
+        i = i + 1
+    }
+}
+
+@io
+fn collect_flattened_control(node: UiNode, out: Vec[UiNode]) -> void {
+    // Keep `PrimitiveKind.VirtualList` as a concrete container box so its flex height & Role.List stay intact!
+    if node.kind == PrimitiveKind.VirtualList {
+        out.push(node)
+        return
+    }
+    match node.control {
+        .Conditional(wp) => {
+            let branch = wp.select(wp.cond.peek_once())
+            collect_flattened_control(branch, out)
+        },
+        .Keyed(ulist) => {
+            let mut i: i64 = 0
+            while i < ulist.len {
+                collect_flattened_control(ulist.row_at(i), out)
+                i = i + 1
+            }
+        },
+        .Plain => {
+            if node.kind == PrimitiveKind.View &&
+               node.role == Role.None &&
+               byte_len(node.role_description) == 0 &&
+               node.style.width < 0 &&
+               node.style.height < 0 &&
+               node.style.min_height <= 0 &&
+               node.style.flex <= 0.0 &&
+               node.style.flex_grow <= 0.0 &&
+               node.children.len() == 0 &&
+               node.text.is_none() {
+                return
+            }
+            out.push(node)
+        },
+    }
+}
+
+@io
+fn node_is_flex_vertical(node: UiNode) -> bool {
+    if (node.style.flex > 0.0 || node.style.flex_grow > 0.0) && node.style.height < 0 {
+        return true
+    }
+    if node.kind == PrimitiveKind.Canvas || node.kind == PrimitiveKind.VirtualList {
+        return true
+    }
+    if node.role == Role.TabPanel {
+        return true
+    }
+    return false
+}
+
+@io
+fn node_intrinsic_height(node: UiNode) -> f32 {
+    if node.role == Role.TabList {
+        return 32.0
+    }
+    if node.style.height > 0 {
+        return builtin.lossy_to[f32](node.style.height)
+    }
+    let min_h: f32 = if node.style.min_height > 0 {
+        builtin.lossy_to[f32](node.style.min_height)
+    } else {
+        0.0
+    }
+    let pad_y = builtin.lossy_to[f32](node.style.padding.top + node.style.padding.bottom)
+    let raw_h: f32 = match node.kind {
+        .Text => {
+            let s = match node.text { Some(rx) => rx.peek_once(), None => "" }
+            if byte_len(s) == 0 {
+                0.0
+            } else {
+                let sz = resolve_font_px(node.font)
+                sz * 1.32 + pad_y
+            }
+        },
+        .Input => 30.0,
+        _ => {
+            if node.role == Role.TabList {
+                30.0
+            } else {
+                let kids = Vec[UiNode].new()
+                collect_effective_children(node, kids)
+                let nk = kids.len()
+                let mut calc: f32 = 24.0
+                if nk > 0 {
+                    let gap = builtin.lossy_to[f32](if node.style.gap > 0 { node.style.gap } else { 0 })
+                    let is_row = node.style.direction == FlexDir.Row || node.style.direction == FlexDir.RowReverse
+                    let mut sum_h: f32 = pad_y
+                    let mut max_h: f32 = 0.0
+                    let mut non_zero_cnt: i64 = 0
+                    let mut i: i64 = 0
+                    while i < nk {
+                        let kh = node_intrinsic_height(kids.index_get(i))
+                        if kh > 0.5 {
+                            if is_row {
+                                if kh > max_h { max_h = kh }
+                            } else {
+                                sum_h = sum_h + kh + (if non_zero_cnt > 0 { gap } else { 0.0 })
+                            }
+                            non_zero_cnt = non_zero_cnt + 1
+                        }
+                        i = i + 1
+                    }
+                    calc = if is_row { max_h + pad_y } else { sum_h }
+                }
+                kids.destroy()
+                calc
+            }
+        },
+    }
+    return if raw_h > min_h { raw_h } else { min_h }
+}
+
+@io
+fn node_intrinsic_width(node: UiNode) -> f32 {
+    if node.style.width > 0 {
+        return builtin.lossy_to[f32](node.style.width)
+    }
+    let min_w: f32 = if node.style.min_width > 0 {
+        builtin.lossy_to[f32](node.style.min_width)
+    } else {
+        0.0
+    }
+    let pad_x = builtin.lossy_to[f32](node.style.padding.left + node.style.padding.right)
+    let mut raw_w: f32 = 0.0
+    if node.kind == PrimitiveKind.Text {
+        let s_raw = match node.text {
+            Some(rx) => rx.peek_once(),
+            None => "",
+        }
+        let s = normalize_ui_text(s_raw)
+        let (tw, _, _) = measure_text_exact_px(s, node.font)
+        raw_w = tw + pad_x + (if node.role == Role.Button && s == "×" { 10.0 } else { 2.0 })
+    } else if node.role == Role.Separator {
+        raw_w = 6.0
+    } else {
+        let kids = Vec[UiNode].new()
+        collect_effective_children(node, kids)
+        let nk = kids.len()
+        if nk > 0 {
+            let gap = builtin.lossy_to[f32](if node.style.gap > 0 { node.style.gap } else { 0 })
+            let is_row = node.style.direction == FlexDir.Row || node.style.direction == FlexDir.RowReverse
+            let mut sum: f32 = pad_x
+            let mut max_w: f32 = 0.0
+            let mut i: i64 = 0
+            while i < nk {
+                let kw = node_intrinsic_width(kids.index_get(i))
+                if is_row {
+                    sum = sum + kw + (if i > 0 { gap } else { 0.0 })
+                } else if kw > max_w {
+                    max_w = kw
+                }
+                i = i + 1
+            }
+            raw_w = if is_row { sum } else { max_w + pad_x }
+        } else {
+            raw_w = 48.0 + pad_x
+        }
+        kids.destroy()
+    }
+    return if raw_w > min_w { raw_w } else { min_w }
+}
+
+@io
+fn layout_recursive(
+    node: UiNode,
+    rect: AccessibilityBounds,
+    parent_bg_tok: ColorToken,
+    parent_center: bool,
+    mut canvas_seq: u32,
+    boxes: Vec[SemanticNodeBox],
+) -> u32 {
+    if rect.w <= 0.5 || rect.h <= 0.5 {
+        return canvas_seq
+    }
+
+    let mut label_text = ""
+    if let Some(rx_t) = node.text {
+        label_text = normalize_ui_text(rx_t.peek_once())
+    } else if let Some(rx_v) = node.value {
+        label_text = normalize_ui_text(rx_v.peek_once())
+    }
+    if node.kind == PrimitiveKind.Text && byte_len(label_text) == 0 {
+        return canvas_seq
+    }
+
+    let is_interactive = node.on_click.is_some() ||
+        node.on_click_change.is_some() ||
+        node.on_input.is_some() ||
+        node.role == Role.Button ||
+        node.role == Role.Tab ||
+        node.role == Role.ListItem ||
+        node.role == Role.TreeItem ||
+        node.role == Role.TextBox ||
+        node.role == Role.Separator
+
+    let mut eff_bg_tok = node.style.bg
+    let mut accent_bar = false
+    if node.role == Role.TreeItem && eff_bg_tok == ColorToken.Accent {
+        // Style selected `x.ui.Tree` item cleanly as subtle dark IDE selection + left accent bar
+        eff_bg_tok = ColorToken.DiffAdded
+        accent_bar = true
+    } else if eff_bg_tok == ColorToken.Transparent {
+        if node.role == Role.TabList {
+            eff_bg_tok = ColorToken.SurfaceCard
+        } else if node.role == Role.Tab {
+            eff_bg_tok = ColorToken.DiffAdded
+        } else if node.role == Role.Separator {
+            eff_bg_tok = ColorToken.SurfaceCard
+        } else if node.kind == PrimitiveKind.Input {
+            eff_bg_tok = ColorToken.Surface
+        }
+    }
+
+    let bg_rgba = resolve_color_rgba8(eff_bg_tok)
+    let mut fg_rgba = resolve_color_rgba8(node.color)
+    if node.kind == PrimitiveKind.Text {
+        if parent_bg_tok == ColorToken.Accent {
+            // Crisp dark ink on sky-blue Primary CTA buttons (`Button` & `KitActionButton(Prominence.Primary)`)
+            fg_rgba = 0x08111DFF
+        } else if label_text == "On" {
+            fg_rgba = resolve_color_rgba8(ColorToken.Success)
+        } else if label_text == "Off" {
+            fg_rgba = resolve_color_rgba8(ColorToken.FgSecondary)
+        } else if node.role == Role.Tab {
+            fg_rgba = resolve_color_rgba8(ColorToken.FgPrimary)
+        } else if node.role == Role.Button && label_text == "×" {
+            fg_rgba = resolve_color_rgba8(ColorToken.FgSecondary)
+        }
+    }
+
+    let border_rgba = resolve_color_rgba8(node.style.border_color)
+    let is_centered = parent_center ||
+        (node.role == Role.Button && (node.style.justify == Justify.Center || label_text == "×"))
+
+    boxes.push(SemanticNodeBox {
+        kind: node.kind,
+        role: node.role,
+        role_description: node.role_description,
+        text: label_text,
+        placeholder: node.placeholder,
+        font: node.font,
+        fg_rgba: fg_rgba,
+        bg_rgba: bg_rgba,
+        border_rgba: border_rgba,
+        border_width: node.style.border_width,
+        radius: if node.style.radius > 0 { node.style.radius } else if node.role == Role.Tab || node.role == Role.TreeItem { 4 } else { 0 },
+        padding_left: node.style.padding.left,
+        center_text: is_centered,
+        accent_left_bar: accent_bar,
+        bounds: rect,
+        interactive: is_interactive,
+        node: node,
+    })
+
+    if node.kind == PrimitiveKind.Text || node.kind == PrimitiveKind.Input {
+        return canvas_seq
+    }
+    if node.kind == PrimitiveKind.Canvas {
+        return canvas_seq + 1
+    }
+
+    let kids = Vec[UiNode].new()
+    collect_effective_children(node, kids)
+    let n_kids = kids.len()
+    if n_kids == 0 {
+        kids.destroy()
+        return canvas_seq
+    }
+
+    let child_bg_ctx = if eff_bg_tok != ColorToken.Transparent { eff_bg_tok } else { parent_bg_tok }
+    let child_center_ctx = node.style.justify == Justify.Center &&
+        (node.role == Role.Button || n_kids == 1)
+
+    let pad_l = builtin.lossy_to[f32](node.style.padding.left) + (if node.role == Role.TreeItem { 10.0 } else { 0.0 })
+    let pad_r = builtin.lossy_to[f32](node.style.padding.right)
+    let pad_t = builtin.lossy_to[f32](node.style.padding.top)
+    let pad_b = builtin.lossy_to[f32](node.style.padding.bottom)
+    let inner_x = rect.x + pad_l
+    let inner_y = rect.y + pad_t
+    let inner_w = if rect.w > pad_l + pad_r { rect.w - pad_l - pad_r } else { 0.0 }
+    let inner_h = if rect.h > pad_t + pad_b { rect.h - pad_t - pad_b } else { 0.0 }
+    let mut gap = builtin.lossy_to[f32](if node.style.gap > 0 { node.style.gap } else { 0 })
+    if node.role == Role.TabList && gap < 6.0 {
+        gap = 6.0
+    }
+
+    let is_row = node.style.direction == FlexDir.Row || node.style.direction == FlexDir.RowReverse
+    if is_row {
+        let total_gap = if n_kids > 1 { gap * builtin.lossy_to[f32](n_kids - 1) } else { 0.0 }
+        let mut fixed_sum: f32 = 0.0
+        let mut flex_sum: f32 = 0.0
+        let widths = Vec[f32].with_capacity(n_kids)
+        let mut i: i64 = 0
+        while i < n_kids {
+            let ch = kids.index_get(i)
+            let fl = if ch.style.flex > 0.0 { ch.style.flex } else { ch.style.flex_grow }
+            if fl > 0.0 && ch.style.width < 0 {
+                flex_sum = flex_sum + fl
+                widths.push(-fl)
+            } else {
+                let mut w = node_intrinsic_width(ch)
+                if ch.role == Role.Tab {
+                    w = w + 18.0
+                } else if ch.role == Role.Button && ch.kind == PrimitiveKind.Text {
+                    w = w + 10.0
+                }
+                fixed_sum = fixed_sum + w
+                widths.push(w)
+            }
+            i = i + 1
+        }
+        let rem_w = if inner_w > fixed_sum + total_gap { inner_w - fixed_sum - total_gap } else { 0.0 }
+
+        if flex_sum <= 0.0 && node.style.justify == Justify.SpaceBetween && n_kids == 2 {
+            let ch0 = kids.index_get(0)
+            let ch1 = kids.index_get(1)
+            let w0_raw = widths.index_get(0)
+            let w1_raw = widths.index_get(1)
+            let w1 = if w1_raw < inner_w { w1_raw } else { inner_w * 0.45 }
+            let max_w0 = if inner_w > w1 + gap { inner_w - w1 - gap } else { 4.0 }
+            let w0 = if w0_raw <= max_w0 { w0_raw } else { max_w0 }
+            let h0 = if ch0.style.height > 0 {
+                builtin.lossy_to[f32](ch0.style.height)
+            } else if node.style.align == Align.Center {
+                let ih = node_intrinsic_height(ch0)
+                if ih > 0.0 && ih < inner_h { ih } else { inner_h }
+            } else {
+                inner_h
+            }
+            let h1 = if ch1.style.height > 0 {
+                builtin.lossy_to[f32](ch1.style.height)
+            } else if node.style.align == Align.Center {
+                let ih = node_intrinsic_height(ch1)
+                if ih > 0.0 && ih < inner_h { ih } else { inner_h }
+            } else {
+                inner_h
+            }
+            let y0 = if node.style.align == Align.Center { inner_y + (inner_h - h0) * 0.5 } else { inner_y }
+            let y1 = if node.style.align == Align.Center { inner_y + (inner_h - h1) * 0.5 } else { inner_y }
+            canvas_seq = layout_recursive(
+                ch0, AccessibilityBounds { x: inner_x, y: y0, w: w0, h: h0 },
+                child_bg_ctx, false, canvas_seq, boxes,
+            )
+            canvas_seq = layout_recursive(
+                ch1, AccessibilityBounds { x: inner_x + inner_w - w1, y: y1, w: w1, h: h1 },
+                child_bg_ctx, false, canvas_seq, boxes,
+            )
+            widths.destroy()
+            kids.destroy()
+            return canvas_seq
+        }
+
+        let mut cur_x = if flex_sum <= 0.0 && node.style.justify == Justify.Center {
+            inner_x + rem_w * 0.5
+        } else if flex_sum <= 0.0 && node.style.justify == Justify.End {
+            inner_x + rem_w
+        } else {
+            inner_x
+        }
+        let mut j: i64 = 0
+        while j < n_kids {
+            let ch = kids.index_get(j)
+            let w_pre = widths.index_get(j)
+            let mut cw = if w_pre >= 0.0 {
+                w_pre
+            } else if flex_sum > 0.0 {
+                rem_w * ((-w_pre) / flex_sum)
+            } else {
+                0.0
+            }
+            if cur_x + cw > inner_x + inner_w && flex_sum <= 0.0 {
+                cw = if inner_x + inner_w > cur_x { inner_x + inner_w - cur_x } else { 0.0 }
+            }
+            let ch_h = if ch.style.height > 0 {
+                builtin.lossy_to[f32](ch.style.height)
+            } else if node.style.align == Align.Center {
+                let ih = node_intrinsic_height(ch)
+                if ih > 0.0 && ih < inner_h { ih } else { inner_h }
+            } else {
+                inner_h
+            }
+            let cy = if node.style.align == Align.Center {
+                inner_y + (inner_h - ch_h) * 0.5
+            } else {
+                inner_y
+            }
+            if cw > 0.5 {
+                canvas_seq = layout_recursive(
+                    ch, AccessibilityBounds { x: cur_x, y: cy, w: cw, h: ch_h },
+                    child_bg_ctx, child_center_ctx, canvas_seq, boxes,
+                )
+            }
+            cur_x = cur_x + cw + gap
+            j = j + 1
+        }
+        widths.destroy()
+    } else {
+        // Column flow
+        let mut fixed_sum: f32 = 0.0
+        let mut flex_sum: f32 = 0.0
+        let mut active_cnt: i64 = 0
+        let heights = Vec[f32].with_capacity(n_kids)
+        let mut i: i64 = 0
+        while i < n_kids {
+            let ch = kids.index_get(i)
+            if node_is_flex_vertical(ch) {
+                let raw_fl = if ch.style.flex > 0.0 { ch.style.flex } else if ch.style.flex_grow > 0.0 { ch.style.flex_grow } else { 1.0 }
+                flex_sum = flex_sum + raw_fl
+                heights.push(-raw_fl)
+                active_cnt = active_cnt + 1
+            } else {
+                let h = if node.kind == PrimitiveKind.VirtualList {
+                    match node.control {
+                        .Keyed(ul) => if ul.row_height > 0 { builtin.lossy_to[f32](ul.row_height) } else { node_intrinsic_height(ch) },
+                        _ => node_intrinsic_height(ch),
+                    }
+                } else {
+                    node_intrinsic_height(ch)
+                }
+                fixed_sum = fixed_sum + h
+                heights.push(h)
+                if h > 0.5 { active_cnt = active_cnt + 1 }
+            }
+            i = i + 1
+        }
+        let total_gap = if active_cnt > 1 { gap * builtin.lossy_to[f32](active_cnt - 1) } else { 0.0 }
+        let rem_h = if inner_h > fixed_sum + total_gap { inner_h - fixed_sum - total_gap } else { 0.0 }
+        let clip_vertical = (node.kind == PrimitiveKind.Scroll && node.role != Role.TabList) || node.kind == PrimitiveKind.VirtualList
+        let single_text_center = n_kids == 1 && flex_sum <= 0.0 &&
+            kids.index_get(0).kind == PrimitiveKind.Text &&
+            heights.index_get(0) > 0.0 && inner_h > heights.index_get(0)
+        let mut cur_y = if single_text_center {
+            inner_y + (inner_h - heights.index_get(0)) * 0.5
+        } else {
+            inner_y
+        }
+        let mut j: i64 = 0
+        while j < n_kids {
+            let ch = kids.index_get(j)
+            let h_pre = heights.index_get(j)
+            let ch_h = if node.role == Role.TabList && n_kids == 1 {
+                inner_h
+            } else if h_pre >= 0.0 {
+                h_pre
+            } else if flex_sum > 0.0 {
+                rem_h * ((-h_pre) / flex_sum)
+            } else {
+                0.0
+            }
+            if ch_h > 0.5 {
+                if clip_vertical && (cur_y + ch_h > inner_y + inner_h + 1.0) {
+                    break
+                }
+                let ch_w = if ch.style.width > 0 && builtin.lossy_to[f32](ch.style.width) < inner_w {
+                    builtin.lossy_to[f32](ch.style.width)
+                } else {
+                    inner_w
+                }
+                canvas_seq = layout_recursive(
+                    ch, AccessibilityBounds { x: inner_x, y: cur_y, w: ch_w, h: ch_h },
+                    child_bg_ctx, child_center_ctx, canvas_seq, boxes,
+                )
+                cur_y = cur_y + ch_h + gap
+            }
+            j = j + 1
+        }
+        heights.destroy()
+    }
+    kids.destroy()
+    return canvas_seq
+}
+
+/// Inspects a mounted semantic `UiNode` root tree, expanding all conditional/keyed nodes & bounds.
+@io
+pub fn inspect_semantic_scene(root: UiNode, viewport_w: u32, viewport_h: u32) -> SemanticSceneInspection {
+    let boxes = Vec[SemanticNodeBox].new()
+    let _ = layout_recursive(
+        root,
+        AccessibilityBounds {
+            x: 0.0,
+            y: 0.0,
+            w: builtin.lossy_to[f32](viewport_w),
+            h: builtin.lossy_to[f32](viewport_h),
+        },
+        ColorToken.Surface,
+        false,
+        0,
+        boxes,
+    )
+    let mut n_canvas: u32 = 0
+    let mut n_btn: u32 = 0
+    let mut n_tab: u32 = 0
+    let mut n_li: u32 = 0
+    let mut n_ti: u32 = 0
+    let mut n_vl: u32 = 0
+    let mut i: i64 = 0
+    while i < boxes.len() {
+        let b = boxes.index_get(i)
+        if b.kind == PrimitiveKind.Canvas { n_canvas = n_canvas + 1 }
+        if b.kind == PrimitiveKind.VirtualList { n_vl = n_vl + 1 }
+        if b.role == Role.Button { n_btn = n_btn + 1 }
+        if b.role == Role.Tab { n_tab = n_tab + 1 }
+        if b.role == Role.ListItem { n_li = n_li + 1 }
+        if b.role == Role.TreeItem { n_ti = n_ti + 1 }
+        i = i + 1
+    }
+    return SemanticSceneInspection {
+        total_nodes: builtin.lossy_to[u32](boxes.len()),
+        canvas_count: n_canvas,
+        button_count: n_btn,
+        tab_count: n_tab,
+        list_item_count: n_li,
+        tree_item_count: n_ti,
+        virtual_list_count: n_vl,
+        boxes: boxes,
+    }
+}
+
+/// Hit-tests `(x, y)` against the mounted semantic `UiNode` tree (deepest interactive node wins)
+/// and dispatches its real `UiNode.dispatch_click` handler!
+@io
+pub fn dispatch_semantic_click_at(root: UiNode, viewport_w: u32, viewport_h: u32, x: f32, y: f32) -> bool {
+    let insp = inspect_semantic_scene(root, viewport_w, viewport_h)
+    let mut hit_idx: i64 = -1
+    let mut i: i64 = insp.boxes.len() - 1
+    while i >= 0 {
+        let b = insp.boxes.index_get(i)
+        if x >= b.bounds.x && x <= b.bounds.x + b.bounds.w &&
+           y >= b.bounds.y && y <= b.bounds.y + b.bounds.h &&
+           (b.node.on_click.is_some() || b.node.on_click_change.is_some()) {
+            hit_idx = i
+            break
+        }
+        i = i - 1
+    }
+    let mut ok = false
+    if hit_idx >= 0 {
+        let target = insp.boxes.index_get(hit_idx).node
+        ok = target.dispatch_click(ChangeMeta {
+            id: 1,
+            reason: ChangeReason.Press,
+            source: ChangeSource.Mouse,
+            committed: true,
+        })
+    }
+    insp.destroy()
+    return ok
+}
+
+/// Finds a semantic node by `Role` and `role_description` (or text) substring and clicks it via coordinates.
+@io
+pub fn click_semantic_control(
+    root: UiNode,
+    viewport_w: u32,
+    viewport_h: u32,
+    role: Role,
+    query: String,
+) -> bool {
+    let insp = inspect_semantic_scene(root, viewport_w, viewport_h)
+    let mut cx: f32 = -1.0
+    let mut cy: f32 = -1.0
+    let mut i: i64 = insp.boxes.len() - 1
+    while i >= 0 {
+        let b = insp.boxes.index_get(i)
+        if b.role == role && (contains(b.role_description, query) || contains(b.text, query)) {
+            cx = b.bounds.x + b.bounds.w * 0.5
+            cy = b.bounds.y + b.bounds.h * 0.5
+            break
+        }
+        i = i - 1
+    }
+    insp.destroy()
+    if cx < 0.0 { return false }
+    return dispatch_semantic_click_at(root, viewport_w, viewport_h, cx, cy)
+}
+
+@io
+fn push_u32_le(tape: Bytes, val: u32) -> void {
+    let _ = tape.push_byte(builtin.lossy_to[u8](val & 0xFF)).is_ok()
+    let _ = tape.push_byte(builtin.lossy_to[u8]((val >> 8) & 0xFF)).is_ok()
+    let _ = tape.push_byte(builtin.lossy_to[u8]((val >> 16) & 0xFF)).is_ok()
+    let _ = tape.push_byte(builtin.lossy_to[u8]((val >> 24) & 0xFF)).is_ok()
+}
+
+@io
+fn append_tape_fill_rgba(tape: Bytes, rgba8: u32) -> void {
+    let (r, g, b, a) = rgba8_to_channels(rgba8)
+    // OP_FILL_COLOR = 16, argc = 4, amask = 0, flags = 0
+    let hdr: u32 = 16 | (4 << 8)
+    push_u32_le(tape, hdr)
+    push_u32_le(tape, builtin.bitcast[u32](r))
+    push_u32_le(tape, builtin.bitcast[u32](g))
+    push_u32_le(tape, builtin.bitcast[u32](b))
+    push_u32_le(tape, builtin.bitcast[u32](a))
+}
+
+@io
+fn append_tape_styled_text(
+    tape: Bytes,
+    txt: String,
+    x: f32,
+    baseline_y: f32,
+    ftok: FontToken,
+    rgba8: u32,
+) -> void {
+    if byte_len(txt) <= 0 || (rgba8 & 0xFF) == 0 { return }
+    append_tape_fill_rgba(tape, rgba8)
+    let sz = resolve_font_px(ftok)
+    let fam = resolve_font_family(ftok)
+    let tab = match ftok { .TabularNums => true, _ => false }
+    let wx = builtin.bitcast[u32](x) as u64
+    let wy = builtin.bitcast[u32](baseline_y) as u64
+    let wsz = builtin.bitcast[u32](sz) as u64
+    let _ = emit_draw_text_to_tape(tape, txt, wx, wy, wsz, fam, tab).is_ok()
+}
+
+/// Rasterizes the actual mounted `UiNode` tree (`x.ui` & `x.ui.kit` components) via `x.ui.paint.Painter`
+/// + Cairo/Pango `RenderTape` replay, composites embedded `TerminalView` (`PrimitiveKind.Canvas`) bitmaps,
+/// presents through public `BoundedSurfacePresenter`, and encodes a lossless PNG.
+@io
+pub fn render_semantic_root_to_png(
+    root: UiNode,
+    viewport_w: u32,
+    viewport_h: u32,
+    pane_bitmaps: Vec[PaneCanvasBitmap],
+) -> Result[Bytes, String] {
+    if viewport_w == 0 || viewport_h == 0 || viewport_w > 4096 || viewport_h > 4096 {
+        return Err("invalid_viewport")
+    }
+    let presenter = BoundedSurfacePresenter.create(
+        viewport_w,
+        viewport_h,
+        1.0,
+        SurfaceBackendCaps {
+            shared_texture: false,
+            partial_present: true,
+            ring_scroll: true,
+            target_format: SurfacePixelFormat.Rgba8Unorm,
+            clock_source: PresentClockSource.None,
+            max_in_flight: 2,
+        },
+    ) catch { return Err("surface_create_failed") }
+
+    let vwf = builtin.lossy_to[f32](viewport_w)
+    let vhf = builtin.lossy_to[f32](viewport_h)
+    let painter = Painter.create(vwf, vhf) catch {
+        presenter.destroy()
+        return Err("painter_create_failed")
+    }
+    painter.clear(resolve_color_rgba8(ColorToken.Surface))
+
+    let insp = inspect_semantic_scene(root, viewport_w, viewport_h)
+    let mut bi: i64 = 0
+    while bi < insp.boxes.len() {
+        let b = insp.boxes.index_get(bi)
+        let r = b.bounds
+        if (b.bg_rgba & 0xFF) != 0 {
+            let rx = if b.role == Role.Tab { r.x + 4.0 } else { r.x }
+            let ry = if b.role == Role.Tab { r.y + 4.0 } else { r.y }
+            let rw = if b.role == Role.Tab && r.w > 6.0 { r.w - 4.0 } else { r.w }
+            let rh = if b.role == Role.Tab && r.h > 8.0 { r.h - 7.0 } else { r.h }
+            let rr = RRect.uniform(SurfaceRect { x: rx, y: ry, w: rw, h: rh }, builtin.lossy_to[f32](b.radius))
+            painter.draw_rrect(rr, Paint.fill(b.bg_rgba))
+        }
+        if b.border_width > 0 && (b.border_rgba & 0xFF) != 0 {
+            let rr = RRect.uniform(
+                SurfaceRect { x: r.x, y: r.y, w: r.w, h: r.h },
+                builtin.lossy_to[f32](b.radius),
+            )
+            painter.draw_rrect(rr, Paint.stroke_inside(b.border_rgba, builtin.lossy_to[f32](b.border_width)))
+        } else if b.role == Role.TabList {
+            painter.draw_rect(
+                SurfaceRect { x: r.x, y: r.y + r.h - 1.0, w: r.w, h: 1.0 },
+                Paint.fill(resolve_color_rgba8(ColorToken.BorderSubtle)),
+            )
+        } else if b.role == Role.Tab {
+            painter.draw_rect(
+                SurfaceRect { x: r.x + 6.0, y: r.y + r.h - 4.0, w: if r.w > 12.0 { r.w - 10.0 } else { 4.0 }, h: 2.0 },
+                Paint.fill(resolve_color_rgba8(ColorToken.Accent)),
+            )
+        } else if b.role == Role.Separator {
+            let mx = r.x + r.w * 0.5
+            painter.draw_rect(
+                SurfaceRect { x: mx, y: r.y, w: 1.0, h: r.h },
+                Paint.fill(resolve_color_rgba8(ColorToken.BorderSubtle)),
+            )
+            if r.h > 48.0 {
+                let pill = RRect.uniform(SurfaceRect { x: mx - 1.0, y: r.y + r.h * 0.5 - 18.0, w: 3.0, h: 36.0 }, 1.5)
+                painter.draw_rrect(pill, Paint.fill(resolve_color_rgba8(ColorToken.Accent)))
+            }
+        }
+        if b.accent_left_bar {
+            let bar = RRect.uniform(SurfaceRect { x: r.x + 1.0, y: r.y + 3.0, w: 3.0, h: if r.h > 6.0 { r.h - 6.0 } else { r.h } }, 1.5)
+            painter.draw_rrect(bar, Paint.fill(resolve_color_rgba8(ColorToken.Accent)))
+        }
+        if b.kind == PrimitiveKind.Canvas {
+            painter.draw_rect(SurfaceRect { x: r.x, y: r.y, w: r.w, h: r.h }, Paint.fill(0x0D1117FF))
+        }
+        bi = bi + 1
+    }
+
+    let rec = painter.finish() catch {
+        insp.destroy()
+        presenter.destroy()
+        return Err("painter_finish_failed")
+    }
+    let tape = rec.into_tape_bytes() catch {
+        insp.destroy()
+        presenter.destroy()
+        return Err("tape_extract_failed")
+    }
+
+    // Second pass on `tape`: emit real Pango/CoreText/DirectWrite shaped text for every Text & Input UiNode!
+    bi = 0
+    while bi < insp.boxes.len() {
+        let b = insp.boxes.index_get(bi)
+        let r = b.bounds
+        if b.kind == PrimitiveKind.Text && byte_len(b.text) > 0 {
+            let pl = builtin.lossy_to[f32](b.padding_left) + (if b.role == Role.Tab { 12.0 } else { 0.0 })
+            let avail_w = if r.w > pl + 2.0 { r.w - pl - 2.0 } else { 0.0 }
+            let fitted = fit_text_to_width(b.text, b.font, avail_w)
+            if byte_len(fitted) > 0 {
+                let (tw, asc, desc) = measure_text_exact_px(fitted, b.font)
+                let tx = if b.center_text && avail_w > tw {
+                    r.x + (r.w - tw) * 0.5
+                } else {
+                    r.x + pl
+                }
+                let baseline_y = r.y + (r.h + asc - desc) * 0.5
+                append_tape_styled_text(tape, fitted, tx, baseline_y, b.font, b.fg_rgba)
+            }
+        } else if b.kind == PrimitiveKind.Input {
+            let has_val = byte_len(b.text) > 0
+            let raw_txt = if has_val { b.text } else { b.placeholder }
+            let col = if has_val {
+                resolve_color_rgba8(ColorToken.FgPrimary)
+            } else {
+                resolve_color_rgba8(ColorToken.FgSecondary)
+            }
+            let pl = builtin.lossy_to[f32](b.padding_left) + 2.0
+            let avail_w = if r.w > pl + 6.0 { r.w - pl - 6.0 } else { 0.0 }
+            let fitted = fit_text_to_width(raw_txt, FontToken.Caption, avail_w)
+            if byte_len(fitted) > 0 {
+                let (_, asc, desc) = measure_text_exact_px(fitted, FontToken.Caption)
+                let baseline_y = r.y + (r.h + asc - desc) * 0.5
+                append_tape_styled_text(tape, fitted, r.x + pl, baseline_y, FontToken.Caption, col)
+            }
+        }
+        bi = bi + 1
+    }
+
+    let rgba_bytes_len = (viewport_w as usize) * (viewport_h as usize) * 4
+    let raw_rgba_ptr = pal_calloc(rgba_bytes_len, 1)
+    if raw_rgba_ptr == 0 {
+        tape.destroy()
+        insp.destroy()
+        presenter.destroy()
+        return Err("oom_rgba")
+    }
+    let tape_ptr = builtin.addr(tape.as_mut_ptr())
+    let replay_ok = unsafe {
+        kova_pal_render_tape_replay_rgba(
+            raw_rgba_ptr,
+            viewport_w,
+            viewport_h,
+            viewport_w * 4,
+            tape_ptr,
+            builtin.lossy_to[usize](tape.len()),
+            0,
+            0,
+            0,
+            0,
+            true,
+        )
+    }
+    tape.destroy()
+    if !replay_ok {
+        pal_free(raw_rgba_ptr)
+        insp.destroy()
+        presenter.destroy()
+        return Err("tape_replay_failed")
+    }
+
+    // Pack RGBA8 buffer into `Vec[u32]` (`0xRRGGBBAA`) and composite embedded `TerminalView` Canvas bitmaps!
+    let total_px = (viewport_w as i64) * (viewport_h as i64)
+    let px_buf = Vec[u32].with_capacity(total_px)
+    let raw_base = builtin.bitcast[i64](raw_rgba_ptr)
+    let mut pi: i64 = 0
+    while pi < total_px {
+        let off = pi * 4
+        let pr = unsafe { ptr_load[u8](raw_base, off) } as u32
+        let pg = unsafe { ptr_load[u8](raw_base, off + 1) } as u32
+        let pb = unsafe { ptr_load[u8](raw_base, off + 2) } as u32
+        let pa = unsafe { ptr_load[u8](raw_base, off + 3) } as u32
+        px_buf.push((pr << 24) | (pg << 16) | (pb << 8) | pa)
+        pi = pi + 1
+    }
+    pal_free(raw_rgba_ptr)
+
+    let mut canvas_seq: u32 = 0
+    bi = 0
+    while bi < insp.boxes.len() {
+        let b = insp.boxes.index_get(bi)
+        if b.kind == PrimitiveKind.Canvas {
+            let r = b.bounds
+            let mut matched_idx: i64 = -1
+            if byte_len(b.role_description) > 0 {
+                let mut mi: i64 = 0
+                while mi < pane_bitmaps.len() {
+                    if pane_bitmaps.index_get(mi).role_tag == b.role_description {
+                        matched_idx = mi
+                        break
+                    }
+                    mi = mi + 1
+                }
+            }
+            if matched_idx < 0 && (canvas_seq as i64) < pane_bitmaps.len() {
+                matched_idx = canvas_seq as i64
+            }
+            if matched_idx >= 0 {
+                let bmp_entry = pane_bitmaps.index_get(matched_idx)
+                let plen = bmp_entry.png_bytes.len()
+                if plen > 32 {
+                    let p_ptr = builtin.addr(bmp_entry.png_bytes.as_mut_ptr())
+                    let mut dec = decode_png_rgba_raw(p_ptr, builtin.lossy_to[usize](plen), 4096, 33554432)
+                    if dec.ok && dec.rgba.ptr != 0 && dec.width > 0 && dec.height > 0 {
+                        let rx0 = builtin.lossy_to[i32](r.x)
+                        let ry0 = builtin.lossy_to[i32](r.y)
+                        let max_cw = builtin.lossy_to[i32](r.w)
+                        let max_ch = builtin.lossy_to[i32](r.h)
+                        let copy_w = if builtin.lossy_to[i32](dec.width) < max_cw { builtin.lossy_to[i32](dec.width) } else { max_cw }
+                        let copy_h = if builtin.lossy_to[i32](dec.height) < max_ch { builtin.lossy_to[i32](dec.height) } else { max_ch }
+                        let mut cy: i32 = 0
+                        while cy < copy_h {
+                            let dst_y = ry0 + cy
+                            if dst_y >= 0 && dst_y < builtin.lossy_to[i32](viewport_h) {
+                                let mut cx: i32 = 0
+                                while cx < copy_w {
+                                    let dst_x = rx0 + cx
+                                    if dst_x >= 0 && dst_x < builtin.lossy_to[i32](viewport_w) {
+                                        let src_off = (builtin.lossy_to[usize](cy) * (dec.width as usize) + builtin.lossy_to[usize](cx)) * 4
+                                        let base = builtin.bitcast[i64](dec.rgba.ptr.wrapping_add(src_off))
+                                        let pr = unsafe { ptr_load[u8](base, 0) } as u32
+                                        let pg = unsafe { ptr_load[u8](base, 1) } as u32
+                                        let pb = unsafe { ptr_load[u8](base, 2) } as u32
+                                        let pa = unsafe { ptr_load[u8](base, 3) } as u32
+                                        let packed = (pr << 24) | (pg << 16) | (pb << 8) | pa
+                                        let _ = px_buf.set((dst_y as i64) * (viewport_w as i64) + (dst_x as i64), packed)
+                                    }
+                                    cx = cx + 1
+                                }
+                            }
+                            cy = cy + 1
+                        }
+                        dec.rgba.destroy()
+                    }
+                }
+            }
+            canvas_seq = canvas_seq + 1
+        }
+        bi = bi + 1
+    }
+    insp.destroy()
+
+    let acq = presenter.acquire_frame() catch {
+        px_buf.destroy()
+        presenter.destroy()
+        return Err("acquire_failed")
+    }
+    let mut rect_arr: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: viewport_w, height: viewport_h }]
+    let z_u32: u32 = 0
+    let empty_u32: []u32 = [z_u32][0..0]
+    let sub_res = presenter.submit_frame(
+        acq,
+        1000,
+        ScrollBlitDesc {},
+        rect_arr[0..1],
+        Some(px_buf),
+        empty_u32,
+    )
+    px_buf.destroy()
+    let _ = sub_res catch {
+        presenter.destroy()
+        return Err("submit_failed")
+    }
+    let _ = presenter.retire_frame(acq, 2000, false) catch {
+        presenter.destroy()
+        return Err("retire_failed")
+    }
+    let rb = presenter.explicit_readback_rgba8() catch {
+        presenter.destroy()
+        return Err("readback_failed")
+    }
+    presenter.destroy()
+    let png_res = pal_encode_rgba8_to_png_bytes(rb, viewport_w, viewport_h)
+    rb.destroy()
+    return png_res
+}

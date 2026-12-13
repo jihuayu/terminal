@@ -1,0 +1,737 @@
+//! First Production Dynamic Shared-Library Plugin (`terrim.hosts` — SSH Host Directory Provider, TERMINA-44 / H07).
+//!
+//! Exports the frozen C11 ABI v1 symbol `terrim_plugin_query(requested_abi: u32) -> usize`
+//! matching `include/terrim/plugin_v1.h` (56-byte `terrim_plugin_v1`, 40-byte `terrim_request_v1`,
+//! 24-byte `terrim_reply_v1`).
+//!
+//! Pure-Kova zero-global implementation:
+//!   - Compiles via `kova build plugins/terrim_ssh_hosts/main.kova --emit-obj --export-only` and links
+//!     into a standalone `.so` / `.dylib` / `.dll` without linking a duplicate Kova runtime.
+//!   - Reads OpenSSH `config` from `TERRIM_SSH_CONFIG_PATH` (or `$HOME/.ssh/config` / `%USERPROFILE%\.ssh\config`).
+//!   - Parses `Host` aliases + `HostName` / `User` / `Port`, ignores comments and `Match` blocks,
+//!     skips wildcard patterns (`*`, `?`, `!`) and leading-dash option tokens (`-...`), and NEVER
+//!     reads or emits `IdentityFile`, keys, passwords, `ProxyCommand`, or credentials.
+
+package plugins.terrim_ssh_hosts
+
+extern "C" fn calloc(nmemb: usize, size: usize) -> usize
+extern "C" fn free(ptr: usize) -> void
+extern "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize
+extern "C" fn getenv(name: usize) -> usize
+extern "C" fn fopen(path: usize, mode: usize) -> usize
+extern "C" fn fread(ptr: usize, size: usize, nmemb: usize, stream: usize) -> usize
+extern "C" fn fclose(stream: usize) -> i32
+
+
+const TERRIM_ABI_V1: u32 = 1
+const TERRIM_CAP_HOST_DIRECTORY: u64 = 1
+const TERRIM_LIST_HOSTS: u32 = 1
+const TERRIM_MAX_BYTES: u32 = 1048576
+
+const TERRIM_OK: i32 = 0
+const TERRIM_PENDING: i32 = 1
+const TERRIM_INVALID: i32 = -1
+const TERRIM_BUSY: i32 = -2
+const TERRIM_STALE: i32 = -3
+const TERRIM_DENIED: i32 = -4
+const TERRIM_TOO_LARGE: i32 = -5
+const TERRIM_FAILED: i32 = -6
+
+const INSTANCE_MAGIC: u64 = 0x54455252494D4831
+const HANDLE_OBFUSCATE: u64 = 0x9E3779B97F4A7C15
+const MAX_CFG_BYTES: usize = 262144
+const MAX_JSON_BYTES: usize = 524288
+const ALIAS_SLOT_CAP: usize = 128
+const MAX_SEEN_ALIASES: usize = 512
+
+@repr(c)
+struct TerrimRequestV1C {
+    pub size: u32,
+    pub operation: u32,
+    pub generation: u64,
+    pub request_id: u64,
+    pub bytes: usize,
+    pub length: u32,
+    pub timeout_ms: u32,
+}
+
+@repr(c)
+struct TerrimReplyV1C {
+    pub size: u32,
+    pub length: u32,
+    pub generation: u64,
+    pub request_id: u64,
+}
+
+@repr(c)
+struct TerrimPluginV1TableC {
+    pub size: u32,
+    pub abi: u32,
+    pub capabilities: u64,
+    pub open_fn: extern "C" fn(u64, u64, usize) -> i32,
+    pub begin_fn: extern "C" fn(u64, usize) -> i32,
+    pub poll_fn: extern "C" fn(u64, usize, usize, u32) -> i32,
+    pub cancel_fn: extern "C" fn(u64, u64) -> i32,
+    pub close_fn: extern "C" fn(u64) -> i32,
+}
+
+@repr(c)
+struct HostInstanceC {
+    pub magic: u64,
+    pub generation: u64,
+    pub active_req_id: u64,
+    pub pending_polls_left: u32,
+    pub ready_status: i32,
+    pub json_buf: usize,
+    pub json_len: u32,
+}
+
+@io
+fn load_u8(base: usize, idx: usize) -> u8 {
+    return unsafe { ptr_load[u8](builtin.bitcast[i64](base), builtin.bitcast[i64](idx)) }
+}
+
+@io
+fn store_u8(base: usize, idx: usize, val: u8) -> void {
+    unsafe { ptr_store[u8](builtin.bitcast[i64](base), builtin.bitcast[i64](idx), val) }
+}
+
+@io
+fn cstr_len_raw(p: usize) -> usize {
+    if p == 0 { return 0 }
+    let mut n: usize = 0
+    while n < 4096 {
+        if load_u8(p, n) == 0 { return n }
+        n = n + 1
+    }
+    return n
+}
+
+@io
+fn write_ascii_cstr(dst: usize, lit: String) -> void {
+    // Avoid calling Kova String runtime methods so object file stays 100% standalone!
+    let _ = dst
+    let _ = lit
+}
+
+@io
+fn put_env_name_ssh_cfg(buf: usize) -> void {
+    store_u8(buf, 0, 84)
+    store_u8(buf, 1, 69)
+    store_u8(buf, 2, 82)
+    store_u8(buf, 3, 82)
+    store_u8(buf, 4, 73)
+    store_u8(buf, 5, 77)
+    store_u8(buf, 6, 95)
+    store_u8(buf, 7, 83)
+    store_u8(buf, 8, 83)
+    store_u8(buf, 9, 72)
+    store_u8(buf, 10, 95)
+    store_u8(buf, 11, 67)
+    store_u8(buf, 12, 79)
+    store_u8(buf, 13, 78)
+    store_u8(buf, 14, 70)
+    store_u8(buf, 15, 73)
+    store_u8(buf, 16, 71)
+    store_u8(buf, 17, 95)
+    store_u8(buf, 18, 80)
+    store_u8(buf, 19, 65)
+    store_u8(buf, 20, 84)
+    store_u8(buf, 21, 72)
+    store_u8(buf, 22, 0)
+}
+
+@io
+fn put_env_name_pending(buf: usize) -> void {
+    store_u8(buf, 0, 84)
+    store_u8(buf, 1, 69)
+    store_u8(buf, 2, 82)
+    store_u8(buf, 3, 82)
+    store_u8(buf, 4, 73)
+    store_u8(buf, 5, 77)
+    store_u8(buf, 6, 95)
+    store_u8(buf, 7, 83)
+    store_u8(buf, 8, 83)
+    store_u8(buf, 9, 72)
+    store_u8(buf, 10, 95)
+    store_u8(buf, 11, 80)
+    store_u8(buf, 12, 69)
+    store_u8(buf, 13, 78)
+    store_u8(buf, 14, 68)
+    store_u8(buf, 15, 73)
+    store_u8(buf, 16, 78)
+    store_u8(buf, 17, 71)
+    store_u8(buf, 18, 95)
+    store_u8(buf, 19, 80)
+    store_u8(buf, 20, 79)
+    store_u8(buf, 21, 76)
+    store_u8(buf, 22, 76)
+    store_u8(buf, 23, 83)
+    store_u8(buf, 24, 0)
+}
+
+@io
+fn put_env_name_home(buf: usize) -> void {
+    store_u8(buf, 0, 72)
+    store_u8(buf, 1, 79)
+    store_u8(buf, 2, 77)
+    store_u8(buf, 3, 69)
+    store_u8(buf, 4, 0)
+}
+
+@io
+fn put_env_name_userprofile(buf: usize) -> void {
+    store_u8(buf, 0, 85)
+    store_u8(buf, 1, 83)
+    store_u8(buf, 2, 69)
+    store_u8(buf, 3, 82)
+    store_u8(buf, 4, 80)
+    store_u8(buf, 5, 82)
+    store_u8(buf, 6, 79)
+    store_u8(buf, 7, 70)
+    store_u8(buf, 8, 73)
+    store_u8(buf, 9, 76)
+    store_u8(buf, 10, 69)
+    store_u8(buf, 11, 0)
+}
+
+@io
+fn is_ws(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 13
+}
+
+@io
+fn to_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+@io
+fn kw_eq_ci4(src: usize, pos: usize, end: usize, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    if end - pos != 4 { return false }
+    return to_lower(load_u8(src, pos)) == c0 &&
+        to_lower(load_u8(src, pos + 1)) == c1 &&
+        to_lower(load_u8(src, pos + 2)) == c2 &&
+        to_lower(load_u8(src, pos + 3)) == c3
+}
+
+@io
+fn kw_eq_ci5(src: usize, pos: usize, end: usize, c0: u8, c1: u8, c2: u8, c3: u8, c4: u8) -> bool {
+    if end - pos != 5 { return false }
+    return to_lower(load_u8(src, pos)) == c0 &&
+        to_lower(load_u8(src, pos + 1)) == c1 &&
+        to_lower(load_u8(src, pos + 2)) == c2 &&
+        to_lower(load_u8(src, pos + 3)) == c3 &&
+        to_lower(load_u8(src, pos + 4)) == c4
+}
+
+@io
+fn kw_eq_ci8_hostname(src: usize, pos: usize, end: usize) -> bool {
+    // "hostname"
+    if end - pos != 8 { return false }
+    return to_lower(load_u8(src, pos)) == 104 &&
+        to_lower(load_u8(src, pos + 1)) == 111 &&
+        to_lower(load_u8(src, pos + 2)) == 115 &&
+        to_lower(load_u8(src, pos + 3)) == 116 &&
+        to_lower(load_u8(src, pos + 4)) == 110 &&
+        to_lower(load_u8(src, pos + 5)) == 97 &&
+        to_lower(load_u8(src, pos + 6)) == 109 &&
+        to_lower(load_u8(src, pos + 7)) == 101
+}
+
+@io
+fn is_safe_alias(src: usize, pos: usize, end: usize) -> bool {
+    let n = end - pos
+    if n == 0 || n >= ALIAS_SLOT_CAP { return false }
+    let first = load_u8(src, pos)
+    // Reject leading '-', '*', '?', '!'
+    if first == 45 || first == 42 || first == 63 || first == 33 { return false }
+    let mut i: usize = pos
+    while i < end {
+        let b = load_u8(src, i)
+        if b <= 32 || b >= 127 || b == 42 || b == 63 || b == 33 || b == 34 || b == 39 || b == 92 || b == 59 || b == 96 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+@io
+fn alias_already_seen(seen_buf: usize, seen_count: usize, src: usize, pos: usize, end: usize) -> bool {
+    let n = end - pos
+    let mut idx: usize = 0
+    while idx < seen_count {
+        let slot = seen_buf.wrapping_add(idx * ALIAS_SLOT_CAP)
+        let slen = cstr_len_raw(slot)
+        if slen == n {
+            let mut same = true
+            let mut k: usize = 0
+            while k < n {
+                if load_u8(slot, k) != load_u8(src, pos + k) {
+                    same = false
+                    break
+                }
+                k = k + 1
+            }
+            if same { return true }
+        }
+        idx = idx + 1
+    }
+    return false
+}
+
+@io
+fn record_seen_alias(seen_buf: usize, seen_count: usize, src: usize, pos: usize, end: usize) -> usize {
+    if seen_count >= MAX_SEEN_ALIASES { return seen_count }
+    let n = end - pos
+    let slot = seen_buf.wrapping_add(seen_count * ALIAS_SLOT_CAP)
+    unsafe { let _ = memcpy(slot, src.wrapping_add(pos), n) }
+    store_u8(slot, n, 0)
+    return seen_count + 1
+}
+
+@io
+fn append_json_escaped_span(out: usize, mut out_len: usize, cap: usize, src: usize, pos: usize, end: usize) -> usize {
+    let mut i: usize = pos
+    while i < end && out_len + 8 < cap {
+        let b = load_u8(src, i)
+        if b == 34 || b == 92 {
+            store_u8(out, out_len, 92)
+            store_u8(out, out_len + 1, b)
+            out_len = out_len + 2
+        } else if b >= 32 && b < 127 {
+            store_u8(out, out_len, b)
+            out_len = out_len + 1
+        }
+        i = i + 1
+    }
+    return out_len
+}
+
+@io
+fn emit_host_entry_json(
+    out: usize,
+    mut out_len: usize,
+    cap: usize,
+    is_first: bool,
+    src: usize,
+    alias_s: usize,
+    alias_e: usize,
+    host_s: usize,
+    host_e: usize,
+    user_s: usize,
+    user_e: usize,
+    port_s: usize,
+    port_e: usize,
+) -> usize {
+    if alias_e <= alias_s || out_len + 256 >= cap { return out_len }
+    if !is_first {
+        store_u8(out, out_len, 44) // ','
+        out_len = out_len + 1
+    }
+    store_u8(out, out_len + 0, 123)
+    store_u8(out, out_len + 1, 34)
+    store_u8(out, out_len + 2, 97)
+    store_u8(out, out_len + 3, 108)
+    store_u8(out, out_len + 4, 105)
+    store_u8(out, out_len + 5, 97)
+    store_u8(out, out_len + 6, 115)
+    store_u8(out, out_len + 7, 34)
+    store_u8(out, out_len + 8, 58)
+    store_u8(out, out_len + 9, 34)
+    out_len = out_len + 10
+    out_len = append_json_escaped_span(out, out_len, cap, src, alias_s, alias_e)
+
+    let has_host = host_e > host_s
+    let has_user = user_e > user_s
+    let has_port = port_e > port_s
+    if has_host || has_user || has_port {
+        store_u8(out, out_len + 0, 34)
+    store_u8(out, out_len + 1, 44)
+    store_u8(out, out_len + 2, 34)
+    store_u8(out, out_len + 3, 108)
+    store_u8(out, out_len + 4, 97)
+    store_u8(out, out_len + 5, 98)
+    store_u8(out, out_len + 6, 101)
+    store_u8(out, out_len + 7, 108)
+    store_u8(out, out_len + 8, 34)
+    store_u8(out, out_len + 9, 58)
+    store_u8(out, out_len + 10, 34)
+        out_len = out_len + 11
+        if has_user {
+            out_len = append_json_escaped_span(out, out_len, cap, src, user_s, user_e)
+            store_u8(out, out_len, 64) // '@'
+            out_len = out_len + 1
+        }
+        if has_host {
+            out_len = append_json_escaped_span(out, out_len, cap, src, host_s, host_e)
+        } else {
+            out_len = append_json_escaped_span(out, out_len, cap, src, alias_s, alias_e)
+        }
+        if has_port {
+            store_u8(out, out_len, 58) // ':'
+            out_len = out_len + 1
+            out_len = append_json_escaped_span(out, out_len, cap, src, port_s, port_e)
+        }
+    }
+    store_u8(out, out_len, 34) // '"'
+    store_u8(out, out_len + 1, 125) // '}'
+    return out_len + 2
+}
+
+@io
+fn resolve_ssh_config_path(path_buf: usize, cap: usize) -> bool {
+    let name_buf = unsafe { calloc(32, 1) }
+    if name_buf == 0 { return false }
+    put_env_name_ssh_cfg(name_buf)
+    let ov = unsafe { getenv(name_buf) }
+    if ov != 0 {
+        let n = cstr_len_raw(ov)
+        if n > 0 && n + 1 < cap {
+            unsafe { let _ = memcpy(path_buf, ov, n) }
+            store_u8(path_buf, n, 0)
+            unsafe { free(name_buf) }
+            return true
+        }
+    }
+
+    put_env_name_home(name_buf)
+    let mut home = unsafe { getenv(name_buf) }
+    if home == 0 || cstr_len_raw(home) == 0 {
+        put_env_name_userprofile(name_buf)
+        home = unsafe { getenv(name_buf) }
+    }
+    unsafe { free(name_buf) }
+    if home == 0 { return false }
+    let hlen = cstr_len_raw(home)
+    if hlen == 0 || hlen + 16 >= cap { return false }
+    unsafe { let _ = memcpy(path_buf, home, hlen) }
+    store_u8(path_buf, hlen + 0, 47)
+    store_u8(path_buf, hlen + 1, 46)
+    store_u8(path_buf, hlen + 2, 115)
+    store_u8(path_buf, hlen + 3, 115)
+    store_u8(path_buf, hlen + 4, 104)
+    store_u8(path_buf, hlen + 5, 47)
+    store_u8(path_buf, hlen + 6, 99)
+    store_u8(path_buf, hlen + 7, 111)
+    store_u8(path_buf, hlen + 8, 110)
+    store_u8(path_buf, hlen + 9, 102)
+    store_u8(path_buf, hlen + 10, 105)
+    store_u8(path_buf, hlen + 11, 103)
+    store_u8(path_buf, hlen + 12, 0)
+    return true
+}
+
+@io
+fn read_pending_polls_env() -> u32 {
+    let name_buf = unsafe { calloc(32, 1) }
+    if name_buf == 0 { return 0 }
+    put_env_name_pending(name_buf)
+    let v = unsafe { getenv(name_buf) }
+    unsafe { free(name_buf) }
+    if v == 0 { return 0 }
+    let b = load_u8(v, 0)
+    if b >= 49 && b <= 57 {
+        return (b - 48) as u32
+    }
+    return 0
+}
+
+@io
+fn build_hosts_json_into(out: usize, cap: usize) -> (u32, i32) {
+    let path_buf = unsafe { calloc(1024, 1) }
+    if path_buf == 0 { return (0, TERRIM_FAILED) }
+    let has_path = resolve_ssh_config_path(path_buf, 1024)
+    if !has_path {
+        unsafe { free(path_buf) }
+        store_u8(out, 0, 91)
+        store_u8(out, 1, 93)
+        return (2, TERRIM_OK)
+    }
+    let mode = unsafe { calloc(4, 1) }
+    if mode == 0 {
+        unsafe { free(path_buf) }
+        return (0, TERRIM_FAILED)
+    }
+    store_u8(mode, 0, 114) // 'r'
+    store_u8(mode, 1, 98)  // 'b'
+    store_u8(mode, 2, 0)
+    let fp = unsafe { fopen(path_buf, mode) }
+    unsafe { free(mode); free(path_buf) }
+    if fp == 0 {
+        // Missing ~/.ssh/config is valid and yields empty host directory `[]`
+        store_u8(out, 0, 91)
+        store_u8(out, 1, 93)
+        return (2, TERRIM_OK)
+    }
+
+    let raw = unsafe { calloc(MAX_CFG_BYTES + 1, 1) }
+    let seen = unsafe { calloc(MAX_SEEN_ALIASES, ALIAS_SLOT_CAP) }
+    if raw == 0 || seen == 0 {
+        if raw != 0 { unsafe { free(raw) } }
+        if seen != 0 { unsafe { free(seen) } }
+        let _ = unsafe { fclose(fp) }
+        return (0, TERRIM_FAILED)
+    }
+    let nread = unsafe { fread(raw, 1, MAX_CFG_BYTES, fp) }
+    let _ = unsafe { fclose(fp) }
+
+    store_u8(out, 0, 91) // '['
+    let mut out_len: usize = 1
+    let mut emitted: usize = 0
+    let mut seen_count: usize = 0
+
+    let mut cur_alias_s: usize = 0
+    let mut cur_alias_e: usize = 0
+    let mut cur_host_s: usize = 0
+    let mut cur_host_e: usize = 0
+    let mut cur_user_s: usize = 0
+    let mut cur_user_e: usize = 0
+    let mut cur_port_s: usize = 0
+    let mut cur_port_e: usize = 0
+    let mut in_match_block = false
+
+    let mut pos: usize = 0
+    while pos < nread {
+        let mut line_end = pos
+        while line_end < nread && load_u8(raw, line_end) != 10 {
+            line_end = line_end + 1
+        }
+        // Strip comments `#...`
+        let mut eff_end = pos
+        while eff_end < line_end && load_u8(raw, eff_end) != 35 {
+            eff_end = eff_end + 1
+        }
+        let mut p = pos
+        while p < eff_end && is_ws(load_u8(raw, p)) { p = p + 1 }
+        if p < eff_end {
+            let kw_s = p
+            while p < eff_end && !is_ws(load_u8(raw, p)) && load_u8(raw, p) != 61 {
+                p = p + 1
+            }
+            let kw_e = p
+            while p < eff_end && (is_ws(load_u8(raw, p)) || load_u8(raw, p) == 61) {
+                p = p + 1
+            }
+            let val_s = p
+            let mut val_e = eff_end
+            while val_e > val_s && is_ws(load_u8(raw, val_e - 1)) {
+                val_e = val_e - 1
+            }
+
+            // `Host`
+            if kw_eq_ci4(raw, kw_s, kw_e, 104, 111, 115, 116) {
+                if cur_alias_e > cur_alias_s && !in_match_block {
+                    out_len = emit_host_entry_json(
+                        out, out_len, cap, emitted == 0, raw,
+                        cur_alias_s, cur_alias_e, cur_host_s, cur_host_e,
+                        cur_user_s, cur_user_e, cur_port_s, cur_port_e,
+                    )
+                    emitted = emitted + 1
+                }
+                in_match_block = false
+                cur_alias_s = 0; cur_alias_e = 0
+                cur_host_s = 0; cur_host_e = 0
+                cur_user_s = 0; cur_user_e = 0
+                cur_port_s = 0; cur_port_e = 0
+
+                // Pick first safe non-wildcard alias on the `Host` line
+                let mut tp = val_s
+                while tp < val_e {
+                    while tp < val_e && is_ws(load_u8(raw, tp)) { tp = tp + 1 }
+                    let ts = tp
+                    while tp < val_e && !is_ws(load_u8(raw, tp)) { tp = tp + 1 }
+                    let te = tp
+                    if te > ts && is_safe_alias(raw, ts, te) && !alias_already_seen(seen, seen_count, raw, ts, te) {
+                        seen_count = record_seen_alias(seen, seen_count, raw, ts, te)
+                        cur_alias_s = ts
+                        cur_alias_e = te
+                        break
+                    }
+                }
+            } else if kw_eq_ci5(raw, kw_s, kw_e, 109, 97, 116, 99, 104) {
+                // `Match` block
+                if cur_alias_e > cur_alias_s && !in_match_block {
+                    out_len = emit_host_entry_json(
+                        out, out_len, cap, emitted == 0, raw,
+                        cur_alias_s, cur_alias_e, cur_host_s, cur_host_e,
+                        cur_user_s, cur_user_e, cur_port_s, cur_port_e,
+                    )
+                    emitted = emitted + 1
+                }
+                cur_alias_s = 0; cur_alias_e = 0
+                in_match_block = true
+            } else if !in_match_block && cur_alias_e > cur_alias_s && val_e > val_s {
+                if kw_eq_ci8_hostname(raw, kw_s, kw_e) {
+                    cur_host_s = val_s; cur_host_e = val_e
+                } else if kw_eq_ci4(raw, kw_s, kw_e, 117, 115, 101, 114) {
+                    cur_user_s = val_s; cur_user_e = val_e
+                } else if kw_eq_ci4(raw, kw_s, kw_e, 112, 111, 114, 116) {
+                    cur_port_s = val_s; cur_port_e = val_e
+                }
+            }
+        }
+        pos = line_end + 1
+    }
+
+    if cur_alias_e > cur_alias_s && !in_match_block {
+        out_len = emit_host_entry_json(
+            out, out_len, cap, emitted == 0, raw,
+            cur_alias_s, cur_alias_e, cur_host_s, cur_host_e,
+            cur_user_s, cur_user_e, cur_port_s, cur_port_e,
+        )
+    }
+    store_u8(out, out_len, 93) // ']'
+    out_len = out_len + 1
+
+    unsafe { free(seen); free(raw) }
+    return (builtin.truncate[u32](out_len), TERRIM_OK)
+}
+
+@io
+fn decode_instance(handle: u64) -> usize {
+    if handle == 0 { return 0 }
+    let ptr = builtin.bitcast[usize](handle ^ HANDLE_OBFUSCATE)
+    if ptr == 0 { return 0 }
+    let inst = unsafe { ptr_load[HostInstanceC](builtin.bitcast[i64](ptr), 0) }
+    if inst.magic != INSTANCE_MAGIC { return 0 }
+    return ptr
+}
+
+@io
+fn ssh_hosts_open(generation: u64, granted: u64, out_handle_ptr: usize) -> i32 {
+    if generation == 0 || out_handle_ptr == 0 { return TERRIM_INVALID }
+    if granted != TERRIM_CAP_HOST_DIRECTORY { return TERRIM_DENIED }
+    let ptr = unsafe { calloc(1, builtin.bitcast[usize](sizeof[HostInstanceC]())) }
+    if ptr == 0 { return TERRIM_FAILED }
+    let jbuf = unsafe { calloc(MAX_JSON_BYTES, 1) }
+    if jbuf == 0 {
+        unsafe { free(ptr) }
+        return TERRIM_FAILED
+    }
+    unsafe {
+        ptr_store[HostInstanceC](builtin.bitcast[i64](ptr), 0, HostInstanceC {
+            magic: INSTANCE_MAGIC,
+            generation: generation,
+            active_req_id: 0,
+            pending_polls_left: 0,
+            ready_status: TERRIM_OK,
+            json_buf: jbuf,
+            json_len: 0,
+        })
+        let h = builtin.bitcast[u64](ptr) ^ HANDLE_OBFUSCATE
+        ptr_store[u64](builtin.bitcast[i64](out_handle_ptr), 0, h)
+    }
+    return TERRIM_OK
+}
+
+@io
+fn ssh_hosts_begin(handle: u64, req_ptr: usize) -> i32 {
+    let ptr = decode_instance(handle)
+    if ptr == 0 || req_ptr == 0 { return TERRIM_INVALID }
+    let mut inst = unsafe { ptr_load[HostInstanceC](builtin.bitcast[i64](ptr), 0) }
+    let req_sz = unsafe { ptr_load[u32](builtin.bitcast[i64](req_ptr), 0) }
+    if req_sz < 40 { return TERRIM_INVALID }
+    let req = unsafe { ptr_load[TerrimRequestV1C](builtin.bitcast[i64](req_ptr), 0) }
+    if req.generation != inst.generation { return TERRIM_STALE }
+    if req.request_id == 0 || req.timeout_ms == 0 || req.length != 0 { return TERRIM_INVALID }
+    if req.operation != TERRIM_LIST_HOSTS { return TERRIM_DENIED }
+    if inst.active_req_id != 0 { return TERRIM_BUSY }
+
+    let (jlen, st) = build_hosts_json_into(inst.json_buf, MAX_JSON_BYTES)
+    inst.active_req_id = req.request_id
+    inst.pending_polls_left = read_pending_polls_env()
+    inst.json_len = jlen
+    inst.ready_status = st
+    unsafe { ptr_store[HostInstanceC](builtin.bitcast[i64](ptr), 0, inst) }
+    return TERRIM_OK
+}
+
+@io
+fn ssh_hosts_poll(handle: u64, reply_ptr: usize, out_ptr: usize, capacity: u32) -> i32 {
+    let ptr = decode_instance(handle)
+    if ptr == 0 { return TERRIM_STALE }
+    let mut inst = unsafe { ptr_load[HostInstanceC](builtin.bitcast[i64](ptr), 0) }
+    if inst.active_req_id == 0 { return TERRIM_STALE }
+    if inst.pending_polls_left > 0 {
+        inst.pending_polls_left = inst.pending_polls_left - 1
+        unsafe { ptr_store[HostInstanceC](builtin.bitcast[i64](ptr), 0, inst) }
+        return TERRIM_PENDING
+    }
+    let req_id = inst.active_req_id
+    inst.active_req_id = 0
+    unsafe { ptr_store[HostInstanceC](builtin.bitcast[i64](ptr), 0, inst) }
+
+    if reply_ptr == 0 || out_ptr == 0 { return TERRIM_INVALID }
+    let rep_sz = unsafe { ptr_load[u32](builtin.bitcast[i64](reply_ptr), 0) }
+    if rep_sz < 24 { return TERRIM_INVALID }
+    if inst.ready_status != TERRIM_OK { return inst.ready_status }
+    if inst.json_len > capacity || inst.json_len > TERRIM_MAX_BYTES {
+        return TERRIM_TOO_LARGE
+    }
+    if inst.json_len > 0 {
+        unsafe { let _ = memcpy(out_ptr, inst.json_buf, inst.json_len as usize) }
+    }
+    unsafe {
+        ptr_store[TerrimReplyV1C](builtin.bitcast[i64](reply_ptr), 0, TerrimReplyV1C {
+            size: 24,
+            length: inst.json_len,
+            generation: inst.generation,
+            request_id: req_id,
+        })
+    }
+    return TERRIM_OK
+}
+
+@io
+fn ssh_hosts_cancel(handle: u64, request_id: u64) -> i32 {
+    let ptr = decode_instance(handle)
+    if ptr == 0 { return TERRIM_STALE }
+    let mut inst = unsafe { ptr_load[HostInstanceC](builtin.bitcast[i64](ptr), 0) }
+    if inst.active_req_id == 0 || inst.active_req_id != request_id {
+        return TERRIM_STALE
+    }
+    inst.active_req_id = 0
+    inst.pending_polls_left = 0
+    unsafe { ptr_store[HostInstanceC](builtin.bitcast[i64](ptr), 0, inst) }
+    return TERRIM_OK
+}
+
+@io
+fn ssh_hosts_close(handle: u64) -> i32 {
+    let ptr = decode_instance(handle)
+    if ptr == 0 { return TERRIM_STALE }
+    let mut inst = unsafe { ptr_load[HostInstanceC](builtin.bitcast[i64](ptr), 0) }
+    if inst.active_req_id != 0 { return TERRIM_BUSY }
+    inst.magic = 0
+    unsafe { ptr_store[HostInstanceC](builtin.bitcast[i64](ptr), 0, inst) }
+    if inst.json_buf != 0 {
+        unsafe { free(inst.json_buf) }
+    }
+    unsafe { free(ptr) }
+    return TERRIM_OK
+}
+
+@export
+@io
+pub fn terrim_plugin_query(requested_abi: u32) -> usize {
+    if requested_abi != TERRIM_ABI_V1 {
+        return 0
+    }
+    let tbl = unsafe { calloc(1, builtin.bitcast[usize](sizeof[TerrimPluginV1TableC]())) }
+    if tbl == 0 { return 0 }
+    unsafe {
+        ptr_store[TerrimPluginV1TableC](builtin.bitcast[i64](tbl), 0, TerrimPluginV1TableC {
+            size: 56,
+            abi: TERRIM_ABI_V1,
+            capabilities: TERRIM_CAP_HOST_DIRECTORY,
+            open_fn: ssh_hosts_open,
+            begin_fn: ssh_hosts_begin,
+            poll_fn: ssh_hosts_poll,
+            cancel_fn: ssh_hosts_cancel,
+            close_fn: ssh_hosts_close,
+        })
+    }
+    return tbl
+}

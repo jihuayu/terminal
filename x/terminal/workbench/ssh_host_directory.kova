@@ -1,0 +1,720 @@
+//! SSH Host Directory Dynamic Plugin Integration & Semantic Kova UI Panel (TERMINA-44 / Terrim H07).
+//!
+//! Connects the frozen v1 dynamic plugin loader (`x.terminal.plugin.loader.PluginLoaderRegistry`,
+//! capability `CAP_HOST_DIRECTORY`, operation `TERRIM_OP_LIST_HOSTS`) to Terrim's workbench and
+//! `DockSessionWorkbench` connection service using 100% public `x.ui` semantic primitives.
+//!
+//! Key Invariants:
+//!   1. Disabled by default: 0 `dlopen`, 0 directory scans, 0 worker threads, 0 polling ticks.
+//!   2. Explicit enablement + lazy first-use open: `terrim.hosts` is loaded ONLY on the first
+//!      user action that opens the SSH Host Directory UI panel.
+//!   3. Strict data-only boundary: plugin returns UTF-8 JSON `[{"alias":"...","label":"..."}]`.
+//!      Host validates every alias with `validate_ssh_token_safe(alias, false)` (blocking leading
+//!      `-o...` option injection, wildcards, control chars, and duplicates) and resolves user
+//!      selection through Terrim's own `DockSessionWorkbench` / `SessionManager` service.
+//!   4. Failure isolation: missing `.so`/`.dylib`/`.dll`, ABI mismatch, timeout, or cancellation
+//!      only transitions the SSH Host Directory panel to an explicit status badge without affecting
+//!      local PTYs, existing SSH/KMUX panes, or `VirtualSessionSidebar`.
+
+package x.terminal.workbench.ssh_host_directory
+
+import std.collections.{SlotKey, SlotMap, Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, contains}
+import x.terminal.core.remote_ssh_broker.{SshLaunchSpec, validate_ssh_token_safe}
+import x.terminal.plugin.contract.{CAP_HOST_DIRECTORY, Decision}
+import x.terminal.plugin.loader.{
+    HostDirectoryEntry, PluginFailureKind, PluginHostSettings, PluginLifecycleState,
+    PluginLoaderRegistry, PluginManifestDescriptor, PluginRestartPersistence,
+    TERRIM_OK, TERRIM_OP_LIST_HOSTS, TERRIM_PENDING, lifecycle_state_name,
+    parse_plugin_manifest_json,
+}
+import x.terminal.session.session_manager.{InputFocusLease, PaneId, SessionId, ViewId}
+import x.terminal.workbench.split_tabs_workbench.{DockSessionWorkbench}
+import x.ui.{
+    Align, ColorToken, Column, ColumnProps, Container, ContainerProps, Edges, FontToken,
+    InputProps, Justify, ListItems, Role, Row, RowProps, Rx, Style, Text, TextProps, UiChildren,
+    UiNode, VirtualList, VirtualListProps,
+}
+import x.ui.base.{Button, ButtonProps, Field, FieldProps}
+import x.ui.controller.{ChangeMeta, Controller}
+import x.ui.kit.composites.{
+    AsyncBoundary, AsyncBoundaryProps, AsyncEmptyInfo, AsyncFailureInfo, AsyncState,
+    KitActionButton, KitActionButtonProps, Prominence, ProminenceScope,
+}
+import x.ui.kit.primitives.{
+    KitNestedSurface, KitNestedSurfaceProps, KitStack, KitStackProps, KitSurface, KitSurfaceProps,
+    KitText, KitTextProps,
+}
+import x.ui.kit.tokens.{
+    BorderTone, DesignArchetype, KitRadius, KitSpace, SurfaceTone, TextTone, TypeRole,
+}
+import x.ui.workbench.dock_model.{DockSlotId}
+
+pub const TERRIM_HOSTS_PLUGIN_ID: String = "terrim.hosts"
+pub const DEFAULT_HOSTS_MANIFEST_JSON: String = "{\"id\":\"terrim.hosts\",\"abi\":1,\"mode\":\"in-process\",\"required\":[\"host-directory\"],\"entry\":\"terrim_plugin_query\"}"
+
+pub struct SshHostRowView {
+    pub row_id: i64 = 0,
+    pub alias: String = "",
+    pub label: String = "",
+    pub user_hint: String = "",
+    pub selected: bool = false,
+}
+
+pub struct SshHostDirectoryTelemetry {
+    pub enabled: bool = false,
+    pub panel_open: bool = false,
+    pub lifecycle_state: PluginLifecycleState = PluginLifecycleState.Disabled,
+    pub failure_kind: PluginFailureKind = PluginFailureKind.NoneFailure,
+    pub loaded_libraries: u32 = 0,
+    pub total_requests_submitted: u64 = 0,
+    pub total_polls: u64 = 0,
+    pub rejected_unsafe_entries: u32 = 0,
+    pub visible_host_count: i64 = 0,
+    pub last_activated_alias: String = "",
+    pub last_status_code: i32 = 0,
+}
+
+struct SshHostDirectoryState {
+    registry: PluginLoaderRegistry,
+    enabled: bool = false,
+    panel_open: bool = false,
+    in_flight_req_id: u64 = 0,
+    in_flight_gen: u64 = 0,
+    filter_query: String = "",
+    hosts: Vec[HostDirectoryEntry],
+    selected_idx: i64 = 0,
+    last_activated_alias: String = "",
+    status_note: String = "未启用 (0 库加载)",
+    last_status_code: i32 = 0,
+    total_requests: u64 = 0,
+    total_polls: u64 = 0,
+    rejected_unsafe: u32 = 0,
+}
+
+pub struct SshHostDirectoryController {
+    store: SlotMap[SshHostDirectoryState],
+    key: SlotKey,
+}
+
+fn split_user_from_label(label: String) -> String {
+    let n = byte_len(label)
+    let mut at_pos: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(label, i) == 64 { // '@'
+            at_pos = i
+            break
+        }
+        i = i + 1
+    }
+    if at_pos <= 0 { return "" }
+    let cand = byte_slice(label, 0, at_pos)
+    if validate_ssh_token_safe(cand, false) {
+        return cand
+    }
+    return ""
+}
+
+fn matches_filter(entry: HostDirectoryEntry, q: String) -> bool {
+    if byte_len(q) == 0 { return true }
+    return contains(entry.alias, q) || contains(entry.label, q)
+}
+
+impl SshHostDirectoryController {
+    @io
+    pub fn create(
+        enabled: bool,
+        trusted: bool,
+        library_path: String,
+        safe_mode: bool,
+        restart_opt: Option[PluginRestartPersistence],
+    ) -> SshHostDirectoryController {
+        let mut reg = PluginLoaderRegistry.create(safe_mode)
+        let (manifest, ok) = parse_plugin_manifest_json(DEFAULT_HOSTS_MANIFEST_JSON)
+        if ok {
+            let _ = reg.register_manifest(
+                manifest,
+                PluginHostSettings {
+                    enabled: enabled,
+                    trusted: trusted,
+                    library_path: library_path,
+                    allowed_capabilities: if enabled && trusted { CAP_HOST_DIRECTORY } else { 0 },
+                    restart_disabled: false,
+                },
+                restart_opt,
+            )
+        }
+        let st_init = reg.get_plugin_state(TERRIM_HOSTS_PLUGIN_ID) ?? PluginLifecycleState.Disabled
+        let note = if st_init == PluginLifecycleState.Available {
+            "可用 (待首次打开按需加载)"
+        } else {
+            "未启用 (0 动态库加载)"
+        }
+        let store = SlotMap[SshHostDirectoryState].with_capacity(2)
+        let key = store.insert(SshHostDirectoryState {
+            registry: reg,
+            enabled: enabled && !safe_mode && trusted,
+            panel_open: false,
+            hosts: Vec[HostDirectoryEntry].new(),
+            status_note: note,
+        })
+        return SshHostDirectoryController { store: store, key: key }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if let Some(st) = self.store.remove(self.key) {
+            let SshHostDirectoryState { registry, hosts, .. } = st
+            let mut reg = registry
+            hosts.destroy()
+            reg.destroy()
+        }
+        self.store.destroy()
+    }
+
+    /// Explicitly toggles plugin enablement at runtime without restart.
+    /// Disabling stops active scope, disconnects subscriptions, and rejects late results.
+    @io
+    pub fn set_enabled(self, enabled: bool, now_ms: u64) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        if !enabled {
+            let _ = now_ms
+            let (_, _) = st.registry.stop_plugin_scope(TERRIM_HOSTS_PLUGIN_ID, true, None)
+            let _ = st.registry.set_plugin_enabled(TERRIM_HOSTS_PLUGIN_ID, false)
+            st.enabled = false
+            st.panel_open = false
+            st.in_flight_req_id = 0
+            st.status_note = "已停用 (作用域已关闭)"
+            let _ = self.store.set(self.key, st)
+            return true
+        }
+        let ok = st.registry.set_plugin_enabled(TERRIM_HOSTS_PLUGIN_ID, true)
+        st.enabled = ok
+        if ok {
+            st.status_note = "可用 (待首次打开按需加载)"
+        }
+        let _ = self.store.set(self.key, st)
+        return ok
+    }
+
+    pub fn is_panel_open(self) -> bool {
+        let st = self.store.get(self.key) ?? { return false }
+        return st.panel_open
+    }
+
+    pub fn close_panel(self) -> void {
+        if let Some(mut st) = self.store.get(self.key) {
+            st.panel_open = false
+            let _ = self.store.set(self.key, st)
+        }
+    }
+
+    /// Opens the SSH Host Directory UI panel; triggers lazy first-use `dlopen` ONLY here!
+    @io
+    pub fn open_panel_and_begin_refresh(self, now_ms: u64, timeout_ms: u32) -> PluginLifecycleState {
+        let mut st = self.store.get(self.key) ?? { return PluginLifecycleState.Disabled }
+        st.panel_open = true
+        let cur = st.registry.get_plugin_state(TERRIM_HOSTS_PLUGIN_ID) ?? PluginLifecycleState.Disabled
+        if cur == PluginLifecycleState.Disabled {
+            st.status_note = "插件未启用 (设置中显式开启后按需加载)"
+            let _ = self.store.set(self.key, st)
+            return PluginLifecycleState.Disabled
+        }
+
+        let opened = st.registry.open_on_first_use(TERRIM_HOSTS_PLUGIN_ID)
+        if opened != PluginLifecycleState.Ready {
+            st.status_note = "加载失败 (" + lifecycle_state_name(opened) + ")"
+            let _ = self.store.set(self.key, st)
+            return opened
+        }
+
+        let eff_to: u32 = if timeout_ms == 0 { 500 } else { timeout_ms }
+        let (req_id, rc, dec) = st.registry.submit_request(
+            TERRIM_HOSTS_PLUGIN_ID,
+            TERRIM_OP_LIST_HOSTS,
+            0,
+            0,
+            now_ms,
+            eff_to,
+        )
+        st.last_status_code = rc
+        if dec == Decision.Accepted && req_id != 0 {
+            st.total_requests = st.total_requests + 1
+            st.in_flight_req_id = req_id
+            if let Some(sl) = st.registry.get_slot_copy(TERRIM_HOSTS_PLUGIN_ID) {
+                st.in_flight_gen = sl.scope_generation
+            }
+            st.status_note = "读取主机目录中..."
+        } else {
+            st.status_note = "请求繁忙或被拒 (" + fmt_u64(builtin.bitcast[u64](rc as i64)) + ")"
+        }
+        let _ = self.store.set(self.key, st)
+        return opened
+    }
+
+    /// Polls an active `TERRIM_OP_LIST_HOSTS` request once (no-op when idle or disabled!).
+    @io
+    pub fn poll_refresh_once(self, now_ms: u64, capacity: u32) -> i32 {
+        let mut st = self.store.get(self.key) ?? { return -1 }
+        if st.in_flight_req_id == 0 {
+            return st.last_status_code
+        }
+        st.total_polls = st.total_polls + 1
+        let out = st.registry.poll_active_request(TERRIM_HOSTS_PLUGIN_ID, now_ms, capacity)
+        st.last_status_code = out.status
+        if out.status == TERRIM_PENDING {
+            out.hosts.destroy()
+            st.status_note = "异步加载中 (PENDING)..."
+            let _ = self.store.set(self.key, st)
+            return TERRIM_PENDING
+        }
+
+        st.in_flight_req_id = 0
+        if out.status == TERRIM_OK && out.decision == Decision.Accepted {
+            // Host-side defense-in-depth: validate every alias with `validate_ssh_token_safe`!
+            let clean = Vec[HostDirectoryEntry].new()
+            let mut rejected: u32 = 0
+            let mut i: i64 = 0
+            while i < out.hosts.len() {
+                let item = out.hosts.index_get(i)
+                if validate_ssh_token_safe(item.alias, false) {
+                    clean.push(item)
+                } else {
+                    rejected = rejected + 1
+                }
+                i = i + 1
+            }
+            out.hosts.destroy()
+            let old = st.hosts
+            old.destroy()
+            st.hosts = clean
+            st.rejected_unsafe = st.rejected_unsafe + rejected
+            if st.selected_idx >= st.hosts.len() {
+                st.selected_idx = 0
+            }
+            st.status_note = "就绪 · " + fmt_u64(builtin.lossy_to[u64](st.hosts.len())) + " 台主机"
+        } else {
+            let dec = out.decision
+            out.hosts.destroy()
+            st.status_note = if dec == Decision.Timeout {
+                "查询超时 (已自动取消)"
+            } else if dec == Decision.Cancelled {
+                "已取消加载"
+            } else {
+                "主机列表校验失败"
+            }
+        }
+        let _ = self.store.set(self.key, st)
+        return st.last_status_code
+    }
+
+    /// Convenience helper performing bounded retry polling for synchronous UI open or CLI tests.
+    @io
+    pub fn open_panel_and_refresh_sync(self, now_ms: u64, max_polls: u32, capacity: u32) -> i32 {
+        let st = self.open_panel_and_begin_refresh(now_ms, 500)
+        if st != PluginLifecycleState.Ready {
+            return -4
+        }
+        let mut step: u32 = 0
+        let lim: u32 = if max_polls == 0 { 16 } else { max_polls }
+        while step < lim {
+            let rc = self.poll_refresh_once(now_ms + (step as u64) * 5, capacity)
+            if rc != TERRIM_PENDING {
+                return rc
+            }
+            step = step + 1
+        }
+        return TERRIM_PENDING
+    }
+
+    @io
+    pub fn cancel_in_flight(self, now_ms: u64) -> Decision {
+        let mut st = self.store.get(self.key) ?? { return Decision.Stale }
+        if st.in_flight_req_id == 0 {
+            return Decision.Stale
+        }
+        let req_id = st.in_flight_req_id
+        let scope_gen = st.in_flight_gen
+        let (_, dec) = st.registry.cancel_active_request(TERRIM_HOSTS_PLUGIN_ID, scope_gen, req_id, now_ms)
+        st.in_flight_req_id = 0
+        st.status_note = "已取消查询"
+        let _ = self.store.set(self.key, st)
+        return dec
+    }
+
+    pub fn set_filter_query(self, query: String) -> void {
+        if let Some(mut st) = self.store.get(self.key) {
+            st.filter_query = query
+            st.selected_idx = 0
+            let _ = self.store.set(self.key, st)
+        }
+    }
+
+    pub fn select_alias(self, alias: String) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let mut i: i64 = 0
+        while i < st.hosts.len() {
+            if st.hosts.index_get(i).alias == alias {
+                st.selected_idx = i
+                st.last_activated_alias = alias
+                let _ = self.store.set(self.key, st)
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn visible_hosts(self) -> Vec[SshHostRowView] {
+        let out = Vec[SshHostRowView].new()
+        let st = self.store.get(self.key) ?? { return out }
+        let mut i: i64 = 0
+        while i < st.hosts.len() {
+            let entry = st.hosts.index_get(i)
+            if matches_filter(entry, st.filter_query) {
+                out.push(SshHostRowView {
+                    row_id: i + 1,
+                    alias: entry.alias,
+                    label: if byte_len(entry.label) > 0 { entry.label } else { entry.alias },
+                    user_hint: split_user_from_label(entry.label),
+                    selected: i == st.selected_idx,
+                })
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /// Resolves a user's SSH host selection through Terrim's own `DockSessionWorkbench` connection service.
+    @io
+    pub fn connect_alias_in_workbench(
+        self,
+        wb: DockSessionWorkbench,
+        slot_id: DockSlotId,
+        pane_id: PaneId,
+        alias: String,
+        controlled_double_prog: String,
+        controlled_double_args: Vec[String],
+        cols: u32,
+        rows: u32,
+    ) -> Result[(SessionId, ViewId, InputFocusLease), String] {
+        if !self.select_alias(alias) {
+            return Err("ssh_host_alias_not_in_directory")
+        }
+        let st = self.store.get(self.key) ?? { return Err("ssh_directory_inactive") }
+        let entry = st.hosts.index_get(st.selected_idx)
+        let user = split_user_from_label(entry.label)
+        return wb.open_plain_ssh_in_slot(
+            slot_id,
+            pane_id,
+            "SSH:" + entry.alias,
+            SshLaunchSpec { host: entry.alias, user: user },
+            controlled_double_prog,
+            controlled_double_args,
+            cols,
+            rows,
+        )
+    }
+
+    pub fn telemetry(self) -> SshHostDirectoryTelemetry {
+        let st = self.store.get(self.key) ?? { return SshHostDirectoryTelemetry {} }
+        let pstate = st.registry.get_plugin_state(TERRIM_HOSTS_PLUGIN_ID) ?? PluginLifecycleState.Disabled
+        let pfail = st.registry.get_plugin_failure(TERRIM_HOSTS_PLUGIN_ID) ?? PluginFailureKind.NoneFailure
+        let mut vis: i64 = 0
+        let mut i: i64 = 0
+        while i < st.hosts.len() {
+            if matches_filter(st.hosts.index_get(i), st.filter_query) {
+                vis = vis + 1
+            }
+            i = i + 1
+        }
+        return SshHostDirectoryTelemetry {
+            enabled: st.enabled,
+            panel_open: st.panel_open,
+            lifecycle_state: pstate,
+            failure_kind: pfail,
+            loaded_libraries: st.registry.loaded_library_count(),
+            total_requests_submitted: st.total_requests,
+            total_polls: st.total_polls,
+            rejected_unsafe_entries: st.rejected_unsafe,
+            visible_host_count: vis,
+            last_activated_alias: st.last_activated_alias,
+            last_status_code: st.last_status_code,
+        }
+    }
+
+    /// Builds the semantic `x.ui.UiNode` panel for the SSH Host Directory using canonical `x.ui` &
+    /// `x.ui.kit` high-level controls (`KitSurface`, `KitActionButton`, `Field` + `Controller`,
+    /// 4-state `AsyncBoundary`, `VirtualList`, concentric `KitNestedSurface`, and `Button`).
+    @io
+    pub fn render_ui(self, width_px: i32, on_connect_alias: Option[fn(String) -> void]) -> UiNode {
+        let st = self.store.get(self.key) ?? {
+            return Container(ContainerProps { children: UiChildren.from_slice([]) })
+        }
+        let pstate = st.registry.get_plugin_state(TERRIM_HOSTS_PLUGIN_ID) ?? PluginLifecycleState.Disabled
+        let badge_txt = match pstate {
+            .Ready => "● terrim.hosts 就绪",
+            .Loading => "⟳ 加载中",
+            .Available => "○ 待按需加载",
+            .Failed => "⚠ 插件异常",
+            .Stopped => "■ 已停止",
+            .Disabled => "○ 未启用",
+        }
+
+        let scope = ProminenceScope.standard()
+        let _ = scope.claim(Prominence.Secondary).is_ok()
+        assert(!scope.has_violation())
+        scope.destroy()
+
+        let rows = self.visible_hosts()
+        let n_rows = rows.len()
+        let items = ListItems[SshHostRowView] {
+            len: n_rows,
+            at: |idx: i64| rows.index_get(idx),
+        }
+        let ctrl = self
+        let active_connected_alias = st.last_activated_alias
+
+        let refresh_btn = KitActionButton(KitActionButtonProps {
+            label: Rx.const("刷新"),
+            prominence: Prominence.Secondary,
+            archetype: DesignArchetype.WorkbenchDense,
+            on_click: Some(|| {
+                let _ = ctrl.open_panel_and_refresh_sync(100, 16, 65536)
+            }),
+        })
+
+        let header = Row(RowProps {
+            style: Style {
+                height: 32,
+                align: Align.Center,
+                justify: Justify.SpaceBetween,
+                gap: KitSpace.Sm.px(),
+                margin: Edges.zero(),
+            },
+            children: UiChildren.from_slice([
+                KitText(KitTextProps {
+                    text: Rx.const("SSH 主机目录"),
+                    role: TypeRole.SectionHeading,
+                    tone: TextTone.Primary,
+                }),
+                refresh_btn,
+            ]),
+        })
+
+        let filter_ctrl = Controller[String].create(
+            st.filter_query,
+            None,
+            Some(|next_q: String, _meta: ChangeMeta| {
+                ctrl.set_filter_query(next_q)
+            }),
+        )
+        let controlled_input = InputProps {
+            role: Role.TextBox,
+            role_description: "筛选 SSH 主机",
+            value: Rx.const(st.filter_query),
+            placeholder: "搜索 ~/.ssh/config 主机别名...",
+            style: Style {
+                height: 30,
+                padding: Edges.symmetric(KitSpace.Xs.px(), KitSpace.Sm.px()),
+                margin: Edges.zero(),
+                radius: KitRadius.Sm.px(),
+                bg: ColorToken.Surface,
+                border_width: 1,
+                border_color: ColorToken.BorderSubtle,
+            },
+        }.controlled(filter_ctrl)
+
+        let search_field = Field(FieldProps {
+            label: badge_txt + " · " + st.status_note,
+            input: controlled_input,
+            description: Some(Rx.const("C11 ABI v1 (.so) · 零 IdentityFile 私钥读取")),
+            style: Style {
+                gap: KitSpace.Xs.px(),
+                margin: Edges.zero(),
+            },
+        })
+
+        let async_state: AsyncState[ListItems[SshHostRowView], String] = if st.in_flight_req_id != 0 || pstate == PluginLifecycleState.Loading {
+            AsyncState[ListItems[SshHostRowView], String].Loading("异步读取 OpenSSH 配置中...")
+        } else if pstate == PluginLifecycleState.Failed {
+            AsyncState[ListItems[SshHostRowView], String].Failed(AsyncFailureInfo[String] {
+                reason: "terrim.hosts 插件加载失败",
+                retryable: true,
+                detail: st.status_note,
+            })
+        } else if pstate != PluginLifecycleState.Ready {
+            AsyncState[ListItems[SshHostRowView], String].Empty(AsyncEmptyInfo {
+                title: "插件未激活 (0 dlopen)",
+                hint: "点击刷新或首次打开面板时按需加载动态库。",
+            })
+        } else if n_rows <= 0 {
+            AsyncState[ListItems[SshHostRowView], String].Empty(AsyncEmptyInfo {
+                title: "无匹配 SSH 主机",
+                hint: "通配符、Match 与危险 ProxyCommand 已自动过滤。",
+            })
+        } else {
+            AsyncState[ListItems[SshHostRowView], String].Ready(items)
+        }
+
+        let boundary = AsyncBoundary[ListItems[SshHostRowView], String](AsyncBoundaryProps[ListItems[SshHostRowView], String] {
+            state_val: async_state,
+            archetype: DesignArchetype.WorkbenchDense,
+            on_retry: Some(|| {
+                let _ = ctrl.open_panel_and_refresh_sync(100, 16, 65536)
+            }),
+            render_ready: |ready_items: ListItems[SshHostRowView]| {
+                VirtualList(VirtualListProps[SshHostRowView, i64] {
+                    items: Rx.const(ready_items),
+                    row_height: 58,
+                    overscan: 2,
+                    key: |item: SshHostRowView| item.row_id,
+                    role: Role.List,
+                    role_description: "SSH 主机列表",
+                    style: Style {
+                        flex: 1.0,
+                        flex_grow: 1.0,
+                        gap: KitSpace.Sm.px(),
+                        margin: Edges.zero(),
+                    },
+                    render_row: |item: SshHostRowView| {
+                        let alias_copy = item.alias
+                        let is_conn = byte_len(active_connected_alias) > 0 && active_connected_alias == item.alias
+                        let connect_btn = Button(ButtonProps {
+                            label: if is_conn { "已连接 " + item.alias } else { "连接 " + item.alias },
+                            disabled: Rx.const(false),
+                            role: Role.Button,
+                            role_description: "连接 " + item.alias,
+                            style: Style {
+                                width: 144,
+                                min_width: 132,
+                                height: 28,
+                                min_height: 28,
+                                padding: Edges.symmetric(KitSpace.Xs.px(), KitSpace.Sm.px()),
+                                margin: Edges.zero(),
+                                radius: KitRadius.Sm.px(),
+                                align: Align.Center,
+                                justify: Justify.Center,
+                                bg: if is_conn { ColorToken.CodeSurface } else { ColorToken.Accent },
+                                border_width: if is_conn { 1 } else { 0 },
+                                border_color: if is_conn { ColorToken.Success } else { ColorToken.Transparent },
+                            },
+                            on_click: Some(|| {
+                                let _ = ctrl.select_alias(alias_copy)
+                                if let Some(cb) = on_connect_alias {
+                                    cb(alias_copy)
+                                }
+                            }),
+                        })
+
+                        let card_row = Row(RowProps {
+                            style: Style {
+                                height: 42,
+                                align: Align.Center,
+                                justify: Justify.SpaceBetween,
+                                gap: KitSpace.Sm.px(),
+                                margin: Edges.zero(),
+                            },
+                            children: UiChildren.from_slice([
+                                KitStack(KitStackProps {
+                                    gap: KitSpace.Xxs,
+                                    flex_grow: 1.0,
+                                    children: UiChildren.from_slice([
+                                        KitText(KitTextProps {
+                                            text: Rx.const(item.alias),
+                                            role: TypeRole.MonoCode,
+                                            tone: TextTone.Primary,
+                                        }),
+                                        KitText(KitTextProps {
+                                            text: Rx.const(item.label),
+                                            role: TypeRole.Caption,
+                                            tone: TextTone.Secondary,
+                                        }),
+                                    ]),
+                                }),
+                                connect_btn,
+                            ]),
+                        })
+
+                        return KitSurface(KitSurfaceProps {
+                            tone: if item.selected || is_conn { SurfaceTone.AccentSubtle } else { SurfaceTone.Sunken },
+                            border: if item.selected || is_conn { BorderTone.FocusRing } else { BorderTone.Subtle },
+                            padding: KitSpace.Sm,
+                            radius: KitRadius.Md,
+                            height: 56,
+                            role: Role.ListItem,
+                            role_description: "SSH 主机 " + item.alias,
+                            on_click: Some(|| {
+                                let _ = ctrl.select_alias(alias_copy)
+                            }),
+                            children: UiChildren.from_slice([card_row]),
+                        })
+                    },
+                })
+            },
+        })
+
+        let security_card = KitNestedSurface(KitNestedSurfaceProps {
+            outer_radius: KitRadius.None,
+            outer_padding: KitSpace.Sm,
+            tone: SurfaceTone.Sunken,
+            border: BorderTone.Subtle,
+            inner_padding: KitSpace.Sm,
+            role: Role.Status,
+            children: UiChildren.from_slice([
+                KitStack(KitStackProps {
+                    gap: KitSpace.Xs,
+                    children: UiChildren.from_slice([
+                        KitText(KitTextProps {
+                            text: Rx.const("动态插件隔离边界 (x.ui.kit)"),
+                            role: TypeRole.BodyStrong,
+                            tone: TextTone.Primary,
+                        }),
+                        KitText(KitTextProps {
+                            text: Rx.const("• 未打开面板: 0 dlopen / 0 目录扫描"),
+                            role: TypeRole.Caption,
+                            tone: TextTone.Success,
+                        }),
+                        KitText(KitTextProps {
+                            text: Rx.const("• 已拦截: Host * / Match / -oProxy*"),
+                            role: TypeRole.Caption,
+                            tone: TextTone.Warning,
+                        }),
+                        KitText(KitTextProps {
+                            text: Rx.const("• 点击 [连接] 委托宿主工作台建连"),
+                            role: TypeRole.Caption,
+                            tone: TextTone.Accent,
+                        }),
+                    ]),
+                }),
+            ]),
+        })
+
+        let body_stack = KitStack(KitStackProps {
+            gap: KitSpace.Sm,
+            flex_grow: 1.0,
+            children: UiChildren.from_slice([
+                header,
+                search_field,
+                UiNode {
+                    style: Style { flex: 1.0, flex_grow: 1.0, ..boundary.style },
+                    ..boundary
+                },
+                security_card,
+            ]),
+        })
+
+        return KitSurface(KitSurfaceProps {
+            tone: SurfaceTone.Raised,
+            border: BorderTone.Subtle,
+            padding: KitSpace.Sm,
+            radius: KitRadius.None,
+            width: width_px,
+            role: Role.Group,
+            role_description: "SSH 主机管理面板",
+            children: UiChildren.from_slice([body_stack]),
+        })
+    }
+}
