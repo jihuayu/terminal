@@ -1,0 +1,497 @@
+//! TERMINA-63 Comprehensive Verification Suite:
+//!   1. Same recording fed with Agent enabled vs Agent disabled (and extended replies disabled):
+//!      bit-for-bit identical standard VT state, normal VT replies, and scrollback; extended
+//!      7501/7577 replies asserted per config; zero Inbox/detectors allocated when Agent disabled;
+//!      oversized >4096-byte OSC payload bounded cleanly with monotonic fact `seq`.
+//!   2. Read-only View decoration batches (`QuickHintsDecorationBatchC`, `StickyHeaderDecorationC`,
+//!      `FocusMarkerDecorationC`) preserving terminal cell geometry & underlying glyph masking.
+//!   3. `SessionEventHub` filtered by `(session_id, generation, seq)`: status coalescing,
+//!      slow-subscriber non-blocking overflow preserving `PendingAction` & `SessionExited` with
+//!      monotonic cursor and `[gap_from_seq..gap_to_seq]` gap indicator, zero-duplicate replay, and close.
+//!   4. Standalone traditional terminal real OS PTY verification (`run_traditional_terminal_real_pty_and_view_check`).
+
+package tests.termina63_decoupling
+
+import std.fmt.{fmt_u64}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice, contains}
+import tests.termina63_decoupling.traditional_runner.{run_traditional_terminal_real_pty_and_view_check}
+import x.terminal.agent.program_resume.{OSC7577_CAPABILITY_REPLY, format_signed_osc7577_packet}
+import x.terminal.agent.program_status.{OSC7501_CAPABILITY_REPLY, ProgramState}
+import x.terminal.agent.session_adapter.{
+    AgentCompositionConfig, compose_terminal_session, destroy_composed_terminal_session,
+    vt_session_bind_event_hub_obj, vt_session_feed_str, vt_session_find_program_resume_obj,
+    vt_session_find_program_status_obj, vt_session_notify_session_exit_obj,
+    vt_session_set_osc7577_clock_sec_obj, vt_session_snapshot_adapter_blocks_obj,
+    vt_session_snapshot_adapter_notifications_obj, vt_session_take_pty_reply_str,
+}
+import x.terminal.core.raw_mem.{MonoGlyphInstC, RawBuf, VtCellC, kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.vt_engine.{MAX_EXT_OSC_FACT_PAYLOAD_BYTES, VtSessionObj, plane_phys_row}
+import x.terminal.session.event_bus.{
+    SessionEventHub, SessionEventKind, SessionSubscriptionEvent,
+}
+import x.terminal.view.decorations.{
+    FocusMarkerDecorationC, QuickHintEntryC, QuickHintsDecorationBatchC,
+    StickyHeaderDecorationC,
+}
+import x.terminal.view.draw_scratch.{alloc_draw_scratch, free_draw_scratch_buffers_no_font, load_draw, save_draw}
+import x.terminal.view.vi_hints_overlay.{emit_quick_hints_batch_overlay}
+
+fn build_shared_vt_and_agent_recording(pane_token: String, now_sec: i64) -> String {
+    let mut rec = ""
+    // 1. Extended OSC capability queries + OSC 633 command block + OSC 7501 working status
+    rec = rec + "\x1b]7501;?\x1b\\"
+    rec = rec + "\x1b]7577;?\x1b\\"
+    rec = rec + "\x1b]633;A\x1b\\"
+    rec = rec + "\x1b]633;P;Cwd=/workspace/terrim\x1b\\"
+    rec = rec + "\x1b]633;E;kova test ./...\x1b\\"
+    rec = rec + "$ kova test ./...\r\n"
+    rec = rec + "\x1b]633;C\x1b\\"
+    rec = rec + "\x1b]7501;state=working:app=claude:id=main:msg=UmVubmluZ19zdWl0ZQ==\x1b\\"
+    rec = rec + "\x1b]9;4;1;60\x1b\\"
+
+    // 2. Signed OSC 7577 resume registration
+    let mut argv = Vec[String].new()
+    argv.push("claude")
+    argv.push("--resume")
+    argv.push("sess-63")
+    rec = rec + format_signed_osc7577_packet(
+        pane_token, 4242, now_sec, "claude", argv, "/workspace/terrim", "tty", false,
+    )
+    argv.destroy()
+
+    // 3. 36 lines of colorful standard VT output pushing lines into scrollback + normal DSR query
+    let mut ln: u64 = 0
+    while ln < 36 {
+        rec = rec + "\x1b[38;5;" + fmt_u64(32 + (ln % 6)) + "m[PASS]\x1b[0m case_" + fmt_u64(ln) + " elapsed=1ms\r\n"
+        ln = ln + 1
+    }
+    rec = rec + "\x1b[6n" // standard VT cursor position DSR (normal reply!)
+
+    // 4. Alternate screen round-trip + standard DA1 query
+    rec = rec + "\x1b[?1049h\x1b[2;4HALT_TUI_CONTENT\x1b[c\x1b[?1049l"
+
+    // 5. Notifications (OSC 9, OSC 99, OSC 777), command block completion (633;D;0), and blocked status
+    rec = rec + "\x1b]9;Build finished\x1b\\"
+    rec = rec + "\x1b]99;i=n1:d=1:p=title;CI Green\x1b\\"
+    rec = rec + "\x1b]777;notify;Terrim;All checks passed\x1b\\"
+    rec = rec + "\x1b]633;D;0\x1b\\"
+
+    // 6. Oversized > 4096-byte OSC 7501 payload to prove bounded SessionOscFactC payload truncation
+    let mut huge = "state=working:app=claude:id=main:msg="
+    let chunk64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let mut k: u32 = 0
+    while k < 70 {
+        huge = huge + chunk64
+        k = k + 1
+    }
+    rec = rec + "\x1b]7501;" + huge + "\x1b\\"
+    rec = rec + "\x1b]7501;state=blocked:kind=permission:app=claude:id=main:msg=QXBwcm92ZV9wYXRjaA==\x1b\\"
+    rec = rec + "FINAL_PROMPT> "
+    return rec
+}
+
+fn strip_extended_replies(raw: String) -> String {
+    // Both OSC7501_CAPABILITY_REPLY and OSC7577_CAPABILITY_REPLY appear at the start when enabled;
+    // remove them to compare pure standard VT replies byte-for-byte.
+    let mut out = ""
+    let n = byte_len(raw)
+    let mut i: i64 = 0
+    while i < n {
+        if i + 6 <= n &&
+           byte_at(raw, i) == 0x1b &&
+           byte_at(raw, i + 1) == 93 &&
+           byte_at(raw, i + 2) == 55 &&
+           byte_at(raw, i + 3) == 53 {
+            // Skip until ST (`\x1b\\`)
+            i = i + 2
+            while i + 1 < n {
+                if byte_at(raw, i) == 0x1b && byte_at(raw, i + 1) == 92 {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+        } else {
+            let ch = RawBuf.empty()
+            let _ = ch
+            // Append single ASCII byte from lookup table
+            let b = byte_at(raw, i)
+            if b == 0x1b {
+                out = out + "\x1b"
+            } else {
+                let tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+                if b >= 32 && b <= 126 {
+                    let idx = (b - 32) as i64
+                    out = out + byte_slice(tbl, idx, idx + 1)
+                }
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+@io
+fn assert_vt_grid_and_scrollback_identical(vt_a: usize, vt_b: usize) -> void {
+    let sa = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt_a), 0) }
+    let sb = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt_b), 0) }
+    assert_eq(sa.cols, sb.cols)
+    assert_eq(sa.rows, sb.rows)
+    assert_eq(sa.use_alternate, sb.use_alternate)
+    assert_eq(sa.primary.cursor_col, sb.primary.cursor_col)
+    assert_eq(sa.primary.cursor_row, sb.primary.cursor_row)
+    assert_eq(sa.sb.lines_len, sb.sb.lines_len)
+    assert(sa.sb.lines_len > 20)
+
+    // Compare every cell on primary screen
+    let mut r: u32 = 0
+    while r < sa.rows {
+        let pra = plane_phys_row(sa.primary, r)
+        let prb = plane_phys_row(sb.primary, r)
+        let mut c: u32 = 0
+        while c < sa.cols {
+            let ca = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sa.primary.cells_ptr), ((pra * sa.cols) + c) as i64) }
+            let cb = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](sb.primary.cells_ptr), ((prb * sb.cols) + c) as i64) }
+            assert_eq(ca.codepoint, cb.codepoint)
+            assert_eq(ca.fg_rgb, cb.fg_rgb)
+            assert_eq(ca.bg_rgb, cb.bg_rgb)
+            assert_eq(ca.attrs, cb.attrs)
+            c = c + 1
+        }
+        r = r + 1
+    }
+
+    // Compare every materialized scrollback row
+    let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+    let buf_a = kova_pty_pal_calloc(sa.cols as usize, cell_sz)
+    let buf_b = kova_pty_pal_calloc(sb.cols as usize, cell_sz)
+    assert(buf_a != 0 && buf_b != 0)
+    let mut sba = sa.sb
+    let mut sbb = sb.sb
+    let mut si: usize = 0
+    while si < sa.sb.lines_len {
+        let la = sba.materialize_row(si, buf_a, sa.cols as usize)
+        let lb = sbb.materialize_row(si, buf_b, sb.cols as usize)
+        assert_eq(la, lb)
+        let mut ci: usize = 0
+        while ci < la {
+            let ca = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](buf_a), builtin.bitcast[i64](ci)) }
+            let cb = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](buf_b), builtin.bitcast[i64](ci)) }
+            assert_eq(ca.codepoint, cb.codepoint)
+            assert_eq(ca.fg_rgb, cb.fg_rgb)
+            assert_eq(ca.bg_rgb, cb.bg_rgb)
+            assert_eq(ca.attrs, cb.attrs)
+            ci = ci + 1
+        }
+        si = si + 1
+    }
+    kova_pty_pal_free(buf_a)
+    kova_pty_pal_free(buf_b)
+}
+
+@io
+fn test_same_recording_agent_on_vs_off_parity() -> void {
+    assert_eq(MAX_EXT_OSC_FACT_PAYLOAD_BYTES, 4096)
+
+    let sess_on = compose_terminal_session(60, 12, AgentCompositionConfig {
+        agent_enabled: true,
+        allow_extended_osc_replies: true,
+        core_record_builtin_blocks: false,
+        core_record_builtin_notifs: false,
+        session_id: 501,
+        pane_id: 1,
+        is_remote_ssh: false,
+    }, 0x1111222233334444, 0x5555666677778888, 0x9999aaaabbbbcccc)
+
+    let sess_off = compose_terminal_session(60, 12, AgentCompositionConfig {
+        agent_enabled: false,
+        allow_extended_osc_replies: false,
+        core_record_builtin_blocks: false,
+        core_record_builtin_notifs: false,
+        session_id: 502,
+        pane_id: 2,
+        is_remote_ssh: false,
+    }, 0x1111222233334444, 0x5555666677778888, 0x9999aaaabbbbcccc)
+
+    let sess_no_ext_rep = compose_terminal_session(60, 12, AgentCompositionConfig {
+        agent_enabled: true,
+        allow_extended_osc_replies: false,
+        core_record_builtin_blocks: false,
+        core_record_builtin_notifs: false,
+        session_id: 503,
+        pane_id: 3,
+        is_remote_ssh: false,
+    }, 0x1111222233334444, 0x5555666677778888, 0x9999aaaabbbbcccc)
+
+    // Verify Agent-OFF constructs ZERO Inbox, ZERO detectors, ZERO adapter, and strips OSC7577_TOKEN!
+    assert(sess_on.adapter_constructed && sess_on.inbox_constructed && sess_on.detector_constructed)
+    assert(sess_on.env_plan.inject_in_local_pty)
+    assert(!sess_off.adapter_constructed && !sess_off.inbox_constructed && !sess_off.detector_constructed)
+    assert(!sess_off.env_plan.inject_in_local_pty && sess_off.env_plan.strip_inherited_host_token)
+
+    let now_sec: i64 = 1797100000
+    vt_session_set_osc7577_clock_sec_obj(sess_on.session_ptr, now_sec)
+    vt_session_set_osc7577_clock_sec_obj(sess_no_ext_rep.session_ptr, now_sec)
+
+    let recording = build_shared_vt_and_agent_recording(sess_on.env_plan.token_value, now_sec)
+    assert(vt_session_feed_str(sess_on.session_ptr, recording))
+    assert(vt_session_feed_str(sess_off.session_ptr, recording))
+    assert(vt_session_feed_str(sess_no_ext_rep.session_ptr, recording))
+
+    // 1. Standard VT grid & scrollback MUST match 100% across Agent-ON, Agent-OFF, and No-Ext-Reply!
+    assert_vt_grid_and_scrollback_identical(sess_on.session_ptr, sess_off.session_ptr)
+    assert_vt_grid_and_scrollback_identical(sess_on.session_ptr, sess_no_ext_rep.session_ptr)
+
+    // 2. Normal VT replies (`CSI 6 n` DSR & `CSI c` DA1) MUST match 100%; extended replies asserted per config!
+    let rep_on = vt_session_take_pty_reply_str(sess_on.session_ptr)
+    let rep_off = vt_session_take_pty_reply_str(sess_off.session_ptr)
+    let rep_cfg_muted = vt_session_take_pty_reply_str(sess_no_ext_rep.session_ptr)
+
+    assert(contains(rep_on, OSC7501_CAPABILITY_REPLY))
+    assert(contains(rep_on, OSC7577_CAPABILITY_REPLY))
+    assert(!contains(rep_off, "7501"))
+    assert(!contains(rep_off, "7577"))
+    assert(!contains(rep_cfg_muted, "7501"))
+    assert(!contains(rep_cfg_muted, "7577"))
+    assert(byte_len(rep_off) > 0)
+    assert_eq(rep_off, rep_cfg_muted)
+    let expected_on = OSC7501_CAPABILITY_REPLY + OSC7577_CAPABILITY_REPLY + rep_off
+    if rep_on != expected_on {
+        println("MISMATCH rep_on len=" + fmt_u64(builtin.bitcast[u64](byte_len(rep_on))) + " expected len=" + fmt_u64(builtin.bitcast[u64](byte_len(expected_on))))
+    }
+    assert_eq(rep_on, expected_on)
+
+    // 3. Verify bounded payload truncation & adapter-only interpretation of 7501, 7577, blocks, and notifications!
+    let vt_on_obj = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](sess_on.session_ptr), 0) }
+    assert_eq(vt_on_obj.blocks_len, 0) // Core built-in blocks disabled; adapter interpreted them cleanly!
+    assert_eq(vt_on_obj.ext_osc_facts_truncated, 1)
+
+    let st_rec = vt_session_find_program_status_obj(sess_on.session_ptr, "main") ?? {
+        assert(false)
+        destroy_composed_terminal_session(sess_on)
+        return
+    }
+    assert(st_rec.state == ProgramState.Blocked)
+
+    let res_rec = vt_session_find_program_resume_obj(sess_on.session_ptr, 4242) ?? {
+        assert(false)
+        destroy_composed_terminal_session(sess_on)
+        return
+    }
+    assert_eq(res_rec.cwd, "/workspace/terrim")
+
+    let ad_blocks = vt_session_snapshot_adapter_blocks_obj(sess_on.session_ptr)
+    assert_eq(ad_blocks.len(), 1)
+    let b0 = ad_blocks.get(0) ?? { assert(false); return }
+    assert(b0.finished)
+    assert_eq(b0.exit_code, 0)
+    assert_eq(b0.command, "kova test ./...")
+    assert_eq(b0.cwd, "/workspace/terrim")
+    ad_blocks.destroy()
+
+    let ad_notifs = vt_session_snapshot_adapter_notifications_obj(sess_on.session_ptr)
+    assert_eq(ad_notifs.len(), 3)
+    ad_notifs.destroy()
+
+    destroy_composed_terminal_session(sess_on)
+    destroy_composed_terminal_session(sess_off)
+    destroy_composed_terminal_session(sess_no_ext_rep)
+}
+
+@io
+fn test_readonly_view_glyph_masking_and_geometry() -> void {
+    let sess = compose_terminal_session(40, 6, AgentCompositionConfig {
+        agent_enabled: false,
+        allow_extended_osc_replies: false,
+        session_id: 601,
+    }, 1, 2, 3)
+    let scratch = alloc_draw_scratch(sess.session_generation)
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](sess.session_ptr), 0) }
+    s.view_attachment = scratch
+
+    // Seed two underlying glyphs at row 2, col 5 and col 6, plus an uncovered glyph at row 2, col 10
+    let gl_buf = kova_pty_pal_calloc(16, builtin.bitcast[usize](sizeof[MonoGlyphInstC]()))
+    let mut draw = load_draw(s.view_attachment, s.session_generation)
+    draw.render_gl_ptr = gl_buf
+    draw.render_gl_cap = 16
+    save_draw(s.view_attachment, s.session_generation, draw)
+    unsafe {
+        ptr_store[MonoGlyphInstC](builtin.bitcast[i64](gl_buf), 0, MonoGlyphInstC {
+            codepoint: 104, col: 5, row: 2, fg_rgba8: 0xffffffff, cell_span: 1, style_flags: 0, ext_cluster_id: 0,
+        })
+        ptr_store[MonoGlyphInstC](builtin.bitcast[i64](gl_buf), 1, MonoGlyphInstC {
+            codepoint: 116, col: 6, row: 2, fg_rgba8: 0xffffffff, cell_span: 1, style_flags: 0, ext_cluster_id: 0,
+        })
+        ptr_store[MonoGlyphInstC](builtin.bitcast[i64](gl_buf), 2, MonoGlyphInstC {
+            codepoint: 120, col: 10, row: 2, fg_rgba8: 0xffffffff, cell_span: 1, style_flags: 0, ext_cluster_id: 0,
+        })
+    }
+
+    let badge_ptr = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[QuickHintEntryC]()))
+    unsafe {
+        ptr_store[QuickHintEntryC](builtin.bitcast[i64](badge_ptr), 0, QuickHintEntryC {
+            kind: 1, viewport_row: 2, start_col: 5, end_col: 12,
+            label0: 97, label1: 102, label_len: 2, reserved: 0, text_off: 0, text_len: 7,
+        })
+    }
+    let qh_batch = QuickHintsDecorationBatchC {
+        active: true, prefix_char: 0, hint_count: 1, hints_ptr: badge_ptr, generation: 3,
+    }
+    let (s_out, bg_n, gl_n) = emit_quick_hints_batch_overlay(s, qh_batch, 0, 3)
+    // Underlying glyphs at col 5 & 6 were masked (removed), uncovered col 10 remained + 2 badge glyphs ('a','f') = 3 glyphs!
+    assert_eq(bg_n, 1)
+    assert_eq(gl_n, 3)
+    let cur_gl_ptr = load_draw(s_out.view_attachment, s_out.session_generation).render_gl_ptr
+    let g0 = unsafe { ptr_load[MonoGlyphInstC](builtin.bitcast[i64](cur_gl_ptr), 0) }
+    let g1 = unsafe { ptr_load[MonoGlyphInstC](builtin.bitcast[i64](cur_gl_ptr), 1) }
+    let g2 = unsafe { ptr_load[MonoGlyphInstC](builtin.bitcast[i64](cur_gl_ptr), 2) }
+    assert_eq(g0.col, 10)
+    assert_eq(g1.codepoint, 97)
+    assert_eq(g1.col, 5)
+    assert_eq(g2.codepoint, 102)
+    assert_eq(g2.col, 6)
+
+    kova_pty_pal_free(badge_ptr)
+    free_draw_scratch_buffers_no_font(scratch)
+    destroy_composed_terminal_session(sess)
+}
+
+@io
+fn test_event_subscription_filtering_coalescing_replay_close() -> void {
+    let mut hub = SessionEventHub.create(32)
+    let fast_sub = hub.subscribe(900, 7, 0, 16)
+    let slow_sub = hub.subscribe(900, 7, 0, 3)
+    let stale_gen_sub = hub.subscribe(900, 6, 0, 16)
+    let other_sess_sub = hub.subscribe(901, 7, 0, 16)
+    assert(fast_sub > 0 && slow_sub > 0 && stale_gen_sub > 0 && other_sess_sub > 0)
+
+    // 1. Publish 4 bursty StatusUpdates (seq 1..4) -> must coalesce into 1 entry with seq=4, coalesced_count=4!
+    let mut sq: u64 = 1
+    while sq <= 4 {
+        hub.publish(SessionSubscriptionEvent {
+            session_id: 900, generation: 7, seq: sq,
+            kind: SessionEventKind.StatusUpdate, osc_code: 7501, status_code: 1,
+            summary: "working_" + fmt_u64(sq),
+        })
+        sq = sq + 1
+    }
+
+    let stale_poll = hub.poll(stale_gen_sub, 16)
+    let other_poll = hub.poll(other_sess_sub, 16)
+    assert_eq(stale_poll.events.len(), 0)
+    assert_eq(other_poll.events.len(), 0)
+    stale_poll.events.destroy()
+    other_poll.events.destroy()
+
+    let fast_p1 = hub.poll(fast_sub, 16)
+    assert_eq(fast_p1.events.len(), 1)
+    assert_eq(fast_p1.cursor_seq, 4)
+    assert(!fast_p1.has_gap)
+    let fe0 = fast_p1.events.get(0) ?? { assert(false); return }
+    assert_eq(fe0.seq, 4)
+    assert_eq(fe0.coalesced_count, 4)
+    fast_p1.events.destroy()
+
+    // 2. Replay on fast_sub from seq 1 MUST produce 0 duplicates because cursor_seq is already 4!
+    assert_eq(hub.replay_from(fast_sub, 1), 0)
+    let fast_p_dup = hub.poll(fast_sub, 16)
+    assert_eq(fast_p_dup.events.len(), 0)
+    fast_p_dup.events.destroy()
+
+    // 3. Flood slow_sub (queue_cap = 3) without draining:
+    //    Currently slow_sub holds coalesced StatusUpdate(seq=4).
+    //    Now publish CommandBlockFact(5), PendingAction(6), NotificationFact(7), NotificationFact(8), SessionExited(9, exit_code=17)!
+    hub.publish(SessionSubscriptionEvent {
+        session_id: 900, generation: 7, seq: 5, kind: SessionEventKind.CommandBlockFact, osc_code: 133,
+    })
+    hub.publish(SessionSubscriptionEvent {
+        session_id: 900, generation: 7, seq: 6, kind: SessionEventKind.PendingAction, osc_code: 7501, action_id: 66,
+    })
+    hub.publish(SessionSubscriptionEvent {
+        session_id: 900, generation: 7, seq: 7, kind: SessionEventKind.NotificationFact, osc_code: 99,
+    })
+    hub.publish(SessionSubscriptionEvent {
+        session_id: 900, generation: 7, seq: 8, kind: SessionEventKind.NotificationFact, osc_code: 777,
+    })
+    hub.publish(SessionSubscriptionEvent {
+        session_id: 900, generation: 7, seq: 9, kind: SessionEventKind.SessionExited, exit_code: 17,
+    })
+
+    // Drain slow_sub: producer never blocked; gap indicator recorded; PendingAction(6) & SessionExited(9) BOTH preserved!
+    let slow_p = hub.poll(slow_sub, 16)
+    assert(slow_p.has_gap)
+    assert(slow_p.gap_from_seq >= 4 && slow_p.gap_to_seq >= slow_p.gap_from_seq)
+    assert_eq(slow_p.cursor_seq, 9)
+    let mut saw_pending_action = false
+    let mut saw_exited = false
+    let mut ei: i64 = 0
+    while ei < slow_p.events.len() {
+        let ev = slow_p.events.get(ei) ?? { break }
+        if ev.kind == SessionEventKind.PendingAction && ev.seq == 6 && ev.action_id == 66 {
+            saw_pending_action = true
+        }
+        if ev.kind == SessionEventKind.SessionExited && ev.seq == 9 && ev.exit_code == 17 {
+            saw_exited = true
+        }
+        ei = ei + 1
+    }
+    assert(saw_pending_action && saw_exited)
+    slow_p.events.destroy()
+
+    // 4. Late subscriber attaches at after_seq=5 and replays from seq 1 -> receives only seq 6..9 once!
+    let late_sub = hub.subscribe(900, 7, 5, 16)
+    assert_eq(hub.replay_from(late_sub, 1), 4)
+    assert_eq(hub.replay_from(late_sub, 1), 0) // idempotent!
+    let late_p = hub.poll(late_sub, 16)
+    assert_eq(late_p.events.len(), 4)
+    assert_eq(late_p.cursor_seq, 9)
+    late_p.events.destroy()
+
+    // 5. Bind real adapter session to SessionEventHub and verify end-to-end fact -> hub -> exit delivery + close!
+    let hub_box = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[SessionEventHub]()))
+    assert(hub_box != 0)
+    unsafe { ptr_store[SessionEventHub](builtin.bitcast[i64](hub_box), 0, hub) }
+
+    let cs = compose_terminal_session(48, 8, AgentCompositionConfig {
+        agent_enabled: true, session_id: 950, pane_id: 9,
+    }, 7, 8, 9)
+    assert(vt_session_bind_event_hub_obj(cs.session_ptr, 950, hub_box))
+    let mut hub_live = unsafe { ptr_load[SessionEventHub](builtin.bitcast[i64](hub_box), 0) }
+    let live_sub = hub_live.subscribe(950, cs.session_generation, 0, 16)
+    unsafe { ptr_store[SessionEventHub](builtin.bitcast[i64](hub_box), 0, hub_live) }
+
+    assert(vt_session_feed_str(cs.session_ptr,
+        "\x1b]7501;state=working:app=codex:id=main\x1b\\" +
+        "\x1b]7501;state=blocked:kind=question:app=codex:id=main\x1b\\"
+    ))
+    let exit_seq = vt_session_notify_session_exit_obj(cs.session_ptr, 0)
+    assert(exit_seq >= 3)
+
+    hub_live = unsafe { ptr_load[SessionEventHub](builtin.bitcast[i64](hub_box), 0) }
+    let live_res = hub_live.poll(live_sub, 16)
+    assert_eq(live_res.events.len(), 3)
+    assert_eq(live_res.cursor_seq, exit_seq)
+    live_res.events.destroy()
+
+    // Close session subscriptions -> non-blocking, zero post-close dispatch!
+    assert_eq(hub_live.close_session(950, cs.session_generation), 1)
+    let _ = vt_session_notify_session_exit_obj(cs.session_ptr, 1)
+    let after_close = hub_live.poll(live_sub, 16)
+    assert(after_close.closed)
+    assert_eq(after_close.events.len(), 0)
+    after_close.events.destroy()
+
+    destroy_composed_terminal_session(cs)
+    hub_live.destroy()
+    kova_pty_pal_free(hub_box)
+}
+
+@io
+pub fn main() -> void {
+    test_same_recording_agent_on_vs_off_parity()
+    test_readonly_view_glyph_masking_and_geometry()
+    test_event_subscription_filtering_coalescing_replay_close()
+    run_traditional_terminal_real_pty_and_view_check()
+    println("TERMINA-63: Agent/Core/View decoupling, same-recording parity, event bus & traditional real-PTY build PASS")
+}

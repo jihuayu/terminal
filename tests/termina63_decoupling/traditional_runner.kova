@@ -1,0 +1,172 @@
+//! Standalone Traditional Terminal Verification (TERMINA-63).
+//!
+//! Imports ONLY `x.terminal.{core,session,view,pal,transport}` — strictly ZERO
+//! `x.terminal.agent.*` or `x.terminal.workbench.*` dependencies anywhere in its
+//! transitive module graph — while driving a real OS PTY session and read-only
+//! View decoration batches (`QuickHintsDecorationBatchC`, `StickyHeaderDecorationC`,
+//! `FocusMarkerDecorationC`).
+
+package tests.termina63_decoupling.traditional_runner
+
+import std.text.{byte_at, byte_len}
+import x.terminal.core.raw_mem.{
+    MonoBgSpanC, MonoGlyphInstC, RawBuf, VtCellC,
+    kova_pty_pal_calloc, kova_pty_pal_free,
+}
+import x.terminal.core.vt_engine.{
+    CoreExtensionConfigC, VtSessionObj,
+    vt_session_configure_extensions_obj, vt_session_create_obj, vt_session_destroy_obj,
+}
+import x.terminal.pal.pal_core.{pal_alloc_cstr, pal_free, pal_sleep_ms}
+import x.terminal.session.session.{
+    Transport, session_attach, session_detach, session_has_exited,
+    session_pump, session_write,
+}
+import x.terminal.transport.pty.{
+    kova_pal_pty_destroy, kova_pal_pty_poll_exit, kova_pal_pty_read,
+    kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
+}
+import x.terminal.view.decorations.{
+    FocusMarkerDecorationC, QuickHintEntryC, QuickHintsDecorationBatchC,
+    StickyHeaderDecorationC, TerminalDecorationBatchC,
+}
+import x.terminal.view.draw_scratch.{alloc_draw_scratch, free_draw_scratch_buffers_no_font}
+import x.terminal.view.sticky_header.{emit_sticky_header_decoration_overlay}
+import x.terminal.view.vi_hints_overlay.{
+    emit_focus_marker_overlay, emit_quick_hints_batch_overlay,
+}
+
+@io
+pub fn run_traditional_terminal_real_pty_and_view_check() -> void {
+    let shell = pal_alloc_cstr("/bin/sh")
+    let flag = pal_alloc_cstr("-c")
+    // Emit both standard VT output, DSR cursor query, AND extended OSC 7501/7577 queries;
+    // traditional bare terminal MUST ignore extended OSC queries with zero Inbox/Agent allocation!
+    let cmd = pal_alloc_cstr("read line || exit 9; printf '\\033]7501;?\\033\\\\\\033]7577;?\\033\\\\TRAD-%s\\n' \"$line\"; exit 3")
+    let argv = kova_pty_pal_calloc(4, builtin.bitcast[usize](sizeof[usize]()))
+    assert(shell != 0 && flag != 0 && cmd != 0 && argv != 0)
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](argv), 0, shell)
+        ptr_store[usize](builtin.bitcast[i64](argv), 1, flag)
+        ptr_store[usize](builtin.bitcast[i64](argv), 2, cmd)
+    }
+    let pty = kova_pal_pty_spawn(shell, argv, 48, 8)
+    pal_free(shell)
+    pal_free(flag)
+    pal_free(cmd)
+    kova_pty_pal_free(argv)
+    assert(pty != 0)
+
+    let vt = vt_session_create_obj(48, 8)
+    assert(vt != 0)
+    assert(vt_session_configure_extensions_obj(vt, CoreExtensionConfigC {
+        allow_extended_osc_replies: false,
+        record_builtin_blocks: false,
+        record_builtin_notifs: false,
+    }))
+    let actor = session_attach(pty, vt, 4096, 77)
+    assert(actor != 0)
+
+    let t = Transport {
+        read_bytes: kova_pal_pty_read,
+        write_bytes: kova_pal_pty_write,
+        resize: kova_pal_pty_resize,
+        poll_exit: kova_pal_pty_poll_exit,
+        close: kova_pal_pty_destroy,
+    }
+    let mut in_buf = RawBuf.empty()
+    assert(in_buf.set_lit("bareok\n"))
+    assert(session_write(actor, 77, t, in_buf.ptr, in_buf.len))
+    in_buf.destroy()
+
+    let code_box = kova_pty_pal_calloc(1, 4)
+    let mut exited = false
+    let mut step: i64 = 0
+    while step < 2500 {
+        let _ = session_pump(actor, 77, t, 512)
+        if session_has_exited(actor, 77, t, code_box) {
+            exited = true
+            break
+        }
+        pal_sleep_ms(2)
+        step = step + 1
+    }
+    assert(exited)
+    assert_eq(unsafe { ptr_load[i32](builtin.bitcast[i64](code_box), 0) }, 3)
+    kova_pty_pal_free(code_box)
+
+    // Verify `TRAD-bareok` rendered on screen and zero protocol_ports attached
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt), 0) }
+    assert_eq(s.protocol_ports, 0)
+    assert(s.ext_osc_facts_emitted >= 2)
+    let marker = "TRAD-bareok"
+    let mut found = false
+    let mut r: i64 = 0
+    while r < (s.rows as i64) {
+        let mut c: i64 = 0
+        while c + byte_len(marker) <= (s.cols as i64) {
+            let mut k: i64 = 0
+            while k < byte_len(marker) {
+                let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](s.primary.cells_ptr), r * (s.cols as i64) + c + k) }
+                if cell.codepoint != builtin.lossy_to[u32](byte_at(marker, k)) { break }
+                k = k + 1
+            }
+            if k == byte_len(marker) { found = true; break }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    assert(found)
+
+    // Verify read-only decoration batches work directly on View without Workbench/Agent!
+    let scratch = alloc_draw_scratch(77)
+    assert(scratch != 0)
+    s.session_generation = 77
+    s.view_attachment = scratch
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](vt), 0, s) }
+
+    let badge_ptr = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[QuickHintEntryC]()))
+    assert(badge_ptr != 0)
+    unsafe {
+        ptr_store[QuickHintEntryC](builtin.bitcast[i64](badge_ptr), 0, QuickHintEntryC {
+            kind: 1, viewport_row: 1, start_col: 2, end_col: 8,
+            label0: 97, label1: 115, label_len: 2, reserved: 0, text_off: 0, text_len: 6,
+        })
+    }
+    let mut cmd_lit = RawBuf.empty()
+    assert(cmd_lit.set_lit("echo bare"))
+    let batch = TerminalDecorationBatchC {
+        generation: 1,
+        has_quick_hints: true,
+        quick_hints: QuickHintsDecorationBatchC {
+            active: true, prefix_char: 0, hint_count: 1, hints_ptr: badge_ptr, generation: 1,
+        },
+        has_sticky_override: true,
+        sticky_header: StickyHeaderDecorationC {
+            visible: true, block_id: 1, prompt_row: -4, exit_code: 0, duration_ms: 12,
+            finished: true, collapsed: false, cmd_utf8_ptr: cmd_lit.ptr, cmd_utf8_len: cmd_lit.len,
+        },
+        has_focus_marker: true,
+        focus_marker: FocusMarkerDecorationC {
+            active: true, focused: true, attention_rgb: 0x58a6ff, gutter_cols: 1,
+            has_target_row: true, target_viewport_row: 2,
+        },
+    }
+    let (s1, bg1, gl1) = emit_sticky_header_decoration_overlay(
+        s, batch.sticky_header, 0, 0, 0xe6edf3, 0x0d1117, 0x58a6ff,
+    )
+    assert(bg1 >= 1 && gl1 >= 5)
+    let (s2, bg2) = emit_focus_marker_overlay(s1, batch.focus_marker, bg1)
+    assert_eq(bg2, bg1 + 1)
+    let (_s3, bg3, gl3) = emit_quick_hints_batch_overlay(s2, batch.quick_hints, bg2, gl1)
+    assert_eq(bg3, bg2 + 1)
+    assert_eq(gl3, gl1 + 2)
+
+    cmd_lit.destroy()
+    kova_pty_pal_free(badge_ptr)
+    free_draw_scratch_buffers_no_font(scratch)
+    assert_eq(session_detach(actor, 77, t), vt)
+    vt_session_destroy_obj(vt)
+    kova_pty_pal_free(actor)
+}
+
