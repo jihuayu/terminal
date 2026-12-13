@@ -1,0 +1,972 @@
+//! Bare-Terminal Control Group, Input-to-Presentation Correlated Baseline & 30-Way 10 MiB/s PTY Generator (TERMINA-39 / H01).
+//!
+//! Reuses F01 (`benchmarks/bench_terminal_warp.kova`) conventions while adding:
+//!   1. Frozen reference environment metadata (commit revisions, CPU model, 60 Hz frame budget,
+//!      1.0x / 2.0x 4K DPI, JetBrains Mono 14px 8x17 font, deterministic replay seed `0x54455252494d4831`,
+//!      Linux legacy window `unavailable_non_blocking` handling, and single-session desktop note pending H05).
+//!   2. Bare-terminal control group (Agent disabled: 0 Inbox/detectors; Plugins disabled: 0 `.so` loaded)
+//!      vs Extensions-enabled comparison for cold start and session switch latency.
+//!   3. End-to-end `(input_id, session_id, revision, frame_id)` monotonic correlation across
+//!      `key_ns -> write_ns -> pty_echo_ns -> submit_ns -> present_ns`, strictly separating
+//!      `frames_submitted` vs `frames_presented` (`Unknown` in model/headless with 0 real presents;
+//!      forced presentation failure increments `present_failures` & `dropped_frames`).
+//!   4. Isolated workload buckets: `grid_update`, `copied_bytes`, `long_paste`, `single_cursor`, `scroll_4k`.
+//!   5. 30-way independent real OS PTY background generator (`--bg-ptys=30 --target-mib-per-sec=10 --duration-sec=N`,
+//!      supporting `--duration-sec=600` [10 minutes]), verifying monotonic timestamps, exact byte counts
+//!      (`total_fed == expected_bytes`, `dropped_bytes == 0`), and clean exit codes (`0`) across all 30 PTYs.
+
+package benchmarks.bare_perf_baseline
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.process.{current_args}
+import std.text.{byte_at, byte_len, byte_slice, contains, starts_with, trim_ascii}
+import x.terminal.agent.session_adapter.{
+    AgentCompositionConfig, compose_terminal_session, destroy_composed_terminal_session,
+}
+import x.terminal.core.raw_mem.{RawBuf, VtCellC, kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.vt_engine.{
+    CoreExtensionConfigC, VtSessionObj,
+    vt_session_configure_extensions_obj, vt_session_create_obj, vt_session_destroy_obj,
+    vt_session_feed_fast,
+}
+import x.terminal.pal.pal_core.{
+    fclose, fopen, fread, pal_alloc_cstr, pal_free, pal_monotonic_now_ns, pal_sleep_ms,
+}
+import x.terminal.plugin.contract.{CAP_HOST_DIRECTORY}
+import x.terminal.plugin.loader.{
+    PluginHostSettings, PluginLoaderRegistry, parse_plugin_manifest_json,
+}
+import x.terminal.session.session.{
+    PtyActorObj, SessionFrameSnapshotC, Transport, session_acquire_latest_snapshot, session_attach,
+    session_detach, session_has_exited, session_latest_revision,
+    session_publish_snapshot, session_pump, session_release_snapshot,
+    session_snapshot_pool, session_snapshot_pool_create, session_snapshot_pool_destroy,
+    session_write,
+}
+import x.terminal.telemetry.perf_baseline.{
+    DEFAULT_REFRESH_HZ, FRAME_BUDGET_60HZ_NS, LatencyQuantilesUs,
+    PerfPresentationLedger, PerfReferenceEnvironment, PerfRunSurfaceMode,
+    PerfWorkloadCategory, PresentationSource, REPLAY_SEED_TERRIM_H01,
+    compute_quantiles_us,
+}
+import x.terminal.transport.pty.{
+    kova_pal_pty_destroy, kova_pal_pty_poll_exit, kova_pal_pty_read,
+    kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
+}
+import x.terminal.view.terminal_view.{
+    MonospaceCellMetrics, RectF, TerminalViewportState,
+    compute_mirror_projection, derive_font_cell_metrics,
+}
+
+// ============================================================================
+// Pure-PAL `/proc` Telemetry Helpers (Zero `x.pal.sys` Private Import Debt)
+// ============================================================================
+
+@io
+fn read_proc_text_ascii(path: String, max_bytes: usize) -> String {
+    let p = pal_alloc_cstr(path)
+    let mode = pal_alloc_cstr("rb")
+    if p == 0 || mode == 0 {
+        pal_free(p)
+        pal_free(mode)
+        return ""
+    }
+    let fp = unsafe { fopen(p, mode) }
+    pal_free(p)
+    pal_free(mode)
+    if fp == 0 { return "" }
+    let buf = kova_pty_pal_calloc(max_bytes, 1)
+    if buf == 0 {
+        let _ = unsafe { fclose(fp) }
+        return ""
+    }
+    let got = unsafe { fread(buf, 1, max_bytes, fp) }
+    let _ = unsafe { fclose(fp) }
+    let ascii_tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    let mut out = ""
+    let mut i: usize = 0
+    while i < got {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i)) }
+        if b == 10 {
+            out = out + "\n"
+        } else if b == 9 {
+            out = out + " "
+        } else if b >= 32 && b <= 126 {
+            let idx = builtin.lossy_to[i64](b - 32)
+            out = out + byte_slice(ascii_tbl, idx, idx + 1)
+        }
+        i = i + 1
+    }
+    kova_pty_pal_free(buf)
+    return out
+}
+
+@io
+fn sample_rss_bytes() -> u64 {
+    let statm = read_proc_text_ascii("/proc/self/statm", 256)
+    let n = byte_len(statm)
+    let mut i: i64 = 0
+    while i < n && byte_at(statm, i) <= 32 { i = i + 1 }
+    while i < n && byte_at(statm, i) > 32 { i = i + 1 }
+    while i < n && byte_at(statm, i) <= 32 { i = i + 1 }
+    let mut pages: u64 = 0
+    while i < n {
+        let b = byte_at(statm, i)
+        if b < 48 || b > 57 { break }
+        pages = pages * 10 + builtin.lossy_to[u64](b - 48)
+        i = i + 1
+    }
+    return pages * 4096
+}
+
+@io
+fn sample_cpu_ticks_100hz() -> u64 {
+    // Fields 14 (utime) and 15 (stime) after the closing ')' of comm in `/proc/self/stat`
+    let st = read_proc_text_ascii("/proc/self/stat", 1024)
+    let n = byte_len(st)
+    let mut rparen: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(st, i) == 41 { rparen = i } // ')'
+        i = i + 1
+    }
+    if rparen < 0 { return 0 }
+    // After ')': space, state(field 3), ppid(4)..cutime -> utime is 12th token after ')' (field 14), stime is 13th (field 15)
+    let mut pos = rparen + 1
+    let mut tok_idx: u32 = 0
+    let mut utime: u64 = 0
+    let mut stime: u64 = 0
+    while pos < n && tok_idx < 14 {
+        while pos < n && byte_at(st, pos) <= 32 { pos = pos + 1 }
+        if pos >= n { break }
+        tok_idx = tok_idx + 1
+        let mut val: u64 = 0
+        while pos < n && byte_at(st, pos) > 32 {
+            let b = byte_at(st, pos)
+            if b >= 48 && b <= 57 {
+                val = val * 10 + builtin.lossy_to[u64](b - 48)
+            }
+            pos = pos + 1
+        }
+        if tok_idx == 12 { utime = val }
+        if tok_idx == 13 { stime = val }
+    }
+    return utime + stime
+}
+
+@io
+fn detect_cpu_model_name() -> String {
+    let info = read_proc_text_ascii("/proc/cpuinfo", 4096)
+    let n = byte_len(info)
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        if i == n || byte_at(info, i) == 10 {
+            let line = byte_slice(info, start, i)
+            if starts_with(line, "model name") {
+                let mut c: i64 = 0
+                while c < byte_len(line) && byte_at(line, c) != 58 { c = c + 1 }
+                if c + 1 < byte_len(line) {
+                    return trim_ascii(byte_slice(line, c + 1, byte_len(line)))
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return "linux-x86_64"
+}
+
+fn parse_u64_str(s: String, fallback: u64) -> u64 {
+    let n = byte_len(s)
+    if n <= 0 { return fallback }
+    let mut v: u64 = 0
+    let mut saw = false
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b < 48 || b > 57 { break }
+        v = v * 10 + builtin.lossy_to[u64](b - 48)
+        saw = true
+        i = i + 1
+    }
+    return if saw { v } else { fallback }
+}
+
+fn make_real_pty_transport() -> Transport {
+    return Transport {
+        read_bytes: kova_pal_pty_read,
+        write_bytes: kova_pal_pty_write,
+        resize: kova_pal_pty_resize,
+        poll_exit: kova_pal_pty_poll_exit,
+        close: kova_pal_pty_destroy,
+    }
+}
+
+@io
+fn spawn_sh_pty(cmd_str: String, cols: u16, rows: u16) -> usize {
+    let shell = pal_alloc_cstr("/bin/sh")
+    let flag = pal_alloc_cstr("-c")
+    let cmd = pal_alloc_cstr(cmd_str)
+    let argv = kova_pty_pal_calloc(4, builtin.bitcast[usize](sizeof[usize]()))
+    if shell == 0 || flag == 0 || cmd == 0 || argv == 0 {
+        pal_free(shell)
+        pal_free(flag)
+        pal_free(cmd)
+        kova_pty_pal_free(argv)
+        return 0
+    }
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](argv), 0, shell)
+        ptr_store[usize](builtin.bitcast[i64](argv), 1, flag)
+        ptr_store[usize](builtin.bitcast[i64](argv), 2, cmd)
+    }
+    let pty = kova_pal_pty_spawn(shell, argv, cols, rows)
+    pal_free(shell)
+    pal_free(flag)
+    pal_free(cmd)
+    kova_pty_pal_free(argv)
+    return pty
+}
+
+// ============================================================================
+// 1. Presentation Accounting & Forced-Failure Verification Gates
+// ============================================================================
+
+fn verify_presentation_accounting_gates() -> (u64, u64, u64) {
+    // A. ModelOnly mode MUST NEVER increment `frames_presented` and MUST tag `Unknown`!
+    let mut model_ledger = PerfPresentationLedger.create(PerfRunSurfaceMode.ModelOnly, FRAME_BUDGET_60HZ_NS)
+    let mut i: u64 = 0
+    while i < 10 {
+        let iid = model_ledger.alloc_input_id()
+        let _ = model_ledger.record_correlated_frame(
+            iid, 1, i + 1, PerfWorkloadCategory.SingleCursor,
+            1000, 1100, 1200, 1300, 1400,
+            PresentationSource.NativeWindowPresent, true, false, 1,
+        )
+        i = i + 1
+    }
+    assert_eq(model_ledger.frames_submitted, 10)
+    assert_eq(model_ledger.frames_presented, 0)
+    let ms0 = model_ledger.samples.get(0) ?? { assert(false); return (0, 0, 0) }
+    assert(ms0.present_source == PresentationSource.Unknown)
+    assert_eq(ms0.present_ns, 0)
+    model_ledger.destroy()
+
+    // B. HeadlessNoWindow mode MUST NEVER increment `frames_presented` and MUST tag `Unknown`!
+    let mut headless_ledger = PerfPresentationLedger.create(PerfRunSurfaceMode.HeadlessNoWindow, FRAME_BUDGET_60HZ_NS)
+    i = 0
+    while i < 12 {
+        let iid = headless_ledger.alloc_input_id()
+        let _ = headless_ledger.record_correlated_frame(
+            iid, 2, i + 1, PerfWorkloadCategory.GridUpdate,
+            2000, 2100, 2200, 2500, 2600,
+            PresentationSource.SwapchainVsync, true, false, 7680,
+        )
+        i = i + 1
+    }
+    let headless_submitted = headless_ledger.frames_submitted
+    let headless_presented = headless_ledger.frames_presented
+    assert_eq(headless_submitted, 12)
+    assert_eq(headless_presented, 0)
+    headless_ledger.destroy()
+
+    // C. Forced Presentation Failure MUST increment `present_failures` & `dropped_frames` without incrementing `frames_presented`!
+    let mut fail_ledger = PerfPresentationLedger.create(PerfRunSurfaceMode.NativeOrSimulatedSwapchain, FRAME_BUDGET_60HZ_NS)
+    i = 0
+    while i < 8 {
+        let iid = fail_ledger.alloc_input_id()
+        let force_fail = (i % 2) == 1
+        let _ = fail_ledger.record_correlated_frame(
+            iid, 3, i + 1, PerfWorkloadCategory.SingleCursor,
+            5000, 5100, 5200, 5300, 5400,
+            PresentationSource.SwapchainVsync, true, force_fail, 1,
+        )
+        i = i + 1
+    }
+    assert_eq(fail_ledger.frames_submitted, 8)
+    assert_eq(fail_ledger.frames_presented, 4)
+    assert_eq(fail_ledger.present_failures, 4)
+    assert_eq(fail_ledger.dropped_frames, 4)
+    let forced_failures = fail_ledger.present_failures
+    fail_ledger.destroy()
+    return (headless_submitted, headless_presented, forced_failures)
+}
+
+// ============================================================================
+// 2. Bare Control Group vs Extensions-Enabled Cold Start & Session Switch
+// ============================================================================
+
+@io
+fn measure_cold_start_and_switch() -> (LatencyQuantilesUs, LatencyQuantilesUs, LatencyQuantilesUs) {
+    let mut bare_boots = Vec[u64].new()
+    let mut ext_boots = Vec[u64].new()
+
+    let (m_hosts, ok_m) = parse_plugin_manifest_json(
+        "{\"id\":\"terrim.hosts\",\"abi\":1,\"mode\":\"in-process\",\"required\":[\"host-directory\"],\"entry\":\"terrim_plugin_query\"}"
+    )
+    assert(ok_m)
+
+    let mut i: u32 = 0
+    while i < 25 {
+        // Bare terminal control group: Agent disabled (0 Inbox/detectors) + Plugins disabled (0 scans/loads)
+        let t0 = pal_monotonic_now_ns()
+        let bare = compose_terminal_session(120, 36, AgentCompositionConfig {
+            agent_enabled: false,
+            allow_extended_osc_replies: false,
+            core_record_builtin_blocks: false,
+            core_record_builtin_notifs: false,
+            session_id: (100 + i) as u64,
+            pane_id: i + 1,
+        }, 1, 2, 3)
+        let mut bare_plugs = PluginLoaderRegistry.create(false)
+        let _ = bare_plugs.register_manifest(m_hosts, PluginHostSettings {
+            enabled: false, trusted: true, library_path: "libhosts.so", allowed_capabilities: CAP_HOST_DIRECTORY,
+        }, None)
+        let dt_bare_us = (pal_monotonic_now_ns() - t0) / 1000
+        assert(!bare.inbox_constructed && !bare.detector_constructed && bare_plugs.loaded_library_count() == 0)
+        bare_boots.push(dt_bare_us)
+        bare_plugs.destroy()
+        destroy_composed_terminal_session(bare)
+
+        // Extensions-enabled group: Agent + Inbox + Bundled Detectors + Enabled Plugin Manifest
+        let t1 = pal_monotonic_now_ns()
+        let ext = compose_terminal_session(120, 36, AgentCompositionConfig {
+            agent_enabled: true,
+            allow_extended_osc_replies: true,
+            core_record_builtin_blocks: true,
+            core_record_builtin_notifs: true,
+            session_id: (200 + i) as u64,
+            pane_id: i + 1,
+        }, 0x1111, 0x2222, 0x3333)
+        let mut ext_plugs = PluginLoaderRegistry.create(false)
+        let _ = ext_plugs.register_manifest(m_hosts, PluginHostSettings {
+            enabled: true, trusted: true, library_path: "libhosts.so", allowed_capabilities: CAP_HOST_DIRECTORY,
+        }, None)
+        let dt_ext_us = (pal_monotonic_now_ns() - t1) / 1000
+        assert(ext.inbox_constructed && ext.detector_constructed)
+        ext_boots.push(dt_ext_us)
+        ext_plugs.destroy()
+        destroy_composed_terminal_session(ext)
+        i = i + 1
+    }
+
+    // Session switch latency across 200 switches between two bare 120x36 sessions with CoW snapshot pools
+    let vt_a = vt_session_create_obj(120, 36)
+    let vt_b = vt_session_create_obj(120, 36)
+    let pool_a = session_snapshot_pool_create(1001)
+    let pool_b = session_snapshot_pool_create(1002)
+    let mut seed_buf = RawBuf.empty()
+    let _ = seed_buf.set_lit("bare_session_switch_line_0123456789abcdef\r\n")
+    let _ = vt_session_feed_fast(vt_a, seed_buf.ptr, seed_buf.len)
+    let _ = vt_session_feed_fast(vt_b, seed_buf.ptr, seed_buf.len)
+    seed_buf.destroy()
+    let _ = session_publish_snapshot(pool_a, vt_a)
+    let _ = session_publish_snapshot(pool_b, vt_b)
+
+    let bounds = RectF { x: 0.0, y: 0.0, w: 980.0, h: 640.0 }
+    let metrics = derive_font_cell_metrics(14.0, 1.0, 1.2)
+    let mut vp = TerminalViewportState.create(1, bounds, 14.0, 6.0, 1.0, 120, 36)
+    let mut switch_samples = Vec[u64].new()
+    let mut sw: u32 = 0
+    while sw < 200 {
+        let target_pool = if (sw % 2) == 0 { pool_a } else { pool_b }
+        let ts0 = pal_monotonic_now_ns()
+        if vp.retained_snapshot_slot >= 0 {
+            let prev_pool = if (sw % 2) == 0 { pool_b } else { pool_a }
+            let _ = session_release_snapshot(prev_pool, builtin.bitcast[u32](vp.retained_snapshot_slot))
+            vp.retained_snapshot_slot = -1
+        }
+        let snap_ptr = session_acquire_latest_snapshot(target_pool, vp.last_seen_revision, 0)
+        if snap_ptr != 0 {
+            let snap = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](snap_ptr), 0) }
+            vp.retained_snapshot_slot = builtin.bitcast[i32](snap.slot_index)
+            vp.last_seen_revision = snap.revision
+        }
+        vp.projection = compute_mirror_projection(120, 36, bounds, metrics, 6.0)
+        let sw_ns = pal_monotonic_now_ns() - ts0
+        // Store nanoseconds / 100 (0.1 µs precision, or µs rounded up if >0) — keep consistent µs!
+        switch_samples.push(if sw_ns >= 1000 { sw_ns / 1000 } else { 1 })
+        sw = sw + 1
+    }
+    if vp.retained_snapshot_slot >= 0 {
+        let _ = session_release_snapshot(pool_b, builtin.bitcast[u32](vp.retained_snapshot_slot))
+    }
+    session_snapshot_pool_destroy(pool_a)
+    session_snapshot_pool_destroy(pool_b)
+    vt_session_destroy_obj(vt_a)
+    vt_session_destroy_obj(vt_b)
+
+    let q_bare = compute_quantiles_us(bare_boots)
+    let q_ext = compute_quantiles_us(ext_boots)
+    let q_sw = compute_quantiles_us(switch_samples)
+    bare_boots.destroy()
+    ext_boots.destroy()
+    switch_samples.destroy()
+    return (q_bare, q_ext, q_sw)
+}
+
+// ============================================================================
+// 3. Five Isolated Sub-Workloads (`grid_update`, `copied_bytes`, `long_paste`,
+//    `single_cursor` on real OS PTY, `scroll_4k`)
+// ============================================================================
+
+@io
+fn collect_separated_workloads(mut ledger: PerfPresentationLedger) -> PerfPresentationLedger {
+    let t = make_real_pty_transport()
+
+    // 3A. `SingleCursor`: Real OS PTY interactive key -> write -> PTY echo -> CoW snapshot submit
+    let echo_pty = spawn_sh_pty("stty raw -echo 2>/dev/null || true; dd bs=1 count=40 2>/dev/null; exit 0", 120, 36)
+    assert(echo_pty != 0)
+    let vt_cur = vt_session_create_obj(120, 36)
+    let _ = vt_session_configure_extensions_obj(vt_cur, CoreExtensionConfigC {
+        allow_extended_osc_replies: false, record_builtin_blocks: false, record_builtin_notifs: false,
+    })
+    let actor_cur = session_attach(echo_pty, vt_cur, 65536, 301)
+    assert(actor_cur != 0)
+    // Give child `stty raw -echo` 25ms to settle so every single keystroke echoes immediately without line buffering!
+    pal_sleep_ms(25)
+
+    let key_buf = kova_pty_pal_calloc(32, 1)
+    let mut ki: u32 = 0
+    while ki < 40 {
+        let iid = ledger.alloc_input_id()
+        let key_ns = pal_monotonic_now_ns()
+        let cp: u32 = 97 + (ki % 26)
+        unsafe { ptr_store[u8](builtin.bitcast[i64](key_buf), 0, builtin.truncate[u8](cp)) }
+        let write_len: usize = 1
+        assert(session_write(actor_cur, 301, t, key_buf, write_len))
+        let write_ns = pal_monotonic_now_ns()
+
+        let prev_rev = session_latest_revision(actor_cur, 301)
+        let mut echoed_rev = prev_rev
+        let mut spins: u32 = 0
+        while spins < 2000 {
+            let got = session_pump(actor_cur, 301, t, 256)
+            echoed_rev = session_latest_revision(actor_cur, 301)
+            if got > 0 && echoed_rev > prev_rev { break }
+            spins = spins + 1
+        }
+        let echo_ns = pal_monotonic_now_ns()
+        let pool_cur = session_snapshot_pool(actor_cur, 301)
+        let snap_c = session_acquire_latest_snapshot(pool_cur, 0, 0)
+        let mut rev_c: u64 = 0
+        if snap_c != 0 {
+            let sc_obj = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](snap_c), 0) }
+            rev_c = sc_obj.revision
+            let _ = session_release_snapshot(pool_cur, sc_obj.slot_index)
+        }
+        let submit_ns = pal_monotonic_now_ns()
+        let _ = ledger.record_correlated_frame(
+            iid, 301, if rev_c > 0 { rev_c } else { echoed_rev },
+            PerfWorkloadCategory.SingleCursor,
+            key_ns, write_ns, echo_ns, submit_ns, 0,
+            PresentationSource.Unknown, false, false, write_len as u64,
+        )
+        ki = ki + 1
+    }
+    kova_pty_pal_free(key_buf)
+    let _ = session_detach(actor_cur, 301, t)
+    vt_session_destroy_obj(vt_cur)
+    kova_pty_pal_free(actor_cur)
+
+    // 3B. `GridUpdate`: 160x48 full-grid dirty update + CoW snapshot publish
+    let vt_grid = vt_session_create_obj(160, 48)
+    let pool_grid = session_snapshot_pool_create(302)
+    let mut grid_payload = "\x1b[H"
+    let mut gr: u32 = 0
+    while gr < 48 {
+        grid_payload = grid_payload + "\x1b[38;5;" + fmt_u64((32 + (gr % 16)) as u64) + "m[GRID_ROW_" + fmt_u64(gr as u64) + "] 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\x1b[0m\r\n"
+        gr = gr + 1
+    }
+    let mut grid_buf = RawBuf.empty()
+    let _ = grid_buf.set_lit(grid_payload)
+    let mut gi: u32 = 0
+    while gi < 30 {
+        let iid = ledger.alloc_input_id()
+        let t0 = pal_monotonic_now_ns()
+        let _ = vt_session_feed_fast(vt_grid, grid_buf.ptr, grid_buf.len)
+        let t_echo = pal_monotonic_now_ns()
+        let rev = session_publish_snapshot(pool_grid, vt_grid)
+        let snap_g = session_acquire_latest_snapshot(pool_grid, 0, 0)
+        if snap_g != 0 {
+            let sg_obj = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](snap_g), 0) }
+            let _ = session_release_snapshot(pool_grid, sg_obj.slot_index)
+        }
+        let t_sub = pal_monotonic_now_ns()
+        let _ = ledger.record_correlated_frame(
+            iid, 302, rev, PerfWorkloadCategory.GridUpdate,
+            t0, t0, t_echo, t_sub, 0, PresentationSource.Unknown, false, false, grid_buf.len as u64,
+        )
+        gi = gi + 1
+    }
+    grid_buf.destroy()
+    session_snapshot_pool_destroy(pool_grid)
+    vt_session_destroy_obj(vt_grid)
+
+    // 3C. `CopiedBytes`: 64 KiB bulk output byte feed & scrollback ring absorption
+    let vt_copy = vt_session_create_obj(120, 36)
+    let pool_copy = session_snapshot_pool_create(303)
+    let mut chunk64k = ""
+    let line128 = "2026-12-13T00:00:00Z [TERRIM-H01] stream_copied_bytes_probe_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789ab\r\n"
+    let mut ci: u32 = 0
+    while ci < 512 {
+        chunk64k = chunk64k + line128
+        ci = ci + 1
+    }
+    let mut copy_buf = RawBuf.empty()
+    let _ = copy_buf.set_lit(chunk64k)
+    let mut bi: u32 = 0
+    while bi < 25 {
+        let iid = ledger.alloc_input_id()
+        let t0 = pal_monotonic_now_ns()
+        let _ = vt_session_feed_fast(vt_copy, copy_buf.ptr, copy_buf.len)
+        let t_echo = pal_monotonic_now_ns()
+        let rev = session_publish_snapshot(pool_copy, vt_copy)
+        let t_sub = pal_monotonic_now_ns()
+        let _ = ledger.record_correlated_frame(
+            iid, 303, rev, PerfWorkloadCategory.CopiedBytes,
+            t0, t0, t_echo, t_sub, 0, PresentationSource.Unknown, false, false, copy_buf.len as u64,
+        )
+        bi = bi + 1
+    }
+    copy_buf.destroy()
+    session_snapshot_pool_destroy(pool_copy)
+    vt_session_destroy_obj(vt_copy)
+
+    // 3D. `LongPaste`: 16 KiB bracketed paste (`ESC[200~ ... ESC[201~`) over real OS PTY echo!
+    let mut paste_str = "\x1b[200~"
+    let pchunk = "long_paste_line_0123456789abcdef_0123456789abcdef_0123456789abcdef\n"
+    let mut pi: u32 = 0
+    while pi < 240 {
+        paste_str = paste_str + pchunk
+        pi = pi + 1
+    }
+    paste_str = paste_str + "\x1b[201~"
+    let mut paste_buf = RawBuf.empty()
+    let _ = paste_buf.set_lit(paste_str)
+    let p_total = paste_buf.len
+
+    let paste_pty = spawn_sh_pty("stty raw -echo 2>/dev/null || true; dd bs=4096 count=32 2>/dev/null; exit 0", 120, 36)
+    assert(paste_pty != 0)
+    let vt_paste = vt_session_create_obj(120, 36)
+    let actor_paste = session_attach(paste_pty, vt_paste, 262144, 304)
+    pal_sleep_ms(25)
+
+    let mut pr: u32 = 0
+    while pr < 6 {
+        let iid = ledger.alloc_input_id()
+        let t0 = pal_monotonic_now_ns()
+        assert(session_write(actor_paste, 304, t, paste_buf.ptr, p_total))
+        let t_wr = pal_monotonic_now_ns()
+        let mut rx_acc: usize = 0
+        let mut guard: u32 = 0
+        while rx_acc < p_total && guard < 4000 {
+            rx_acc = rx_acc + session_pump(actor_paste, 304, t, 65536)
+            if rx_acc < p_total { pal_sleep_ms(1) }
+            guard = guard + 1
+        }
+        let t_ec = pal_monotonic_now_ns()
+        let rev_p = session_latest_revision(actor_paste, 304)
+        let t_sb = pal_monotonic_now_ns()
+        let _ = ledger.record_correlated_frame(
+            iid, 304, rev_p, PerfWorkloadCategory.LongPaste,
+            t0, t_wr, t_ec, t_sb, 0, PresentationSource.Unknown, false, false, p_total as u64,
+        )
+        pr = pr + 1
+    }
+    paste_buf.destroy()
+    let _ = session_detach(actor_paste, 304, t)
+    vt_session_destroy_obj(vt_paste)
+    kova_pty_pal_free(actor_paste)
+
+    // 3E. `Scroll4K`: 240x80 @ 2.0x HiDPI (3864x2744) 1-row scroll + CoW row-sharing snapshot publish & projection
+    let vt_4k = vt_session_create_obj(240, 80)
+    let pool_4k = session_snapshot_pool_create(305)
+    let mut init_4k = RawBuf.empty()
+    let _ = init_4k.set_lit("4k_seed_row_0123456789abcdef_0123456789abcdef_0123456789abcdef\r\n")
+    let mut r4: u32 = 0
+    while r4 < 85 {
+        let _ = vt_session_feed_fast(vt_4k, init_4k.ptr, init_4k.len)
+        r4 = r4 + 1
+    }
+    let _ = session_publish_snapshot(pool_4k, vt_4k)
+    let bounds_4k = RectF { x: 0.0, y: 0.0, w: 3864.0, h: 2744.0 }
+    let metrics_4k = MonospaceCellMetrics { cell_width_px: 16.0, cell_height_px: 34.0, baseline_px: 26.0 }
+    let mut sc: u32 = 0
+    while sc < 40 {
+        let iid = ledger.alloc_input_id()
+        let t0 = pal_monotonic_now_ns()
+        let _ = vt_session_feed_fast(vt_4k, init_4k.ptr, init_4k.len)
+        let t_ec = pal_monotonic_now_ns()
+        let rev4 = session_publish_snapshot(pool_4k, vt_4k)
+        let _proj = compute_mirror_projection(240, 80, bounds_4k, metrics_4k, 12.0)
+        let snap_4 = session_acquire_latest_snapshot(pool_4k, 0, 0)
+        if snap_4 != 0 {
+            let s4_obj = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](snap_4), 0) }
+            let _ = session_release_snapshot(pool_4k, s4_obj.slot_index)
+        }
+        let t_sb = pal_monotonic_now_ns()
+        let _ = ledger.record_correlated_frame(
+            iid, 305, rev4, PerfWorkloadCategory.Scroll4K,
+            t0, t0, t_ec, t_sb, 0, PresentationSource.Unknown, false, false, init_4k.len as u64,
+        )
+        sc = sc + 1
+    }
+    init_4k.destroy()
+    session_snapshot_pool_destroy(pool_4k)
+    vt_session_destroy_obj(vt_4k)
+    return ledger
+}
+
+// ============================================================================
+// 4. 30-Way Independent Real OS PTY Background Generator (10 MiB/s Aggregate)
+// ============================================================================
+
+struct BgPtySlot {
+    pub index: u32,
+    pub pty: usize,
+    pub vt: usize,
+    pub actor: usize,
+    pub generation: u64,
+    pub spawn_ns: u64,
+    pub exit_ns: u64,
+    pub expected_bytes: u64,
+    pub fed_bytes: u64,
+    pub dropped_bytes: u64,
+    pub exit_code: i32,
+    pub exited: bool,
+}
+
+pub struct BgLoadSummary {
+    pub pty_count: u32 = 0,
+    pub duration_sec: u64 = 0,
+    pub elapsed_ms: u64 = 0,
+    pub expected_total_bytes: u64 = 0,
+    pub actual_total_bytes: u64 = 0,
+    pub total_dropped_bytes: u64 = 0,
+    pub achieved_kib_per_sec: u64 = 0,
+    pub clean_exit_zero_count: u32 = 0,
+    pub fg_under_load_p50_us: u64 = 0,
+    pub fg_under_load_p95_us: u64 = 0,
+    pub fg_under_load_p99_us: u64 = 0,
+    pub cpu_permille: u64 = 0,
+    pub rss_before_kib: u64 = 0,
+    pub rss_peak_kib: u64 = 0,
+    pub rss_after_kib: u64 = 0,
+}
+
+@io
+fn run_30_pty_background_generator(
+    pty_count: u32,
+    target_mib_per_sec: u64,
+    duration_sec: u64,
+) -> BgLoadSummary {
+    let t = make_real_pty_transport()
+    let eff_ptys: u32 = if pty_count == 0 { 30 } else { pty_count }
+    let eff_dur: u64 = if duration_sec == 0 { 1 } else { duration_sec }
+    let total_target_bytes: u64 = target_mib_per_sec * 1048576 * eff_dur
+    // Round per-PTY byte count to exact 4096-byte chunks so accounting is 100% deterministic
+    let raw_per_pty = total_target_bytes / (eff_ptys as u64)
+    let chunks_per_pty: u64 = if (raw_per_pty / 4096) == 0 { 1 } else { raw_per_pty / 4096 }
+    let exact_bytes_per_pty: u64 = chunks_per_pty * 4096
+
+    // Python 3 raw-termios paced generator: disables OPOST (`\n -> \r\n`) on its own slave TTY
+    // so `actor.total_fed == exact_bytes_per_pty` to the SINGLE BYTE across all 30 PTYs!
+    let py_cmd = "python3 -c \"" +
+        "import os,sys,time,termios; " +
+        "attrs=termios.tcgetattr(1); attrs[1]&=~termios.OPOST; termios.tcsetattr(1,termios.TCSANOW,attrs); " +
+        "chunks=" + fmt_u64(chunks_per_pty) + "; dur=" + fmt_u64(eff_dur) + ".0; " +
+        "blk=(b'TERRIM_H01_BG_STREAM_0123456789abcdef_0123456789abcdef_0123456\\r\\n'*64); " +
+        "t0=time.monotonic(); " +
+        "sent=0\n" +
+        "for i in range(chunks):\n" +
+        "  os.write(1, blk); sent+=4096\n" +
+        "  want=(i+1)*dur/chunks; now=time.monotonic()-t0\n" +
+        "  if want>now+0.002: time.sleep(want-now)\n" +
+        "sys.exit(0 if sent==" + fmt_u64(exact_bytes_per_pty) + " else 4)\""
+
+    let rss_before = sample_rss_bytes()
+    let mut rss_peak = rss_before
+    let cpu_ticks_0 = sample_cpu_ticks_100hz()
+    let wall_start_ns = pal_monotonic_now_ns()
+
+    // Also spawn 1 foreground interactive echo PTY (#31) to measure key-to-submit P50/P95/P99 UNDER 30-PTY 10 MiB/s load!
+    let fg_pty = spawn_sh_pty("stty raw -echo 2>/dev/null || true; dd bs=1 count=32 2>/dev/null; exit 0", 120, 36)
+    assert(fg_pty != 0)
+    let fg_vt = vt_session_create_obj(120, 36)
+    let fg_actor = session_attach(fg_pty, fg_vt, 65536, 9999)
+    assert(fg_actor != 0)
+
+    let mut slots = Vec[BgPtySlot].new()
+    let mut idx: u32 = 0
+    while idx < eff_ptys {
+        let gen_id: u64 = 5000 + (idx as u64)
+        let sp_ns = pal_monotonic_now_ns()
+        let pty = spawn_sh_pty(py_cmd, 80, 24)
+        assert(pty != 0)
+        let vt = vt_session_create_obj(80, 24)
+        let _ = vt_session_configure_extensions_obj(vt, CoreExtensionConfigC {
+            allow_extended_osc_replies: false, record_builtin_blocks: false, record_builtin_notifs: false,
+        })
+        // 512 KiB SPSC ring per background PTY prevents any dropped bytes under 10 MiB/s burst scheduling
+        let actor = session_attach(pty, vt, 524288, gen_id)
+        assert(actor != 0)
+        slots.push(BgPtySlot {
+            index: idx,
+            pty: pty,
+            vt: vt,
+            actor: actor,
+            generation: gen_id,
+            spawn_ns: sp_ns,
+            exit_ns: 0,
+            expected_bytes: exact_bytes_per_pty,
+            fed_bytes: 0,
+            dropped_bytes: 0,
+            exit_code: -1,
+            exited: false,
+        })
+        idx = idx + 1
+    }
+
+    let code_box = kova_pty_pal_calloc(1, 4)
+    let fg_key_buf = kova_pty_pal_calloc(8, 1)
+    let mut fg_probes_sent: u32 = 0
+    let mut fg_lat_us = Vec[u64].new()
+    let mut done_count: u32 = 0
+    let mut loop_iter: u64 = 0
+    let max_deadline_ns = wall_start_ns + ((eff_dur + 30) * 1000000000)
+
+    while done_count < eff_ptys && pal_monotonic_now_ns() < max_deadline_ns {
+        let mut any_bytes = false
+        let mut si: i64 = 0
+        while si < slots.len() {
+            let mut sl = slots.get(si) ?? { break }
+            if !sl.exited {
+                let got = session_pump(sl.actor, sl.generation, t, 65536)
+                if got > 0 { any_bytes = true }
+                if session_has_exited(sl.actor, sl.generation, t, code_box) {
+                    let a_obj = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](sl.actor), 0) }
+                    sl.exited = true
+                    sl.exit_ns = pal_monotonic_now_ns()
+                    sl.exit_code = unsafe { ptr_load[i32](builtin.bitcast[i64](code_box), 0) }
+                    sl.fed_bytes = a_obj.total_fed
+                    sl.dropped_bytes = a_obj.dropped_bytes
+                    done_count = done_count + 1
+                    let _ = slots.set(si, sl)
+                }
+            }
+            si = si + 1
+        }
+
+        // Periodically fire a foreground interactive keystroke while all 30 background PTYs are actively streaming!
+        if done_count < eff_ptys && fg_probes_sent < 30 && (loop_iter % 4) == 1 {
+            unsafe { ptr_store[u8](builtin.bitcast[i64](fg_key_buf), 0, builtin.truncate[u8](97 + (fg_probes_sent % 26))) }
+            let kt0 = pal_monotonic_now_ns()
+            if session_write(fg_actor, 9999, t, fg_key_buf, 1) {
+                let prev_r = session_latest_revision(fg_actor, 9999)
+                let mut sp: u32 = 0
+                while sp < 1000 {
+                    // Keep pumping a background slice so foreground never starves background or vice versa
+                    let bg_i = builtin.lossy_to[i64](sp % eff_ptys)
+                    if let Some(bsl) = slots.get(bg_i) {
+                        if !bsl.exited { let _ = session_pump(bsl.actor, bsl.generation, t, 16384) }
+                    }
+                    let fg_got = session_pump(fg_actor, 9999, t, 64)
+                    if fg_got > 0 && session_latest_revision(fg_actor, 9999) > prev_r {
+                        break
+                    }
+                    sp = sp + 1
+                }
+                let pool_fg = session_snapshot_pool(fg_actor, 9999)
+                let snap_f = session_acquire_latest_snapshot(pool_fg, 0, 0)
+                if snap_f != 0 {
+                    let sf_obj = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](snap_f), 0) }
+                    let _ = session_release_snapshot(pool_fg, sf_obj.slot_index)
+                }
+                let kdt_us = (pal_monotonic_now_ns() - kt0) / 1000
+                fg_lat_us.push(kdt_us)
+                fg_probes_sent = fg_probes_sent + 1
+            }
+        }
+
+        if (loop_iter % 16) == 0 {
+            let cur_rss = sample_rss_bytes()
+            if cur_rss > rss_peak { rss_peak = cur_rss }
+        }
+        if !any_bytes {
+            pal_sleep_ms(1)
+        }
+        loop_iter = loop_iter + 1
+    }
+
+    let wall_end_ns = pal_monotonic_now_ns()
+    let cpu_ticks_1 = sample_cpu_ticks_100hz()
+    kova_pty_pal_free(fg_key_buf)
+    kova_pty_pal_free(code_box)
+
+    let _ = session_detach(fg_actor, 9999, t)
+    vt_session_destroy_obj(fg_vt)
+    kova_pty_pal_free(fg_actor)
+
+    let mut total_expected: u64 = 0
+    let mut total_actual: u64 = 0
+    let mut total_dropped: u64 = 0
+    let mut clean_exits: u32 = 0
+    let mut si: i64 = 0
+    while si < slots.len() {
+        let sl = slots.get(si) ?? { break }
+        assert(sl.exited)
+        assert(sl.exit_ns > sl.spawn_ns)
+        if sl.exit_code == 0 {
+            clean_exits = clean_exits + 1
+        }
+        total_expected = total_expected + sl.expected_bytes
+        total_actual = total_actual + sl.fed_bytes
+        total_dropped = total_dropped + sl.dropped_bytes
+        let _ = session_detach(sl.actor, sl.generation, t)
+        vt_session_destroy_obj(sl.vt)
+        kova_pty_pal_free(sl.actor)
+        si = si + 1
+    }
+    slots.destroy()
+
+    let rss_after = sample_rss_bytes()
+    if rss_after > rss_peak { rss_peak = rss_after }
+    let elapsed_ms: u64 = if wall_end_ns > wall_start_ns { (wall_end_ns - wall_start_ns) / 1000000 } else { 1 }
+    let eff_ms: u64 = if elapsed_ms == 0 { 1 } else { elapsed_ms }
+    let achieved_kib_s: u64 = ((total_actual / 1024) * 1000) / eff_ms
+    // 1 tick at 100 Hz = 10 ms CPU time; cpu_permille = (cpu_ms * 1000) / wall_ms (1000 = 100.0% of 1 core)
+    let cpu_ms: u64 = if cpu_ticks_1 >= cpu_ticks_0 { (cpu_ticks_1 - cpu_ticks_0) * 10 } else { 0 }
+    let cpu_permille: u64 = (cpu_ms * 1000) / eff_ms
+
+    let q_fg = compute_quantiles_us(fg_lat_us)
+    fg_lat_us.destroy()
+
+    assert_eq(clean_exits, eff_ptys)
+    assert_eq(total_dropped, 0)
+    assert_eq(total_actual, total_expected)
+
+    return BgLoadSummary {
+        pty_count: eff_ptys,
+        duration_sec: eff_dur,
+        elapsed_ms: eff_ms,
+        expected_total_bytes: total_expected,
+        actual_total_bytes: total_actual,
+        total_dropped_bytes: total_dropped,
+        achieved_kib_per_sec: achieved_kib_s,
+        clean_exit_zero_count: clean_exits,
+        fg_under_load_p50_us: q_fg.p50_us,
+        fg_under_load_p95_us: q_fg.p95_us,
+        fg_under_load_p99_us: q_fg.p99_us,
+        cpu_permille: cpu_permille,
+        rss_before_kib: rss_before / 1024,
+        rss_peak_kib: rss_peak / 1024,
+        rss_after_kib: rss_after / 1024,
+    }
+}
+
+@io
+pub fn main() -> void {
+    let args = current_args()
+    let mut bg_ptys: u32 = 30
+    let mut target_mib_s: u64 = 10
+    let mut duration_sec: u64 = 3
+    let mut ai: i64 = 0
+    while ai < args.len() {
+        let a = args.get(ai) ?? { "" }
+        if starts_with(a, "--bg-ptys=") {
+            bg_ptys = builtin.truncate[u32](parse_u64_str(byte_slice(a, 10, byte_len(a)), 30))
+        } else if starts_with(a, "--target-mib-per-sec=") {
+            target_mib_s = parse_u64_str(byte_slice(a, 21, byte_len(a)), 10)
+        } else if starts_with(a, "--duration-sec=") {
+            duration_sec = parse_u64_str(byte_slice(a, 15, byte_len(a)), 3)
+        }
+        ai = ai + 1
+    }
+    args.destroy()
+
+    let env = PerfReferenceEnvironment {
+        cpu_model: detect_cpu_model_name(),
+        refresh_rate_hz: DEFAULT_REFRESH_HZ,
+        replay_seed: REPLAY_SEED_TERRIM_H01,
+    }
+
+    // 1. Presentation accounting & forced failure invariants
+    let (hl_sub, hl_pres, forced_fails) = verify_presentation_accounting_gates()
+
+    // 2. Cold start (Bare vs Extensions) & Session switch latency
+    let (q_bare_boot, q_ext_boot, q_switch) = measure_cold_start_and_switch()
+
+    // 3. Separated workloads & correlated raw traces (Headless surface -> `source=Unknown`, `frames_presented=0`)
+    let mut ledger = PerfPresentationLedger.create(PerfRunSurfaceMode.HeadlessNoWindow, FRAME_BUDGET_60HZ_NS)
+    ledger = collect_separated_workloads(ledger)
+    assert(ledger.frames_submitted > 0)
+    assert_eq(ledger.frames_presented, 0)
+
+    let q_cur = ledger.quantiles_submit_for_category(PerfWorkloadCategory.SingleCursor)
+    let q_grid = ledger.quantiles_submit_for_category(PerfWorkloadCategory.GridUpdate)
+    let q_copy = ledger.quantiles_submit_for_category(PerfWorkloadCategory.CopiedBytes)
+    let q_paste = ledger.quantiles_submit_for_category(PerfWorkloadCategory.LongPaste)
+    let q_4k = ledger.quantiles_submit_for_category(PerfWorkloadCategory.Scroll4K)
+
+    // 4. 30-way independent real OS PTY background generator at 10 MiB/s aggregate
+    let bg = run_30_pty_background_generator(bg_ptys, target_mib_s, duration_sec)
+
+    println("=== TERMINA-39 (H01) Bare-Terminal Control Group & Input-to-Present Baseline ===")
+    println("ref_env: cpu=\"" + env.cpu_model + "\" refresh_hz=" + fmt_u64(env.refresh_rate_hz as u64) +
+        " font=\"" + env.font_spec + "\" seed=0x54455252494d4831" +
+        " legacy_linux_window=" + env.legacy_linux_window_status +
+        " desktop_limit=" + env.desktop_multi_session_note)
+    println("presentation_gates: headless_submitted=" + fmt_u64(hl_sub) +
+        " headless_presented=" + fmt_u64(hl_pres) +
+        " forced_present_failures=" + fmt_u64(forced_fails) +
+        " workload_submitted=" + fmt_u64(ledger.frames_submitted) +
+        " workload_presented=" + fmt_u64(ledger.frames_presented) +
+        " dropped_frames=" + fmt_u64(ledger.dropped_frames))
+    println("cold_start_bare_us: p50=" + fmt_u64(q_bare_boot.p50_us) +
+        " p95=" + fmt_u64(q_bare_boot.p95_us) + " p99=" + fmt_u64(q_bare_boot.p99_us))
+    println("cold_start_extensions_us: p50=" + fmt_u64(q_ext_boot.p50_us) +
+        " p95=" + fmt_u64(q_ext_boot.p95_us) + " p99=" + fmt_u64(q_ext_boot.p99_us))
+    println("session_switch_us: p50=" + fmt_u64(q_switch.p50_us) +
+        " p95=" + fmt_u64(q_switch.p95_us) + " p99=" + fmt_u64(q_switch.p99_us))
+    println("workload_single_cursor_pty_us: n=" + fmt_u64(q_cur.count as u64) +
+        " p50=" + fmt_u64(q_cur.p50_us) + " p95=" + fmt_u64(q_cur.p95_us) + " p99=" + fmt_u64(q_cur.p99_us))
+    println("workload_grid_update_160x48_us: n=" + fmt_u64(q_grid.count as u64) +
+        " p50=" + fmt_u64(q_grid.p50_us) + " p95=" + fmt_u64(q_grid.p95_us) + " p99=" + fmt_u64(q_grid.p99_us))
+    println("workload_copied_bytes_64k_us: n=" + fmt_u64(q_copy.count as u64) +
+        " p50=" + fmt_u64(q_copy.p50_us) + " p95=" + fmt_u64(q_copy.p95_us) + " p99=" + fmt_u64(q_copy.p99_us))
+    println("workload_long_paste_pty_us: n=" + fmt_u64(q_paste.count as u64) +
+        " p50=" + fmt_u64(q_paste.p50_us) + " p95=" + fmt_u64(q_paste.p95_us) + " p99=" + fmt_u64(q_paste.p99_us))
+    println("workload_scroll_4k_240x80_us: n=" + fmt_u64(q_4k.count as u64) +
+        " p50=" + fmt_u64(q_4k.p50_us) + " p95=" + fmt_u64(q_4k.p95_us) + " p99=" + fmt_u64(q_4k.p99_us))
+    println("bg_30_pty_generator: ptys=" + fmt_u64(bg.pty_count as u64) +
+        " duration_s=" + fmt_u64(bg.duration_sec) +
+        " elapsed_ms=" + fmt_u64(bg.elapsed_ms) +
+        " expected_bytes=" + fmt_u64(bg.expected_total_bytes) +
+        " actual_bytes=" + fmt_u64(bg.actual_total_bytes) +
+        " dropped_bytes=" + fmt_u64(bg.total_dropped_bytes) +
+        " rate_kib_s=" + fmt_u64(bg.achieved_kib_per_sec) +
+        " clean_exit_0=" + fmt_u64(bg.clean_exit_zero_count as u64) +
+        " cpu_permille=" + fmt_u64(bg.cpu_permille) +
+        " rss_before_kib=" + fmt_u64(bg.rss_before_kib) +
+        " rss_peak_kib=" + fmt_u64(bg.rss_peak_kib) +
+        " rss_after_kib=" + fmt_u64(bg.rss_after_kib) +
+        " fg_under_load_p50_us=" + fmt_u64(bg.fg_under_load_p50_us) +
+        " fg_under_load_p95_us=" + fmt_u64(bg.fg_under_load_p95_us) +
+        " fg_under_load_p99_us=" + fmt_u64(bg.fg_under_load_p99_us))
+
+    // Emit raw correlated sample records spanning the separated categories
+    println("--- RAW CORRELATED SAMPLES ---")
+    let mut ri: i64 = 0
+    while ri < ledger.samples.len() {
+        if ri < 5 || ri == 40 || ri == 70 || ri == 95 || ri == 101 {
+            println("RAW[" + fmt_i64(ri) + "] " + ledger.format_raw_sample_line(ri))
+        }
+        ri = ri + 1
+    }
+
+    ledger.destroy()
+    println("TERMINA-39: bare-terminal control group, presentation source accounting & 30-PTY 10 MiB/s generator PASS")
+}
