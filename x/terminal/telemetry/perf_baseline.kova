@@ -1,0 +1,334 @@
+//! Bare-Terminal Control Group & Input-to-Presentation Telemetry Engine (TERMINA-39 / H01).
+//!
+//! Correlates every input & workload trace by `(input_id, session_id, revision, frame_id)`
+//! across monotonic clock stages:
+//!   `key_ns -> write_ns -> pty_echo_ns -> submit_ns -> present_ns`
+//!
+//! Hard Invariants:
+//!   1. `frames_submitted` vs `frames_presented` are strictly distinct:
+//!      - Model & Headless runs record `present_source = PresentationSource.Unknown`,
+//!        `present_ns = 0`, and MUST NEVER increment `frames_presented`!
+//!      - Forced or real presentation failures increment `present_failures` and `dropped_frames`
+//!        without incrementing `frames_presented`.
+//!      - Only confirmed native window / swapchain presentations increment `frames_presented`.
+//!   2. Sub-workloads (`GridUpdate`, `CopiedBytes`, `LongPaste`, `SingleCursor`, `Scroll4K`)
+//!      are collected in isolated buckets so their distributions never conflate.
+
+package x.terminal.telemetry.perf_baseline
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+
+pub const REPLAY_SEED_TERRIM_H01: u64 = 0x54455252494d4831
+pub const DEFAULT_REFRESH_HZ: u32 = 60
+pub const FRAME_BUDGET_60HZ_NS: u64 = 16666667
+
+pub enum PresentationSource {
+    Unknown,
+    NativeWindowPresent,
+    SwapchainVsync,
+}
+
+pub fn presentation_source_name(src: PresentationSource) -> String {
+    if src == PresentationSource.NativeWindowPresent { return "NativeWindowPresent" }
+    if src == PresentationSource.SwapchainVsync { return "SwapchainVsync" }
+    return "Unknown"
+}
+
+pub enum PerfRunSurfaceMode {
+    ModelOnly,
+    HeadlessNoWindow,
+    NativeOrSimulatedSwapchain,
+}
+
+pub enum PerfWorkloadCategory {
+    GridUpdate,
+    CopiedBytes,
+    LongPaste,
+    SingleCursor,
+    Scroll4K,
+}
+
+pub fn workload_category_name(cat: PerfWorkloadCategory) -> String {
+    if cat == PerfWorkloadCategory.GridUpdate { return "grid_update" }
+    if cat == PerfWorkloadCategory.CopiedBytes { return "copied_bytes" }
+    if cat == PerfWorkloadCategory.LongPaste { return "long_paste" }
+    if cat == PerfWorkloadCategory.SingleCursor { return "single_cursor" }
+    return "scroll_4k"
+}
+
+pub struct PerfReferenceEnvironment {
+    pub terminal_base_rev: String = "2cd453ad28b967905b4b2f3247bd08b209245c08",
+    pub compiler_rev: String = "c553379fedce012616b94531eed01b7945a6a616",
+    pub ui_rev: String = "c5ebc5e5fda758cef5ddeb07aa8517f1f36fb52b",
+    pub os_platform: String = "linux-x86_64",
+    pub cpu_model: String = "reference-x86_64",
+    pub refresh_rate_hz: u32 = DEFAULT_REFRESH_HZ,
+    pub dpi_scale_q8: u32 = 256, // 1.0x = 256, 2.0x = 512
+    pub font_spec: String = "JetBrains Mono 14px (8x17 cell)",
+    pub replay_seed: u64 = REPLAY_SEED_TERRIM_H01,
+    pub bare_extensions_disabled: bool = true,
+    pub legacy_linux_window_status: String = "unavailable_non_blocking",
+    pub desktop_multi_session_note: String = "single_session_desktop_only_pending_H05",
+}
+
+pub struct InputToPresentSample {
+    pub input_id: u64 = 0,
+    pub session_id: u64 = 0,
+    pub revision: u64 = 0,
+    pub frame_id: u64 = 0,
+    pub category: PerfWorkloadCategory = PerfWorkloadCategory.SingleCursor,
+    pub key_ns: u64 = 0,
+    pub write_ns: u64 = 0,
+    pub pty_echo_ns: u64 = 0,
+    pub submit_ns: u64 = 0,
+    pub present_ns: u64 = 0,
+    pub present_source: PresentationSource = PresentationSource.Unknown,
+    pub present_failed: bool = false,
+    pub dropped_frame: bool = false,
+    pub byte_count: u64 = 0,
+}
+
+impl InputToPresentSample {
+    pub fn key_to_submit_us(self) -> u64 {
+        if self.submit_ns <= self.key_ns { return 0 }
+        return (self.submit_ns - self.key_ns) / 1000
+    }
+
+    pub fn key_to_present_us(self) -> u64 {
+        if self.present_source == PresentationSource.Unknown || self.present_failed || self.present_ns <= self.key_ns {
+            return 0
+        }
+        return (self.present_ns - self.key_ns) / 1000
+    }
+}
+
+pub struct LatencyQuantilesUs {
+    pub count: u32 = 0,
+    pub min_us: u64 = 0,
+    pub p50_us: u64 = 0,
+    pub p95_us: u64 = 0,
+    pub p99_us: u64 = 0,
+    pub max_us: u64 = 0,
+    pub mean_us: u64 = 0,
+}
+
+pub fn compute_quantiles_us(values_in: Vec[u64]) -> LatencyQuantilesUs {
+    let n = values_in.len()
+    if n <= 0 {
+        return LatencyQuantilesUs {}
+    }
+    let mut sorted = Vec[u64].new()
+    let mut sum: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let v = values_in.get(i) ?? { 0 }
+        sorted.push(v)
+        sum = sum + v
+        i = i + 1
+    }
+    // Insertion sort (deterministic, @no_suspend, small sample vectors)
+    let mut a: i64 = 1
+    while a < n {
+        let key = sorted.get(a) ?? { 0 }
+        let mut b = a - 1
+        while b >= 0 {
+            let vb = sorted.get(b) ?? { 0 }
+            if vb <= key { break }
+            let _ = sorted.set(b + 1, vb)
+            b = b - 1
+        }
+        let _ = sorted.set(b + 1, key)
+        a = a + 1
+    }
+    let cnt_u = builtin.lossy_to[u32](n)
+    let idx50 = ((n - 1) * 50) / 100
+    let idx95 = ((n - 1) * 95) / 100
+    let idx99 = ((n - 1) * 99) / 100
+    let out = LatencyQuantilesUs {
+        count: cnt_u,
+        min_us: sorted.get(0) ?? { 0 },
+        p50_us: sorted.get(idx50) ?? { 0 },
+        p95_us: sorted.get(idx95) ?? { 0 },
+        p99_us: sorted.get(idx99) ?? { 0 },
+        max_us: sorted.get(n - 1) ?? { 0 },
+        mean_us: sum / builtin.bitcast[u64](n),
+    }
+    sorted.destroy()
+    return out
+}
+
+pub struct PerfPresentationLedger {
+    pub mode: PerfRunSurfaceMode = PerfRunSurfaceMode.HeadlessNoWindow,
+    pub next_input_id: u64 = 1,
+    pub next_frame_id: u64 = 1,
+    pub frames_submitted: u64 = 0,
+    pub frames_presented: u64 = 0,
+    pub present_failures: u64 = 0,
+    pub dropped_frames: u64 = 0,
+    pub frame_budget_ns: u64 = FRAME_BUDGET_60HZ_NS,
+    pub samples: Vec[InputToPresentSample],
+}
+
+impl PerfPresentationLedger {
+    pub fn create(mode: PerfRunSurfaceMode, frame_budget_ns: u64) -> PerfPresentationLedger {
+        let eff_budget: u64 = if frame_budget_ns == 0 { FRAME_BUDGET_60HZ_NS } else { frame_budget_ns }
+        return PerfPresentationLedger {
+            mode: mode,
+            next_input_id: 1,
+            next_frame_id: 1,
+            frames_submitted: 0,
+            frames_presented: 0,
+            present_failures: 0,
+            dropped_frames: 0,
+            frame_budget_ns: eff_budget,
+            samples: Vec[InputToPresentSample].new(),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let PerfPresentationLedger { samples, .. } = self
+        samples.destroy()
+    }
+
+    pub fn alloc_input_id(mut self) -> u64 {
+        let id = self.next_input_id
+        self.next_input_id = id + 1
+        return id
+    }
+
+    /// Records a correlated `(input_id, session_id, revision, frame_id)` sample while strictly
+    /// enforcing the separation of `frames_submitted` vs `frames_presented`:
+    ///   - In `ModelOnly` or `HeadlessNoWindow`: `present_source` is forced to `Unknown`,
+    ///     `present_ns` is forced to `0`, and `frames_presented` NEVER increments!
+    ///   - When `force_present_fail` or `!native_present_ok`: increments `present_failures`
+    ///     and `dropped_frames` without incrementing `frames_presented`!
+    pub fn record_correlated_frame(
+        mut self,
+        input_id: u64,
+        session_id: u64,
+        revision: u64,
+        category: PerfWorkloadCategory,
+        key_ns: u64,
+        write_ns: u64,
+        pty_echo_ns: u64,
+        submit_ns: u64,
+        raw_present_ns: u64,
+        requested_source: PresentationSource,
+        native_present_ok: bool,
+        force_present_fail: bool,
+        byte_count: u64,
+    ) -> u64 {
+        let fid = self.next_frame_id
+        self.next_frame_id = fid + 1
+        self.frames_submitted = self.frames_submitted + 1
+
+        let is_headless_or_model = self.mode == PerfRunSurfaceMode.ModelOnly ||
+            self.mode == PerfRunSurfaceMode.HeadlessNoWindow
+
+        let mut eff_source = PresentationSource.Unknown
+        let mut eff_present_ns: u64 = 0
+        let mut failed = false
+        let mut dropped = false
+
+        if is_headless_or_model {
+            // Hard rule: headless & model MUST mark Unknown and NEVER increment real presented frames!
+            if force_present_fail {
+                failed = true
+                dropped = true
+                self.present_failures = self.present_failures + 1
+                self.dropped_frames = self.dropped_frames + 1
+            } else if submit_ns > key_ns && (submit_ns - key_ns) > self.frame_budget_ns {
+                dropped = true
+                self.dropped_frames = self.dropped_frames + 1
+            }
+        } else {
+            if force_present_fail || !native_present_ok || requested_source == PresentationSource.Unknown {
+                failed = force_present_fail || !native_present_ok
+                if failed {
+                    self.present_failures = self.present_failures + 1
+                    dropped = true
+                    self.dropped_frames = self.dropped_frames + 1
+                }
+                eff_source = PresentationSource.Unknown
+                eff_present_ns = 0
+            } else {
+                eff_source = requested_source
+                eff_present_ns = if raw_present_ns >= submit_ns { raw_present_ns } else { submit_ns }
+                self.frames_presented = self.frames_presented + 1
+                if eff_present_ns > key_ns && (eff_present_ns - key_ns) > self.frame_budget_ns {
+                    dropped = true
+                    self.dropped_frames = self.dropped_frames + 1
+                }
+            }
+        }
+
+        self.samples.push(InputToPresentSample {
+            input_id: input_id,
+            session_id: session_id,
+            revision: revision,
+            frame_id: fid,
+            category: category,
+            key_ns: key_ns,
+            write_ns: write_ns,
+            pty_echo_ns: pty_echo_ns,
+            submit_ns: submit_ns,
+            present_ns: eff_present_ns,
+            present_source: eff_source,
+            present_failed: failed,
+            dropped_frame: dropped,
+            byte_count: byte_count,
+        })
+        return fid
+    }
+
+    pub fn quantiles_submit_for_category(self, category: PerfWorkloadCategory) -> LatencyQuantilesUs {
+        let mut vals = Vec[u64].new()
+        let mut i: i64 = 0
+        while i < self.samples.len() {
+            let s = self.samples.get(i) ?? { break }
+            if s.category == category {
+                vals.push(s.key_to_submit_us())
+            }
+            i = i + 1
+        }
+        let q = compute_quantiles_us(vals)
+        vals.destroy()
+        return q
+    }
+
+    pub fn quantiles_present_for_category(self, category: PerfWorkloadCategory) -> LatencyQuantilesUs {
+        let mut vals = Vec[u64].new()
+        let mut i: i64 = 0
+        while i < self.samples.len() {
+            let s = self.samples.get(i) ?? { break }
+            if s.category == category &&
+               s.present_source != PresentationSource.Unknown &&
+               !s.present_failed &&
+               s.present_ns > s.key_ns {
+                vals.push(s.key_to_present_us())
+            }
+            i = i + 1
+        }
+        let q = compute_quantiles_us(vals)
+        vals.destroy()
+        return q
+    }
+
+    pub fn format_raw_sample_line(self, index: i64) -> String {
+        let s = self.samples.get(index) ?? { return "" }
+        return "input_id=" + fmt_u64(s.input_id) +
+            " session_id=" + fmt_u64(s.session_id) +
+            " revision=" + fmt_u64(s.revision) +
+            " frame_id=" + fmt_u64(s.frame_id) +
+            " category=" + workload_category_name(s.category) +
+            " key_ns=" + fmt_u64(s.key_ns) +
+            " write_ns=" + fmt_u64(s.write_ns) +
+            " pty_echo_ns=" + fmt_u64(s.pty_echo_ns) +
+            " submit_ns=" + fmt_u64(s.submit_ns) +
+            " present_ns=" + fmt_u64(s.present_ns) +
+            " source=" + presentation_source_name(s.present_source) +
+            " failed=" + (if s.present_failed { "true" } else { "false" }) +
+            " bytes=" + fmt_u64(s.byte_count)
+    }
+}
