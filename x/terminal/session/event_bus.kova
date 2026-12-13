@@ -1,0 +1,468 @@
+//! Non-Blocking Session Event Subscription Hub Filtered by `(session_id, generation, seq)` (TERMINA-63).
+//!
+//! Guarantees:
+//!   1. Strict filtering by `(session_id, generation, seq > cursor_seq)`: stale/mismatched generations
+//!      and already-consumed sequence numbers never leak or double-dispatch.
+//!   2. Coalescible `StatusUpdate` events: bursty status updates merge in-place for lagging subscribers.
+//!   3. Non-coalescible `PendingAction` & `SessionExited` events: preserve subscriber cursor and
+//!      explicit gap indicators (`has_gap`, `gap_from_seq`, `gap_to_seq`) under slow-subscriber pressure.
+//!   4. Non-blocking publish, zero-duplicate replay from bounded history, and clean disconnect on close.
+
+package x.terminal.session.event_bus
+
+import std.collections.{Vec}
+
+pub const DEFAULT_EVENT_HISTORY_CAP: usize = 128
+pub const DEFAULT_SUBSCRIBER_QUEUE_CAP: usize = 16
+
+pub enum SessionEventKind {
+    StatusUpdate,
+    CommandBlockFact,
+    NotificationFact,
+    PendingAction,
+    SessionExited,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_coalescible_status(kind: SessionEventKind) -> bool {
+    return kind == SessionEventKind.StatusUpdate
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_critical_lifecycle_event(kind: SessionEventKind) -> bool {
+    return kind == SessionEventKind.PendingAction || kind == SessionEventKind.SessionExited
+}
+
+pub struct SessionSubscriptionEvent {
+    pub session_id: u64 = 0,
+    pub generation: u64 = 0,
+    pub seq: u64 = 0,
+    pub kind: SessionEventKind = SessionEventKind.StatusUpdate,
+    pub osc_code: u32 = 0,
+    pub status_code: u32 = 0,
+    pub exit_code: i32 = 0,
+    pub action_id: u64 = 0,
+    pub coalesced_count: u32 = 1,
+    pub summary: String = "",
+}
+
+pub struct SubscriberPollResult {
+    pub events: Vec[SessionSubscriptionEvent],
+    pub cursor_seq: u64 = 0,
+    pub has_gap: bool = false,
+    pub gap_from_seq: u64 = 0,
+    pub gap_to_seq: u64 = 0,
+    pub closed: bool = false,
+}
+
+struct SubscriberSlot {
+    pub sub_id: u64 = 0,
+    pub active: bool = false,
+    pub closed: bool = false,
+    pub filter_session_id: u64 = 0,
+    pub filter_generation: u64 = 0,
+    pub cursor_seq: u64 = 0,
+    pub highest_seen_seq: u64 = 0,
+    pub max_queue_cap: usize = DEFAULT_SUBSCRIBER_QUEUE_CAP,
+    pub has_gap: bool = false,
+    pub gap_from_seq: u64 = 0,
+    pub gap_to_seq: u64 = 0,
+    pub queue: Vec[SessionSubscriptionEvent],
+}
+
+pub struct SessionEventHub {
+    next_sub_id: u64 = 1,
+    history_cap: usize = DEFAULT_EVENT_HISTORY_CAP,
+    history: Vec[SessionSubscriptionEvent],
+    subscribers: Vec[SubscriberSlot],
+    pub total_published: u64 = 0,
+    pub total_coalesced: u64 = 0,
+    pub total_gaps_recorded: u64 = 0,
+}
+
+impl SessionEventHub {
+    pub fn create(history_cap: usize) -> SessionEventHub {
+        let min_cap: usize = 8
+        let eff_cap: usize = if history_cap < min_cap { min_cap } else { history_cap }
+        return SessionEventHub {
+            next_sub_id: 1,
+            history_cap: eff_cap,
+            history: Vec[SessionSubscriptionEvent].new(),
+            subscribers: Vec[SubscriberSlot].new(),
+            total_published: 0,
+            total_coalesced: 0,
+            total_gaps_recorded: 0,
+        }
+    }
+
+    pub fn destroy(mut self) -> void {
+        let SessionEventHub { history, subscribers, .. } = self
+        let mut i: i64 = 0
+        while i < subscribers.len() {
+            let slot_opt = subscribers.get(i)
+            if let Some(slot) = slot_opt {
+                let SubscriberSlot { queue, .. } = slot
+                queue.destroy()
+            }
+            i = i + 1
+        }
+        subscribers.destroy()
+        history.destroy()
+    }
+
+    pub fn subscribe(
+        mut self,
+        session_id: u64,
+        generation: u64,
+        after_seq: u64,
+        queue_cap: usize,
+    ) -> u64 {
+        if session_id == 0 || generation == 0 { return 0 }
+        let id = self.next_sub_id
+        self.next_sub_id = self.next_sub_id + 1
+        let min_q: usize = 2
+        let eff_qcap: usize = if queue_cap < min_q { min_q } else { queue_cap }
+        let slot = SubscriberSlot {
+            sub_id: id,
+            active: true,
+            closed: false,
+            filter_session_id: session_id,
+            filter_generation: generation,
+            cursor_seq: after_seq,
+            highest_seen_seq: after_seq,
+            max_queue_cap: eff_qcap,
+            has_gap: false,
+            gap_from_seq: 0,
+            gap_to_seq: 0,
+            queue: Vec[SessionSubscriptionEvent].new(),
+        }
+        let mut i: i64 = 0
+        while i < self.subscribers.len() {
+            let cur = self.subscribers.get(i) ?? { break }
+            if !cur.active && cur.closed {
+                let SubscriberSlot { queue: old_q, .. } = cur
+                old_q.destroy()
+                let _ = self.subscribers.set(i, slot)
+                return id
+            }
+            i = i + 1
+        }
+        self.subscribers.push(slot)
+        return id
+    }
+
+    fn find_sub_index(self, sub_id: u64) -> i64 {
+        let mut i: i64 = 0
+        while i < self.subscribers.len() {
+            let cur = self.subscribers.get(i) ?? { break }
+            if cur.sub_id == sub_id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn record_history(mut self, ev: SessionSubscriptionEvent) -> void {
+        if builtin.bitcast[usize](self.history.len()) >= self.history_cap {
+            let mut k: i64 = 1
+            while k < self.history.len() {
+                if let Some(item) = self.history.get(k) {
+                    let _ = self.history.set(k - 1, item)
+                }
+                k = k + 1
+            }
+            let last = self.history.len() - 1
+            if last >= 0 {
+                let _ = self.history.set(last, ev)
+            }
+            return
+        }
+        self.history.push(ev)
+    }
+
+    fn enqueue_to_slot(mut self, idx: i64, ev: SessionSubscriptionEvent) -> void {
+        let mut slot = self.subscribers.get(idx) ?? { return }
+        if !slot.active || slot.closed { return }
+        if ev.session_id != slot.filter_session_id || ev.generation != slot.filter_generation {
+            return
+        }
+        // Strict monotonic seq guard prevents duplicate dispatch across live publish + replay!
+        if ev.seq <= slot.cursor_seq || ev.seq <= slot.highest_seen_seq {
+            return
+        }
+
+        // 1. Coalesce consecutive or pending StatusUpdate in-place without growing the queue!
+        if is_coalescible_status(ev.kind) {
+            let mut qi: i64 = slot.queue.len() - 1
+            while qi >= 0 {
+                let qev = slot.queue.get(qi) ?? { break }
+                if is_coalescible_status(qev.kind) {
+                    let merged = SessionSubscriptionEvent {
+                        session_id: ev.session_id,
+                        generation: ev.generation,
+                        seq: ev.seq,
+                        kind: ev.kind,
+                        osc_code: ev.osc_code,
+                        status_code: ev.status_code,
+                        exit_code: ev.exit_code,
+                        action_id: ev.action_id,
+                        coalesced_count: qev.coalesced_count + 1,
+                        summary: ev.summary,
+                    }
+                    // Move merged status to chronological tail if needed
+                    let mut m = qi
+                    while (m + 1) < slot.queue.len() {
+                        if let Some(nxt) = slot.queue.get(m + 1) {
+                            let _ = slot.queue.set(m, nxt)
+                        }
+                        m = m + 1
+                    }
+                    let tail = slot.queue.len() - 1
+                    let _ = slot.queue.set(tail, merged)
+                    slot.highest_seen_seq = ev.seq
+                    self.total_coalesced = self.total_coalesced + 1
+                    let _ = self.subscribers.set(idx, slot)
+                    return
+                }
+                qi = qi - 1
+            }
+        }
+
+        // 2. If queue has room, append directly (non-blocking).
+        if builtin.bitcast[usize](slot.queue.len()) < slot.max_queue_cap {
+            slot.queue.push(ev)
+            slot.highest_seen_seq = ev.seq
+            let _ = self.subscribers.set(idx, slot)
+            return
+        }
+
+        // 3. Slow subscriber overflow! Never block producer; preserve PendingAction & SessionExited
+        //    and record explicit gap indicator [gap_from_seq..gap_to_seq] while keeping cursor_seq intact.
+        let mut evict_idx: i64 = -1
+        let mut qi: i64 = 0
+        while qi < slot.queue.len() {
+            let cand = slot.queue.get(qi) ?? { break }
+            if !is_critical_lifecycle_event(cand.kind) {
+                evict_idx = qi
+                break
+            }
+            qi = qi + 1
+        }
+
+        if evict_idx >= 0 {
+            let evicted = slot.queue.get(evict_idx) ?? { SessionSubscriptionEvent {} }
+            if !slot.has_gap || (evicted.seq < slot.gap_from_seq && evicted.seq > 0) {
+                slot.gap_from_seq = evicted.seq
+            }
+            if evicted.seq > slot.gap_to_seq {
+                slot.gap_to_seq = evicted.seq
+            }
+            slot.has_gap = true
+            self.total_gaps_recorded = self.total_gaps_recorded + 1
+
+            let mut m = evict_idx
+            while (m + 1) < slot.queue.len() {
+                if let Some(nxt) = slot.queue.get(m + 1) {
+                    let _ = slot.queue.set(m, nxt)
+                }
+                m = m + 1
+            }
+            let tail = slot.queue.len() - 1
+            let _ = slot.queue.set(tail, ev)
+            slot.highest_seen_seq = ev.seq
+            let _ = self.subscribers.set(idx, slot)
+            return
+        }
+
+        // Queue is 100% critical events (`PendingAction` / `SessionExited`):
+        // If incoming is ALSO critical (`SessionExited` or `PendingAction`), allow bounded critical extension
+        // so exit / pending action is NEVER lost; otherwise record incoming non-critical seq in gap window!
+        if is_critical_lifecycle_event(ev.kind) {
+            slot.queue.push(ev)
+            slot.highest_seen_seq = ev.seq
+        } else {
+            if !slot.has_gap || slot.gap_from_seq == 0 {
+                slot.gap_from_seq = ev.seq
+            }
+            if ev.seq > slot.gap_to_seq {
+                slot.gap_to_seq = ev.seq
+            }
+            slot.has_gap = true
+            slot.highest_seen_seq = ev.seq
+            self.total_gaps_recorded = self.total_gaps_recorded + 1
+        }
+        let _ = self.subscribers.set(idx, slot)
+    }
+
+    /// Non-blocking O(S) publish filtered by `(session_id, generation, seq)`.
+    pub fn publish(mut self, ev: SessionSubscriptionEvent) -> void {
+        if ev.session_id == 0 || ev.generation == 0 || ev.seq == 0 { return }
+        self.record_history(ev)
+        self.total_published = self.total_published + 1
+        let mut i: i64 = 0
+        while i < self.subscribers.len() {
+            self.enqueue_to_slot(i, ev)
+            i = i + 1
+        }
+    }
+
+    /// Replays retained history events `>= from_seq` matching `(session_id, generation)` into `sub_id`
+    /// without blocking or duplicating any already-delivered or already-queued `seq`.
+    pub fn replay_from(mut self, sub_id: u64, from_seq: u64) -> u32 {
+        let idx = self.find_sub_index(sub_id)
+        if idx < 0 { return 0 }
+        let slot = self.subscribers.get(idx) ?? { return 0 }
+        if !slot.active || slot.closed { return 0 }
+        let before_highest = slot.highest_seen_seq
+        let mut count: u32 = 0
+        let mut hi: i64 = 0
+        while hi < self.history.len() {
+            let ev = self.history.get(hi) ?? { break }
+            if ev.session_id == slot.filter_session_id &&
+               ev.generation == slot.filter_generation &&
+               ev.seq >= from_seq &&
+               ev.seq > slot.cursor_seq &&
+               ev.seq > before_highest {
+                self.enqueue_to_slot(idx, ev)
+                count = count + 1
+            }
+            hi = hi + 1
+        }
+        return count
+    }
+
+    /// Drains up to `max_items` events from `sub_id`, advancing `cursor_seq` monotonically
+    /// and returning any gap indicator (`has_gap`, `gap_from_seq`, `gap_to_seq`) before clearing the gap latch.
+    pub fn poll(mut self, sub_id: u64, max_items: usize) -> SubscriberPollResult {
+        let mut out = Vec[SessionSubscriptionEvent].new()
+        let idx = self.find_sub_index(sub_id)
+        if idx < 0 {
+            return SubscriberPollResult { events: out, closed: true }
+        }
+        let mut slot = self.subscribers.get(idx) ?? {
+            return SubscriberPollResult { events: out, closed: true }
+        }
+        if slot.closed || !slot.active {
+            return SubscriberPollResult {
+                events: out,
+                cursor_seq: slot.cursor_seq,
+                has_gap: slot.has_gap,
+                gap_from_seq: slot.gap_from_seq,
+                gap_to_seq: slot.gap_to_seq,
+                closed: true,
+            }
+        }
+        let one_item: usize = 1
+        let eff_max: usize = if max_items == 0 { one_item } else { max_items }
+        let qlen: usize = builtin.bitcast[usize](slot.queue.len())
+        let take: usize = if eff_max < qlen { eff_max } else { qlen }
+        let mut k: usize = 0
+        while k < take {
+            if let Some(ev) = slot.queue.get(builtin.bitcast[i64](k)) {
+                if ev.seq > slot.cursor_seq {
+                    slot.cursor_seq = ev.seq
+                }
+                out.push(ev)
+            }
+            k = k + 1
+        }
+
+        // Shift remaining items in `slot.queue`
+        let mut rem_q = Vec[SessionSubscriptionEvent].new()
+        let mut r: i64 = builtin.bitcast[i64](take)
+        while r < slot.queue.len() {
+            if let Some(rem_ev) = slot.queue.get(r) {
+                rem_q.push(rem_ev)
+            }
+            r = r + 1
+        }
+        let had_gap = slot.has_gap
+        let g_from = slot.gap_from_seq
+        let g_to = slot.gap_to_seq
+        let cur_cursor = slot.cursor_seq
+        if take > 0 {
+            slot.has_gap = false
+            slot.gap_from_seq = 0
+            slot.gap_to_seq = 0
+        }
+        let SubscriberSlot {
+            sub_id: s_id, active: s_act, closed: s_cls,
+            filter_session_id: f_sid, filter_generation: f_gen,
+            cursor_seq: c_seq, highest_seen_seq: h_seq, max_queue_cap: q_cap,
+            has_gap: n_gap, gap_from_seq: nf_seq, gap_to_seq: nt_seq,
+            queue: old_q,
+        } = slot
+        old_q.destroy()
+        let _ = self.subscribers.set(idx, SubscriberSlot {
+            sub_id: s_id,
+            active: s_act,
+            closed: s_cls,
+            filter_session_id: f_sid,
+            filter_generation: f_gen,
+            cursor_seq: c_seq,
+            highest_seen_seq: h_seq,
+            max_queue_cap: q_cap,
+            has_gap: n_gap,
+            gap_from_seq: nf_seq,
+            gap_to_seq: nt_seq,
+            queue: rem_q,
+        })
+        return SubscriberPollResult {
+            events: out,
+            cursor_seq: cur_cursor,
+            has_gap: had_gap,
+            gap_from_seq: g_from,
+            gap_to_seq: g_to,
+            closed: false,
+        }
+    }
+
+    pub fn unsubscribe(mut self, sub_id: u64) -> bool {
+        let idx = self.find_sub_index(sub_id)
+        if idx < 0 { return false }
+        let slot = self.subscribers.get(idx) ?? { return false }
+        if slot.closed { return false }
+        let SubscriberSlot {
+            sub_id: s_id, filter_session_id: f_sid, filter_generation: f_gen,
+            cursor_seq: c_seq, highest_seen_seq: h_seq, max_queue_cap: q_cap,
+            queue: old_q, ..
+        } = slot
+        old_q.destroy()
+        let _ = self.subscribers.set(idx, SubscriberSlot {
+            sub_id: s_id,
+            active: false,
+            closed: true,
+            filter_session_id: f_sid,
+            filter_generation: f_gen,
+            cursor_seq: c_seq,
+            highest_seen_seq: h_seq,
+            max_queue_cap: q_cap,
+            has_gap: false,
+            gap_from_seq: 0,
+            gap_to_seq: 0,
+            queue: Vec[SessionSubscriptionEvent].new(),
+        })
+        return true
+    }
+
+    pub fn close_session(mut self, session_id: u64, generation: u64) -> u32 {
+        let mut closed_n: u32 = 0
+        let mut i: i64 = 0
+        while i < self.subscribers.len() {
+            let slot = self.subscribers.get(i) ?? { break }
+            if slot.active && !slot.closed &&
+               slot.filter_session_id == session_id &&
+               slot.filter_generation == generation {
+                let _ = self.unsubscribe(slot.sub_id)
+                closed_n = closed_n + 1
+            }
+            i = i + 1
+        }
+        return closed_n
+    }
+}

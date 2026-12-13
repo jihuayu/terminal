@@ -20,10 +20,19 @@ import x.terminal.core.raw_mem.{
 }
 import x.terminal.core.vt_engine.{KittyImageRaw, ScreenPlaneRaw, VtSessionObj, plane_phys_row, total_scrollback_pushed_abs}
 import x.terminal.view.custom_glyphs.{is_custom_drawn_glyph, match_ligature_run_cells, rasterize_custom_glyph_alpha}
-import x.terminal.workbench.vi_hints_mode.{QuickHintEntryC, QuickHintsStateObj}
+import x.terminal.view.decorations.{
+    FocusMarkerDecorationC, QuickHintEntryC, QuickHintsDecorationBatchC,
+    StickyHeaderDecorationC, TerminalDecorationBatchC,
+    compute_focus_marker_hash, compute_sticky_override_hash,
+}
 import x.terminal.view.ime_overlay.{emit_ime_preedit_overlay, hash_ime_preedit_bytes}
-import x.terminal.view.vi_hints_overlay.{emit_quick_hints_overlay, quick_hints_overlay_gen}
-import x.terminal.view.sticky_header.{compute_sticky_header_hash, emit_sticky_header_overlay}
+import x.terminal.view.vi_hints_overlay.{
+    emit_focus_marker_overlay, emit_quick_hints_batch_overlay, emit_quick_hints_overlay,
+    quick_hints_batch_gen, quick_hints_overlay_gen,
+}
+import x.terminal.view.sticky_header.{
+    compute_sticky_header_hash, emit_sticky_header_decoration_overlay, emit_sticky_header_overlay,
+}
 import x.terminal.view.rich_sgr_decorations.{blend_dim_rgb, draw_row_rich_sgr_decorations}
 import x.terminal.view.kitty_graphics_layer.{UNICODE_IMAGE_PLACEHOLDER_CP, resolve_anchored_viewport_row}
 
@@ -100,6 +109,9 @@ pub struct RendererV2Obj {
     pub custom_cache_ch: u32,
     pub scratch_ptr: usize,
     pub font_create_count: u64,
+    pub has_decoration_batch: bool,
+    pub decoration_batch: TerminalDecorationBatchC,
+    pub prev_focus_marker_hash: u64,
 }
 
 @io
@@ -140,6 +152,27 @@ pub fn renderer_v2_set_quick_hints_obj(p: usize, hints_ptr: usize) -> bool {
     if p == 0 { return false }
     let mut r = unsafe { ptr_load[RendererV2Obj](builtin.bitcast[i64](p), 0) }
     r.quick_hints_ptr = hints_ptr
+    r.theme_generation = r.theme_generation + 1
+    unsafe { ptr_store[RendererV2Obj](builtin.bitcast[i64](p), 0, r) }
+    return true
+}
+
+/// Sets a read-only `TerminalDecorationBatchC` (Quick Hints + Sticky Header + Focus Marker) on `RendererV2Obj`.
+pub fn renderer_v2_set_decoration_batch_obj(p: usize, batch: TerminalDecorationBatchC) -> bool {
+    if p == 0 { return false }
+    let mut r = unsafe { ptr_load[RendererV2Obj](builtin.bitcast[i64](p), 0) }
+    r.has_decoration_batch = true
+    r.decoration_batch = batch
+    r.theme_generation = r.theme_generation + 1
+    unsafe { ptr_store[RendererV2Obj](builtin.bitcast[i64](p), 0, r) }
+    return true
+}
+
+pub fn renderer_v2_clear_decoration_batch_obj(p: usize) -> bool {
+    if p == 0 { return false }
+    let mut r = unsafe { ptr_load[RendererV2Obj](builtin.bitcast[i64](p), 0) }
+    r.has_decoration_batch = false
+    r.decoration_batch = TerminalDecorationBatchC {}
     r.theme_generation = r.theme_generation + 1
     unsafe { ptr_store[RendererV2Obj](builtin.bitcast[i64](p), 0, r) }
     return true
@@ -712,9 +745,33 @@ fn draw_cursor_bar_overlay(
 
 @no_alloc
 @no_suspend
+fn is_cell_covered_by_quick_hint_batch(st: QuickHintsDecorationBatchC, cols: u32, rows: u32, v_row: u32, col: u32) -> bool {
+    if !st.active || st.hint_count == 0 || st.hints_ptr == 0 || v_row >= rows || col >= cols { return false }
+    let mut i: u32 = 0
+    unsafe {
+        while i < st.hint_count {
+            let e = ptr_load[QuickHintEntryC](builtin.bitcast[i64](st.hints_ptr), i as i64)
+            let visible = (st.prefix_char == 0) || (e.label_len == 2 && e.label0 == st.prefix_char)
+            if visible && e.viewport_row == v_row && e.start_col < cols && e.label_len > 0 {
+                let mut span_w: u32 = e.label_len as u32
+                if (e.start_col + span_w) > cols {
+                    span_w = cols - e.start_col
+                }
+                if col >= e.start_col && col < (e.start_col + span_w) {
+                    return true
+                }
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+@no_alloc
+@no_suspend
 fn is_cell_covered_by_quick_hint(hints_ptr: usize, cols: u32, rows: u32, v_row: u32, col: u32) -> bool {
     if hints_ptr == 0 || v_row >= rows || col >= cols { return false }
-    let st = unsafe { ptr_load[QuickHintsStateObj](builtin.bitcast[i64](hints_ptr), 0) }
+    let st = unsafe { ptr_load[QuickHintsDecorationBatchC](builtin.bitcast[i64](hints_ptr), 0) }
     if !st.active || st.hint_count == 0 || st.hints_ptr == 0 { return false }
     let mut i: u32 = 0
     unsafe {
@@ -873,7 +930,13 @@ fn emit_row_custom_glyph_quads(
            cell.codepoint > 32 &&
            (cell.codepoint & GRAPHEME_TAG) == 0 &&
            is_custom_drawn_glyph(cell.codepoint) {
-            let covered_hint = (cur_hints_gen != 0) && is_cell_covered_by_quick_hint(r2.quick_hints_ptr, s.cols, s.rows, r, c)
+            let covered_hint = (cur_hints_gen != 0) && (
+                if r2.has_decoration_batch && r2.decoration_batch.has_quick_hints {
+                    is_cell_covered_by_quick_hint_batch(r2.decoration_batch.quick_hints, s.cols, s.rows, r, c)
+                } else {
+                    is_cell_covered_by_quick_hint(r2.quick_hints_ptr, s.cols, s.rows, r, c)
+                }
+            )
             if !covered_hint {
                 let rev = (cell.attrs & ATTR_REVERSE) != 0
                 let raw_fg = if rev { cell.bg_rgb } else { cell.fg_rgb }
@@ -1188,19 +1251,8 @@ pub fn render_full_to_texture(
         sel_er = o.sel_end_row
         sel_ec = o.sel_end_col
     }
-    if override_ptr != 0 {
-        let ov = unsafe { ptr_load[ViewportRenderOverrideC](builtin.bitcast[i64](override_ptr), 0) }
-        if ov.has_selection_override {
-            sel_sr = ov.sel_start_row
-            sel_sc = ov.sel_start_col
-            sel_er = ov.sel_end_row
-            sel_ec = ov.sel_end_col
-        }
-    }
-
-    let (s_ens, font_created) = ensure_mono_font_and_scratch_dpi(s, font_px, eff_dpi, true)
+    let (s_ens, _font_created) = ensure_mono_font_and_scratch_dpi(s, font_px, 1.0, true)
     s = s_ens
-    if font_created { r2.font_create_count = r2.font_create_count + 1 }
     if load_draw(s.view_attachment, s.session_generation).mono_font_ptr == 0 {
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
@@ -1560,11 +1612,24 @@ pub fn render_v2_viewport_incremental(
 
     let active_plane = if s.use_alternate { s.alternate } else { s.primary }
     let cur_ime_hash = hash_ime_preedit_bytes(load_draw(s.view_attachment, s.session_generation).ime_preedit.ptr, load_draw(s.view_attachment, s.session_generation).ime_preedit.len)
-    let cur_hints_gen = quick_hints_overlay_gen(r2.quick_hints_ptr)
+    let cur_hints_gen = if r2.has_decoration_batch && r2.decoration_batch.has_quick_hints {
+        quick_hints_batch_gen(r2.decoration_batch.quick_hints)
+    } else {
+        quick_hints_overlay_gen(r2.quick_hints_ptr)
+    }
     let ime_changed_base = (cur_ime_hash != r2.prev_ime_hash) ||
         (cur_ime_hash != 0 && crow != r2.prev_ime_row)
-    let cur_sticky_hash = compute_sticky_header_hash(s, eff_offset)
+    let cur_sticky_hash: u64 = if r2.has_decoration_batch && r2.decoration_batch.has_sticky_override {
+        if s.use_alternate { 0 } else { compute_sticky_override_hash(r2.decoration_batch.sticky_header) }
+    } else {
+        compute_sticky_header_hash(s, eff_offset)
+    }
     let sticky_changed = cur_sticky_hash != r2.prev_sticky_hash
+    let cur_focus_hash: u64 = if r2.has_decoration_batch && r2.decoration_batch.has_focus_marker {
+        compute_focus_marker_hash(r2.decoration_batch.focus_marker)
+    } else {
+        0
+    }
 
     let bell_q8 = compute_visual_bell_intensity_q8(s, now_ms)
     if s.visual_bell_active && bell_q8 == 0 {
@@ -1583,6 +1648,7 @@ pub fn render_v2_viewport_incremental(
         r2.cached_tex_h != target_tex.height ||
         r2.theme_generation != r2.prev_theme_generation ||
         cur_hints_gen != r2.prev_hints_gen ||
+        cur_focus_hash != r2.prev_focus_marker_hash ||
         r2.prev_dyn_color_gen != s.dyn_color_gen ||
         r2.prev_use_alternate != s.use_alternate ||
         scroll_view_changed ||
@@ -1822,10 +1888,17 @@ pub fn render_v2_viewport_incremental(
                 glyph_draws = gd_ime
             }
             if cur_sticky_hash != 0 && r == 0 {
-                let (s_st, bt_st, gd_st) = emit_sticky_header_overlay(
-                    s, eff_offset, bg_total, glyph_draws,
-                    r2.theme_fg_rgb, r2.theme_bg_rgb, r2.theme_cursor_rgb,
-                )
+                let (s_st, bt_st, gd_st) = if r2.has_decoration_batch && r2.decoration_batch.has_sticky_override {
+                    emit_sticky_header_decoration_overlay(
+                        s, r2.decoration_batch.sticky_header, bg_total, glyph_draws,
+                        r2.theme_fg_rgb, r2.theme_bg_rgb, r2.theme_cursor_rgb,
+                    )
+                } else {
+                    emit_sticky_header_overlay(
+                        s, eff_offset, bg_total, glyph_draws,
+                        r2.theme_fg_rgb, r2.theme_bg_rgb, r2.theme_cursor_rgb,
+                    )
+                }
                 s = s_st
                 bg_total = bt_st
                 glyph_draws = gd_st
@@ -1834,12 +1907,23 @@ pub fn render_v2_viewport_incremental(
         r = r + 1
     }
 
+    if cur_focus_hash != 0 && r2.has_decoration_batch && r2.decoration_batch.has_focus_marker {
+        let (s_fm, bt_fm) = emit_focus_marker_overlay(s, r2.decoration_batch.focus_marker, bg_total)
+        s = s_fm
+        bg_total = bt_fm
+    }
+
     if cur_hints_gen != 0 {
-        let (s_qh, bt_qh, gd_qh) = emit_quick_hints_overlay(s, r2.quick_hints_ptr, bg_total, glyph_draws)
+        let (s_qh, bt_qh, gd_qh) = if r2.has_decoration_batch && r2.decoration_batch.has_quick_hints {
+            emit_quick_hints_batch_overlay(s, r2.decoration_batch.quick_hints, bg_total, glyph_draws)
+        } else {
+            emit_quick_hints_overlay(s, r2.quick_hints_ptr, bg_total, glyph_draws)
+        }
         s = s_qh
         bg_total = bt_qh
         glyph_draws = gd_qh
     }
+    r2.prev_focus_marker_hash = cur_focus_hash
 
     if r2.aux_px_ptr == 0 {
         r2.aux_px_ptr = unsafe { kova_pty_pal_calloc(5, 4) }

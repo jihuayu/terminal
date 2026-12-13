@@ -1,53 +1,355 @@
+//! Agent Protocol, Command-Block & Notification Fact Adapter + Composition Toggle (TERMINA-63).
+//!
+//! Separates standard VT processing in `x.terminal.core.vt_engine` from extended OSC interpretation:
+//!   1. `VtSessionObj` assigns a monotonic `seq` and bounded payload (`<= 4096` bytes) in `SessionOscFactC`
+//!      and accepts only config flags (`CoreExtensionConfigC`) and typed replies (`TypedProtocolReply`).
+//!   2. This adapter separately interprets `OSC 7501` (program status), `OSC 7577` (program resume),
+//!      command blocks (`OSC 133` / `OSC 633`), and notifications (`OSC 9` / `OSC 99` / `OSC 777`).
+//!   3. Startup `OSC7577_TOKEN` env generation and post-exit resume judgment stay in the composition
+//!      layer (`ComposedAgentSession`), and **zero** `AgenticInboxStore` or `AgentManifestSpec` detectors
+//!      are constructed when `agent_enabled == false`.
+
 package x.terminal.agent.session_adapter
 
-import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
-import x.terminal.core.vt_engine.{VtSessionObj, ProtocolPorts, vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast}
-import x.terminal.pal.pal_core.{pal_next_session_generation}
-import x.terminal.pal.graphics_pal.{pal_read_sandboxed_transfer}
 import std.collections.{Vec}
-import std.text.{byte_address, byte_len}
+import std.text.{byte_address, byte_at, byte_len, byte_slice}
+import x.terminal.agent.detection_manifest.{
+    AgentManifestSpec, destroy_agent_manifests, load_bundled_agent_manifests,
+}
+import x.terminal.agent.inbox_rollup.{AgenticInboxStore}
+import x.terminal.agent.program_resume.{
+    Osc7577PaneEnvPlan, ProgramResumeRecord, ProgramResumeTableRaw,
+    plan_pane_osc7577_env_injection, prog_resume_destroy_raw, prog_resume_feed_osc7577_raw,
+    prog_resume_find_pid, prog_resume_on_pid_exit_raw, prog_resume_prune_voluntary_exits_raw,
+    prog_resume_set_clock_sec_raw, prog_resume_set_pane_token_raw, prog_resume_snapshot_active,
+}
 import x.terminal.agent.program_status.{
-    ProgramStatusRecord, ProgramStatusTableRaw,
+    ProgramState, ProgramStatusRecord, ProgramStatusTableRaw,
     agent_cbytes_to_string, prog_status_acknowledge_attention_raw, prog_status_destroy_raw,
     prog_status_feed_osc7501_raw, prog_status_feed_osc9_raw,
     prog_status_find_record, prog_status_on_prompt_or_exit_raw,
-    prog_status_reset_ris_raw, prog_status_snapshot_records,
+    prog_status_reset_ris_raw, prog_status_snapshot_records, state_enum_to_code,
 }
-import x.terminal.agent.program_resume.{
-    ProgramResumeRecord, ProgramResumeTableRaw,
-    prog_resume_destroy_raw, prog_resume_feed_osc7577_raw, prog_resume_find_pid,
-    prog_resume_on_pid_exit_raw, prog_resume_prune_voluntary_exits_raw,
-    prog_resume_set_clock_sec_raw, prog_resume_set_pane_token_raw, prog_resume_snapshot_active,
+import x.terminal.core.raw_mem.{RawBuf, kova_pty_pal_calloc, kova_pty_pal_free, parse_signed_i32_bytes}
+import x.terminal.core.vt_engine.{
+    CoreExtensionConfigC, PROTO_REPLY_NONE, PROTO_REPLY_OSC_CAPABILITY,
+    ProtocolPorts, SessionOscFactC, TypedProtocolReply, VtSessionObj,
+    vt_session_configure_extensions_obj, vt_session_create_obj,
+    vt_session_destroy_obj, vt_session_feed_fast,
+}
+import x.terminal.pal.graphics_pal.{pal_read_sandboxed_transfer}
+import x.terminal.pal.pal_core.{pal_next_session_generation}
+import x.terminal.session.event_bus.{
+    SessionEventHub, SessionEventKind, SessionSubscriptionEvent,
+}
+
+pub const ADAPTER_MAX_BLOCKS: usize = 64
+pub const ADAPTER_MAX_NOTIFS: usize = 32
+
+@repr(c)
+struct AdapterBlockSlotC {
+    pub block_id: u64,
+    pub fact_seq: u64,
+    pub prompt_row: u32,
+    pub phase_char: u8,
+    pub finished: bool,
+    pub exit_code: i32,
+    pub cmd_buf: RawBuf,
+    pub cwd_buf: RawBuf,
+}
+
+@repr(c)
+struct AdapterNotifSlotC {
+    pub fact_seq: u64,
+    pub osc_code: u32,
+    pub payload_buf: RawBuf,
+}
+
+pub struct AdapterCommandBlockView {
+    pub block_id: u64 = 0,
+    pub fact_seq: u64 = 0,
+    pub prompt_row: u32 = 0,
+    pub phase_char: u8 = 0,
+    pub finished: bool = false,
+    pub exit_code: i32 = 0,
+    pub command: String = "",
+    pub cwd: String = "",
+}
+
+pub struct AdapterNotificationView {
+    pub fact_seq: u64 = 0,
+    pub osc_code: u32 = 0,
+    pub payload: String = "",
 }
 
 @repr(c)
 struct ProtocolState {
+    pub session_id: u64,
+    pub session_generation: u64,
+    pub event_hub_ptr: usize,
     pub prog_status: ProgramStatusTableRaw,
     pub prog_resume: ProgramResumeTableRaw,
+    pub blocks_ptr: usize,
+    pub blocks_len: usize,
+    pub next_block_id: u64,
+    pub current_cwd: RawBuf,
+    pub notifs_ptr: usize,
+    pub notifs_len: usize,
+    pub last_fact_seq: u64,
+    pub truncated_facts_seen: u64,
 }
 
 @io
-fn handle_fact(ctx: usize, code: u32, data: usize, len: usize, offset: u64) -> String {
+fn publish_hub_event(
+    hub_ptr: usize,
+    session_id: u64,
+    generation: u64,
+    seq: u64,
+    kind: SessionEventKind,
+    osc_code: u32,
+    status_code: u32,
+    exit_code: i32,
+    action_id: u64,
+    summary: String,
+) -> void {
+    if hub_ptr == 0 || session_id == 0 || generation == 0 || seq == 0 { return }
+    let mut hub = unsafe { ptr_load[SessionEventHub](builtin.bitcast[i64](hub_ptr), 0) }
+    hub.publish(SessionSubscriptionEvent {
+        session_id: session_id,
+        generation: generation,
+        seq: seq,
+        kind: kind,
+        osc_code: osc_code,
+        status_code: status_code,
+        exit_code: exit_code,
+        action_id: action_id,
+        coalesced_count: 1,
+        summary: summary,
+    })
+    unsafe { ptr_store[SessionEventHub](builtin.bitcast[i64](hub_ptr), 0, hub) }
+}
+
+@io
+fn adapter_record_block_fact(mut s: ProtocolState, fact: SessionOscFactC) -> ProtocolState {
+    if fact.payload_ptr == 0 || fact.payload_len == 0 { return s }
+    let kind = unsafe { ptr_load[u8](builtin.bitcast[i64](fact.payload_ptr), 0) }
+    let has_rest = fact.payload_len > 2 && (unsafe { ptr_load[u8](builtin.bitcast[i64](fact.payload_ptr), 1) } == 59)
+    let rest_ptr = if has_rest { fact.payload_ptr.wrapping_add(2) } else { 0 }
+    let rest_len = if has_rest { fact.payload_len - 2 } else { 0 }
+
+    if s.blocks_ptr == 0 {
+        s.blocks_ptr = kova_pty_pal_calloc(ADAPTER_MAX_BLOCKS, builtin.bitcast[usize](sizeof[AdapterBlockSlotC]()))
+    }
+    if s.blocks_ptr == 0 { return s }
+
+    if kind == 65 { // 'A' prompt start
+        if !fact.use_alternate {
+            s.prog_status = prog_status_on_prompt_or_exit_raw(s.prog_status)
+        }
+        let bid: u64 = if s.next_block_id == 0 { 1 } else { s.next_block_id }
+        s.next_block_id = bid + 1
+        if s.blocks_len >= ADAPTER_MAX_BLOCKS {
+            let oldest = unsafe { ptr_load[AdapterBlockSlotC](builtin.bitcast[i64](s.blocks_ptr), 0) }
+            if oldest.cmd_buf.ptr != 0 { kova_pty_pal_free(oldest.cmd_buf.ptr) }
+            if oldest.cwd_buf.ptr != 0 { kova_pty_pal_free(oldest.cwd_buf.ptr) }
+            let mut k: usize = 1
+            unsafe {
+                while k < ADAPTER_MAX_BLOCKS {
+                    let item = ptr_load[AdapterBlockSlotC](builtin.bitcast[i64](s.blocks_ptr), builtin.bitcast[i64](k))
+                    ptr_store[AdapterBlockSlotC](builtin.bitcast[i64](s.blocks_ptr), builtin.bitcast[i64]((k - 1)), item)
+                    k = k + 1
+                }
+            }
+            s.blocks_len = ADAPTER_MAX_BLOCKS - 1
+        }
+        let mut cwd_copy = RawBuf.empty()
+        if s.current_cwd.len > 0 && s.current_cwd.ptr != 0 {
+            let _ = cwd_copy.set_bytes(s.current_cwd.ptr, s.current_cwd.len)
+        }
+        let slot = AdapterBlockSlotC {
+            block_id: bid,
+            fact_seq: fact.seq,
+            prompt_row: fact.cursor_row,
+            phase_char: 65,
+            finished: false,
+            exit_code: 0,
+            cmd_buf: RawBuf.empty(),
+            cwd_buf: cwd_copy,
+        }
+        unsafe { ptr_store[AdapterBlockSlotC](builtin.bitcast[i64](s.blocks_ptr), builtin.bitcast[i64](s.blocks_len), slot) }
+        s.blocks_len = s.blocks_len + 1
+    } else if s.blocks_len > 0 {
+        let last_idx: i64 = builtin.bitcast[i64](s.blocks_len - 1)
+        let mut cur = unsafe { ptr_load[AdapterBlockSlotC](builtin.bitcast[i64](s.blocks_ptr), last_idx) }
+        cur.fact_seq = fact.seq
+        cur.phase_char = kind
+        if kind == 69 && fact.osc_code == 633 && has_rest { // 'E' explicit command text
+            let take = if rest_len < 256 { rest_len } else { 256 }
+            let mut cb = cur.cmd_buf
+            let _ = cb.set_bytes(rest_ptr, take)
+            cur.cmd_buf = cb
+        } else if kind == 80 && fact.osc_code == 633 && rest_len > 4 { // 'P;Cwd=...'
+            let p_str = agent_cbytes_to_string(rest_ptr, rest_len)
+            if byte_len(p_str) > 4 && byte_slice(p_str, 0, 4) == "Cwd=" {
+                let mut cwd = s.current_cwd
+                let _ = cwd.set_bytes(rest_ptr.wrapping_add(4), rest_len - 4)
+                s.current_cwd = cwd
+                let mut bcwd = cur.cwd_buf
+                let _ = bcwd.set_bytes(rest_ptr.wrapping_add(4), rest_len - 4)
+                cur.cwd_buf = bcwd
+            }
+        } else if kind == 68 { // 'D' command finished
+            cur.finished = true
+            if has_rest {
+                let mut semi = rest_len
+                let mut si: usize = 0
+                while si < rest_len {
+                    if (unsafe { ptr_load[u8](builtin.bitcast[i64](rest_ptr), builtin.bitcast[i64](si)) }) == 59 {
+                        semi = si
+                        break
+                    }
+                    si = si + 1
+                }
+                cur.exit_code = parse_signed_i32_bytes(rest_ptr, semi, 0)
+            }
+        }
+        unsafe { ptr_store[AdapterBlockSlotC](builtin.bitcast[i64](s.blocks_ptr), last_idx, cur) }
+    }
+
+    publish_hub_event(
+        s.event_hub_ptr, s.session_id, s.session_generation, fact.seq,
+        SessionEventKind.CommandBlockFact, fact.osc_code, kind as u32, 0, 0, "osc_block",
+    )
+    return s
+}
+
+@io
+fn adapter_record_notif_fact(mut s: ProtocolState, fact: SessionOscFactC) -> ProtocolState {
+    if s.notifs_ptr == 0 {
+        s.notifs_ptr = kova_pty_pal_calloc(ADAPTER_MAX_NOTIFS, builtin.bitcast[usize](sizeof[AdapterNotifSlotC]()))
+    }
+    if s.notifs_ptr == 0 { return s }
+    if s.notifs_len >= ADAPTER_MAX_NOTIFS {
+        let oldest = unsafe { ptr_load[AdapterNotifSlotC](builtin.bitcast[i64](s.notifs_ptr), 0) }
+        if oldest.payload_buf.ptr != 0 { kova_pty_pal_free(oldest.payload_buf.ptr) }
+        let mut k: usize = 1
+        unsafe {
+            while k < ADAPTER_MAX_NOTIFS {
+                let item = ptr_load[AdapterNotifSlotC](builtin.bitcast[i64](s.notifs_ptr), builtin.bitcast[i64](k))
+                ptr_store[AdapterNotifSlotC](builtin.bitcast[i64](s.notifs_ptr), builtin.bitcast[i64]((k - 1)), item)
+                k = k + 1
+            }
+        }
+        s.notifs_len = ADAPTER_MAX_NOTIFS - 1
+    }
+    let mut pb = RawBuf.empty()
+    let take = if fact.payload_len < 512 { fact.payload_len } else { 512 }
+    if take > 0 && fact.payload_ptr != 0 {
+        let _ = pb.set_bytes(fact.payload_ptr, take)
+    }
+    unsafe {
+        ptr_store[AdapterNotifSlotC](builtin.bitcast[i64](s.notifs_ptr), builtin.bitcast[i64](s.notifs_len), AdapterNotifSlotC {
+            fact_seq: fact.seq,
+            osc_code: fact.osc_code,
+            payload_buf: pb,
+        })
+    }
+    s.notifs_len = s.notifs_len + 1
+    publish_hub_event(
+        s.event_hub_ptr, s.session_id, s.session_generation, fact.seq,
+        SessionEventKind.NotificationFact, fact.osc_code, 0, 0, 0, "osc_notif",
+    )
+    return s
+}
+
+@io
+fn handle_fact(ctx: usize, fact: SessionOscFactC) -> TypedProtocolReply {
     let mut s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
-    let mut reply = ""
-    if code == 7577 {
-        let (table, rep, _outcome) = prog_resume_feed_osc7577_raw(s.prog_resume, data, len, offset)
+    s.last_fact_seq = fact.seq
+    if fact.payload_truncated {
+        s.truncated_facts_seen = s.truncated_facts_seen + 1
+    }
+    let mut out_reply = TypedProtocolReply { kind: PROTO_REPLY_NONE, osc_code: fact.osc_code, reply_utf8: "" }
+
+    if fact.osc_code == 7577 {
+        let (table, rep, _outcome) = prog_resume_feed_osc7577_raw(
+            s.prog_resume, fact.payload_ptr, fact.payload_len, fact.byte_offset,
+        )
         s.prog_resume = table
-        reply = rep
-    } else if code == 7501 {
-        let (table, rep, _ok) = prog_status_feed_osc7501_raw(s.prog_status, data, len, offset)
+        if byte_len(rep) > 0 {
+            out_reply = TypedProtocolReply {
+                kind: PROTO_REPLY_OSC_CAPABILITY,
+                osc_code: 7577,
+                reply_utf8: rep,
+            }
+        }
+    } else if fact.osc_code == 7501 {
+        let (table, rep, ok) = prog_status_feed_osc7501_raw(
+            s.prog_status, fact.payload_ptr, fact.payload_len, fact.byte_offset,
+        )
         s.prog_status = table
-        reply = rep
-    } else if code == 9 {
-        let (table, _ok) = prog_status_feed_osc9_raw(s.prog_status, data, len)
-        s.prog_status = table
-    } else if code == 133 {
-        s.prog_status = prog_status_on_prompt_or_exit_raw(s.prog_status)
-    } else if code == 0 {
+        if byte_len(rep) > 0 {
+            out_reply = TypedProtocolReply {
+                kind: PROTO_REPLY_OSC_CAPABILITY,
+                osc_code: 7501,
+                reply_utf8: rep,
+            }
+        } else if ok && s.event_hub_ptr != 0 {
+            let recs = prog_status_snapshot_records(s.prog_status)
+            let mut has_blocked = false
+            let mut latest_state_code: u32 = 0
+            let mut latest_summary = ""
+            let mut i: i64 = 0
+            while i < recs.len() {
+                let r = recs.get(i) ?? { break }
+                latest_state_code = state_enum_to_code(r.state) as u32
+                latest_summary = r.msg
+                if r.state == ProgramState.Blocked {
+                    has_blocked = true
+                }
+                i = i + 1
+            }
+            recs.destroy()
+            if has_blocked {
+                publish_hub_event(
+                    s.event_hub_ptr, s.session_id, s.session_generation, fact.seq,
+                    SessionEventKind.PendingAction, 7501, latest_state_code, 0, fact.seq, latest_summary,
+                )
+            } else {
+                publish_hub_event(
+                    s.event_hub_ptr, s.session_id, s.session_generation, fact.seq,
+                    SessionEventKind.StatusUpdate, 7501, latest_state_code, 0, 0, latest_summary,
+                )
+            }
+        }
+    } else if fact.osc_code == 9 {
+        let is_progress = fact.payload_len >= 2 && fact.payload_ptr != 0 &&
+            unsafe {
+                ptr_load[u8](builtin.bitcast[i64](fact.payload_ptr), 0) == 52 &&
+                ptr_load[u8](builtin.bitcast[i64](fact.payload_ptr), 1) == 59
+            }
+        if is_progress {
+            let (table, ok) = prog_status_feed_osc9_raw(s.prog_status, fact.payload_ptr, fact.payload_len)
+            s.prog_status = table
+            if ok {
+                publish_hub_event(
+                    s.event_hub_ptr, s.session_id, s.session_generation, fact.seq,
+                    SessionEventKind.StatusUpdate, 9, 1, 0, 0, "osc9_progress",
+                )
+            }
+        } else {
+            s = adapter_record_notif_fact(s, fact)
+        }
+    } else if fact.osc_code == 99 || fact.osc_code == 777 {
+        s = adapter_record_notif_fact(s, fact)
+    } else if fact.osc_code == 133 || fact.osc_code == 633 {
+        s = adapter_record_block_fact(s, fact)
+    } else if fact.osc_code == 0 {
         s.prog_status = prog_status_reset_ris_raw(s.prog_status)
     }
+
     unsafe { ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, s) }
-    return reply
+    return out_reply
 }
 
 @io
@@ -58,6 +360,32 @@ fn context_of(session_ptr: usize) -> usize {
     let ports = unsafe { ptr_load[ProtocolPorts](builtin.bitcast[i64](vt.protocol_ports), 0) }
     if ports.generation == 0 || ports.generation != vt.session_generation { return 0 }
     return ports.context
+}
+
+@io
+fn free_adapter_state_buffers(s: ProtocolState) -> void {
+    let _ = prog_status_destroy_raw(s.prog_status)
+    let _ = prog_resume_destroy_raw(s.prog_resume)
+    if s.current_cwd.ptr != 0 { kova_pty_pal_free(s.current_cwd.ptr) }
+    if s.blocks_ptr != 0 {
+        let mut bi: usize = 0
+        while bi < s.blocks_len {
+            let b = unsafe { ptr_load[AdapterBlockSlotC](builtin.bitcast[i64](s.blocks_ptr), builtin.bitcast[i64](bi)) }
+            if b.cmd_buf.ptr != 0 { kova_pty_pal_free(b.cmd_buf.ptr) }
+            if b.cwd_buf.ptr != 0 { kova_pty_pal_free(b.cwd_buf.ptr) }
+            bi = bi + 1
+        }
+        kova_pty_pal_free(s.blocks_ptr)
+    }
+    if s.notifs_ptr != 0 {
+        let mut ni: usize = 0
+        while ni < s.notifs_len {
+            let n = unsafe { ptr_load[AdapterNotifSlotC](builtin.bitcast[i64](s.notifs_ptr), builtin.bitcast[i64](ni)) }
+            if n.payload_buf.ptr != 0 { kova_pty_pal_free(n.payload_buf.ptr) }
+            ni = ni + 1
+        }
+        kova_pty_pal_free(s.notifs_ptr)
+    }
 }
 
 @io
@@ -74,8 +402,27 @@ pub fn create_compatible_session(cols: u32, rows: u32) -> usize {
         vt_session_destroy_obj(ptr)
         return 0
     }
-    let state = ProtocolState { prog_status: ProgramStatusTableRaw { next_seq: 1 }, prog_resume: ProgramResumeTableRaw {} }
-    let services = ProtocolPorts { generation: generation, context: ctx, on_fact: handle_fact, read_transfer: pal_read_sandboxed_transfer }
+    let state = ProtocolState {
+        session_id: generation,
+        session_generation: generation,
+        event_hub_ptr: 0,
+        prog_status: ProgramStatusTableRaw { next_seq: 1 },
+        prog_resume: ProgramResumeTableRaw {},
+        blocks_ptr: 0,
+        blocks_len: 0,
+        next_block_id: 1,
+        current_cwd: RawBuf.empty(),
+        notifs_ptr: 0,
+        notifs_len: 0,
+        last_fact_seq: 0,
+        truncated_facts_seen: 0,
+    }
+    let services = ProtocolPorts {
+        generation: generation,
+        context: ctx,
+        on_fact: handle_fact,
+        read_transfer: pal_read_sandboxed_transfer,
+    }
     unsafe {
         ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, state)
         ptr_store[ProtocolPorts](builtin.bitcast[i64](ports), 0, services)
@@ -93,13 +440,231 @@ pub fn destroy_compatible_session(ptr: usize) -> void {
     let ctx = context_of(ptr)
     if ctx != 0 {
         let s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
-        let _ = prog_status_destroy_raw(s.prog_status)
-        let _ = prog_resume_destroy_raw(s.prog_resume)
+        free_adapter_state_buffers(s)
         let vt = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](ptr), 0) }
         kova_pty_pal_free(ctx)
         kova_pty_pal_free(vt.protocol_ports)
+    } else {
+        let vt = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](ptr), 0) }
+        if vt.protocol_ports != 0 {
+            kova_pty_pal_free(vt.protocol_ports)
+        }
     }
     vt_session_destroy_obj(ptr)
+}
+
+@io
+pub fn vt_session_bind_event_hub_obj(session_ptr: usize, session_id: u64, hub_ptr: usize) -> bool {
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return false }
+    let mut s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    if session_id != 0 {
+        s.session_id = session_id
+    }
+    s.event_hub_ptr = hub_ptr
+    unsafe { ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, s) }
+    return true
+}
+
+@io
+pub fn vt_session_notify_session_exit_obj(session_ptr: usize, exit_code: i32) -> u64 {
+    if session_ptr == 0 { return 0 }
+    let mut vt = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    let seq: u64 = if vt.next_ext_osc_fact_seq == 0 { 1 } else { vt.next_ext_osc_fact_seq }
+    vt.next_ext_osc_fact_seq = seq + 1
+    vt.last_ext_osc_fact_seq = seq
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, vt) }
+
+    let ctx = context_of(session_ptr)
+    if ctx != 0 {
+        let mut s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+        s.prog_status = prog_status_on_prompt_or_exit_raw(s.prog_status)
+        s.last_fact_seq = seq
+        unsafe { ptr_store[ProtocolState](builtin.bitcast[i64](ctx), 0, s) }
+        publish_hub_event(
+            s.event_hub_ptr, s.session_id, s.session_generation, seq,
+            SessionEventKind.SessionExited, 0, 0, exit_code, 0, "session_exited",
+        )
+    }
+    return seq
+}
+
+@io
+pub fn vt_session_snapshot_adapter_blocks_obj(session_ptr: usize) -> Vec[AdapterCommandBlockView] {
+    let mut out = Vec[AdapterCommandBlockView].new()
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return out }
+    let s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    if s.blocks_ptr == 0 { return out }
+    let mut i: usize = 0
+    while i < s.blocks_len {
+        let b = unsafe { ptr_load[AdapterBlockSlotC](builtin.bitcast[i64](s.blocks_ptr), builtin.bitcast[i64](i)) }
+        out.push(AdapterCommandBlockView {
+            block_id: b.block_id,
+            fact_seq: b.fact_seq,
+            prompt_row: b.prompt_row,
+            phase_char: b.phase_char,
+            finished: b.finished,
+            exit_code: b.exit_code,
+            command: agent_cbytes_to_string(b.cmd_buf.ptr, b.cmd_buf.len),
+            cwd: agent_cbytes_to_string(b.cwd_buf.ptr, b.cwd_buf.len),
+        })
+        i = i + 1
+    }
+    return out
+}
+
+@io
+pub fn vt_session_snapshot_adapter_notifications_obj(session_ptr: usize) -> Vec[AdapterNotificationView] {
+    let mut out = Vec[AdapterNotificationView].new()
+    let ctx = context_of(session_ptr)
+    if ctx == 0 { return out }
+    let s = unsafe { ptr_load[ProtocolState](builtin.bitcast[i64](ctx), 0) }
+    if s.notifs_ptr == 0 { return out }
+    let mut i: usize = 0
+    while i < s.notifs_len {
+        let n = unsafe { ptr_load[AdapterNotifSlotC](builtin.bitcast[i64](s.notifs_ptr), builtin.bitcast[i64](i)) }
+        out.push(AdapterNotificationView {
+            fact_seq: n.fact_seq,
+            osc_code: n.osc_code,
+            payload: agent_cbytes_to_string(n.payload_buf.ptr, n.payload_buf.len),
+        })
+        i = i + 1
+    }
+    return out
+}
+
+// ============================================================================
+// Composition-Layer Agent Toggle (Zero Inbox / Zero Detector When Disabled)
+// ============================================================================
+
+pub struct AgentCompositionConfig {
+    pub agent_enabled: bool = true,
+    pub allow_extended_osc_replies: bool = true,
+    pub core_record_builtin_blocks: bool = true,
+    pub core_record_builtin_notifs: bool = true,
+    pub session_id: u64 = 1,
+    pub pane_id: u32 = 1,
+    pub is_remote_ssh: bool = false,
+}
+
+pub struct ComposedTerminalSession {
+    pub session_ptr: usize = 0,
+    pub session_id: u64 = 0,
+    pub session_generation: u64 = 0,
+    pub agent_enabled: bool = false,
+    pub allow_extended_osc_replies: bool = false,
+    pub adapter_constructed: bool = false,
+    pub inbox_constructed: bool = false,
+    pub detector_constructed: bool = false,
+    pub env_plan: Osc7577PaneEnvPlan = Osc7577PaneEnvPlan {},
+    pub inbox_opt: Option[AgenticInboxStore] = None,
+    pub manifests_opt: Option[Vec[AgentManifestSpec]] = None,
+}
+
+@io
+pub fn compose_terminal_session(
+    cols: u32,
+    rows: u32,
+    cfg: AgentCompositionConfig,
+    entropy_a: u64,
+    entropy_b: u64,
+    entropy_c: u64,
+) -> ComposedTerminalSession {
+    if !cfg.agent_enabled {
+        // Bare / Traditional Terminal Mode:
+        // Zero ProtocolState, zero AgenticInboxStore, zero AgentManifestSpec detectors,
+        // zero OSC7577_TOKEN env injection, and zero extended OSC replies!
+        let generation = pal_next_session_generation()
+        let ptr = vt_session_create_obj(cols, rows)
+        if ptr == 0 {
+            return ComposedTerminalSession {}
+        }
+        unsafe {
+            let mut vt = ptr_load[VtSessionObj](builtin.bitcast[i64](ptr), 0)
+            vt.session_generation = generation
+            vt.protocol_ports = 0
+            ptr_store[VtSessionObj](builtin.bitcast[i64](ptr), 0, vt)
+        }
+        let _ = vt_session_configure_extensions_obj(ptr, CoreExtensionConfigC {
+            allow_extended_osc_replies: false,
+            record_builtin_blocks: cfg.core_record_builtin_blocks,
+            record_builtin_notifs: cfg.core_record_builtin_notifs,
+        })
+        let bare_env = Osc7577PaneEnvPlan {
+            pane_id: cfg.pane_id,
+            env_name: "OSC7577_TOKEN",
+            token_value: "",
+            inject_in_local_pty: false,
+            strip_inherited_host_token: true,
+            forward_over_ssh_sendenv: false,
+        }
+        return ComposedTerminalSession {
+            session_ptr: ptr,
+            session_id: if cfg.session_id == 0 { generation } else { cfg.session_id },
+            session_generation: generation,
+            agent_enabled: false,
+            allow_extended_osc_replies: false,
+            adapter_constructed: false,
+            inbox_constructed: false,
+            detector_constructed: false,
+            env_plan: bare_env,
+            inbox_opt: None,
+            manifests_opt: None,
+        }
+    }
+
+    let ptr = create_compatible_session(cols, rows)
+    if ptr == 0 {
+        return ComposedTerminalSession {}
+    }
+    let vt = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](ptr), 0) }
+    let sid = if cfg.session_id == 0 { vt.session_generation } else { cfg.session_id }
+    let _ = vt_session_bind_event_hub_obj(ptr, sid, 0)
+    let _ = vt_session_configure_extensions_obj(ptr, CoreExtensionConfigC {
+        allow_extended_osc_replies: cfg.allow_extended_osc_replies,
+        record_builtin_blocks: cfg.core_record_builtin_blocks,
+        record_builtin_notifs: cfg.core_record_builtin_notifs,
+    })
+    let env_plan = plan_pane_osc7577_env_injection(
+        cfg.pane_id, cfg.is_remote_ssh, entropy_a, entropy_b, entropy_c,
+    )
+    if env_plan.inject_in_local_pty {
+        vt_session_set_osc7577_token_obj(ptr, env_plan.token_value)
+    }
+    let inbox = AgenticInboxStore.create()
+    let manifests = load_bundled_agent_manifests()
+    return ComposedTerminalSession {
+        session_ptr: ptr,
+        session_id: sid,
+        session_generation: vt.session_generation,
+        agent_enabled: true,
+        allow_extended_osc_replies: cfg.allow_extended_osc_replies,
+        adapter_constructed: true,
+        inbox_constructed: true,
+        detector_constructed: true,
+        env_plan: env_plan,
+        inbox_opt: Some(inbox),
+        manifests_opt: Some(manifests),
+    }
+}
+
+@io
+pub fn destroy_composed_terminal_session(cs: ComposedTerminalSession) -> void {
+    let ComposedTerminalSession { session_ptr, agent_enabled, inbox_opt, manifests_opt, .. } = cs
+    if let Some(inbox) = inbox_opt {
+        inbox.destroy()
+    }
+    if let Some(manifests) = manifests_opt {
+        destroy_agent_manifests(manifests)
+    }
+    if session_ptr != 0 {
+        if agent_enabled {
+            destroy_compatible_session(session_ptr)
+        } else {
+            vt_session_destroy_obj(session_ptr)
+        }
+    }
 }
 
 // ============================================================================

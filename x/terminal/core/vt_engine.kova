@@ -432,28 +432,129 @@ pub struct VtSessionObj {
     pub kitty_kbd_primary: KittyKbdStackRaw,
     pub kitty_kbd_alternate: KittyKbdStackRaw,
 
-    // Optional synchronous protocol services, owned by the embedding session.
+    // Optional synchronous protocol services, owned by the embedding session (TERMINA-63).
     pub protocol_ports: usize,
+    pub next_ext_osc_fact_seq: u64,
+    pub last_ext_osc_fact_seq: u64,
+    pub allow_extended_osc_replies: bool,
+    pub core_record_builtin_blocks: bool,
+    pub core_record_builtin_notifs: bool,
+    pub ext_osc_facts_emitted: u64,
+    pub ext_osc_facts_truncated: u64,
+}
+
+pub const MAX_EXT_OSC_FACT_PAYLOAD_BYTES: usize = 4096
+pub const PROTO_REPLY_NONE: u32 = 0
+pub const PROTO_REPLY_OSC_CAPABILITY: u32 = 1
+
+/// Bounded extended OSC fact emitted by Core without interpreting Agent/Workbench semantics.
+@repr(c)
+pub struct SessionOscFactC {
+    pub seq: u64 = 0,
+    pub session_generation: u64 = 0,
+    pub osc_code: u32 = 0,
+    pub byte_offset: u64 = 0,
+    pub clock_ms: u64 = 0,
+    pub cursor_row: u32 = 0,
+    pub cursor_col: u32 = 0,
+    pub use_alternate: bool = false,
+    pub payload_truncated: bool = false,
+    pub payload_ptr: usize = 0,
+    pub payload_len: usize = 0,
+}
+
+/// Typed protocol reply accepted by Core (gated by `s.allow_extended_osc_replies`).
+pub struct TypedProtocolReply {
+    pub kind: u32 = 0,
+    pub osc_code: u32 = 0,
+    pub reply_utf8: String = "",
+}
+
+@repr(c)
+pub struct CoreExtensionConfigC {
+    pub allow_extended_osc_replies: bool = true,
+    pub record_builtin_blocks: bool = true,
+    pub record_builtin_notifs: bool = true,
 }
 
 pub struct ProtocolPorts {
     pub generation: u64,
     pub context: usize,
-    pub on_fact: fn(usize, u32, usize, usize, u64) -> String,
+    pub on_fact: fn(usize, SessionOscFactC) -> TypedProtocolReply,
     pub read_transfer: fn(u8, usize, usize, usize, usize, usize) -> bool,
+}
+
+pub fn vt_session_configure_extensions_obj(session_ptr: usize, cfg: CoreExtensionConfigC) -> bool {
+    if session_ptr == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    s.allow_extended_osc_replies = cfg.allow_extended_osc_replies
+    s.core_record_builtin_blocks = cfg.record_builtin_blocks
+    s.core_record_builtin_notifs = cfg.record_builtin_notifs
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
+    return true
+}
+
+@io
+pub fn vt_session_enqueue_typed_reply_obj(session_ptr: usize, reply: TypedProtocolReply) -> bool {
+    if session_ptr == 0 { return false }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    if !s.allow_extended_osc_replies || reply.kind != PROTO_REPLY_OSC_CAPABILITY {
+        return false
+    }
+    if reply.osc_code != 7501 && reply.osc_code != 7577 {
+        return false
+    }
+    let rlen = byte_len(reply.reply_utf8)
+    if rlen <= 0 || builtin.bitcast[usize](rlen) > MAX_EXT_OSC_FACT_PAYLOAD_BYTES {
+        return false
+    }
+    let mut q = s.pty_reply_queue
+    let ok = q.append_lit(reply.reply_utf8)
+    s.pty_reply_queue = q
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
+    return ok
 }
 
 @io
 fn dispatch_fact(mut s: VtSessionObj, code: u32, data: usize, len: usize) -> VtSessionObj {
+    let seq: u64 = if s.next_ext_osc_fact_seq == 0 { 1 } else { s.next_ext_osc_fact_seq }
+    s.next_ext_osc_fact_seq = seq + 1
+    s.last_ext_osc_fact_seq = seq
+    s.ext_osc_facts_emitted = s.ext_osc_facts_emitted + 1
+    let truncated = len > MAX_EXT_OSC_FACT_PAYLOAD_BYTES
+    if truncated {
+        s.ext_osc_facts_truncated = s.ext_osc_facts_truncated + 1
+    }
     if s.protocol_ports == 0 { return s }
     let ports = unsafe { ptr_load[ProtocolPorts](builtin.bitcast[i64](s.protocol_ports), 0) }
     if ports.generation == 0 || ports.generation != s.session_generation { return s }
+    let bounded_len = if truncated { MAX_EXT_OSC_FACT_PAYLOAD_BYTES } else { len }
+    let crow = if s.use_alternate { s.alternate.cursor_row } else { s.primary.cursor_row }
+    let ccol = if s.use_alternate { s.alternate.cursor_col } else { s.primary.cursor_col }
+    let fact = SessionOscFactC {
+        seq: seq,
+        session_generation: s.session_generation,
+        osc_code: code,
+        byte_offset: s.total_rx_bytes,
+        clock_ms: s.clock_now_ms,
+        cursor_row: crow,
+        cursor_col: ccol,
+        use_alternate: s.use_alternate,
+        payload_truncated: truncated,
+        payload_ptr: if bounded_len > 0 { data } else { 0 },
+        payload_len: bounded_len,
+    }
     let handler = ports.on_fact
-    let reply = handler(ports.context, code, data, len, s.total_rx_bytes)
-    if byte_len(reply) > 0 {
-        let mut q = s.pty_reply_queue
-        let _ = q.append_lit(reply)
-        s.pty_reply_queue = q
+    let reply = handler(ports.context, fact)
+    if s.allow_extended_osc_replies &&
+       reply.kind == PROTO_REPLY_OSC_CAPABILITY &&
+       (reply.osc_code == 7501 || reply.osc_code == 7577) {
+        let rlen = byte_len(reply.reply_utf8)
+        if rlen > 0 && builtin.bitcast[usize](rlen) <= MAX_EXT_OSC_FACT_PAYLOAD_BYTES {
+            let mut q = s.pty_reply_queue
+            let _ = q.append_lit(reply.reply_utf8)
+            s.pty_reply_queue = q
+        }
     }
     return s
 }
@@ -746,6 +847,11 @@ pub fn vt_session_create_obj(cols: u32, rows: u32) -> usize {
     s.next_notif_seq = 1
     s.osc99_urgency = 1
     s.visual_bell_duration_ms = 180
+    s.next_ext_osc_fact_seq = 1
+    s.last_ext_osc_fact_seq = 0
+    s.allow_extended_osc_replies = true
+    s.core_record_builtin_blocks = true
+    s.core_record_builtin_notifs = true
 
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](ptr), 0, s) }
     return ptr
@@ -2939,10 +3045,10 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
             s = dispatch_fact(s, 7501, pay_ptr, pay_len)
         } else if bytes_eq_lit(code_ptr, code_len, "133") || bytes_eq_lit(code_ptr, code_len, "633") {
             let is_633 = bytes_eq_lit(code_ptr, code_len, "633")
-            if !s.use_alternate && pay_len > 0 && (unsafe { ptr_load[u8](builtin.bitcast[i64](pay_ptr), 0) } == 65) {
-                s = dispatch_fact(s, 133, pay_ptr, pay_len)
-            }
-            if !s.shell_integration_opt_in || s.use_alternate {
+            s = dispatch_fact(s, if is_633 { 633 } else { 133 }, pay_ptr, pay_len)
+            if !s.core_record_builtin_blocks {
+                // Adapter exclusively interprets command blocks when `core_record_builtin_blocks == false`.
+            } else if !s.shell_integration_opt_in || s.use_alternate {
                 s.shell_phase = SHELL_PHASE_RAW_FALLBACK
             } else if pay_len > 0 {
                 let kind = unsafe { ptr_load[u8](builtin.bitcast[i64](pay_ptr), 0) }
@@ -3119,12 +3225,12 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
                 }
             }
         } else if bytes_eq_lit(code_ptr, code_len, "9") {
-            // iTerm2 / ConEmu notification (OSC 9;<msg>) & ConEmu/WT/Ghostty progress (OSC 9;4;st[;pct], TERMINA-25)
+            // Emit bounded OSC 9 fact to adapter (progress `9;4;...` and notification `9;<msg>`),
+            // and optionally retain legacy core ring notification when `core_record_builtin_notifs` is enabled.
             let is_progress = pay_len >= 2 &&
                 unsafe { ptr_load[u8](builtin.bitcast[i64](pay_ptr), 0) == 52 && ptr_load[u8](builtin.bitcast[i64](pay_ptr), 1) == 59 }
-            if is_progress {
-                s = dispatch_fact(s, 9, pay_ptr, pay_len)
-            } else if pay_len > 0 {
+            s = dispatch_fact(s, 9, pay_ptr, pay_len)
+            if !is_progress && pay_len > 0 && s.core_record_builtin_notifs {
                 s = push_notification(s, 9, 1, 0, 0, 0, 0, pay_ptr, pay_len)
             }
         } else if bytes_eq_lit(code_ptr, code_len, "99") {
@@ -3222,7 +3328,8 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
                     }
                 }
                 if done_flag != 0 {
-                    if s.osc99_title.len > 0 || s.osc99_body.len > 0 {
+                    s = dispatch_fact(s, 99, pay_ptr, pay_len)
+                    if s.core_record_builtin_notifs && (s.osc99_title.len > 0 || s.osc99_body.len > 0) {
                         s = push_notification(
                             s, 99, s.osc99_urgency,
                             s.osc99_id.ptr, s.osc99_id.len,
@@ -3247,7 +3354,8 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
                 let t_len = if sep2 < rest_len { sep2 } else { rest_len }
                 let b_ptr = if sep2 < rest_len { rest_ptr.wrapping_add(sep2 + 1) } else { 0 }
                 let b_len = if sep2 < rest_len { rest_len - (sep2 + 1) } else { 0 }
-                if t_len > 0 || b_len > 0 {
+                s = dispatch_fact(s, 777, pay_ptr, pay_len)
+                if s.core_record_builtin_notifs && (t_len > 0 || b_len > 0) {
                     s = push_notification(s, 777, 1, 0, 0, t_ptr, t_len, b_ptr, b_len)
                 }
             }
