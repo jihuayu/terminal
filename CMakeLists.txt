@@ -105,8 +105,7 @@ endif()
 
 _kova_terminal_link_dir("${KOVA_UI_DIR}/kova-out/desktop-sdk/x/app" "${CMAKE_CURRENT_SOURCE_DIR}/x/app")
 _kova_terminal_link_dir("${KOVA_UI_DIR}/kova-out/desktop-sdk/x/ui" "${CMAKE_CURRENT_SOURCE_DIR}/x/ui")
-_kova_terminal_link_dir("${KOVA_UI_DIR}/x/infra" "${CMAKE_CURRENT_SOURCE_DIR}/x/infra")
-_kova_terminal_link_dir("${KOVA_UI_DIR}/x/pal" "${CMAKE_CURRENT_SOURCE_DIR}/x/pal")
+_kova_terminal_link_dir("${KOVA_UI_DIR}/kova-out/desktop-sdk/x/infra" "${CMAKE_CURRENT_SOURCE_DIR}/x/infra")
 
 add_subdirectory("${KOVA_UI_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/kova-ui" EXCLUDE_FROM_ALL)
 if(_saved_build_testing)
