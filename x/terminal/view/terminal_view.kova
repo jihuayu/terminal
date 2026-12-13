@@ -1,11 +1,14 @@
-//! TerminalView self-drawn UiNode factory & immutable dirty-row snapshot contract (KOV-997).
-//! Derives cols/rows from monospace cell metrics and layout bounds; never creates per-cell UiNodes.
+//! TerminalView self-drawn UiNode factory, per-viewport state & renderer port contract (KOV-997 / TERMINA-62).
+//! Separates Viewport state (selection, search, scrollback history anchor, IME preedit, mirror crop/margin)
+//! from per-view Renderer state (font handle, batch buffers, glyph caches, damage bitsets).
 
 package x.terminal.view.terminal_view
 
 import std.collections.{Vec}
 import x.infra.render.{RectF}
 import x.infra.ui_drawn.{DrawSurface, DrawSurfaceCapabilities, DrawSurfaceProps}
+import x.terminal.core.raw_mem.{GpuTextureHandleC, RawBuf}
+import x.terminal.view.draw_scratch.{DrawScratch, alloc_draw_scratch, free_draw_scratch_buffers_no_font}
 import x.ui.{KeyEvent, PointerEvent, Role, Style, UiNode, WheelEvent}
 
 pub struct MonospaceCellMetrics {
@@ -63,11 +66,293 @@ pub fn snap_hidpi_cell_metrics(
     }
 }
 
+/// Derives snapped monospace cell metrics consistently from `(font_size_px, dpi_scale, line_height)`.
+@pure
+@no_alloc
+@no_suspend
+pub fn derive_font_cell_metrics(font_size_px: f32, dpi_scale: f32, line_height: f32) -> MonospaceCellMetrics {
+    let fpx: f32 = if font_size_px >= 6.0 { font_size_px } else { 14.0 }
+    let dpi: f32 = if dpi_scale >= 0.5 && dpi_scale <= 4.0 { dpi_scale } else { 1.0 }
+    let raw_w: f32 = fpx * 0.58 * dpi
+    let raw_h: f32 = fpx * 1.22 * dpi
+    let raw_bl: f32 = raw_h * 0.78
+    return snap_hidpi_cell_metrics(raw_w, raw_h, raw_bl, dpi, line_height)
+}
+
 pub struct TerminalGridGeometry {
     pub cols: u32,
     pub rows: u32,
     pub content_width: f32,
     pub content_height: f32,
+}
+
+/// TERMINA-62: Deterministic crop / margin projection for a non-resize-owning mirror or secondary view.
+/// When the view's derived grid is smaller than the session grid, crops to `(visible_cols, visible_rows)`.
+/// When larger, displays full `(session_cols, session_rows)` and records positive right/bottom margins in pixels.
+pub struct MirrorViewportProjection {
+    pub derived_cols: u32 = 80,
+    pub derived_rows: u32 = 24,
+    pub visible_cols: u32 = 80,
+    pub visible_rows: u32 = 24,
+    pub cropped_cols: u32 = 0,
+    pub cropped_rows: u32 = 0,
+    pub margin_right_px: f32 = 0.0,
+    pub margin_bottom_px: f32 = 0.0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_mirror_projection(
+    session_cols: u32,
+    session_rows: u32,
+    bounds: RectF,
+    metrics: MonospaceCellMetrics,
+    padding_px: f32,
+) -> MirrorViewportProjection {
+    let geom = derive_terminal_grid_geometry(bounds, metrics, padding_px)
+    let s_cols: u32 = if session_cols < 2 { geom.cols } else { session_cols }
+    let s_rows: u32 = if session_rows < 1 { geom.rows } else { session_rows }
+    let vis_cols: u32 = if geom.cols < s_cols { geom.cols } else { s_cols }
+    let vis_rows: u32 = if geom.rows < s_rows { geom.rows } else { s_rows }
+    let crop_c: u32 = if s_cols > vis_cols { s_cols - vis_cols } else { 0 }
+    let crop_r: u32 = if s_rows > vis_rows { s_rows - vis_rows } else { 0 }
+
+    let pad2: f32 = if padding_px > 0.0 { padding_px * 2.0 } else { 0.0 }
+    let avail_w: f32 = if bounds.w > pad2 { bounds.w - pad2 } else { 0.0 }
+    let avail_h: f32 = if bounds.h > pad2 { bounds.h - pad2 } else { 0.0 }
+    let used_w: f32 = (builtin.lossy_to[f32](vis_cols)) * metrics.cell_width_px
+    let used_h: f32 = (builtin.lossy_to[f32](vis_rows)) * metrics.cell_height_px
+    let mr: f32 = if avail_w > used_w { avail_w - used_w } else { 0.0 }
+    let mb: f32 = if avail_h > used_h { avail_h - used_h } else { 0.0 }
+    return MirrorViewportProjection {
+        derived_cols: geom.cols,
+        derived_rows: geom.rows,
+        visible_cols: vis_cols,
+        visible_rows: vis_rows,
+        cropped_cols: crop_c,
+        cropped_rows: crop_r,
+        margin_right_px: mr,
+        margin_bottom_px: mb,
+    }
+}
+
+/// C-ABI compatible per-viewport render override passed from Viewport -> per-view Renderer.
+@repr(c)
+pub struct ViewportRenderOverrideC {
+    pub has_scroll_override: bool,
+    pub scroll_offset: u32,
+    pub has_selection_override: bool,
+    pub sel_start_col: i32,
+    pub sel_start_row: i32,
+    pub sel_end_col: i32,
+    pub sel_end_row: i32,
+    pub has_search_override: bool,
+    pub search_hl_ptr: usize,
+    pub search_hl_len: usize,
+    pub has_ime_override: bool,
+    pub ime_preedit_ptr: usize,
+    pub ime_preedit_len: usize,
+    pub font_size_px: f32,
+    pub dpi_scale: f32,
+    pub crop_cols: u32,
+    pub crop_rows: u32,
+    pub margin_right_px: f32,
+    pub margin_bottom_px: f32,
+}
+
+/// Per-view Viewport state (selection, search, scrollback history anchor, IME preedit, snapshot tracking).
+/// Explicitly separated from per-view Renderer handles so closing/resizing/scrolling one view never mutates another.
+pub struct TerminalViewportState {
+    pub viewport_id: u64 = 0,
+    pub scroll_offset_lines: u32 = 0,
+    pub pinned_logical_line_id: u64 = 0,
+    pub has_selection: bool = false,
+    pub sel_start_col: i32 = -1,
+    pub sel_start_row: i32 = -1,
+    pub sel_end_col: i32 = -1,
+    pub sel_end_row: i32 = -1,
+    pub search_query_hash: u64 = 0,
+    pub search_match_count: u32 = 0,
+    pub search_active_index: u32 = 0,
+    pub search_hl_ptr: usize = 0,
+    pub search_hl_len: usize = 0,
+    pub ime_preedit: RawBuf = RawBuf {},
+    pub font_size_px: f32 = 14.0,
+    pub padding_px: f32 = 6.0,
+    pub dpi_scale: f32 = 1.0,
+    pub line_height: f32 = 1.2,
+    pub bounds: RectF = RectF { x: 0.0, y: 0.0, w: 652.0, h: 420.0 },
+    pub cell_metrics: MonospaceCellMetrics = MonospaceCellMetrics {},
+    pub projection: MirrorViewportProjection = MirrorViewportProjection {},
+    pub retained_snapshot_slot: i32 = -1,
+    pub last_seen_revision: u64 = 0,
+    pub resync_count: u64 = 0,
+}
+
+impl TerminalViewportState {
+    pub fn create(
+        viewport_id: u64,
+        bounds: RectF,
+        font_size_px: f32,
+        padding_px: f32,
+        dpi_scale: f32,
+        session_cols: u32,
+        session_rows: u32,
+    ) -> TerminalViewportState {
+        let eff_dpi: f32 = if dpi_scale >= 0.5 && dpi_scale <= 4.0 { dpi_scale } else { 1.0 }
+        let metrics = derive_font_cell_metrics(font_size_px, eff_dpi, 1.2)
+        let proj = compute_mirror_projection(session_cols, session_rows, bounds, metrics, padding_px)
+        return TerminalViewportState {
+            viewport_id: viewport_id,
+            font_size_px: font_size_px,
+            padding_px: padding_px,
+            dpi_scale: eff_dpi,
+            line_height: 1.2,
+            bounds: bounds,
+            cell_metrics: metrics,
+            projection: proj,
+            retained_snapshot_slot: -1,
+            last_seen_revision: 0,
+            resync_count: 0,
+        }
+    }
+
+    pub fn recompute_layout(
+        mut self,
+        bounds: RectF,
+        font_size_px: f32,
+        padding_px: f32,
+        dpi_scale: f32,
+        session_cols: u32,
+        session_rows: u32,
+    ) -> TerminalViewportState {
+        let eff_dpi: f32 = if dpi_scale >= 0.5 && dpi_scale <= 4.0 { dpi_scale } else { 1.0 }
+        let metrics = derive_font_cell_metrics(font_size_px, eff_dpi, self.line_height)
+        let proj = compute_mirror_projection(session_cols, session_rows, bounds, metrics, padding_px)
+        self.bounds = bounds
+        self.font_size_px = font_size_px
+        self.padding_px = padding_px
+        self.dpi_scale = eff_dpi
+        self.cell_metrics = metrics
+        self.projection = proj
+        return self
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn build_render_override(self) -> ViewportRenderOverrideC {
+        return ViewportRenderOverrideC {
+            has_scroll_override: true,
+            scroll_offset: self.scroll_offset_lines,
+            has_selection_override: true,
+            sel_start_col: if self.has_selection { self.sel_start_col } else { -1 },
+            sel_start_row: if self.has_selection { self.sel_start_row } else { -1 },
+            sel_end_col: if self.has_selection { self.sel_end_col } else { -1 },
+            sel_end_row: if self.has_selection { self.sel_end_row } else { -1 },
+            has_search_override: self.search_hl_ptr != 0 || self.search_query_hash != 0,
+            search_hl_ptr: self.search_hl_ptr,
+            search_hl_len: self.search_hl_len,
+            has_ime_override: true,
+            ime_preedit_ptr: self.ime_preedit.ptr,
+            ime_preedit_len: self.ime_preedit.len,
+            font_size_px: self.font_size_px,
+            dpi_scale: self.dpi_scale,
+            crop_cols: self.projection.visible_cols,
+            crop_rows: self.projection.visible_rows,
+            margin_right_px: self.projection.margin_right_px,
+            margin_bottom_px: self.projection.margin_bottom_px,
+        }
+    }
+
+    @io
+    pub fn destroy(mut self) -> TerminalViewportState {
+        let mut ime = self.ime_preedit
+        ime.destroy()
+        self.ime_preedit = RawBuf {}
+        self.retained_snapshot_slot = -1
+        return self
+    }
+}
+
+/// Decoupled per-view renderer port so headless SDK hosts do not link GPU/Pango symbols,
+/// while native GPU hosts plug in `native_gpu_view_renderer_port()` from `batch_renderer.kova`.
+pub struct ViewRendererPort {
+    pub is_native_gpu: bool,
+    pub create_renderer: fn() -> usize,
+    pub destroy_renderer: fn(usize) -> void,
+    pub render_viewport: fn(usize, usize, GpuTextureHandleC, usize, usize, usize, usize, u64, u64, u64, u64, usize) -> bool,
+    pub renderer_font_ptr: fn(usize) -> usize,
+    pub renderer_font_creates: fn(usize) -> u64,
+}
+
+@io
+fn headless_create_renderer() -> usize {
+    return alloc_draw_scratch(1)
+}
+
+@io
+fn headless_destroy_renderer(handle: usize) -> void {
+    free_draw_scratch_buffers_no_font(handle)
+}
+
+@io
+fn headless_render_viewport(
+    renderer_ptr: usize,
+    _dev: usize,
+    _tex: GpuTextureHandleC,
+    _atlas: usize,
+    _session_ptr: usize,
+    opts_ptr: usize,
+    override_ptr: usize,
+    _now_ms: u64,
+    _sync_timeout_ms: u64,
+    _completed_fence: u64,
+    _submit_fence: u64,
+    _out_stats_ptr: usize,
+) -> bool {
+    if renderer_ptr == 0 { return false }
+    let mut draw = unsafe { ptr_load[DrawScratch](builtin.bitcast[i64](renderer_ptr), 0) }
+    let mut font_px: f32 = 14.0
+    let mut dpi: f32 = 1.0
+    if override_ptr != 0 {
+        let ov = unsafe { ptr_load[ViewportRenderOverrideC](builtin.bitcast[i64](override_ptr), 0) }
+        if ov.font_size_px > 1.0 { font_px = ov.font_size_px }
+        if ov.dpi_scale >= 0.5 && ov.dpi_scale <= 4.0 { dpi = ov.dpi_scale }
+    }
+    let px_q6 = builtin.lossy_to[u32]((font_px * 64.0) + 0.5)
+    let dpi_q6 = builtin.lossy_to[u32]((dpi * 64.0) + 0.5)
+    if draw.mono_font_ptr == 0 || draw.mono_font_px_q6 != px_q6 || draw.mono_dpi_q6 != dpi_q6 {
+        draw.mono_font_px_q6 = px_q6
+        draw.mono_dpi_q6 = dpi_q6
+        // Deterministic distinct synthetic font token per (px_q6, dpi_q6); counts font creations in `generation`
+        draw.mono_font_ptr = ((px_q6 as usize) << 12) | (dpi_q6 as usize) | 1
+        draw.generation = draw.generation + 1
+        unsafe { ptr_store[DrawScratch](builtin.bitcast[i64](renderer_ptr), 0, draw) }
+    }
+    return true
+}
+
+fn headless_renderer_font_ptr(renderer_ptr: usize) -> usize {
+    if renderer_ptr == 0 { return 0 }
+    return unsafe { ptr_load[DrawScratch](builtin.bitcast[i64](renderer_ptr), 0) }.mono_font_ptr
+}
+
+fn headless_renderer_font_creates(renderer_ptr: usize) -> u64 {
+    if renderer_ptr == 0 { return 0 }
+    let g = unsafe { ptr_load[DrawScratch](builtin.bitcast[i64](renderer_ptr), 0) }.generation
+    return if g > 1 { g - 1 } else { 0 }
+}
+
+pub fn make_headless_view_renderer_port() -> ViewRendererPort {
+    return ViewRendererPort {
+        is_native_gpu: false,
+        create_renderer: headless_create_renderer,
+        destroy_renderer: headless_destroy_renderer,
+        render_viewport: headless_render_viewport,
+        renderer_font_ptr: headless_renderer_font_ptr,
+        renderer_font_creates: headless_renderer_font_creates,
+    }
 }
 
 pub struct ImmutableRowSnapshot {

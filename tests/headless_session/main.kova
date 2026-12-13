@@ -6,7 +6,15 @@ import x.terminal.core.vt_engine.{
     vt_session_resize_obj, vt_snapshot_serialize_obj,
 }
 import x.terminal.session.session.{
-    Transport, drain_effects, session_generation, session_pump, session_flush_vt_replies, session_attach, session_detach, session_has_exited, session_resize, session_write,
+    SESSION_SNAPSHOT_POOL_SLOTS, SessionFrameSnapshotC, Transport, drain_effects,
+    session_acquire_latest_snapshot, session_attach, session_claim_input_lease,
+    session_claim_resize_lease, session_detach, session_explicit_terminate,
+    session_flush_vt_replies, session_generation, session_has_exited,
+    session_pool_overflow_count, session_pool_shared_row_reuses,
+    session_publish_snapshot, session_pump, session_release_snapshot,
+    session_resize, session_resize_leased, session_snapshot_pool_create,
+    session_snapshot_pool_destroy, session_snapshot_row_cells,
+    session_write, session_write_leased,
 }
 
 @io
@@ -70,20 +78,151 @@ fn read_tail(ctx: usize, buf: usize, cap: usize) -> i64 {
     return 1
 }
 
-fn partial_write(ctx: usize, buf: usize, len: usize) -> i64 {
+fn partial_write(ctx: usize, _buf: usize, _len: usize) -> i64 {
     let n = unsafe { ptr_load[u8](builtin.bitcast[i64](ctx), 1) }
     unsafe { ptr_store[u8](builtin.bitcast[i64](ctx), 1, n + 1) }
     return 1
 }
 
-fn resize_ok(ctx: usize, cols: u16, rows: u16) -> bool { return true }
-fn exited(ctx: usize, code: usize) -> bool {
+fn resize_ok(_ctx: usize, _cols: u16, _rows: u16) -> bool { return true }
+fn exited(_ctx: usize, code: usize) -> bool {
     unsafe { ptr_store[i32](builtin.bitcast[i64](code), 0, 7) }
     return true
 }
 fn close_once(ctx: usize) -> void {
     let n = unsafe { ptr_load[u8](builtin.bitcast[i64](ctx), 2) }
     unsafe { ptr_store[u8](builtin.bitcast[i64](ctx), 2, n + 1) }
+}
+
+@io
+fn test_cow_snapshot_pool_and_resync() -> void {
+    let vt = vt_session_create_obj(16, 4)
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt), 0) }
+    s.session_generation = 77
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](vt), 0, s) }
+
+    let pool = session_snapshot_pool_create(77)
+    assert(pool != 0)
+
+    let mut b1 = RawBuf.empty()
+    assert(b1.set_lit("ROW0-INIT\r\nROW1-KEEP"))
+    assert(vt_session_feed_fast(vt, b1.ptr, b1.len))
+    b1.destroy()
+    let rev1 = session_publish_snapshot(pool, vt)
+    assert_eq(rev1, 1)
+
+    let resync_box = kova_pty_pal_calloc(1, 4)
+    let snap1_ptr = session_acquire_latest_snapshot(pool, 0, resync_box)
+    assert(snap1_ptr != 0)
+    let snap1 = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](snap1_ptr), 0) }
+    let r0_cells_rev1 = session_snapshot_row_cells(snap1_ptr, 0)
+    let r1_cells_rev1 = session_snapshot_row_cells(snap1_ptr, 1)
+    assert(r0_cells_rev1 != 0 && r1_cells_rev1 != 0)
+    assert_eq(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](r0_cells_rev1), 4).codepoint }, 45) // '-'
+
+    // Mutate only row 0 in VT; row 1 must be CoW-shared while retained snap1 row 0 remains immutable!
+    let mut b2 = RawBuf.empty()
+    assert(b2.set_lit("\x1b[1;1HROW0+NEXT"))
+    assert(vt_session_feed_fast(vt, b2.ptr, b2.len))
+    b2.destroy()
+    let rev2 = session_publish_snapshot(pool, vt)
+    assert_eq(rev2, 2)
+    assert(session_pool_shared_row_reuses(pool) >= 2)
+
+    let snap2_ptr = session_acquire_latest_snapshot(pool, rev1, resync_box)
+    assert(snap2_ptr != 0)
+    let snap2 = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](snap2_ptr), 0) }
+    let r0_cells_rev2 = session_snapshot_row_cells(snap2_ptr, 0)
+    let r1_cells_rev2 = session_snapshot_row_cells(snap2_ptr, 1)
+    // CoW: unchanged row 1 points to the exact same immutable row buffer!
+    assert_eq(r1_cells_rev1, r1_cells_rev2)
+    // Immutability: retained rev1 row 0 still has '-', while rev2 row 0 has '+' (43)!
+    assert_eq(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](r0_cells_rev1), 4).codepoint }, 45)
+    assert_eq(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](r0_cells_rev2), 4).codepoint }, 43)
+
+    // Pin all 8 slots to force full-pool overflow & verify safe resync without overwriting pinned slots
+    let pinned_slots = kova_pty_pal_calloc(16, 4)
+    unsafe {
+        ptr_store[u32](builtin.bitcast[i64](pinned_slots), 0, snap1.slot_index)
+        ptr_store[u32](builtin.bitcast[i64](pinned_slots), 1, snap2.slot_index)
+    }
+    let mut pinned_n: u32 = 2
+    while pinned_n < SESSION_SNAPSHOT_POOL_SLOTS {
+        let mut step_b = RawBuf.empty()
+        assert(step_b.set_lit("!"))
+        assert(vt_session_feed_fast(vt, step_b.ptr, step_b.len))
+        step_b.destroy()
+        let r_next = session_publish_snapshot(pool, vt)
+        assert(r_next > 2)
+        let sp = session_acquire_latest_snapshot(pool, 0, resync_box)
+        let sn = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](sp), 0) }
+        unsafe { ptr_store[u32](builtin.bitcast[i64](pinned_slots), pinned_n as i64, sn.slot_index) }
+        pinned_n = pinned_n + 1
+    }
+    assert_eq(session_pool_overflow_count(pool), 0)
+    // 9th publish with all 8 slots pinned must trigger overflow flag without corrupting snap1!
+    let overflow_rev = session_publish_snapshot(pool, vt)
+    assert(overflow_rev > 8)
+    assert_eq(session_pool_overflow_count(pool), 1)
+    assert_eq(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](r0_cells_rev1), 4).codepoint }, 45)
+
+    // Release all pinned slots, publish fresh snapshot, and verify lagging reader receives resync=true!
+    let mut rel_i: u32 = 0
+    while rel_i < pinned_n {
+        let sl = unsafe { ptr_load[u32](builtin.bitcast[i64](pinned_slots), rel_i as i64) }
+        assert(session_release_snapshot(pool, sl))
+        rel_i = rel_i + 1
+    }
+    let catchup_rev = session_publish_snapshot(pool, vt)
+    let caught_ptr = session_acquire_latest_snapshot(pool, rev1, resync_box)
+    assert(caught_ptr != 0)
+    assert(unsafe { ptr_load[bool](builtin.bitcast[i64](resync_box), 0) })
+    let caught_snap = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](caught_ptr), 0) }
+    assert_eq(caught_snap.revision, catchup_rev)
+    assert(session_release_snapshot(pool, caught_snap.slot_index))
+
+    kova_pty_pal_free(pinned_slots)
+    kova_pty_pal_free(resync_box)
+    session_snapshot_pool_destroy(pool)
+    vt_session_destroy_obj(vt)
+}
+
+@io
+fn test_epoch_leases_and_explicit_terminate() -> void {
+    let vt = vt_session_create_obj(20, 6)
+    let ctx = kova_pty_pal_calloc(1, 8)
+    let t = Transport { read_bytes: read_tail, write_bytes: partial_write, resize: resize_ok, poll_exit: exited, close: close_once }
+    let actor = session_attach(ctx, vt, 64, 99)
+    assert(actor != 0)
+
+    let ep_view1 = session_claim_input_lease(actor, 99, 101)
+    assert_eq(ep_view1, 1)
+    assert(session_write_leased(actor, 99, 101, ep_view1, t, ctx, 2))
+    assert_eq(unsafe { ptr_load[u8](builtin.bitcast[i64](ctx), 1) }, 2)
+
+    // Switch input lease to view 202 -> late callback from view 101 with ep_view1 MUST be rejected!
+    let ep_view2 = session_claim_input_lease(actor, 99, 202)
+    assert_eq(ep_view2, 2)
+    assert(!session_write_leased(actor, 99, 101, ep_view1, t, ctx, 2))
+    assert_eq(unsafe { ptr_load[u8](builtin.bitcast[i64](ctx), 1) }, 2)
+    assert(session_write_leased(actor, 99, 202, ep_view2, t, ctx, 1))
+    assert_eq(unsafe { ptr_load[u8](builtin.bitcast[i64](ctx), 1) }, 3)
+
+    // Resize lease: only active lease owner & epoch can resize session
+    let rep1 = session_claim_resize_lease(actor, 99, 101)
+    assert(session_resize_leased(actor, 99, 101, rep1, t, 32, 10))
+    assert(!session_resize_leased(actor, 99, 202, rep1, t, 50, 12))
+    let rep2 = session_claim_resize_lease(actor, 99, 202)
+    assert(!session_resize_leased(actor, 99, 101, rep1, t, 40, 12))
+    assert(session_resize_leased(actor, 99, 202, rep2, t, 44, 11))
+    let s_after = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt), 0) }
+    assert_eq(s_after.cols, 44)
+    assert_eq(s_after.rows, 11)
+
+    assert_eq(session_explicit_terminate(actor, 99, t), vt)
+    vt_session_destroy_obj(vt)
+    kova_pty_pal_free(actor)
+    kova_pty_pal_free(ctx)
 }
 
 @io
@@ -143,4 +282,7 @@ pub fn main() -> void {
     vt_session_destroy_obj(next_vt)
     kova_pty_pal_free(current)
     kova_pty_pal_free(ctx)
+
+    test_cow_snapshot_pool_and_resync()
+    test_epoch_leases_and_explicit_terminate()
 }

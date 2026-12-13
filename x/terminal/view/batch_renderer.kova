@@ -4,7 +4,8 @@
 package x.terminal.view.batch_renderer
 
 import x.terminal.pal.graphics_pal.{pal_ensure_mono_font_hygiene}
-import x.terminal.view.draw_scratch.{load_draw, save_draw}
+import x.terminal.view.draw_scratch.{DrawScratch, alloc_draw_scratch, free_draw_scratch_buffers_no_font, load_draw, save_draw}
+import x.terminal.view.terminal_view.{ViewRendererPort, ViewportRenderOverrideC}
 import x.terminal.core.grapheme_table.{
     GRAPHEME_TAG, GraphemeEntry, grapheme_entry_ptr, grapheme_entry_utf8_ptr,
 }
@@ -97,6 +98,8 @@ pub struct RendererV2Obj {
     pub custom_cache_cap: u32,
     pub custom_cache_cw: u32,
     pub custom_cache_ch: u32,
+    pub scratch_ptr: usize,
+    pub font_create_count: u64,
 }
 
 @io
@@ -117,6 +120,8 @@ pub fn renderer_v2_create_obj() -> usize {
     r.ligatures_enabled = false
     r.sb_strip_thumb_y = -1
     r.sb_strip_thumb_h = -1
+    r.scratch_ptr = alloc_draw_scratch(1)
+    r.font_create_count = 0
     unsafe { ptr_store[RendererV2Obj](builtin.bitcast[i64](p), 0, r) }
     return p
 }
@@ -161,9 +166,22 @@ pub fn renderer_v2_set_theme_obj(
 }
 
 @io
+fn destroy_scratch_and_font(scratch_ptr: usize) -> void {
+    if scratch_ptr == 0 { return }
+    let draw = unsafe { ptr_load[DrawScratch](builtin.bitcast[i64](scratch_ptr), 0) }
+    if draw.mono_font_ptr != 0 {
+        unsafe { kova_pal_mono_font_destroy(draw.mono_font_ptr) }
+    }
+    free_draw_scratch_buffers_no_font(scratch_ptr)
+}
+
+@io
 pub fn renderer_v2_destroy_obj(p: usize) -> void {
     if p == 0 { return }
     let r = unsafe { ptr_load[RendererV2Obj](builtin.bitcast[i64](p), 0) }
+    if r.scratch_ptr != 0 {
+        destroy_scratch_and_font(r.scratch_ptr)
+    }
     unsafe {
         if r.presented_row_gens_ptr != 0 { kova_pty_pal_free(r.presented_row_gens_ptr) }
         if r.batch_mem_ptr != 0 { kova_pty_pal_free(r.batch_mem_ptr) }
@@ -175,19 +193,36 @@ pub fn renderer_v2_destroy_obj(p: usize) -> void {
     }
 }
 
-fn ensure_mono_font_and_scratch(mut s: VtSessionObj, font_px: f32, include_images: bool) -> VtSessionObj {
-    if s.view_attachment == 0 { return s }
+pub fn renderer_v2_font_ptr(p: usize) -> usize {
+    if p == 0 { return 0 }
+    let r = unsafe { ptr_load[RendererV2Obj](builtin.bitcast[i64](p), 0) }
+    if r.scratch_ptr == 0 { return 0 }
+    return unsafe { ptr_load[DrawScratch](builtin.bitcast[i64](r.scratch_ptr), 0) }.mono_font_ptr
+}
+
+pub fn renderer_v2_font_create_count(p: usize) -> u64 {
+    if p == 0 { return 0 }
+    return unsafe { ptr_load[RendererV2Obj](builtin.bitcast[i64](p), 0) }.font_create_count
+}
+
+fn ensure_mono_font_and_scratch_dpi(mut s: VtSessionObj, font_px: f32, dpi_scale: f32, include_images: bool) -> (VtSessionObj, bool) {
+    if s.view_attachment == 0 { return (s, false) }
     let mut draw = load_draw(s.view_attachment, s.session_generation)
-    if draw.generation == 0 { return s }
+    if draw.generation == 0 { return (s, false) }
+    let eff_dpi: f32 = if dpi_scale >= 0.5 && dpi_scale <= 4.0 { dpi_scale } else { 1.0 }
     let q6 = builtin.lossy_to[u32]((font_px * 64.0) + 0.5)
-    if draw.mono_font_ptr == 0 || draw.mono_font_px_q6 != q6 {
+    let dpi_q6 = builtin.lossy_to[u32]((eff_dpi * 64.0) + 0.5)
+    let mut created = false
+    if draw.mono_font_ptr == 0 || draw.mono_font_px_q6 != q6 || draw.mono_dpi_q6 != dpi_q6 {
         if draw.mono_font_ptr != 0 {
             unsafe { kova_pal_mono_font_destroy(draw.mono_font_ptr) }
         }
         unsafe { pal_ensure_mono_font_hygiene() }
         // Pass NULL family -> defaults to "monospace" / "Cascadia Mono" in PAL
-        draw.mono_font_ptr = unsafe { kova_pal_mono_font_create(0, font_px, 1.0) }
+        draw.mono_font_ptr = unsafe { kova_pal_mono_font_create(0, font_px, eff_dpi) }
         draw.mono_font_px_q6 = q6
+        draw.mono_dpi_q6 = dpi_q6
+        created = draw.mono_font_ptr != 0
     }
 
     let max_cells = (s.cols as usize) * (s.rows as usize)
@@ -217,7 +252,12 @@ fn ensure_mono_font_and_scratch(mut s: VtSessionObj, font_px: f32, include_image
         if np != 0 { draw.render_im_ptr = np; draw.render_im_cap = cap }
     }
     save_draw(s.view_attachment, s.session_generation, draw)
-    return s
+    return (s, created)
+}
+
+fn ensure_mono_font_and_scratch(s: VtSessionObj, font_px: f32, include_images: bool) -> VtSessionObj {
+    let (ns, _) = ensure_mono_font_and_scratch_dpi(s, font_px, 1.0, include_images)
+    return ns
 }
 
 @pure
@@ -1148,8 +1188,19 @@ pub fn render_full_to_texture(
         sel_er = o.sel_end_row
         sel_ec = o.sel_end_col
     }
+    if override_ptr != 0 {
+        let ov = unsafe { ptr_load[ViewportRenderOverrideC](builtin.bitcast[i64](override_ptr), 0) }
+        if ov.has_selection_override {
+            sel_sr = ov.sel_start_row
+            sel_sc = ov.sel_start_col
+            sel_er = ov.sel_end_row
+            sel_ec = ov.sel_end_col
+        }
+    }
 
-    s = ensure_mono_font_and_scratch(s, font_px, true)
+    let (s_ens, font_created) = ensure_mono_font_and_scratch_dpi(s, font_px, eff_dpi, true)
+    s = s_ens
+    if font_created { r2.font_create_count = r2.font_create_count + 1 }
     if load_draw(s.view_attachment, s.session_generation).mono_font_ptr == 0 {
         unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
         return false
@@ -1305,9 +1356,109 @@ pub fn render_v2_incremental(
     submit_gpu_fence: u64,
     out_stats_ptr: usize,
 ) -> bool {
+    return render_v2_viewport_incremental(
+        renderer_ptr, dev, target_tex, shared_atlas, session_ptr,
+        opts_ptr, 0, now_ms, sync_timeout_ms, completed_gpu_fence, submit_gpu_fence, out_stats_ptr,
+    )
+}
+
+fn restore_session_view_fields(
+    mut s: VtSessionObj,
+    orig_attachment: usize,
+    orig_scroll: u32,
+    orig_search_ptr: usize,
+    orig_search_len: usize,
+    orig_cols: u32,
+    orig_rows: u32,
+    scratch_ptr: usize,
+    saved_ime_ptr: usize,
+    saved_ime_len: usize,
+    saved_ime_cap: usize,
+) -> VtSessionObj {
+    if scratch_ptr != 0 {
+        let mut d = unsafe { ptr_load[DrawScratch](builtin.bitcast[i64](scratch_ptr), 0) }
+        d.ime_preedit.ptr = saved_ime_ptr
+        d.ime_preedit.len = saved_ime_len
+        d.ime_preedit.cap = saved_ime_cap
+        unsafe { ptr_store[DrawScratch](builtin.bitcast[i64](scratch_ptr), 0, d) }
+    }
+    s.view_attachment = orig_attachment
+    s.viewport_scroll_offset = orig_scroll
+    s.search_hl_ptr = orig_search_ptr
+    s.search_hl_len = orig_search_len
+    s.cols = orig_cols
+    s.rows = orig_rows
+    return s
+}
+
+@io
+pub fn render_v2_viewport_incremental(
+    renderer_ptr: usize,
+    dev: usize,
+    target_tex: GpuTextureHandleC,
+    shared_atlas: usize,
+    session_ptr: usize,
+    opts_ptr: usize,
+    override_ptr: usize,
+    now_ms: u64,
+    sync_timeout_ms: u64,
+    completed_gpu_fence: u64,
+    submit_gpu_fence: u64,
+    out_stats_ptr: usize,
+) -> bool {
     if renderer_ptr == 0 || dev == 0 || shared_atlas == 0 || session_ptr == 0 { return false }
     let mut r2 = unsafe { ptr_load[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0) }
     let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    if s.session_generation == 0 {
+        s.session_generation = 1
+    }
+    if r2.scratch_ptr == 0 {
+        r2.scratch_ptr = alloc_draw_scratch(s.session_generation)
+    }
+    if r2.scratch_ptr == 0 { return false }
+
+    let orig_attachment = s.view_attachment
+    let orig_scroll = s.viewport_scroll_offset
+    let orig_search_ptr = s.search_hl_ptr
+    let orig_search_len = s.search_hl_len
+    let orig_cols = s.cols
+    let orig_rows = s.rows
+
+    let mut scratch_draw = unsafe { ptr_load[DrawScratch](builtin.bitcast[i64](r2.scratch_ptr), 0) }
+    scratch_draw.generation = s.session_generation
+    let saved_ime_ptr = scratch_draw.ime_preedit.ptr
+    let saved_ime_len = scratch_draw.ime_preedit.len
+    let saved_ime_cap = scratch_draw.ime_preedit.cap
+
+    let mut eff_dpi: f32 = 1.0
+    if override_ptr != 0 {
+        let ov = unsafe { ptr_load[ViewportRenderOverrideC](builtin.bitcast[i64](override_ptr), 0) }
+        if ov.dpi_scale >= 0.5 && ov.dpi_scale <= 4.0 { eff_dpi = ov.dpi_scale }
+        if ov.has_scroll_override { s.viewport_scroll_offset = ov.scroll_offset }
+        if ov.has_search_override {
+            s.search_hl_ptr = ov.search_hl_ptr
+            s.search_hl_len = ov.search_hl_len
+        }
+        if ov.has_ime_override {
+            scratch_draw.ime_preedit.ptr = ov.ime_preedit_ptr
+            scratch_draw.ime_preedit.len = ov.ime_preedit_len
+            scratch_draw.ime_preedit.cap = 0
+        } else if orig_attachment != 0 {
+            let sd = load_draw(orig_attachment, s.session_generation)
+            scratch_draw.ime_preedit.ptr = sd.ime_preedit.ptr
+            scratch_draw.ime_preedit.len = sd.ime_preedit.len
+            scratch_draw.ime_preedit.cap = 0
+        }
+        if ov.crop_cols >= 2 && ov.crop_cols < orig_cols { s.cols = ov.crop_cols }
+        if ov.crop_rows >= 1 && ov.crop_rows < orig_rows { s.rows = ov.crop_rows }
+    } else if orig_attachment != 0 {
+        let sd = load_draw(orig_attachment, s.session_generation)
+        scratch_draw.ime_preedit.ptr = sd.ime_preedit.ptr
+        scratch_draw.ime_preedit.len = sd.ime_preedit.len
+        scratch_draw.ime_preedit.cap = 0
+    }
+    unsafe { ptr_store[DrawScratch](builtin.bitcast[i64](r2.scratch_ptr), 0, scratch_draw) }
+    s.view_attachment = r2.scratch_ptr
 
     if s.bell_count != r2.prev_bell_count {
         if s.visual_bell_active {
@@ -1328,7 +1479,7 @@ pub fn render_v2_incremental(
         if elapsed < sync_timeout_ms {
             unsafe {
                 ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
-                ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+                ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, restore_session_view_fields(s, orig_attachment, orig_scroll, orig_search_ptr, orig_search_len, orig_cols, orig_rows, r2.scratch_ptr, saved_ime_ptr, saved_ime_len, saved_ime_cap))
                 if out_stats_ptr != 0 {
                     ptr_store[TerminalRenderV2StatsC](builtin.bitcast[i64](out_stats_ptr), 0, TerminalRenderV2StatsC {
                         bg_span_draws: 0,
@@ -1358,7 +1509,7 @@ pub fn render_v2_incremental(
         si = si + 1
     }
     if chosen_slot == 0xffffffff {
-        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s) }
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, restore_session_view_fields(s, orig_attachment, orig_scroll, orig_search_ptr, orig_search_len, orig_cols, orig_rows, r2.scratch_ptr, saved_ime_ptr, saved_ime_len, saved_ime_cap)) }
         return false
     }
 
@@ -1528,7 +1679,7 @@ pub fn render_v2_incremental(
     if load_draw(s.view_attachment, s.session_generation).mono_font_ptr == 0 {
         unsafe {
             ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
-            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, restore_session_view_fields(s, orig_attachment, orig_scroll, orig_search_ptr, orig_search_len, orig_cols, orig_rows, r2.scratch_ptr, saved_ime_ptr, saved_ime_len, saved_ime_cap))
         }
         return false
     }
@@ -1611,7 +1762,7 @@ pub fn render_v2_incremental(
     if dirty_count == 0 && scroll_delta == 0 && !scrollbar_changed {
         unsafe {
             ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
-            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, restore_session_view_fields(s, orig_attachment, orig_scroll, orig_search_ptr, orig_search_len, orig_cols, orig_rows, r2.scratch_ptr, saved_ime_ptr, saved_ime_len, saved_ime_cap))
             if out_stats_ptr != 0 {
                 ptr_store[TerminalRenderV2StatsC](builtin.bitcast[i64](out_stats_ptr), 0, TerminalRenderV2StatsC {
                     bg_span_draws: 0,
@@ -1922,7 +2073,7 @@ pub fn render_v2_incremental(
     if r2.batch_mem_ptr == 0 {
         unsafe {
             ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
-            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, restore_session_view_fields(s, orig_attachment, orig_scroll, orig_search_ptr, orig_search_len, orig_cols, orig_rows, r2.scratch_ptr, saved_ime_ptr, saved_ime_len, saved_ime_cap))
         }
         return false
     }
@@ -1931,7 +2082,7 @@ pub fn render_v2_incremental(
     if !ok {
         unsafe {
             ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
-            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+            ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, restore_session_view_fields(s, orig_attachment, orig_scroll, orig_search_ptr, orig_search_len, orig_cols, orig_rows, r2.scratch_ptr, saved_ime_ptr, saved_ime_len, saved_ime_cap))
         }
         return false
     }
@@ -1985,7 +2136,7 @@ pub fn render_v2_incremental(
             }
             r = r + 1
         }
-        if s.dirty_rows_ptr != 0 && s.rows > 0 {
+        if override_ptr == 0 && s.dirty_rows_ptr != 0 && s.rows > 0 {
             let _ = memset(s.dirty_rows_ptr, 0, s.rows as usize)
         }
     }
@@ -2016,7 +2167,7 @@ pub fn render_v2_incremental(
 
     unsafe {
         ptr_store[RendererV2Obj](builtin.bitcast[i64](renderer_ptr), 0, r2)
-        ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, s)
+        ptr_store[VtSessionObj](builtin.bitcast[i64](session_ptr), 0, restore_session_view_fields(s, orig_attachment, orig_scroll, orig_search_ptr, orig_search_len, orig_cols, orig_rows, r2.scratch_ptr, saved_ime_ptr, saved_ime_len, saved_ime_cap))
         if out_stats_ptr != 0 {
             ptr_store[TerminalRenderV2StatsC](builtin.bitcast[i64](out_stats_ptr), 0, TerminalRenderV2StatsC {
                 bg_span_draws: bg_draws,
@@ -2220,16 +2371,18 @@ pub fn release_scratch(s: VtSessionObj) -> void {
     if s.view_attachment == 0 { return }
     let draw = load_draw(s.view_attachment, s.session_generation)
     if draw.generation == 0 { return }
-    if draw.mono_font_ptr != 0 { unsafe { kova_pal_mono_font_destroy(draw.mono_font_ptr) } }
-    kova_pty_pal_free(draw.render_bg_ptr)
-    kova_pty_pal_free(draw.render_gl_ptr)
-    kova_pty_pal_free(draw.render_im_ptr)
-    kova_pty_pal_free(draw.render_bitset_ptr)
-    let mut ext = draw.render_ext_pool
-    ext.destroy()
-    let mut ime = draw.ime_preedit
-    ime.destroy()
-    kova_pty_pal_free(s.view_attachment)
+    destroy_scratch_and_font(s.view_attachment)
+}
+
+pub fn native_gpu_view_renderer_port() -> ViewRendererPort {
+    return ViewRendererPort {
+        is_native_gpu: true,
+        create_renderer: renderer_v2_create_obj,
+        destroy_renderer: renderer_v2_destroy_obj,
+        render_viewport: render_v2_viewport_incremental,
+        renderer_font_ptr: renderer_v2_font_ptr,
+        renderer_font_creates: renderer_v2_font_create_count,
+    }
 }
 
 pub extern "C" fn kova_pal_mono_font_create(family_utf8: usize, font_px: f32, dpi_scale: f32) -> usize

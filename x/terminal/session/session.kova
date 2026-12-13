@@ -1,10 +1,15 @@
 //! The owner serializes calls. No transport may reenter a session during a call.
 //! Reads return a byte count, zero for would-block, negative for EOF.
+//! TERMINA-62: Publishes immutable copy-on-write FrameSnapshots (8-slot bounded pool
+//! with explicit retain/release and full-pool resync) and enforces epoch-guarded
+//! input/resize ownership leases across multiple simultaneous views.
 
 package x.terminal.session.session
 
-import x.terminal.core.raw_mem.{RawRing, memset, kova_pty_pal_calloc, kova_pty_pal_free, memcpy}
-import x.terminal.core.vt_engine.{VtSessionObj, vt_session_feed_fast, vt_session_resize_obj}
+import x.terminal.core.raw_mem.{RawRing, VtCellC, memset, kova_pty_pal_calloc, kova_pty_pal_free, memcpy}
+import x.terminal.core.vt_engine.{VtSessionObj, plane_phys_row, vt_session_feed_fast, vt_session_resize_obj}
+
+pub const SESSION_SNAPSHOT_POOL_SLOTS: u32 = 8
 
 pub struct Transport {
     pub read_bytes: fn(usize, usize, usize) -> i64,
@@ -12,6 +17,46 @@ pub struct Transport {
     pub resize: fn(usize, u16, u16) -> bool,
     pub poll_exit: fn(usize, usize) -> bool,
     pub close: fn(usize) -> void,
+}
+
+@repr(c)
+pub struct ImmutableRowBufferC {
+    pub ref_count: u32,
+    pub cols: u32,
+    pub row_generation: u64,
+    pub cells_ptr: usize,
+}
+
+@repr(c)
+pub struct SessionFrameSnapshotC {
+    pub slot_index: u32,
+    pub valid: bool,
+    pub retain_count: u32,
+    pub session_generation: u64,
+    pub revision: u64,
+    pub cols: u32,
+    pub rows: u32,
+    pub cursor_col: u32,
+    pub cursor_row: u32,
+    pub cursor_visible: bool,
+    pub use_alternate: bool,
+    pub scrollback_len: usize,
+    pub top_logical_line_id: u64,
+    pub row_bufs_ptr: usize,
+}
+
+@repr(c)
+pub struct SessionSnapshotPoolObj {
+    pub session_generation: u64,
+    pub next_revision: u64,
+    pub latest_slot: i32,
+    pub latest_revision: u64,
+    pub slots_ptr: usize,
+    pub full_pool_resync_required: bool,
+    pub full_pool_overflow_count: u64,
+    pub resync_floor_revision: u64,
+    pub shared_row_reuses: u64,
+    pub fresh_row_copies: u64,
 }
 
 @repr(c)
@@ -29,6 +74,376 @@ pub struct PtyActorObj {
     pub total_fed: u64,
     pub dropped_bytes: u64,
     pub vt: usize,
+    pub snapshot_pool_ptr: usize,
+    pub latest_revision: u64,
+    pub input_lease_owner: u64,
+    pub input_lease_epoch: u64,
+    pub resize_lease_owner: u64,
+    pub resize_lease_epoch: u64,
+    pub terminated_explicitly: bool,
+}
+
+@io
+fn row_buf_retain(buf_ptr: usize) -> void {
+    if buf_ptr == 0 { return }
+    let mut b = unsafe { ptr_load[ImmutableRowBufferC](builtin.bitcast[i64](buf_ptr), 0) }
+    b.ref_count = b.ref_count + 1
+    unsafe { ptr_store[ImmutableRowBufferC](builtin.bitcast[i64](buf_ptr), 0, b) }
+}
+
+@io
+fn row_buf_release(buf_ptr: usize) -> void {
+    if buf_ptr == 0 { return }
+    let mut b = unsafe { ptr_load[ImmutableRowBufferC](builtin.bitcast[i64](buf_ptr), 0) }
+    if b.ref_count > 1 {
+        b.ref_count = b.ref_count - 1
+        unsafe { ptr_store[ImmutableRowBufferC](builtin.bitcast[i64](buf_ptr), 0, b) }
+        return
+    }
+    if b.cells_ptr != 0 {
+        kova_pty_pal_free(b.cells_ptr)
+    }
+    kova_pty_pal_free(buf_ptr)
+}
+
+@io
+fn row_buf_alloc_copy(src_cells_ptr: usize, cols: u32, row_gen: u64) -> usize {
+    if cols == 0 || src_cells_ptr == 0 { return 0 }
+    let hdr_ptr = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[ImmutableRowBufferC]()))
+    if hdr_ptr == 0 { return 0 }
+    let byte_n = (cols as usize) * builtin.bitcast[usize](sizeof[VtCellC]())
+    let cells = kova_pty_pal_calloc(1, byte_n)
+    if cells == 0 {
+        kova_pty_pal_free(hdr_ptr)
+        return 0
+    }
+    unsafe {
+        let _ = memcpy(cells, src_cells_ptr, byte_n)
+        ptr_store[ImmutableRowBufferC](builtin.bitcast[i64](hdr_ptr), 0, ImmutableRowBufferC {
+            ref_count: 1,
+            cols: cols,
+            row_generation: row_gen,
+            cells_ptr: cells,
+        })
+    }
+    return hdr_ptr
+}
+
+@io
+fn clear_snapshot_slot_rows(mut snap: SessionFrameSnapshotC) -> SessionFrameSnapshotC {
+    if snap.row_bufs_ptr != 0 {
+        let mut r: u32 = 0
+        while r < snap.rows {
+            let bp = unsafe { ptr_load[usize](builtin.bitcast[i64](snap.row_bufs_ptr), r as i64) }
+            if bp != 0 {
+                row_buf_release(bp)
+            }
+            r = r + 1
+        }
+        kova_pty_pal_free(snap.row_bufs_ptr)
+        snap.row_bufs_ptr = 0
+    }
+    snap.valid = false
+    snap.rows = 0
+    snap.cols = 0
+    return snap
+}
+
+@io
+pub fn session_snapshot_pool_create(session_generation: u64) -> usize {
+    if session_generation == 0 { return 0 }
+    let p = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[SessionSnapshotPoolObj]()))
+    if p == 0 { return 0 }
+    let slots = kova_pty_pal_calloc(
+        SESSION_SNAPSHOT_POOL_SLOTS as usize,
+        builtin.bitcast[usize](sizeof[SessionFrameSnapshotC]()),
+    )
+    if slots == 0 {
+        kova_pty_pal_free(p)
+        return 0
+    }
+    let mut i: u32 = 0
+    while i < SESSION_SNAPSHOT_POOL_SLOTS {
+        unsafe {
+            ptr_store[SessionFrameSnapshotC](builtin.bitcast[i64](slots), i as i64, SessionFrameSnapshotC {
+                slot_index: i,
+                valid: false,
+                retain_count: 0,
+                session_generation: session_generation,
+                revision: 0,
+                cols: 0,
+                rows: 0,
+                cursor_col: 0,
+                cursor_row: 0,
+                cursor_visible: true,
+                use_alternate: false,
+                scrollback_len: 0,
+                top_logical_line_id: 0,
+                row_bufs_ptr: 0,
+            })
+        }
+        i = i + 1
+    }
+    unsafe {
+        ptr_store[SessionSnapshotPoolObj](builtin.bitcast[i64](p), 0, SessionSnapshotPoolObj {
+            session_generation: session_generation,
+            next_revision: 1,
+            latest_slot: -1,
+            latest_revision: 0,
+            slots_ptr: slots,
+            full_pool_resync_required: false,
+            full_pool_overflow_count: 0,
+            resync_floor_revision: 0,
+            shared_row_reuses: 0,
+            fresh_row_copies: 0,
+        })
+    }
+    return p
+}
+
+@io
+pub fn session_snapshot_pool_destroy(pool_ptr: usize) -> void {
+    if pool_ptr == 0 { return }
+    let pool = unsafe { ptr_load[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0) }
+    if pool.slots_ptr != 0 {
+        let mut i: u32 = 0
+        while i < SESSION_SNAPSHOT_POOL_SLOTS {
+            let snap = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), i as i64) }
+            let _ = clear_snapshot_slot_rows(snap)
+            i = i + 1
+        }
+        kova_pty_pal_free(pool.slots_ptr)
+    }
+    kova_pty_pal_free(pool_ptr)
+}
+
+/// Publishes a new immutable copy-on-write FrameSnapshot from `vt_ptr`.
+/// Unchanged rows retain the previous snapshot's `ImmutableRowBufferC` by reference (`ref_count += 1`).
+/// When all 8 slots are actively pinned (`retain_count > 0`), marks `full_pool_resync_required`
+/// and increments `full_pool_overflow_count` without corrupting any retained snapshot!
+@io
+pub fn session_publish_snapshot(pool_ptr: usize, vt_ptr: usize) -> u64 {
+    if pool_ptr == 0 || vt_ptr == 0 { return 0 }
+    let mut pool = unsafe { ptr_load[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0) }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt_ptr), 0) }
+    if s.cols == 0 || s.rows == 0 || pool.slots_ptr == 0 { return 0 }
+
+    let rev = pool.next_revision
+    pool.next_revision = pool.next_revision + 1
+
+    // Pick an unretained slot (preferring oldest revision among retain_count == 0, avoiding latest_slot if alternatives exist)
+    let mut chosen: i32 = -1
+    let mut best_rev: u64 = 0xffffffffffffffff
+    let mut i: u32 = 0
+    while i < SESSION_SNAPSHOT_POOL_SLOTS {
+        let cand = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), i as i64) }
+        if cand.retain_count == 0 {
+            if !cand.valid {
+                chosen = builtin.bitcast[i32](i)
+                break
+            }
+            if cand.revision < best_rev {
+                best_rev = cand.revision
+                chosen = builtin.bitcast[i32](i)
+            }
+        }
+        i = i + 1
+    }
+
+    if chosen < 0 {
+        // Full pool! Every slot is currently retained by a lagging/frozen reader.
+        // Never overwrite retained memory; flag full-pool resync so readers jump straight to the next published revision upon release.
+        pool.full_pool_resync_required = true
+        pool.full_pool_overflow_count = pool.full_pool_overflow_count + 1
+        pool.resync_floor_revision = rev
+        pool.latest_revision = rev
+        unsafe { ptr_store[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0, pool) }
+        return rev
+    }
+
+    let prev_has_latest = pool.latest_slot >= 0 && builtin.bitcast[u32](pool.latest_slot) < SESSION_SNAPSHOT_POOL_SLOTS && pool.latest_slot != chosen
+    let prev_snap = if prev_has_latest {
+        unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), pool.latest_slot as i64) }
+    } else {
+        SessionFrameSnapshotC {
+            slot_index: 0, valid: false, retain_count: 0, session_generation: 0, revision: 0,
+            cols: 0, rows: 0, cursor_col: 0, cursor_row: 0, cursor_visible: false,
+            use_alternate: false, scrollback_len: 0, top_logical_line_id: 0, row_bufs_ptr: 0,
+        }
+    }
+
+    let old_slot = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), chosen as i64) }
+    let _ = clear_snapshot_slot_rows(old_slot)
+
+    let row_ptrs = kova_pty_pal_calloc(s.rows as usize, builtin.bitcast[usize](sizeof[usize]()))
+    if row_ptrs == 0 {
+        unsafe { ptr_store[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0, pool) }
+        return 0
+    }
+
+    let plane = if s.use_alternate { s.alternate } else { s.primary }
+    let can_cow = prev_has_latest &&
+        prev_snap.valid &&
+        prev_snap.cols == s.cols &&
+        prev_snap.rows == s.rows &&
+        prev_snap.use_alternate == s.use_alternate &&
+        prev_snap.row_bufs_ptr != 0
+
+    let cell_bytes = builtin.bitcast[usize](sizeof[VtCellC]())
+    let mut r: u32 = 0
+    while r < s.rows {
+        let phys_r = plane_phys_row(plane, r)
+        let row_gen: u64 = if plane.phys_row_gens_ptr != 0 {
+            unsafe { ptr_load[u64](builtin.bitcast[i64](plane.phys_row_gens_ptr), phys_r as i64) }
+        } else if s.row_generations_ptr != 0 {
+            unsafe { ptr_load[u64](builtin.bitcast[i64](s.row_generations_ptr), r as i64) }
+        } else {
+            rev
+        }
+
+        let mut reused_ptr: usize = 0
+        if can_cow && row_gen != 0 {
+            let prev_bp = unsafe { ptr_load[usize](builtin.bitcast[i64](prev_snap.row_bufs_ptr), r as i64) }
+            if prev_bp != 0 {
+                let prev_rb = unsafe { ptr_load[ImmutableRowBufferC](builtin.bitcast[i64](prev_bp), 0) }
+                if prev_rb.cols == s.cols && prev_rb.row_generation == row_gen {
+                    row_buf_retain(prev_bp)
+                    reused_ptr = prev_bp
+                    pool.shared_row_reuses = pool.shared_row_reuses + 1
+                }
+            }
+        }
+        if reused_ptr == 0 {
+            let row_src = plane.cells_ptr.wrapping_add((phys_r as usize) * (s.cols as usize) * cell_bytes)
+            reused_ptr = row_buf_alloc_copy(row_src, s.cols, if row_gen == 0 { rev } else { row_gen })
+            pool.fresh_row_copies = pool.fresh_row_copies + 1
+        }
+        unsafe { ptr_store[usize](builtin.bitcast[i64](row_ptrs), r as i64, reused_ptr) }
+        r = r + 1
+    }
+
+    let ccol = if s.use_alternate { s.alternate.cursor_col } else { s.primary.cursor_col }
+    let crow = if s.use_alternate { s.alternate.cursor_row } else { s.primary.cursor_row }
+    let top_id: u64 = if !s.use_alternate && s.sb.lines_len > 0 {
+        s.sb.get_meta(0).logical_line_id
+    } else {
+        0
+    }
+
+    let new_snap = SessionFrameSnapshotC {
+        slot_index: builtin.bitcast[u32](chosen),
+        valid: true,
+        retain_count: 0,
+        session_generation: pool.session_generation,
+        revision: rev,
+        cols: s.cols,
+        rows: s.rows,
+        cursor_col: ccol,
+        cursor_row: crow,
+        cursor_visible: s.cursor_visible,
+        use_alternate: s.use_alternate,
+        scrollback_len: s.sb.lines_len,
+        top_logical_line_id: top_id,
+        row_bufs_ptr: row_ptrs,
+    }
+    unsafe {
+        ptr_store[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), chosen as i64, new_snap)
+    }
+    pool.latest_slot = chosen
+    pool.latest_revision = rev
+    unsafe { ptr_store[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0, pool) }
+    return rev
+}
+
+/// Retains and returns a pointer to the latest valid `SessionFrameSnapshotC` (or 0 if none).
+/// Writes `true` to `out_resynced_ptr` when `last_seen_revision` fell behind a full-pool overflow
+/// or evicted slot, clearing `full_pool_resync_required` once caught up.
+@io
+pub fn session_acquire_latest_snapshot(
+    pool_ptr: usize,
+    last_seen_revision: u64,
+    out_resynced_ptr: usize,
+) -> usize {
+    if out_resynced_ptr != 0 {
+        unsafe { ptr_store[bool](builtin.bitcast[i64](out_resynced_ptr), 0, false) }
+    }
+    if pool_ptr == 0 { return 0 }
+    let mut pool = unsafe { ptr_load[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0) }
+    if pool.slots_ptr == 0 || pool.latest_slot < 0 || builtin.bitcast[u32](pool.latest_slot) >= SESSION_SNAPSHOT_POOL_SLOTS {
+        return 0
+    }
+    let idx = pool.latest_slot as i64
+    let mut snap = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), idx) }
+    if !snap.valid { return 0 }
+
+    let resynced = pool.full_pool_resync_required ||
+        (last_seen_revision > 0 && pool.resync_floor_revision > last_seen_revision) ||
+        (last_seen_revision > 0 && snap.revision > last_seen_revision + (SESSION_SNAPSHOT_POOL_SLOTS as u64))
+    if resynced {
+        pool.full_pool_resync_required = false
+        if out_resynced_ptr != 0 {
+            unsafe { ptr_store[bool](builtin.bitcast[i64](out_resynced_ptr), 0, true) }
+        }
+    }
+
+    snap.retain_count = snap.retain_count + 1
+    let elem_sz = builtin.bitcast[usize](sizeof[SessionFrameSnapshotC]())
+    let snap_addr = pool.slots_ptr.wrapping_add((builtin.bitcast[u32](pool.latest_slot) as usize) * elem_sz)
+    unsafe {
+        ptr_store[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), idx, snap)
+        ptr_store[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0, pool)
+    }
+    return snap_addr
+}
+
+@io
+pub fn session_retain_snapshot(pool_ptr: usize, slot_index: u32) -> bool {
+    if pool_ptr == 0 || slot_index >= SESSION_SNAPSHOT_POOL_SLOTS { return false }
+    let pool = unsafe { ptr_load[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0) }
+    if pool.slots_ptr == 0 { return false }
+    let mut snap = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), slot_index as i64) }
+    if !snap.valid { return false }
+    snap.retain_count = snap.retain_count + 1
+    unsafe { ptr_store[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), slot_index as i64, snap) }
+    return true
+}
+
+@io
+pub fn session_release_snapshot(pool_ptr: usize, slot_index: u32) -> bool {
+    if pool_ptr == 0 || slot_index >= SESSION_SNAPSHOT_POOL_SLOTS { return false }
+    let pool = unsafe { ptr_load[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0) }
+    if pool.slots_ptr == 0 { return false }
+    let mut snap = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), slot_index as i64) }
+    if !snap.valid || snap.retain_count == 0 { return false }
+    snap.retain_count = snap.retain_count - 1
+    unsafe { ptr_store[SessionFrameSnapshotC](builtin.bitcast[i64](pool.slots_ptr), slot_index as i64, snap) }
+    return true
+}
+
+@no_alloc
+@no_suspend
+pub fn session_snapshot_row_cells(snap_ptr: usize, row: u32) -> usize {
+    if snap_ptr == 0 { return 0 }
+    let snap = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](snap_ptr), 0) }
+    if !snap.valid || row >= snap.rows || snap.row_bufs_ptr == 0 { return 0 }
+    let bp = unsafe { ptr_load[usize](builtin.bitcast[i64](snap.row_bufs_ptr), row as i64) }
+    if bp == 0 { return 0 }
+    let rb = unsafe { ptr_load[ImmutableRowBufferC](builtin.bitcast[i64](bp), 0) }
+    return rb.cells_ptr
+}
+
+@no_alloc
+@no_suspend
+pub fn session_pool_shared_row_reuses(pool_ptr: usize) -> u64 {
+    if pool_ptr == 0 { return 0 }
+    return unsafe { ptr_load[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0) }.shared_row_reuses
+}
+
+@no_alloc
+@no_suspend
+pub fn session_pool_overflow_count(pool_ptr: usize) -> u64 {
+    if pool_ptr == 0 { return 0 }
+    return unsafe { ptr_load[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0) }.full_pool_overflow_count
 }
 
 fn pty_actor_flush_tx(mut a: PtyActorObj, transport: Transport) -> PtyActorObj {
@@ -60,7 +475,6 @@ fn pty_actor_reap(mut a: PtyActorObj, transport: Transport) -> PtyActorObj {
     return a
 }
 
-
 // Always resolve the current live owner before submitting delayed work.
 // A ticket is a generation value, never a retained address.
 pub fn session_generation(actor: usize) -> u64 {
@@ -71,6 +485,20 @@ pub fn session_generation(actor: usize) -> u64 {
 pub fn vt_generation(vt: usize) -> u64 {
     if vt == 0 { return 0 }
     return unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt), 0) }.session_generation
+}
+
+pub fn session_snapshot_pool(actor: usize, generation: u64) -> usize {
+    if actor == 0 || generation == 0 { return 0 }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation { return 0 }
+    return a.snapshot_pool_ptr
+}
+
+pub fn session_latest_revision(actor: usize, generation: u64) -> u64 {
+    if actor == 0 || generation == 0 { return 0 }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation { return 0 }
+    return a.latest_revision
 }
 
 // Retains ownership in the caller on failure.
@@ -96,40 +524,119 @@ pub fn session_attach(pal: usize, vt: usize, ring_capacity_bytes: usize, generat
     // 64 KiB syscall read/coalesce scratch buffer (Warp KPI #5!)
     let scratch_cap: usize = if ring_capacity_bytes > 65536 { ring_capacity_bytes } else { 65536 }
     a.io_scratch_ptr = unsafe { kova_pty_pal_calloc(1, scratch_cap) }
-    if !rx_ok || !tx_ok || a.io_scratch_ptr == 0 {
+    let pool_ptr = session_snapshot_pool_create(generation)
+    if !rx_ok || !tx_ok || a.io_scratch_ptr == 0 || pool_ptr == 0 {
         rx.destroy()
         tx.destroy()
         kova_pty_pal_free(a.io_scratch_ptr)
+        session_snapshot_pool_destroy(pool_ptr)
         kova_pty_pal_free(ptr)
         return 0
     }
     a.io_scratch_cap = scratch_cap
     a.vt = vt
     a.generation = generation
+    a.snapshot_pool_ptr = pool_ptr
     state.session_generation = generation
     state.session_bound = true
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](vt), 0, state) }
+    a.latest_revision = session_publish_snapshot(pool_ptr, vt)
     unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](ptr), 0, a) }
     return ptr
 }
-
 
 // Clear the owner's handle before calling any external service. A second
 // close on this owner is a no-op. The VT is returned for facade teardown.
 @io
 pub fn session_detach(actor: usize, generation: u64, transport: Transport) -> usize {
     if actor == 0 { return 0 }
-    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
     if generation == 0 || generation != a.generation { return 0 }
     let vt = a.vt
     if vt == 0 { return 0 }
     unsafe { let _ = memset(actor, 0, builtin.bitcast[usize](sizeof[PtyActorObj]())) }
     let close = transport.close
     close(a.pal_pty)
+    session_snapshot_pool_destroy(a.snapshot_pool_ptr)
     kova_pty_pal_free(a.rx_ring.ptr)
     kova_pty_pal_free(a.tx_ring.ptr)
     kova_pty_pal_free(a.io_scratch_ptr)
     return vt
+}
+
+/// Explicit session termination command (distinct from closing a view or detaching an external owner).
+@io
+pub fn session_explicit_terminate(actor: usize, generation: u64, transport: Transport) -> usize {
+    if actor == 0 { return 0 }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if generation == 0 || generation != a.generation { return 0 }
+    a.terminated_explicitly = true
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+    return session_detach(actor, generation, transport)
+}
+
+/// Claims an epoch-guarded input ownership lease on `actor`.
+/// Previous lease epochs become invalid immediately so delayed callbacks from a prior focused view are rejected.
+pub fn session_claim_input_lease(actor: usize, generation: u64, owner_id: u64) -> u64 {
+    if actor == 0 || generation == 0 || owner_id == 0 { return 0 }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation { return 0 }
+    let next_epoch = a.input_lease_epoch + 1
+    a.input_lease_owner = owner_id
+    a.input_lease_epoch = next_epoch
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+    return next_epoch
+}
+
+/// Claims an epoch-guarded size/resize ownership lease on `actor`.
+/// Non-owning views (e.g. mirrors or secondary views) must crop or add margins instead of resizing PTY/VT.
+pub fn session_claim_resize_lease(actor: usize, generation: u64, owner_id: u64) -> u64 {
+    if actor == 0 || generation == 0 || owner_id == 0 { return 0 }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation { return 0 }
+    let next_epoch = a.resize_lease_epoch + 1
+    a.resize_lease_owner = owner_id
+    a.resize_lease_epoch = next_epoch
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+    return next_epoch
+}
+
+@io
+pub fn session_write_leased(
+    actor: usize,
+    generation: u64,
+    owner_id: u64,
+    lease_epoch: u64,
+    transport: Transport,
+    bytes: usize,
+    len: usize,
+) -> bool {
+    if actor == 0 || owner_id == 0 || lease_epoch == 0 { return false }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if generation == 0 || a.generation != generation { return false }
+    if a.input_lease_owner != owner_id || a.input_lease_epoch != lease_epoch {
+        return false
+    }
+    return session_write(actor, generation, transport, bytes, len)
+}
+
+@io
+pub fn session_resize_leased(
+    actor: usize,
+    generation: u64,
+    owner_id: u64,
+    lease_epoch: u64,
+    transport: Transport,
+    cols: u16,
+    rows: u16,
+) -> bool {
+    if actor == 0 || owner_id == 0 || lease_epoch == 0 { return false }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if generation == 0 || a.generation != generation { return false }
+    if a.resize_lease_owner != owner_id || a.resize_lease_epoch != lease_epoch {
+        return false
+    }
+    return session_resize(actor, generation, transport, cols, rows)
 }
 
 @io
@@ -151,11 +658,19 @@ pub fn session_write(actor: usize, generation: u64, transport: Transport, bytes:
 @io
 pub fn session_resize(actor: usize, generation: u64, transport: Transport, cols: u16, rows: u16) -> bool {
     if actor == 0 || cols == 0 || rows == 0 { return false }
-    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
     if generation == 0 || generation != a.generation { return false }
     if a.pal_pty == 0 { return false }
     if !(unsafe { transport.resize(a.pal_pty, cols, rows) }) { return false }
-    return vt_session_resize_obj(a.vt, cols as u32, rows as u32)
+    if !vt_session_resize_obj(a.vt, cols as u32, rows as u32) { return false }
+    if a.snapshot_pool_ptr != 0 {
+        let rev = session_publish_snapshot(a.snapshot_pool_ptr, a.vt)
+        if rev != 0 {
+            a.latest_revision = rev
+            unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+        }
+    }
+    return true
 }
 
 @io
@@ -206,6 +721,13 @@ pub fn session_pump(actor: usize, generation: u64, transport: Transport, max_bat
             let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
             a.total_fed = a.total_fed + (got as u64)
             feed_n = got
+        }
+    }
+
+    if feed_n > 0 && a.snapshot_pool_ptr != 0 {
+        let rev = session_publish_snapshot(a.snapshot_pool_ptr, a.vt)
+        if rev != 0 {
+            a.latest_revision = rev
         }
     }
 
