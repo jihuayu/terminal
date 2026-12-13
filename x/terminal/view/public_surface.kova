@@ -1,0 +1,851 @@
+//! TERMINA-66: Public Bounded-Surface Presenter & Shared FontInstance Controller for TerminalView.
+//! Eliminates full-frame GPU readback, full-frame RGBA<->BGRA swizzling, and process-global
+//! Fontconfig/Pango mutations while returning honest `FrameReceipt`s and semantic row slices.
+
+package x.terminal.view.public_surface
+
+import std.collections.{SlotKey, SlotMap, Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_len}
+import x.terminal.core.raw_mem.{
+    DEFAULT_BG_RGB, DEFAULT_CURSOR_RGB, DEFAULT_FG_RGB, pack_rgba8_opaque,
+}
+import x.terminal.view.custom_glyphs.{is_custom_drawn_glyph, rasterize_custom_glyph_rgba8_rect}
+import x.terminal.view.terminal_view.{
+    MonospaceCellMetrics, derive_public_terminal_grid_geometry, snap_hidpi_cell_metrics,
+}
+import x.ui.{
+    AccessibilityBounds, ClusterAnalysis, ClusterGlyphRun, FontCacheKey, FontInstance,
+    FontSpec, ListItems, ResolvedFontTier, Role, VirtualAccessNode, inspect_grapheme,
+    segment_graphemes,
+}
+import x.ui.hybrid.{
+    BoundedSurfacePresenter, DamageRectPx, FrameReceipt, FullRepaintReason,
+    HybridError, ScrollBlitDesc, SurfaceBackendCaps,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn decide_terminal_cluster_columns(info: ClusterAnalysis) -> u32 {
+    if info.is_control {
+        return 0
+    }
+    if !info.has_vs16 && (info.first_scalar == 0x23 || info.first_scalar == 0x2a ||
+        (info.first_scalar >= 0x30 && info.first_scalar <= 0x39)) {
+        return 1
+    }
+    if (info.first_scalar >= 0xe000 && info.first_scalar <= 0xf8ff) ||
+        (info.first_scalar >= 0x2500 && info.first_scalar <= 0x259f) ||
+        (info.first_scalar >= 0x2800 && info.first_scalar <= 0x28ff) {
+        return 1
+    }
+    if info.is_emoji_presentation || info.is_east_asian_wide {
+        return 2
+    }
+    return 1
+}
+
+pub struct FontResizeNotification {
+    pub cache_key_changed: bool = false,
+    pub grid_resized: bool = false,
+    pub previous_key: FontCacheKey = 0,
+    pub new_key: FontCacheKey = 0,
+    pub new_instance_generation: u64 = 0,
+    pub retired_cache_entries: u64 = 0,
+    pub prev_cols: u32 = 0,
+    pub prev_rows: u32 = 0,
+    pub new_cols: u32 = 0,
+    pub new_rows: u32 = 0,
+    pub metrics: MonospaceCellMetrics = MonospaceCellMetrics {},
+}
+
+struct TerminalFontControllerState {
+    instance: FontInstance,
+    line_height: f32 = 1.2,
+    metrics: MonospaceCellMetrics = MonospaceCellMetrics {},
+    owner_cols: u32 = 80,
+    owner_rows: u32 = 24,
+    owner_notifications: u64 = 0,
+}
+
+pub struct TerminalFontController {
+    slots: SlotMap[TerminalFontControllerState],
+    key: SlotKey,
+}
+
+impl TerminalFontController {
+    @io
+    pub fn create(
+        spec: FontSpec,
+        line_height: f32,
+        initial_bounds: AccessibilityBounds,
+        padding_px: f32,
+    ) -> TerminalFontController {
+        let inst = FontInstance.create(spec)
+        let gm = inst.grid_metrics()
+        let snapped = snap_hidpi_cell_metrics(gm.cell_w_px, gm.cell_h_px, gm.baseline_px, gm.dpi_scale, line_height)
+        let geom = derive_public_terminal_grid_geometry(initial_bounds, snapped, padding_px)
+        let slots = SlotMap[TerminalFontControllerState].with_capacity(1)
+        let key = slots.insert(TerminalFontControllerState {
+            instance: inst,
+            line_height: line_height,
+            metrics: snapped,
+            owner_cols: geom.cols,
+            owner_rows: geom.rows,
+        })
+        return TerminalFontController { slots: slots, key: key }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if let Some(st) = self.slots.get(self.key) {
+            st.instance.destroy()
+        }
+        let slots = self.slots
+        slots.destroy()
+    }
+
+    pub fn cache_key(self) -> FontCacheKey {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.instance.cache_key()
+    }
+
+    pub fn generation(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.instance.generation()
+    }
+
+    pub fn cell_metrics(self) -> MonospaceCellMetrics {
+        let st = self.slots.get(self.key) ?? { return MonospaceCellMetrics {} }
+        return st.metrics
+    }
+
+    pub fn grid_size(self) -> (u32, u32) {
+        let st = self.slots.get(self.key) ?? { return (80, 24) }
+        return (st.owner_cols, st.owner_rows)
+    }
+
+    pub fn owner_notification_count(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.owner_notifications
+    }
+
+    @io
+    pub fn measure_cluster(self, cluster: String) -> ClusterGlyphRun {
+        let st = self.slots.get(self.key) ?? {
+            return ClusterGlyphRun {
+                cache_key: 0, instance_generation: 0, resolved_family: "",
+                tier: ResolvedFontTier.Primary, advance_px: 0.0, height_px: 0.0, baseline_px: 0.0, cell_columns: 0,
+            }
+        }
+        return st.instance.measure_cluster(cluster, decide_terminal_cluster_columns)
+    }
+
+    @io
+    pub fn draw_cluster(self, cluster: String) -> ClusterGlyphRun {
+        let st = self.slots.get(self.key) ?? {
+            return ClusterGlyphRun {
+                cache_key: 0, instance_generation: 0, resolved_family: "",
+                tier: ResolvedFontTier.Primary, advance_px: 0.0, height_px: 0.0, baseline_px: 0.0, cell_columns: 0,
+            }
+        }
+        return st.instance.draw_cluster(cluster, decide_terminal_cluster_columns)
+    }
+
+    @io
+    pub fn measure_text_columns(self, text: String) -> u32 {
+        let clusters = segment_graphemes(text)
+        defer clusters.destroy()
+        let mut total_cols: u32 = 0
+        let mut i: i64 = 0
+        while i < clusters.len() {
+            let cl = clusters.index_get(i)
+            let info = inspect_grapheme(cl)
+            total_cols = total_cols + decide_terminal_cluster_columns(info)
+            i = i + 1
+        }
+        return total_cols
+    }
+
+    @io
+    pub fn reconfigure_font(
+        self,
+        new_spec: FontSpec,
+        line_height: f32,
+        viewport_bounds: AccessibilityBounds,
+        padding_px: f32,
+    ) -> FontResizeNotification {
+        let mut st = self.slots.get(self.key) ?? { return FontResizeNotification {} }
+        let prev_cols = st.owner_cols
+        let prev_rows = st.owner_rows
+        let inv = st.instance.reconfigure(new_spec)
+        let gm = st.instance.grid_metrics()
+        let snapped = snap_hidpi_cell_metrics(gm.cell_w_px, gm.cell_h_px, gm.baseline_px, gm.dpi_scale, line_height)
+        let geom = derive_public_terminal_grid_geometry(viewport_bounds, snapped, padding_px)
+        let key_changed = inv.previous_key != inv.new_key
+        let resized = geom.cols != prev_cols || geom.rows != prev_rows
+        st.line_height = line_height
+        st.metrics = snapped
+        st.owner_cols = geom.cols
+        st.owner_rows = geom.rows
+        if key_changed || resized {
+            st.owner_notifications = st.owner_notifications + 1
+        }
+        let _ = self.slots.set(self.key, st)
+        return FontResizeNotification {
+            cache_key_changed: key_changed,
+            grid_resized: resized,
+            previous_key: inv.previous_key,
+            new_key: inv.new_key,
+            new_instance_generation: inv.new_instance_generation,
+            retired_cache_entries: inv.retired_cache_entries,
+            prev_cols: prev_cols,
+            prev_rows: prev_rows,
+            new_cols: geom.cols,
+            new_rows: geom.rows,
+            metrics: snapped,
+        }
+    }
+}
+
+pub struct SurfaceRowInput {
+    pub row_index: u32,
+    pub row_generation: u64,
+    pub utf8_text: String = "",
+    pub bg_rgb: u32 = DEFAULT_BG_RGB,
+    pub fg_rgb: u32 = DEFAULT_FG_RGB,
+    pub custom_glyph_cp: u32 = 0,
+    pub custom_glyph_col: u32 = 0,
+}
+
+pub struct SurfaceImageAnchor {
+    pub image_id: u32 = 0,
+    pub col: u32 = 0,
+    pub vp_row: i32 = 0,
+    pub cols_span: u32 = 0,
+    pub rows_span: u32 = 0,
+    pub tint_rgb: u32 = 0x58a6ff,
+    pub generation: u64 = 0,
+}
+
+pub struct SurfaceOverlayBand {
+    pub active: bool = false,
+    pub start_row: u32 = 0,
+    pub row_span: u32 = 1,
+    pub bg_rgb: u32 = 0x1f2937,
+    pub generation: u64 = 0,
+}
+
+pub struct TerminalSurfaceFrameInput {
+    pub session_generation: u64 = 1,
+    pub cols: u32 = 80,
+    pub rows: u32 = 24,
+    pub scroll_delta_rows: i32 = 0,
+    pub cursor_visible: bool = true,
+    pub cursor_col: u32 = 0,
+    pub cursor_row: u32 = 0,
+    pub cursor_rgb: u32 = DEFAULT_CURSOR_RGB,
+    pub has_selection: bool = false,
+    pub sel_start_row: u32 = 0,
+    pub sel_end_row: u32 = 0,
+    pub sel_rgb: u32 = 0x264f78,
+    pub overlay: SurfaceOverlayBand = SurfaceOverlayBand {},
+    pub image_anchor: Option[SurfaceImageAnchor] = None,
+    pub visible_rows: Vec[SurfaceRowInput],
+    pub submit_mono_ns: u64 = 0,
+    pub observed_present_ns: u64 = 0,
+}
+
+pub struct VisibleRowSemanticSlice {
+    pub row_index: u32,
+    pub stable_key: String,
+    pub utf8_text: String,
+    pub bounds_in_surface: AccessibilityBounds,
+    pub has_cursor: bool = false,
+    pub has_selection: bool = false,
+}
+
+pub struct TerminalPresentResult {
+    pub frame_produced: bool = false,
+    pub receipt: Option[FrameReceipt] = None,
+    pub visible_semantics: Vec[VisibleRowSemanticSlice],
+}
+
+impl TerminalPresentResult {
+    pub fn destroy(self) -> void {
+        self.visible_semantics.destroy()
+    }
+}
+
+struct TerminalPublicSurfaceState {
+    surface: BoundedSurfacePresenter,
+    closed: bool = false,
+    visible: bool = true,
+    width_px: u32 = 640,
+    height_px: u32 = 408,
+    dpi_scale: f32 = 1.0,
+    padding_px: f32 = 0.0,
+    metrics: MonospaceCellMetrics = MonospaceCellMetrics {},
+    last_session_gen: u64 = 0,
+    last_font_key: FontCacheKey = 0,
+    last_cols: u32 = 0,
+    last_rows: u32 = 0,
+    presented_row_gens: Vec[u64],
+    prev_cursor_visible: bool = false,
+    prev_cursor_col: u32 = 0,
+    prev_cursor_row: u32 = 0,
+    prev_has_sel: bool = false,
+    prev_sel_sr: u32 = 0,
+    prev_sel_er: u32 = 0,
+    prev_overlay_active: bool = false,
+    prev_overlay_sr: u32 = 0,
+    prev_overlay_span: u32 = 0,
+    prev_overlay_gen: u64 = 0,
+    prev_image_active: bool = false,
+    prev_image_vp_row: i32 = 0,
+    prev_image_rows_span: u32 = 0,
+    prev_image_gen: u64 = 0,
+    frames_emitted: u64 = 0,
+    hidden_skips: u64 = 0,
+}
+
+pub struct TerminalPublicSurfacePresenter {
+    slots: SlotMap[TerminalPublicSurfaceState],
+    key: SlotKey,
+}
+
+fn push_filled_rect(
+    rects: Vec[DamageRectPx],
+    pixels: Vec[u32],
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    rgba8: u32,
+) -> void {
+    if w == 0 || h == 0 { return }
+    rects.push(DamageRectPx { x: x, y: y, width: w, height: h })
+    let count = builtin.lossy_to[i64](w) * builtin.lossy_to[i64](h)
+    let mut i: i64 = 0
+    while i < count {
+        pixels.push(rgba8)
+        i = i + 1
+    }
+}
+
+@io
+fn paint_row_into_damage(
+    rects: Vec[DamageRectPx],
+    pixels: Vec[u32],
+    row_in: SurfaceRowInput,
+    cols: u32,
+    cw: u32,
+    ch: u32,
+    pad_u: u32,
+    dpi_scale: f32,
+    has_sel: bool,
+    sel_rgb: u32,
+    has_overlay: bool,
+    overlay_rgb: u32,
+) -> void {
+    let y = pad_u + row_in.row_index * ch
+    let row_w = cols * cw
+    let eff_bg = if has_overlay {
+        overlay_rgb
+    } else if has_sel {
+        sel_rgb
+    } else {
+        row_in.bg_rgb
+    }
+    let base_rgba = pack_rgba8_opaque(eff_bg)
+    let glyph_accent_rgba = pack_rgba8_opaque(row_in.fg_rgb)
+    let has_text = byte_len(row_in.utf8_text) > 0
+
+    rects.push(DamageRectPx { x: pad_u, y: y, width: row_w, height: ch })
+    let mut py: u32 = 0
+    while py < ch {
+        let glyph_band = has_text && py >= (ch / 4) && py < ((ch * 3) / 4)
+        let mut px: u32 = 0
+        while px < row_w {
+            let cell_idx = px / cw
+            let in_text_cols = glyph_band && (cell_idx as i64) < byte_len(row_in.utf8_text) && ((px % cw) >= 1 && (px % cw) + 1 < cw)
+            pixels.push(if in_text_cols { glyph_accent_rgba } else { base_rgba })
+            px = px + 1
+        }
+        py = py + 1
+    }
+
+    if row_in.custom_glyph_cp != 0 && is_custom_drawn_glyph(row_in.custom_glyph_cp) && row_in.custom_glyph_col < cols {
+        if let Some(cg_px) = rasterize_custom_glyph_rgba8_rect(
+            row_in.custom_glyph_cp, cw, ch, dpi_scale, row_in.fg_rgb, eff_bg,
+        ) {
+            rects.push(DamageRectPx {
+                x: pad_u + row_in.custom_glyph_col * cw,
+                y: y,
+                width: cw,
+                height: ch,
+            })
+            let mut k: i64 = 0
+            while k < cg_px.len() {
+                pixels.push(cg_px.index_get(k))
+                k = k + 1
+            }
+            cg_px.destroy()
+        }
+    }
+}
+
+impl TerminalPublicSurfacePresenter {
+    @io
+    pub fn create(
+        width_px: u32,
+        height_px: u32,
+        dpi_scale: f32,
+        padding_px: f32,
+        metrics: MonospaceCellMetrics,
+        caps: SurfaceBackendCaps,
+    ) -> Result[TerminalPublicSurfacePresenter, HybridError] {
+        let surf = BoundedSurfacePresenter.create(width_px, height_px, dpi_scale, caps)?
+        let slots = SlotMap[TerminalPublicSurfaceState].with_capacity(1)
+        let key = slots.insert(TerminalPublicSurfaceState {
+            surface: surf,
+            width_px: width_px,
+            height_px: height_px,
+            dpi_scale: dpi_scale,
+            padding_px: if padding_px >= 0.0 { padding_px } else { 0.0 },
+            metrics: metrics,
+            presented_row_gens: Vec[u64].new(),
+        })
+        return Ok(TerminalPublicSurfacePresenter { slots: slots, key: key })
+    }
+
+    @io
+    pub fn close_and_destroy(self) -> void {
+        if let Some(st) = self.slots.remove(self.key) {
+            let TerminalPublicSurfaceState { surface, presented_row_gens, .. } = st
+            surface.destroy()
+            presented_row_gens.destroy()
+        }
+        let slots = self.slots
+        slots.destroy()
+    }
+
+    @io
+    pub fn mark_closed(self) -> void {
+        if let Some(mut st) = self.slots.get(self.key) {
+            st.closed = true
+            let _ = self.slots.set(self.key, st)
+        }
+    }
+
+    @io
+    pub fn set_visible(self, visible: bool) -> void {
+        if let Some(mut st) = self.slots.get(self.key) {
+            if !st.visible && visible {
+                st.surface.notify_occlusion_exposed()
+            }
+            st.visible = visible
+            let _ = self.slots.set(self.key, st)
+        }
+    }
+
+    pub fn is_visible(self) -> bool {
+        let st = self.slots.get(self.key) ?? { return false }
+        return st.visible && !st.closed
+    }
+
+    pub fn frames_emitted(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.frames_emitted
+    }
+
+    pub fn hidden_skips(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.hidden_skips
+    }
+
+    pub fn readback_count(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        if st.closed { return 0 }
+        return st.surface.readback_count()
+    }
+
+    pub fn full_color_swizzle_count(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        if st.closed { return 0 }
+        return st.surface.full_color_swizzle_count()
+    }
+
+    @io
+    pub fn notify_resize_or_scale(
+        self,
+        width_px: u32,
+        height_px: u32,
+        dpi_scale: f32,
+        metrics: MonospaceCellMetrics,
+    ) -> Result[u64, HybridError] {
+        let mut st = self.slots.get(self.key) ?? { return Err(HybridError.Inactive) }
+        if st.closed { return Err(HybridError.Inactive) }
+        let new_gen = st.surface.notify_resize_or_scale(width_px, height_px, dpi_scale)?
+        st.width_px = width_px
+        st.height_px = height_px
+        st.dpi_scale = dpi_scale
+        st.metrics = metrics
+        st.presented_row_gens.clear()
+        let _ = self.slots.set(self.key, st)
+        return Ok(new_gen)
+    }
+
+    @io
+    pub fn notify_occlusion_exposed(self) -> void {
+        if let Some(st) = self.slots.get(self.key) {
+            if !st.closed {
+                st.surface.notify_occlusion_exposed()
+            }
+        }
+    }
+
+    @io
+    pub fn notify_device_lost(self) -> void {
+        if let Some(st) = self.slots.get(self.key) {
+            if !st.closed {
+                st.surface.notify_device_lost()
+            }
+        }
+    }
+
+    @io
+    pub fn recover_device(self) -> Result[u64, HybridError] {
+        let mut st = self.slots.get(self.key) ?? { return Err(HybridError.Inactive) }
+        if st.closed { return Err(HybridError.Inactive) }
+        let g = st.surface.recover_device()?
+        st.presented_row_gens.clear()
+        let _ = self.slots.set(self.key, st)
+        return Ok(g)
+    }
+
+    @io
+    pub fn explicit_readback_for_verification(self) -> Result[Vec[u32], HybridError] {
+        let st = self.slots.get(self.key) ?? { return Err(HybridError.Inactive) }
+        if st.closed { return Err(HybridError.Inactive) }
+        return st.surface.explicit_readback_rgba8()
+    }
+
+    @io
+    pub fn present_frame(
+        self,
+        font_cache_key: FontCacheKey,
+        inp: TerminalSurfaceFrameInput,
+    ) -> Result[TerminalPresentResult, HybridError] {
+        let mut st = self.slots.get(self.key) ?? { return Err(HybridError.Inactive) }
+        if st.closed {
+            return Err(HybridError.Inactive)
+        }
+        let semantics = Vec[VisibleRowSemanticSlice].new()
+        if !st.visible {
+            st.hidden_skips = st.hidden_skips + 1
+            let _ = self.slots.set(self.key, st)
+            return Ok(TerminalPresentResult {
+                frame_produced: false,
+                receipt: None,
+                visible_semantics: semantics,
+            })
+        }
+
+        let cw: u32 = if st.metrics.cell_width_px >= 1.0 { builtin.lossy_to[u32](st.metrics.cell_width_px) } else { 8 }
+        let ch: u32 = if st.metrics.cell_height_px >= 1.0 { builtin.lossy_to[u32](st.metrics.cell_height_px) } else { 17 }
+        let pad_u: u32 = if st.padding_px >= 1.0 { builtin.lossy_to[u32](st.padding_px) } else { 0 }
+
+        let mut ri: i64 = 0
+        while ri < inp.visible_rows.len() {
+            let r_in = inp.visible_rows.index_get(ri)
+            let row_sel = inp.has_selection && r_in.row_index >= inp.sel_start_row && r_in.row_index <= inp.sel_end_row
+            let row_cur = inp.cursor_visible && r_in.row_index == inp.cursor_row
+            semantics.push(VisibleRowSemanticSlice {
+                row_index: r_in.row_index,
+                stable_key: "term-row-" + fmt_u64(inp.session_generation) + "-" + fmt_u64(r_in.row_index as u64),
+                utf8_text: r_in.utf8_text,
+                bounds_in_surface: AccessibilityBounds {
+                    x: builtin.lossy_to[f32](pad_u),
+                    y: builtin.lossy_to[f32](pad_u + r_in.row_index * ch),
+                    w: builtin.lossy_to[f32](inp.cols * cw),
+                    h: builtin.lossy_to[f32](ch),
+                },
+                has_cursor: row_cur,
+                has_selection: row_sel,
+            })
+            ri = ri + 1
+        }
+
+        let gen_or_size_changed = st.last_session_gen != inp.session_generation ||
+            st.last_font_key != font_cache_key ||
+            st.last_cols != inp.cols ||
+            st.last_rows != inp.rows ||
+            st.presented_row_gens.len() != (inp.rows as i64)
+
+        if gen_or_size_changed && st.surface.pending_full_repaint_reason() == FullRepaintReason.None {
+            st.surface.notify_occlusion_exposed()
+        }
+
+        let acq = st.surface.acquire_frame()?
+        let full_repaint = acq.required_full_repaint != FullRepaintReason.None || gen_or_size_changed
+
+        let band_y0 = pad_u
+        let band_y1 = if pad_u + inp.rows * ch <= st.height_px { pad_u + inp.rows * ch } else { st.height_px }
+        let use_ring_scroll = !full_repaint && inp.scroll_delta_rows != 0 &&
+            (if inp.scroll_delta_rows < 0 { builtin.lossy_to[u32](0 - inp.scroll_delta_rows) } else { builtin.lossy_to[u32](inp.scroll_delta_rows) }) < inp.rows
+
+        if use_ring_scroll && st.presented_row_gens.len() == (inp.rows as i64) {
+            let d = inp.scroll_delta_rows
+            if d > 0 {
+                let du = d as i64
+                let mut idx: i64 = 0
+                while idx + du < (inp.rows as i64) {
+                    let moved_gen = st.presented_row_gens.index_get(idx + du)
+                    let _ = st.presented_row_gens.set(idx, moved_gen)
+                    idx = idx + 1
+                }
+                while idx < (inp.rows as i64) {
+                    let _ = st.presented_row_gens.set(idx, 0)
+                    idx = idx + 1
+                }
+            } else {
+                let du = (0 - d) as i64
+                let mut idx: i64 = (inp.rows as i64) - 1
+                while idx >= du {
+                    let moved_gen = st.presented_row_gens.index_get(idx - du)
+                    let _ = st.presented_row_gens.set(idx, moved_gen)
+                    idx = idx - 1
+                }
+                while idx >= 0 {
+                    let _ = st.presented_row_gens.set(idx, 0)
+                    idx = idx - 1
+                }
+            }
+        } else if full_repaint {
+            st.presented_row_gens.clear()
+            let mut z: u32 = 0
+            while z < inp.rows {
+                st.presented_row_gens.push(0)
+                z = z + 1
+            }
+        }
+
+        let rects = Vec[DamageRectPx].new()
+        defer rects.destroy()
+        let pixels = Vec[u32].new()
+        defer pixels.destroy()
+        let empty_solids: Vec[u32] = Vec[u32].new()
+        defer empty_solids.destroy()
+
+        if full_repaint {
+            push_filled_rect(rects, pixels, 0, 0, st.width_px, st.height_px, pack_rgba8_opaque(DEFAULT_BG_RGB))
+        }
+
+        let scroll_d: i32 = if use_ring_scroll { inp.scroll_delta_rows } else { 0 }
+        let rows_i32 = builtin.lossy_to[i32](inp.rows)
+        let mut cursor_row_repainted = false
+        let mut row_i: i64 = 0
+        while row_i < inp.visible_rows.len() {
+            let r_in = inp.visible_rows.index_get(row_i)
+            let r_idx = r_in.row_index
+            if r_idx < inp.rows {
+                let ri32 = builtin.lossy_to[i32](r_idx)
+                let src_prev_row = ri32 + scroll_d
+                let src_in_bounds = src_prev_row >= 0 && src_prev_row < rows_i32
+                let prev_gen = st.presented_row_gens.index_get(r_idx as i64)
+                let was_sel = src_in_bounds && st.prev_has_sel &&
+                    src_prev_row >= builtin.lossy_to[i32](st.prev_sel_sr) &&
+                    src_prev_row <= builtin.lossy_to[i32](st.prev_sel_er)
+                let now_sel = inp.has_selection && r_idx >= inp.sel_start_row && r_idx <= inp.sel_end_row
+                let was_ov = src_in_bounds && st.prev_overlay_active &&
+                    src_prev_row >= builtin.lossy_to[i32](st.prev_overlay_sr) &&
+                    src_prev_row < builtin.lossy_to[i32](st.prev_overlay_sr + st.prev_overlay_span)
+                let now_ov = inp.overlay.active && r_idx >= inp.overlay.start_row && r_idx < (inp.overlay.start_row + inp.overlay.row_span)
+                let ov_dirty = (was_ov != now_ov) || (now_ov && st.prev_overlay_gen != inp.overlay.generation)
+                let img_was = src_in_bounds && st.prev_image_active &&
+                    src_prev_row >= st.prev_image_vp_row &&
+                    src_prev_row < (st.prev_image_vp_row + builtin.lossy_to[i32](st.prev_image_rows_span))
+                let mut img_now = false
+                let mut img_shifted_changed = true
+                if let Some(im) = inp.image_anchor {
+                    img_now = ri32 >= im.vp_row && ri32 < (im.vp_row + builtin.lossy_to[i32](im.rows_span))
+                    img_shifted_changed = im.generation != st.prev_image_gen || (im.vp_row + scroll_d) != st.prev_image_vp_row
+                }
+                let was_cursor_scrolled = use_ring_scroll && src_in_bounds && st.prev_cursor_visible &&
+                    src_prev_row == builtin.lossy_to[i32](st.prev_cursor_row)
+                let img_dirty = (img_was && (!img_now || img_shifted_changed)) || (img_now && img_shifted_changed)
+                let row_dirty = full_repaint || prev_gen != r_in.row_generation || (was_sel != now_sel) || ov_dirty || img_dirty || was_cursor_scrolled
+
+                if row_dirty {
+                    paint_row_into_damage(
+                        rects, pixels, r_in, inp.cols, cw, ch, pad_u, st.dpi_scale,
+                        now_sel, inp.sel_rgb, now_ov, inp.overlay.bg_rgb,
+                    )
+                    let _ = st.presented_row_gens.set(r_idx as i64, r_in.row_generation)
+                    if r_idx == inp.cursor_row {
+                        cursor_row_repainted = true
+                    }
+                }
+            }
+            row_i = row_i + 1
+        }
+
+        let cursor_moved = st.prev_cursor_visible &&
+            (!inp.cursor_visible || st.prev_cursor_col != inp.cursor_col || st.prev_cursor_row != inp.cursor_row)
+        if !full_repaint && !use_ring_scroll && cursor_moved && st.prev_cursor_col < inp.cols && st.prev_cursor_row < inp.rows {
+            let mut restore_bg = DEFAULT_BG_RGB
+            if (st.prev_cursor_row as i64) < inp.visible_rows.len() {
+                restore_bg = inp.visible_rows.index_get(st.prev_cursor_row as i64).bg_rgb
+            }
+            push_filled_rect(
+                rects,
+                pixels,
+                pad_u + st.prev_cursor_col * cw,
+                pad_u + st.prev_cursor_row * ch,
+                cw,
+                ch,
+                pack_rgba8_opaque(restore_bg),
+            )
+        }
+
+        if let Some(im) = inp.image_anchor {
+            if im.cols_span > 0 && im.rows_span > 0 && im.col < inp.cols {
+                let r0: i32 = if im.vp_row < 0 { 0 } else { im.vp_row }
+                let r1_raw: i32 = im.vp_row + builtin.lossy_to[i32](im.rows_span)
+                let r1: i32 = if r1_raw > rows_i32 { rows_i32 } else { r1_raw }
+                if r1 > r0 {
+                    let span_c = if im.col + im.cols_span <= inp.cols { im.cols_span } else { inp.cols - im.col }
+                    push_filled_rect(
+                        rects,
+                        pixels,
+                        pad_u + im.col * cw,
+                        pad_u + builtin.lossy_to[u32](r0) * ch,
+                        span_c * cw,
+                        builtin.lossy_to[u32](r1 - r0) * ch,
+                        pack_rgba8_opaque(im.tint_rgb),
+                    )
+                    if builtin.lossy_to[i32](inp.cursor_row) >= r0 && builtin.lossy_to[i32](inp.cursor_row) < r1 {
+                        cursor_row_repainted = true
+                    }
+                }
+            }
+        }
+
+        if inp.cursor_visible && inp.cursor_col < inp.cols && inp.cursor_row < inp.rows &&
+            (full_repaint || !st.prev_cursor_visible || st.prev_cursor_col != inp.cursor_col || st.prev_cursor_row != inp.cursor_row || use_ring_scroll || cursor_row_repainted) {
+            push_filled_rect(
+                rects,
+                pixels,
+                pad_u + inp.cursor_col * cw,
+                pad_u + inp.cursor_row * ch,
+                cw,
+                ch,
+                pack_rgba8_opaque(inp.cursor_rgb),
+            )
+        }
+
+        let scroll_desc = if use_ring_scroll {
+            ScrollBlitDesc {
+                delta_rows_px: inp.scroll_delta_rows * builtin.lossy_to[i32](ch),
+                band_y0: band_y0,
+                band_y1: band_y1,
+            }
+        } else {
+            ScrollBlitDesc {}
+        }
+
+        let mut rect_arr: [512]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 0, height: 0 }; 512]
+        let rtotal = rects.len()
+        let rcap: i64 = if rtotal <= 512 { rtotal } else { 512 }
+        let mut rcopy_i: i64 = 0
+        while rcopy_i < rcap {
+            rect_arr[rcopy_i] = rects.index_get(rcopy_i)
+            rcopy_i = rcopy_i + 1
+        }
+        let z_u32: u32 = 0
+        let empty_u32: []u32 = [z_u32][0..0]
+        let _ = st.surface.submit_frame(
+            acq,
+            inp.submit_mono_ns,
+            scroll_desc,
+            rect_arr[0..rcap],
+            Some(pixels),
+            empty_u32,
+        )?
+        let final_receipt = st.surface.retire_frame(acq, inp.observed_present_ns, false)?
+
+        st.last_session_gen = inp.session_generation
+        st.last_font_key = font_cache_key
+        st.last_cols = inp.cols
+        st.last_rows = inp.rows
+        st.prev_cursor_visible = inp.cursor_visible
+        st.prev_cursor_col = inp.cursor_col
+        st.prev_cursor_row = inp.cursor_row
+        st.prev_has_sel = inp.has_selection
+        st.prev_sel_sr = inp.sel_start_row
+        st.prev_sel_er = inp.sel_end_row
+        st.prev_overlay_active = inp.overlay.active
+        st.prev_overlay_sr = inp.overlay.start_row
+        st.prev_overlay_span = inp.overlay.row_span
+        st.prev_overlay_gen = inp.overlay.generation
+        match inp.image_anchor {
+            Some(im) => {
+                st.prev_image_active = true
+                st.prev_image_vp_row = im.vp_row
+                st.prev_image_rows_span = im.rows_span
+                st.prev_image_gen = im.generation
+            },
+            None => {
+                st.prev_image_active = false
+                st.prev_image_vp_row = 0
+                st.prev_image_rows_span = 0
+                st.prev_image_gen = 0
+            },
+        }
+        st.frames_emitted = st.frames_emitted + 1
+        let _ = self.slots.set(self.key, st)
+
+        return Ok(TerminalPresentResult {
+            frame_produced: true,
+            receipt: Some(final_receipt),
+            visible_semantics: semantics,
+        })
+    }
+}
+
+pub fn project_visible_semantics_to_a11y_vec(slices: Vec[VisibleRowSemanticSlice]) -> Vec[VirtualAccessNode] {
+    let nodes = Vec[VirtualAccessNode].with_capacity(slices.len())
+    let mut i: i64 = 0
+    while i < slices.len() {
+        let s = slices.index_get(i)
+        nodes.push(VirtualAccessNode {
+            stable_key: s.stable_key,
+            role: Role.Paragraph,
+            label: s.utf8_text,
+            value: if s.has_cursor { "cursor" } else if s.has_selection { "selected" } else { "" },
+            role_description: "Terminal Line",
+            bounds_in_surface: s.bounds_in_surface,
+        })
+        i = i + 1
+    }
+    return nodes
+}
+
+pub fn project_visible_semantics_to_a11y(slices: Vec[VisibleRowSemanticSlice]) -> ListItems[VirtualAccessNode] {
+    return ListItems[VirtualAccessNode] {
+        len: slices.len(),
+        at: |index: i64| -> VirtualAccessNode {
+            let s = slices.index_get(index)
+            return VirtualAccessNode {
+                stable_key: s.stable_key,
+                role: Role.Paragraph,
+                label: s.utf8_text,
+                value: if s.has_cursor { "cursor" } else if s.has_selection { "selected" } else { "" },
+                role_description: "Terminal Line",
+                bounds_in_surface: s.bounds_in_surface,
+            }
+        },
+    }
+}

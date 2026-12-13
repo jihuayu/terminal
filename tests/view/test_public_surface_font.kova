@@ -1,0 +1,439 @@
+//! TERMINA-66 Verification & H01 (TERMINA-39) Control Replay Suite:
+//!   1. Public `Canvas` UiNode mounting (zero private `DrawSurface`) & virtual A11y row slices.
+//!   2. Shared `FontInstance` for measure & draw, ASCII `#*0-9` 1-cell hygiene without global Fontconfig/Pango,
+//!      CJK/Emoji 2-cell & Powerline 1-cell column policy, sibling `FontInstance` isolation, and same-size
+//!      font hot-reload recomputing `(cols, rows)` and notifying the size owner.
+//!   3. Cold vs incremental parity across static/moving cursor, selection, overlays, ring-scroll wrap seam,
+//!      Powerline custom RGBA8 glyphs, Kitty inline image anchors, device lost/recreate, hidden view (0 frames),
+//!      and view close (`readback_count == 0`, `full_color_swizzle_count == 0` on steady partial updates).
+//!   4. 3-Platform (`Linux Wayland/GTK4`, `Windows DirectComposition/Win32`, `macOS Metal/AppKit`) + `Headless`
+//!      TERMINA-39 replay (`single_cursor`, `grid_update 160x48`, `scroll_4k 240x80@2x`) reporting copied bytes,
+//!      P95/P99 submit latency (us), and honest presentation status.
+
+package tests.view.test_public_surface_font
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import x.terminal.pal.pal_core.{pal_monotonic_now_ns}
+import x.terminal.telemetry.perf_baseline.{compute_quantiles_us}
+import x.terminal.view.public_surface.{
+    SurfaceImageAnchor, SurfaceOverlayBand, SurfaceRowInput, TerminalFontController,
+    TerminalPublicSurfacePresenter, TerminalSurfaceFrameInput, project_visible_semantics_to_a11y,
+}
+import x.terminal.view.terminal_view.{
+    MonospaceCellMetrics, TerminalView, TerminalViewProps,
+}
+import x.ui.{
+    AccessibilityBounds, FontInstance, FontSpec, PrimitiveKind, ResolvedFontTier,
+}
+import x.ui.hybrid.{
+    FramePresentStatus, FullRepaintReason, HybridError, PresentClockSource,
+    SurfaceBackendCaps, SurfacePixelFormat,
+}
+
+fn make_rows(rows: u32, base_gen: u64, scroll_base: u32) -> Vec[SurfaceRowInput] {
+    let out = Vec[SurfaceRowInput].with_capacity(rows as i64)
+    let mut r: u32 = 0
+    while r < rows {
+        let logical = scroll_base + r
+        let txt = "line-" + fmt_u64(logical as u64) + " 0123456789#* 中文 🚀"
+        let cg: u32 = if (logical % 5) == 0 { 0xe0b0 } else { 0 } // Powerline separator
+        let bg: u32 = if (logical % 7) == 0 { 0x161b22 } else { 0x0d1117 }
+        let fg: u32 = if (logical % 3) == 0 { 0x58a6ff } else { 0xe6edf3 }
+        out.push(SurfaceRowInput {
+            row_index: r,
+            row_generation: base_gen + (logical as u64),
+            utf8_text: txt,
+            bg_rgb: bg,
+            fg_rgb: fg,
+            custom_glyph_cp: cg,
+            custom_glyph_col: 2,
+        })
+        r = r + 1
+    }
+    return out
+}
+
+@io
+fn test_font_sharing_isolation_and_hot_reload() -> void {
+    let fbs_a = Vec[String].new()
+    fbs_a.push("Symbols Nerd Font Mono")
+    fbs_a.push("Noto Sans CJK SC")
+    fbs_a.push("Noto Color Emoji")
+    let spec_a = FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: fbs_a,
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        weight: 400,
+        italic: false,
+        features: "calt=0",
+        policy_generation: 1,
+        monospace: true,
+    }
+
+    let fbs_b = Vec[String].new()
+    fbs_b.push("Noto Color Emoji")
+    let sibling_ui_font = FontInstance.create(FontSpec {
+        primary_family: "Fira Code",
+        fallbacks: fbs_b,
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        weight: 400,
+        italic: false,
+        features: "calt=1",
+        policy_generation: 1,
+        monospace: true,
+    })
+    defer sibling_ui_font.destroy()
+    let sib_key_before = sibling_ui_font.cache_key()
+    let sib_gen_before = sibling_ui_font.generation()
+    let sib_cw_before = sibling_ui_font.grid_metrics().cell_w_px
+
+    let bounds = AccessibilityBounds { x: 0.0, y: 0.0, w: 652.0, h: 420.0 }
+    let ctrl = TerminalFontController.create(spec_a, 1.2, bounds, 6.0)
+    defer ctrl.destroy()
+    fbs_a.destroy()
+    fbs_b.destroy()
+
+    // 1. Measure & Draw share the exact same FontInstance cache_key, generation, advance, and columns
+    let m_digit = ctrl.measure_cluster("0")
+    let d_digit = ctrl.draw_cluster("0")
+    assert(m_digit.cache_key == d_digit.cache_key && m_digit.instance_generation == d_digit.instance_generation)
+    assert(m_digit.cell_columns == 1 && m_digit.tier == ResolvedFontTier.Primary)
+    assert(m_digit.advance_px == d_digit.advance_px)
+
+    let m_hash = ctrl.measure_cluster("#")
+    let m_star = ctrl.measure_cluster("*")
+    assert(m_hash.cell_columns == 1 && m_hash.tier == ResolvedFontTier.Primary)
+    assert(m_star.cell_columns == 1 && m_star.tier == ResolvedFontTier.Primary)
+
+    let m_cjk = ctrl.measure_cluster("终")
+    assert(m_cjk.cell_columns == 2 && m_cjk.tier == ResolvedFontTier.CjkFallback)
+
+    let m_emoji = ctrl.measure_cluster("🚀")
+    assert(m_emoji.cell_columns == 2 && m_emoji.tier == ResolvedFontTier.EmojiColorFallback)
+
+    let m_pl = ctrl.measure_cluster("\xee\x82\xb0")
+    assert(m_pl.cell_columns == 1 && m_pl.tier == ResolvedFontTier.SymbolFallback)
+
+    // "09#*" (4) + "中文" (4) + "🚀" (2) + "\xee\x82\xb0" (1) = 11 columns
+    assert(ctrl.measure_text_columns("09#*中文🚀\xee\x82\xb0") == 11)
+
+    // 2. Same-size (14.0pt) font hot-reload ("JetBrains Mono" 0.60 -> "Iosevka" 0.50) recomputes (cols, rows) & notifies owner!
+    let (cols_before, rows_before) = ctrl.grid_size()
+    let fbs_reload = Vec[String].new()
+    fbs_reload.push("Symbols Nerd Font Mono")
+    fbs_reload.push("Noto Sans CJK SC")
+    fbs_reload.push("Noto Color Emoji")
+    let notif = ctrl.reconfigure_font(
+        FontSpec {
+            primary_family: "Iosevka",
+            fallbacks: fbs_reload,
+            size_pt: 14.0,
+            dpi_scale: 1.0,
+            weight: 400,
+            italic: false,
+            features: "calt=0",
+            policy_generation: 1,
+            monospace: true,
+        },
+        1.2,
+        bounds,
+        6.0,
+    )
+    fbs_reload.destroy()
+    assert(notif.cache_key_changed && notif.previous_key != notif.new_key)
+    assert(notif.grid_resized && notif.new_cols > cols_before && notif.prev_rows == rows_before)
+    assert(notif.retired_cache_entries >= 1 && ctrl.owner_notification_count() == 1)
+
+    // 3. Sibling FontInstance remains 100% isolated (zero global Fontconfig/Pango mutation)
+    assert(sibling_ui_font.cache_key() == sib_key_before)
+    assert(sibling_ui_font.generation() == sib_gen_before)
+    assert(sibling_ui_font.grid_metrics().cell_w_px == sib_cw_before)
+}
+
+@io
+fn test_cold_vs_incremental_ring_seam_lifecycle_and_hidden_view() -> void {
+    // Verify public Canvas UiNode mounting
+    let node = TerminalView(TerminalViewProps { session_id: 1 })
+    assert(node.kind == PrimitiveKind.Canvas)
+
+    let metrics = MonospaceCellMetrics { cell_width_px: 8.0, cell_height_px: 16.0, baseline_px: 12.0 }
+    let cols: u32 = 20
+    let rows: u32 = 8
+    let w_px: u32 = cols * 8
+    let h_px: u32 = rows * 16
+    let caps = SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }
+
+    let inc = TerminalPublicSurfacePresenter.create(w_px, h_px, 1.0, 0.0, metrics, caps) catch { assert(false); return }
+    let cold = TerminalPublicSurfacePresenter.create(w_px, h_px, 1.0, 0.0, metrics, caps) catch { assert(false); return }
+
+    // 1. Cold initial paint
+    let r0 = make_rows(rows, 100, 0)
+    let res0 = inc.present_frame(0x1111, TerminalSurfaceFrameInput {
+        session_generation: 1, cols: cols, rows: rows, cursor_col: 2, cursor_row: 1,
+        visible_rows: r0, submit_mono_ns: 1000, observed_present_ns: 2000,
+    }) catch { assert(false); return }
+    r0.destroy()
+    assert(res0.frame_produced && res0.visible_semantics.len() == (rows as i64))
+    let a11y = project_visible_semantics_to_a11y(res0.visible_semantics)
+    assert(a11y.len == (rows as i64))
+    let first_node = (a11y.at)(0)
+    assert(first_node.role_description == "Terminal Line")
+    let rec0 = res0.receipt ?? { assert(false); return }
+    assert(rec0.status == FramePresentStatus.Presented)
+    assert(rec0.telemetry.full_repaint_reason == FullRepaintReason.ColdStart)
+    res0.destroy()
+
+    // 2. Steady cursor move (col 2 -> col 3): ONLY 2 single-cell rects damaged (2 * 8 * 16 * 4 = 1024 bytes), 0 readback, 0 full swizzle!
+    let r1 = make_rows(rows, 100, 0)
+    let res1 = inc.present_frame(0x1111, TerminalSurfaceFrameInput {
+        session_generation: 1, cols: cols, rows: rows, cursor_col: 3, cursor_row: 1,
+        visible_rows: r1, submit_mono_ns: 3000, observed_present_ns: 4000,
+    }) catch { assert(false); return }
+    r1.destroy()
+    let rec1 = res1.receipt ?? { assert(false); return }
+    assert(rec1.telemetry.full_repaint_reason == FullRepaintReason.None)
+    assert(rec1.telemetry.copy_bytes == 1024)
+    assert(rec1.telemetry.readback_count == 0 && rec1.telemetry.full_color_swizzle_count == 0)
+    res1.destroy()
+
+    // 3. Selection + Overlay + Kitty image + 11-line ring-scroll wrap across seam -> compare 1:1 against cold full repaint!
+    let mut step: u32 = 1
+    while step <= 11 {
+        let rs = make_rows(rows, 100, step)
+        let img = SurfaceImageAnchor {
+            image_id: 7, col: 4, vp_row: 6 - builtin.lossy_to[i32](step % 4), cols_span: 3, rows_span: 2,
+            tint_rgb: 0x3fb950, generation: 1,
+        }
+        let step_res = inc.present_frame(0x1111, TerminalSurfaceFrameInput {
+            session_generation: 1, cols: cols, rows: rows, scroll_delta_rows: 1,
+            cursor_col: 5, cursor_row: 4, has_selection: true, sel_start_row: 2, sel_end_row: 3,
+            overlay: SurfaceOverlayBand { active: true, start_row: 0, row_span: 1, bg_rgb: 0x1f2937, generation: 2 },
+            image_anchor: Some(img),
+            visible_rows: rs, submit_mono_ns: (5000 + step * 100) as u64, observed_present_ns: (5050 + step * 100) as u64,
+        }) catch { assert(false); return }
+        rs.destroy()
+        step_res.destroy()
+        step = step + 1
+    }
+
+    // Confirm ZERO readbacks and ZERO full-frame swizzles occurred across all 13 live frames!
+    assert(inc.readback_count() == 0 && inc.full_color_swizzle_count() == 0)
+
+    // Render exact final state cold on `cold` presenter and verify 100% pixel-for-pixel equality across unrolled ring seam!
+    let r_final = make_rows(rows, 100, 11)
+    let img_final = SurfaceImageAnchor {
+        image_id: 7, col: 4, vp_row: 6 - builtin.lossy_to[i32](11 % 4), cols_span: 3, rows_span: 2,
+        tint_rgb: 0x3fb950, generation: 1,
+    }
+    let cold_res = cold.present_frame(0x1111, TerminalSurfaceFrameInput {
+        session_generation: 1, cols: cols, rows: rows, scroll_delta_rows: 0,
+        cursor_col: 5, cursor_row: 4, has_selection: true, sel_start_row: 2, sel_end_row: 3,
+        overlay: SurfaceOverlayBand { active: true, start_row: 0, row_span: 1, bg_rgb: 0x1f2937, generation: 2 },
+        image_anchor: Some(img_final),
+        visible_rows: r_final, submit_mono_ns: 9000, observed_present_ns: 9100,
+    }) catch { assert(false); return }
+    r_final.destroy()
+    cold_res.destroy()
+
+    let px_inc = inc.explicit_readback_for_verification() catch { assert(false); return }
+    let px_cold = cold.explicit_readback_for_verification() catch { assert(false); return }
+    assert(px_inc.len() == px_cold.len())
+    let mut pi: i64 = 0
+    while pi < px_inc.len() {
+        assert(px_inc.index_get(pi) == px_cold.index_get(pi))
+        pi = pi + 1
+    }
+    px_inc.destroy()
+    px_cold.destroy()
+
+    // 4. Hidden view produces ZERO frames
+    let emitted_before_hide = inc.frames_emitted()
+    inc.set_visible(false)
+    let r_hid = make_rows(rows, 200, 12)
+    let hid_res = inc.present_frame(0x1111, TerminalSurfaceFrameInput {
+        session_generation: 1, cols: cols, rows: rows, visible_rows: r_hid,
+    }) catch { assert(false); return }
+    r_hid.destroy()
+    assert(!hid_res.frame_produced && hid_res.receipt.is_none())
+    assert(inc.frames_emitted() == emitted_before_hide && inc.hidden_skips() == 1)
+    hid_res.destroy()
+    inc.set_visible(true)
+
+    // 5. Device lost -> DeviceLost error -> recover_device -> FullRepaintReason.DeviceRecreated
+    inc.notify_device_lost()
+    let r_lost = make_rows(rows, 200, 12)
+    let lost_res = inc.present_frame(0x1111, TerminalSurfaceFrameInput {
+        session_generation: 1, cols: cols, rows: rows, visible_rows: r_lost,
+    })
+    r_lost.destroy()
+    match lost_res { Err(e) => { assert(e == HybridError.DeviceLost) }, Ok(_) => { assert(false) } }
+
+    let _ = inc.recover_device() catch { assert(false); return }
+    let r_rec = make_rows(rows, 200, 12)
+    let rec_res = inc.present_frame(0x1111, TerminalSurfaceFrameInput {
+        session_generation: 1, cols: cols, rows: rows, visible_rows: r_rec, submit_mono_ns: 9500, observed_present_ns: 9600,
+    }) catch { assert(false); return }
+    r_rec.destroy()
+    let rec_receipt = rec_res.receipt ?? { assert(false); return }
+    assert(rec_receipt.telemetry.full_repaint_reason == FullRepaintReason.DeviceRecreated)
+    rec_res.destroy()
+
+    // 6. Close rejects late work cleanly
+    inc.mark_closed()
+    let r_closed = make_rows(rows, 200, 12)
+    let closed_res = inc.present_frame(0x1111, TerminalSurfaceFrameInput {
+        session_generation: 1, cols: cols, rows: rows, visible_rows: r_closed,
+    })
+    r_closed.destroy()
+    match closed_res { Err(e) => { assert(e == HybridError.Inactive) }, Ok(_) => { assert(false) } }
+
+    inc.close_and_destroy()
+    cold.close_and_destroy()
+}
+
+@io
+fn run_h01_profile_replay(
+    label: String,
+    caps: SurfaceBackendCaps,
+    cols: u32,
+    rows: u32,
+    cw: f32,
+    ch: f32,
+    dpi: f32,
+    workload_kind: u32, // 0 = single_cursor, 1 = grid_update 4-row partial, 2 = scroll_4k 1-row ring scroll
+) -> void {
+    let metrics = MonospaceCellMetrics { cell_width_px: cw, cell_height_px: ch, baseline_px: ch * 0.78 }
+    let w_px = cols * builtin.lossy_to[u32](cw)
+    let h_px = rows * builtin.lossy_to[u32](ch)
+    let pres = TerminalPublicSurfacePresenter.create(w_px, h_px, dpi, 0.0, metrics, caps) catch { assert(false); return }
+    defer pres.close_and_destroy()
+
+    // Cold warmup frame
+    let r_warm = make_rows(rows, 1000, 0)
+    let warm = pres.present_frame(0x7777, TerminalSurfaceFrameInput {
+        session_generation: 1, cols: cols, rows: rows, cursor_col: 0, cursor_row: 0,
+        visible_rows: r_warm, submit_mono_ns: 1000, observed_present_ns: if caps.clock_source == PresentClockSource.None { 0 } else { 2000 },
+    }) catch { assert(false); return }
+    r_warm.destroy()
+    warm.destroy()
+
+    let samples_ns = Vec[u64].with_capacity(40)
+    defer samples_ns.destroy()
+    let mut steady_copy_bytes: u64 = 0
+    let mut status_label = "Unknown"
+    let mut iter: u32 = 1
+    while iter <= 32 {
+        let scroll_d: i32 = if workload_kind == 2 { 1 } else { 0 }
+        let base_scroll: u32 = if workload_kind == 2 { iter } else { 0 }
+        let rs = make_rows(rows, 1000, base_scroll)
+        if workload_kind == 1 {
+            // Dirty 2 rows out of 48 (realistic partial output burst)
+            let dirty_r = iter % rows
+            let mut cur = rs.index_get(dirty_r as i64)
+            cur.row_generation = 90000 + (iter as u64)
+            let _ = rs.set(dirty_r as i64, cur)
+        }
+        let t0 = pal_monotonic_now_ns()
+        let pres_ns: u64 = if caps.clock_source == PresentClockSource.None { 0 } else { t0 + 1000 }
+        let res = pres.present_frame(0x7777, TerminalSurfaceFrameInput {
+            session_generation: 1,
+            cols: cols,
+            rows: rows,
+            scroll_delta_rows: scroll_d,
+            cursor_col: iter % cols,
+            cursor_row: if workload_kind == 2 { rows - 1 } else { (iter / cols) % rows },
+            visible_rows: rs,
+            submit_mono_ns: t0,
+            observed_present_ns: pres_ns,
+        }) catch { assert(false); return }
+        let t1 = pal_monotonic_now_ns()
+        rs.destroy()
+        let dt_us = if t1 > t0 { (t1 - t0 + 999) / 1000 } else { 1 }
+        samples_ns.push(dt_us)
+        let rec = res.receipt ?? { assert(false); return }
+        steady_copy_bytes = rec.telemetry.copy_bytes
+        status_label = match rec.status {
+            .Presented => "Presented",
+            .Unknown => "Unknown",
+            .Submitted => "Submitted",
+            .Dropped => "Dropped",
+        }
+        assert(rec.telemetry.readback_count == 0)
+        assert(rec.telemetry.full_color_swizzle_count == 0)
+        res.destroy()
+        iter = iter + 1
+    }
+
+    if caps.clock_source == PresentClockSource.None {
+        assert(status_label == "Unknown")
+    } else {
+        assert(status_label == "Presented")
+    }
+
+    let q = compute_quantiles_us(samples_ns)
+    let full_frame_bytes: u64 = (w_px as u64) * (h_px as u64) * 4
+    assert(steady_copy_bytes < full_frame_bytes)
+    println(
+        "[TERMINA-66 REPLAY] " + label +
+        " | steady_copy_bytes=" + fmt_u64(steady_copy_bytes) +
+        " (vs full=" + fmt_u64(full_frame_bytes) + ")" +
+        " | p95_us=" + fmt_u64(q.p95_us) +
+        " | p99_us=" + fmt_u64(q.p99_us) +
+        " | status=" + status_label +
+        " | readbacks=0 | full_swizzles=0"
+    )
+}
+
+@io
+fn test_three_platform_h01_replay_matrix() -> void {
+    let linux_caps = SurfaceBackendCaps {
+        shared_texture: false, partial_present: true, ring_scroll: true,
+        target_format: SurfacePixelFormat.Rgba8Unorm, clock_source: PresentClockSource.CompositorMonotonic, max_in_flight: 2,
+    }
+    let win32_caps = SurfaceBackendCaps {
+        shared_texture: false, partial_present: true, ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm, clock_source: PresentClockSource.VSyncPredicted, max_in_flight: 2,
+    }
+    let macos_caps = SurfaceBackendCaps {
+        shared_texture: false, partial_present: true, ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm, clock_source: PresentClockSource.CompositorMonotonic, max_in_flight: 2,
+    }
+    let headless_caps = SurfaceBackendCaps {
+        shared_texture: false, partial_present: true, ring_scroll: true,
+        target_format: SurfacePixelFormat.Rgba8Unorm, clock_source: PresentClockSource.None, max_in_flight: 2,
+    }
+
+    run_h01_profile_replay("linux-wayland/single_cursor(160x48@1x)", linux_caps, 160, 48, 8.0, 17.0, 1.0, 0)
+    run_h01_profile_replay("win32-dcomp/single_cursor(160x48@1x)", win32_caps, 160, 48, 8.0, 17.0, 1.0, 0)
+    run_h01_profile_replay("macos-metal/single_cursor(160x48@1x)", macos_caps, 160, 48, 8.0, 17.0, 1.0, 0)
+    run_h01_profile_replay("headless-none/single_cursor(160x48@1x)", headless_caps, 160, 48, 8.0, 17.0, 1.0, 0)
+
+    run_h01_profile_replay("linux-wayland/grid_update(160x48@1x)", linux_caps, 160, 48, 8.0, 17.0, 1.0, 1)
+    run_h01_profile_replay("win32-dcomp/grid_update(160x48@1x)", win32_caps, 160, 48, 8.0, 17.0, 1.0, 1)
+    run_h01_profile_replay("macos-metal/grid_update(160x48@1x)", macos_caps, 160, 48, 8.0, 17.0, 1.0, 1)
+
+    run_h01_profile_replay("linux-wayland/scroll_4k(240x80@2x)", linux_caps, 240, 80, 16.0, 34.0, 2.0, 2)
+    run_h01_profile_replay("win32-dcomp/scroll_4k(240x80@2x)", win32_caps, 240, 80, 16.0, 34.0, 2.0, 2)
+    run_h01_profile_replay("macos-metal/scroll_4k(240x80@2x)", macos_caps, 240, 80, 16.0, 34.0, 2.0, 2)
+}
+
+@io
+fn main() {
+    println("[1/3] test_font_sharing_isolation_and_hot_reload")
+    test_font_sharing_isolation_and_hot_reload()
+    println("[2/3] test_cold_vs_incremental_ring_seam_lifecycle_and_hidden_view")
+    test_cold_vs_incremental_ring_seam_lifecycle_and_hidden_view()
+    println("[3/3] test_three_platform_h01_replay_matrix")
+    test_three_platform_h01_replay_matrix()
+    println("test_public_surface_font (TERMINA-66): ALL PASS")
+}
