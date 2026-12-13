@@ -23,7 +23,6 @@ import x.ui.{
     Row, RowProps, Rx, Style, Text, TextProps, UiChildren, UiNode, VirtualList, VirtualListProps,
 }
 
-import x.terminal.pal.clipboard_pal.{pal_clipboard_get_utf8, pal_clipboard_set_utf8}
 
 
 pub const CMD_FALLBACK_NONE: u32 = 0
@@ -776,6 +775,8 @@ pub struct CmdEditorRuntimeObj {
     pub redo_len: usize,
     pub history_ptr: usize,
     pub history_len: usize,
+    pub last_copied: RawBuf,
+    pub pending_clip_action: u32,
 }
 
 @no_alloc
@@ -1004,6 +1005,8 @@ pub fn cmd_editor_runtime_create_obj() -> usize {
             redo_len: 0,
             history_ptr: hist_p,
             history_len: 0,
+            last_copied: RawBuf.empty(),
+            pending_clip_action: 0,
         })
     }
     return p
@@ -1014,6 +1017,8 @@ pub fn cmd_editor_runtime_destroy_obj(p: usize) -> void {
     if p == 0 { return }
     let ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
     let old_buf = ed.buffer
+    let old_copied = ed.last_copied
+    raw_buf_wipe_and_destroy(old_copied)
     let undo_ptr = ed.undo_ptr
     let undo_len = ed.undo_len
     let redo_ptr = ed.redo_ptr
@@ -1448,10 +1453,12 @@ pub fn cmd_editor_runtime_handle_key_obj(
                 return CMD_ED_ACT_UPDATED
             }
         }
-        if low == 120 { // Ctrl/Cmd + X -> Cut selection to OS clipboard
+        if low == 120 { // Ctrl/Cmd + X -> Cut selection to pure host transfer buffer
             if raw_has_sel(ed) {
                 let (a, b) = raw_sel_bounds(ed)
-                let _ = unsafe { pal_clipboard_set_utf8(ed.buffer.ptr.wrapping_add(a), b - a) }
+                ed.last_copied.clear()
+                let _ = ed.last_copied.set_bytes(ed.buffer.ptr.wrapping_add(a), b - a)
+                ed.pending_clip_action = 1
                 ed = raw_push_undo(ed)
                 ed = raw_delete_sel(ed)
                 unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
@@ -1461,7 +1468,10 @@ pub fn cmd_editor_runtime_handle_key_obj(
         if low == 99 { // Ctrl/Cmd + C -> Copy selection if non-empty, else Raw Ctrl+C fallback!
             if raw_has_sel(ed) {
                 let (a, b) = raw_sel_bounds(ed)
-                let _ = unsafe { pal_clipboard_set_utf8(ed.buffer.ptr.wrapping_add(a), b - a) }
+                ed.last_copied.clear()
+                let _ = ed.last_copied.set_bytes(ed.buffer.ptr.wrapping_add(a), b - a)
+                ed.pending_clip_action = 1
+                unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
                 return CMD_ED_ACT_UPDATED
             }
             if ctrl {
@@ -1489,26 +1499,9 @@ pub fn cmd_editor_runtime_handle_key_obj(
             }
             return CMD_ED_ACT_UPDATED
         }
-        if low == 118 { // Ctrl/Cmd + V -> Paste from OS clipboard
-            let need = unsafe { pal_clipboard_get_utf8(0, 0) }
-            if need > 0 {
-                let raw_len = builtin.bitcast[usize](need)
-                let tmp = unsafe { kova_pty_pal_calloc(raw_len + 1, 1) }
-                if tmp != 0 {
-                    let got = unsafe { pal_clipboard_get_utf8(tmp, raw_len) }
-                    if got > 0 {
-                        ed = raw_push_undo(ed)
-                        if raw_has_sel(ed) {
-                            let (a, b) = raw_sel_bounds(ed)
-                            ed = raw_replace_range(ed, a, b, tmp, builtin.bitcast[usize](got))
-                        } else {
-                            ed = raw_replace_range(ed, ed.caret, ed.caret, tmp, builtin.bitcast[usize](got))
-                        }
-                        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
-                    }
-                    unsafe { kova_pty_pal_free(tmp) }
-                }
-            }
+        if low == 118 { // Ctrl/Cmd + V -> Request async host paste into command editor
+            ed.pending_clip_action = 2
+            unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
             return CMD_ED_ACT_UPDATED
         }
     }
@@ -1740,4 +1733,41 @@ pub fn BlockTerminalWorkbench(props: BlockWorkbenchProps) -> UiNode {
             raw_surface,
         ]),
     })
+}
+
+@io
+pub fn cmd_editor_runtime_paste_utf8_obj(p: usize, utf8_ptr: usize, utf8_len: usize) -> bool {
+    if p == 0 { return false }
+    let mut ed = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0) }
+    ed.pending_clip_action = 0
+    if !ed.enabled || utf8_ptr == 0 || utf8_len == 0 {
+        unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+        return false
+    }
+    ed = raw_push_undo(ed)
+    if raw_has_sel(ed) {
+        let (a, b) = raw_sel_bounds(ed)
+        ed = raw_replace_range(ed, a, b, utf8_ptr, utf8_len)
+    } else {
+        ed = raw_replace_range(ed, ed.caret, ed.caret, utf8_ptr, utf8_len)
+    }
+    unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](p), 0, ed) }
+    return true
+}
+
+@io
+pub fn cmd_editor_runtime_paste_str_obj(p: usize, text: String) -> bool {
+    let n = byte_len(text)
+    if p == 0 || n <= 0 { return false }
+    let raw_len = builtin.bitcast[usize](n)
+    let tmp = unsafe { kova_pty_pal_calloc(raw_len, 1) }
+    if tmp == 0 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](tmp), i, builtin.truncate[u8](byte_at(text, i))) }
+        i = i + 1
+    }
+    let ok = cmd_editor_runtime_paste_utf8_obj(p, tmp, raw_len)
+    unsafe { kova_pty_pal_free(tmp) }
+    return ok
 }

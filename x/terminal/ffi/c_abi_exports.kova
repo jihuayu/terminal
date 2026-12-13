@@ -47,6 +47,7 @@ import x.terminal.core.grapheme_table.{
     append_cell_utf8, grapheme_table_count,
 }
 import x.terminal.core.input_encoder.{
+    KEY_EVENT_PRESS, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT, KITTY_MOD_SUPER,
     KittyKeyInput, encode_fine_mouse_sequence, encode_kitty_or_legacy_key,
     encode_owner_key_sequence, osc52_base64_decode,
 }
@@ -135,8 +136,8 @@ import x.terminal.workbench.command_editor_blocks.{
     cmd_editor_runtime_add_history_obj, cmd_editor_runtime_click_obj,
     cmd_editor_runtime_create_obj, cmd_editor_runtime_destroy_obj,
     cmd_editor_runtime_get_ghost_obj, cmd_editor_runtime_handle_key_obj,
-    cmd_editor_runtime_insert_obj, cmd_editor_runtime_snapshot_obj,
-    cmd_editor_runtime_sync_obj,
+    cmd_editor_runtime_insert_obj, cmd_editor_runtime_paste_utf8_obj,
+    cmd_editor_runtime_snapshot_obj, cmd_editor_runtime_sync_obj,
 }
 import x.terminal.workbench.config.{
     TerminalConfig, clone_terminal_config, default_terminal_config, parse_terminal_config_toml,
@@ -153,7 +154,7 @@ import x.terminal.workbench.split_tabs_workbench.{
 }
 import x.terminal.view.decorations.{QuickHintEntryC}
 import x.terminal.workbench.vi_hints_mode.{
-    QuickHintsStateObj, ViCopyStateObj,
+    HINT_ACT_COPIED, QuickHintsStateObj, VI_ACT_YANKED, ViCopyStateObj,
     quick_hints_create_obj, quick_hints_destroy_obj, quick_hints_exit_obj,
     quick_hints_handle_key_obj, quick_hints_scan_viewport_obj,
     vi_copy_create_obj, vi_copy_destroy_obj, vi_copy_enter_obj, vi_copy_exit_obj,
@@ -276,49 +277,28 @@ pub fn kova_vt_session_encode_key(
 ) -> usize {
     if session == 0 { return 0 }
     let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
-    let mut seq = RawBuf.empty()
     let shift = (modifiers & 0x01) != 0
     let ctrl = (modifiers & 0x02) != 0
     let alt = (modifiers & 0x04) != 0
-
-    if ctrl && ((key_code >= 97 && key_code <= 122) || (key_code >= 65 && key_code <= 90)) {
-        if alt { let _ = seq.push_u8(0x1b) }
-        let _ = seq.push_u8(builtin.truncate[u8](key_code & 0x1f))
-    } else if key_code == 0x110000 {
-        if alt { let _ = seq.push_u8(0x1b) }
-        let _ = seq.push_u8(13)
-    } else if key_code == 0x110001 {
-        if shift { let _ = seq.append_lit("\x1b[Z") } else { let _ = seq.push_u8(9) }
-    } else if key_code == 0x110002 {
-        let _ = seq.push_u8(0x1b)
-    } else if key_code == 0x110003 {
-        if alt { let _ = seq.push_u8(0x1b) }
-        let _ = seq.push_u8(0x7f)
-    } else if key_code >= 0x11000a && key_code <= 0x11000d {
-        let letter: u8 = if key_code == 0x11000a { 68 } // D
-            else if key_code == 0x11000b { 67 }         // C
-            else if key_code == 0x11000c { 65 }         // A
-            else { 66 }                                 // B
-        let mod_param: u64 = 1 + (if shift { 1 } else { 0 }) + (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 })
-        if mod_param > 1 {
-            let _ = seq.append_lit("\x1b[1;")
-            seq.append_u64_dec(mod_param)
-            let _ = seq.push_u8(letter)
-        } else {
-            if s.app_cursor_keys { let _ = seq.append_lit("\x1bO") } else { let _ = seq.append_lit("\x1b[") }
-            let _ = seq.push_u8(letter)
-        }
-    } else if key_code < 0x110000 {
-        if alt { let _ = seq.push_u8(0x1b) }
-        let _ = seq.append_utf8_cp(key_code)
-    }
-
-    let n = seq.len
-    if out_bytes != 0 && buf_cap >= n && n > 0 {
-        unsafe { let _ = memcpy(out_bytes, seq.ptr, n) }
-    }
-    seq.destroy()
-    return n
+    let super_m = (modifiers & 0x08) != 0
+    let kitty_mods: u8 =
+        (if shift { KITTY_MOD_SHIFT } else { 0 }) |
+        (if alt { KITTY_MOD_ALT } else { 0 }) |
+        (if ctrl { KITTY_MOD_CTRL } else { 0 }) |
+        (if super_m { KITTY_MOD_SUPER } else { 0 })
+    let flags = vt_session_active_kitty_kbd_flags(s)
+    let mok = vt_session_active_modify_other_keys(s)
+    let seq = encode_kitty_or_legacy_key(
+        flags,
+        mok,
+        s.app_cursor_keys,
+        KittyKeyInput {
+            key_code: key_code,
+            modifiers: kitty_mods,
+            event_type: KEY_EVENT_PRESS,
+        },
+    )
+    return copy_string_bytes_exact(seq, out_bytes, buf_cap)
 }
 
 fn native_transport() -> Transport {
@@ -2370,11 +2350,21 @@ pub fn kova_terminal_encode_key(
     out_buf: usize,
     buf_cap: usize,
 ) -> usize {
-    let modes = VtModeFlags { app_cursor_keys: app_cursor_keys }
-    let seq = encode_owner_key_sequence(1, 1, modes, key_code, shift, ctrl, alt) catch {
-        return 0
-    }
-    return copy_string_to_cbuf(seq, out_buf, buf_cap)
+    let kitty_mods: u8 =
+        (if shift { KITTY_MOD_SHIFT } else { 0 }) |
+        (if alt { KITTY_MOD_ALT } else { 0 }) |
+        (if ctrl { KITTY_MOD_CTRL } else { 0 })
+    let seq = encode_kitty_or_legacy_key(
+        0,
+        0,
+        app_cursor_keys,
+        KittyKeyInput {
+            key_code: key_code,
+            modifiers: kitty_mods,
+            event_type: KEY_EVENT_PRESS,
+        },
+    )
+    return copy_string_bytes_exact(seq, out_buf, buf_cap)
 }
 
 @export
@@ -2403,9 +2393,22 @@ pub fn kova_terminal_encode_paste(
     if bracketed_paste {
         let _ = buf.append_lit("\x1b[201~")
     }
-    let res = copy_to_cbuf_ret_full(buf.ptr, buf.len, out_buf, buf_cap)
+    let n = buf.len
+    if out_buf != 0 && buf_cap >= n && n > 0 {
+        unsafe { let _ = memcpy(out_buf, buf.ptr, n) }
+    }
     buf.destroy()
-    return res
+    return n
+}
+
+@io
+fn ffi_sync_os_clip_write(utf8_ptr: usize, utf8_len: usize) -> bool {
+    return unsafe { pal_clipboard_set_utf8(utf8_ptr, utf8_len) }
+}
+
+@io
+fn ffi_sync_os_clip_read(out_buf: usize, buf_cap: usize) -> i64 {
+    return unsafe { pal_clipboard_get_utf8(out_buf, buf_cap) }
 }
 
 @export
@@ -2417,13 +2420,13 @@ pub fn kova_terminal_clipboard_backend_kind() -> u32 {
 @export
 @io
 pub fn kova_terminal_clipboard_set_utf8(utf8_ptr: usize, utf8_len: usize) -> bool {
-    return unsafe { pal_clipboard_set_utf8(utf8_ptr, utf8_len) }
+    return ffi_sync_os_clip_write(utf8_ptr, utf8_len)
 }
 
 @export
 @io
 pub fn kova_terminal_clipboard_get_utf8(out_buf: usize, buf_cap: usize) -> i64 {
-    return unsafe { pal_clipboard_get_utf8(out_buf, buf_cap) }
+    return ffi_sync_os_clip_read(out_buf, buf_cap)
 }
 
 fn extract_tracked_selection_into(s: VtSessionObj, mut out: RawBuf) -> RawBuf {
@@ -2503,7 +2506,7 @@ pub fn kova_vt_session_copy_selection_to_clipboard(session: usize) -> bool {
     let mut out = RawBuf.empty()
     out = extract_tracked_selection_into(s, out)
     let ok = if out.len > 0 {
-        unsafe { pal_clipboard_set_utf8(out.ptr, out.len) }
+        ffi_sync_os_clip_write(out.ptr, out.len)
     } else {
         false
     }
@@ -2516,12 +2519,12 @@ pub fn kova_vt_session_copy_selection_to_clipboard(session: usize) -> bool {
 pub fn kova_vt_session_paste_clipboard_encoded(session: usize, out_buf: usize, buf_cap: usize) -> usize {
     if session == 0 { return 0 }
     let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session), 0) }
-    let need = unsafe { pal_clipboard_get_utf8(0, 0) }
+    let need = ffi_sync_os_clip_read(0, 0)
     if need <= 0 { return 0 }
     let raw_len = builtin.bitcast[usize](need)
     let raw_ptr = unsafe { kova_pty_pal_calloc(raw_len + 1, 1) }
     if raw_ptr == 0 { return 0 }
-    let got = unsafe { pal_clipboard_get_utf8(raw_ptr, raw_len) }
+    let got = ffi_sync_os_clip_read(raw_ptr, raw_len)
     let mut res: usize = 0
     if got > 0 {
         let got_len = builtin.bitcast[usize](got)
@@ -2554,7 +2557,7 @@ pub fn kova_vt_session_sync_osc52_to_clipboard(session: usize) -> bool {
     let decoded = osc52_base64_decode(b64_str) ?? { return false }
     let dlen = byte_len(decoded)
     if dlen == 0 {
-        return unsafe { pal_clipboard_set_utf8(0, 0) }
+        return ffi_sync_os_clip_write(0, 0)
     }
     let tmp = unsafe { kova_pty_pal_calloc(builtin.bitcast[usize](dlen) + 1, 1) }
     if tmp == 0 { return false }
@@ -2564,7 +2567,7 @@ pub fn kova_vt_session_sync_osc52_to_clipboard(session: usize) -> bool {
         unsafe { ptr_store[u8](builtin.bitcast[i64](tmp.wrapping_add(builtin.bitcast[usize](j))), 0, db) }
         j = j + 1
     }
-    let ok = unsafe { pal_clipboard_set_utf8(tmp, builtin.bitcast[usize](dlen)) }
+    let ok = ffi_sync_os_clip_write(tmp, builtin.bitcast[usize](dlen))
     unsafe { kova_pty_pal_free(tmp) }
     return ok
 }
@@ -4679,7 +4682,14 @@ pub fn kova_terminal_vi_copy_exit(vi: usize, session: usize) -> void {
 @export
 @io
 pub fn kova_terminal_vi_copy_handle_key(vi: usize, session: usize, key_code: u32, modifiers: u8) -> u32 {
-    return vi_copy_handle_key_obj(vi, session, key_code, modifiers)
+    let act = vi_copy_handle_key_obj(vi, session, key_code, modifiers)
+    if act == VI_ACT_YANKED && vi != 0 {
+        let st = unsafe { ptr_load[ViCopyStateObj](builtin.bitcast[i64](vi), 0) }
+        if st.last_yanked.len > 0 {
+            let _ = ffi_sync_os_clip_write(st.last_yanked.ptr, st.last_yanked.len)
+        }
+    }
+    return act
 }
 
 @export
@@ -4735,7 +4745,14 @@ pub fn kova_terminal_quick_hints_exit(hints: usize) -> void {
 @export
 @io
 pub fn kova_terminal_quick_hints_handle_key(hints: usize, key_code: u32, modifiers: u8) -> u32 {
-    return quick_hints_handle_key_obj(hints, key_code, modifiers)
+    let act = quick_hints_handle_key_obj(hints, key_code, modifiers)
+    if act == HINT_ACT_COPIED && hints != 0 {
+        let st = unsafe { ptr_load[QuickHintsStateObj](builtin.bitcast[i64](hints), 0) }
+        if st.last_matched.len > 0 {
+            let _ = ffi_sync_os_clip_write(st.last_matched.ptr, st.last_matched.len)
+        }
+    }
+    return act
 }
 
 @export
@@ -5042,7 +5059,7 @@ pub fn kova_vt_session_copy_block_to_clipboard(
     if session == 0 || block_id == 0 { return false }
     let mut out = extract_block_output_rawbuf(session, block_id, include_command)
     let ok = if out.len > 0 {
-        unsafe { pal_clipboard_set_utf8(out.ptr, out.len) }
+        ffi_sync_os_clip_write(out.ptr, out.len)
     } else {
         false
     }
@@ -7243,6 +7260,31 @@ pub fn kova_terminal_cmd_editor_handle_key(
         payload_cap,
         len_ptr,
     )
+    if ed != 0 {
+        let mut ed_obj = unsafe { ptr_load[CmdEditorRuntimeObj](builtin.bitcast[i64](ed), 0) }
+        if ed_obj.pending_clip_action == 1 {
+            ed_obj.pending_clip_action = 0
+            unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](ed), 0, ed_obj) }
+            if ed_obj.last_copied.len > 0 {
+                let _ = ffi_sync_os_clip_write(ed_obj.last_copied.ptr, ed_obj.last_copied.len)
+            }
+        } else if ed_obj.pending_clip_action == 2 {
+            ed_obj.pending_clip_action = 0
+            unsafe { ptr_store[CmdEditorRuntimeObj](builtin.bitcast[i64](ed), 0, ed_obj) }
+            let need = ffi_sync_os_clip_read(0, 0)
+            if need > 0 {
+                let raw_len = builtin.bitcast[usize](need)
+                let tmp = unsafe { kova_pty_pal_calloc(raw_len + 1, 1) }
+                if tmp != 0 {
+                    let got = ffi_sync_os_clip_read(tmp, raw_len)
+                    if got > 0 {
+                        let _ = cmd_editor_runtime_paste_utf8_obj(ed, tmp, builtin.bitcast[usize](got))
+                    }
+                    unsafe { kova_pty_pal_free(tmp) }
+                }
+            }
+        }
+    }
     if optional_pty_actor != 0 && (act == CMD_ED_ACT_SUBMITTED || act == CMD_ED_ACT_CTRL_C_RAW) {
         if out_payload != 0 && out_payload_len != 0 {
             local_len = unsafe { ptr_load[usize](builtin.bitcast[i64](out_payload_len), 0) }
