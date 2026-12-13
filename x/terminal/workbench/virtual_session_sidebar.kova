@@ -1,0 +1,1282 @@
+//! Project-Grouped Virtual Session & Agent Conversation Sidebar (`TERMINA-43` / Terrim H06).
+//!
+//! Composes ONLY public Kova UI Desktop SDK v1 primitives (`x.ui.workbench.window.VirtualWorkbenchList`,
+//! `x.ui.workbench.dock_model.PublicDockWorkspace`, `x.ui.{VirtualAccessNode, ListItems, Each, Scroll, Column, Row, Text}`):
+//!   1. Independent identifiers: `ProjectId`, `ConversationId`, `RunId`, `PaneId` (plus `ViewId` / `SessionId`).
+//!   2. Lifecycle & persistence: create, rename, pin, archive, unread counter, keyboard pending jump,
+//!      and GUI restart recovery metadata snapshot (`SidebarRecoverySnapshot`).
+//!   3. Agent status projection & disconnect safety: disconnects transition explicitly to `Unknown`
+//!      (`[未知/断线]`, never stale `Running`); reconnects coalesce strictly by monotonic `cursor_seq`.
+//!   4. 10,000-row virtualization & output-storm immunity: lays out ONLY `visible + overscan` rows;
+//!      pure PTY log output triggers ZERO sidebar invalidations; status badge changes call
+//!      `VirtualWorkbenchList.update_badge_by_key` (`full_tree_rebuilds == 1`); off-screen rows
+//!      automatically release detailed observation (`active_detailed_observations <= laid_out_count`).
+
+package x.terminal.workbench.virtual_session_sidebar
+
+import std.collections.{SlotKey, SlotMap, Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_len}
+import x.terminal.agent.program_status.{BlockedKind, ProgramState}
+import x.terminal.session.event_bus.{
+    SessionEventHub, SessionEventKind, SessionSubscriptionEvent,
+}
+import x.ui.{
+    Column, ColumnProps, Container, ContainerProps, Each, EachProps, FontToken,
+    ListItems, Role, Row, RowProps, Rx, Scroll, ScrollProps, Style, Text, TextProps,
+    UiChildren, UiNode, VirtualAccessNode,
+}
+import x.ui.workbench.dock_model.{DockAxis, DockRect, PublicDockWorkspace, SplitPair}
+import x.ui.workbench.window.{
+    VirtualLayoutSnapshot, VirtualOverlayProjection, VirtualRowItem,
+    VirtualScrollbarMetrics, VirtualWorkbenchError, VirtualWorkbenchList,
+}
+
+pub type ProjectId = u64
+pub type ConversationId = u64
+pub type RunId = u64
+pub type SidebarPaneId = u32
+pub type SidebarViewId = u64
+pub type SidebarSessionId = u64
+
+pub enum SidebarAgentDisplayState {
+    Idle,
+    Running,
+    PendingApproval,
+    CompletedUnseen,
+    Failed,
+    Unknown,
+}
+
+pub fn agent_display_state_badge(
+    state: SidebarAgentDisplayState,
+    unread_count: u32,
+    pinned: bool,
+) -> String {
+    let pin_tag = if pinned { "📌" } else { "" }
+    let core = match state {
+        SidebarAgentDisplayState.PendingApproval => "待处理审批",
+        SidebarAgentDisplayState.Failed => "错误",
+        SidebarAgentDisplayState.CompletedUnseen => "完成未读",
+        SidebarAgentDisplayState.Running => "运行中",
+        SidebarAgentDisplayState.Unknown => "未知/断线",
+        SidebarAgentDisplayState.Idle => "空闲",
+    }
+    if unread_count > 0 && state != SidebarAgentDisplayState.Idle {
+        return pin_tag + core + "·" + fmt_u64(unread_count as u64)
+    } else if unread_count > 0 {
+        return pin_tag + "未读·" + fmt_u64(unread_count as u64)
+    }
+    return pin_tag + core
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn sidebar_urgency_score(item: SidebarConversationRecord) -> u32 {
+    if item.archived || !item.alive { return 0 }
+    if item.agent_state == SidebarAgentDisplayState.PendingApproval { return 500 }
+    if item.agent_state == SidebarAgentDisplayState.Failed { return 400 }
+    if item.agent_state == SidebarAgentDisplayState.CompletedUnseen { return 300 }
+    if item.unread_count > 0 { return 200 }
+    if item.agent_state == SidebarAgentDisplayState.Unknown { return 100 }
+    return 0
+}
+
+pub struct SidebarProjectGroup {
+    pub project_id: ProjectId,
+    pub name: String,
+    pub collapsed: bool = false,
+}
+
+pub struct SidebarConversationRecord {
+    pub alive: bool = true,
+    pub project_id: ProjectId,
+    pub conversation_id: ConversationId,
+    pub run_id: RunId,
+    pub pane_id: SidebarPaneId = 0,
+    pub view_id: SidebarViewId = 0,
+    pub session_id: SidebarSessionId = 0,
+    pub title: String = "",
+    pub host: String = "localhost",
+    pub pinned: bool = false,
+    pub archived: bool = false,
+    pub unread_count: u32 = 0,
+    pub pending_action_id: u64 = 0,
+    pub agent_connected: bool = true,
+    pub agent_state: SidebarAgentDisplayState = SidebarAgentDisplayState.Idle,
+    pub resume_token_hint: String = "",
+    pub last_event_cursor_seq: u64 = 0,
+    pub detailed_observation_attached: bool = false,
+    pub virtual_row_index: i64 = -1,
+    pub virtual_row_key: u64 = 0,
+    pub last_projected_badge: String = "",
+}
+
+pub struct SidebarRecoveryEntry {
+    pub project_id: ProjectId,
+    pub conversation_id: ConversationId,
+    pub run_id: RunId,
+    pub pane_id: SidebarPaneId,
+    pub session_id: SidebarSessionId,
+    pub title: String,
+    pub host: String,
+    pub pinned: bool,
+    pub archived: bool,
+    pub unread_count: u32,
+    pub pending_action_id: u64,
+    pub was_agent_running: bool,
+    pub resume_token_hint: String,
+    pub last_event_cursor_seq: u64,
+}
+
+pub struct SidebarRecoverySnapshot {
+    pub projects: Vec[SidebarProjectGroup],
+    pub entries: Vec[SidebarRecoveryEntry],
+    pub focused_conversation_id: ConversationId = 0,
+    pub sidebar_split_ratio: f64 = 0.24,
+}
+
+impl SidebarRecoverySnapshot {
+    pub fn destroy(self) -> void {
+        let SidebarRecoverySnapshot { projects, entries, .. } = self
+        projects.destroy()
+        entries.destroy()
+    }
+}
+
+pub struct PendingJumpResult {
+    pub found: bool = false,
+    pub conversation_id: ConversationId = 0,
+    pub run_id: RunId = 0,
+    pub pane_id: SidebarPaneId = 0,
+    pub view_id: SidebarViewId = 0,
+    pub session_id: SidebarSessionId = 0,
+    pub virtual_row_key: u64 = 0,
+    pub scroll_top_px: f32 = 0.0,
+}
+
+pub struct SidebarTelemetry {
+    pub total_conversations: i64 = 0,
+    pub active_virtual_rows: i64 = 0,
+    pub laid_out_rows: i64 = 0,
+    pub visible_rows: i64 = 0,
+    pub full_tree_rebuilds: u64 = 0,
+    pub incremental_badge_patches: u64 = 0,
+    pub ignored_log_output_ticks: u64 = 0,
+    pub active_detailed_observations: u32 = 0,
+    pub offscreen_observations_released: u64 = 0,
+    pub cursor_coalesced_events: u64 = 0,
+}
+
+struct VirtualSidebarState {
+    projects: Vec[SidebarProjectGroup],
+    records: Vec[SidebarConversationRecord],
+    row_to_record_idx: Vec[i64],
+    show_archived: bool = false,
+    row_height_px: f32 = 28.0,
+    viewport_width_px: f32 = 280.0,
+    viewport_height_px: f32 = 336.0, // 12 visible rows @ 28px
+    overscan_rows: i64 = 4,
+    vlist: VirtualWorkbenchList,
+    split_dock: PublicDockWorkspace,
+    last_layout_snap: VirtualLayoutSnapshot,
+    structural_rebuilds: u64 = 1,
+    badge_invalidations: u64 = 0,
+    ignored_log_output_ticks: u64 = 0,
+    prev_obs_begin: i64 = 0,
+    prev_obs_end: i64 = 0,
+    active_detailed_observations: u32 = 0,
+    offscreen_observations_released: u64 = 0,
+    cursor_coalesced_events: u64 = 0,
+    last_jumped_conv_id: ConversationId = 0,
+}
+
+pub struct VirtualSessionSidebar {
+    store: SlotMap[VirtualSidebarState],
+    key: SlotKey,
+}
+
+fn find_project_idx(projects: Vec[SidebarProjectGroup], pid: ProjectId) -> i64 {
+    let mut i: i64 = 0
+    while i < projects.len() {
+        if projects.index_get(i).project_id == pid { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_conv_idx(records: Vec[SidebarConversationRecord], cid: ConversationId) -> i64 {
+    if cid > 0 {
+        let direct = builtin.lossy_to[i64](cid - 1)
+        if direct >= 0 && direct < records.len() {
+            let cand = records.index_get(direct)
+            if cand.alive && cand.conversation_id == cid {
+                return direct
+            }
+        }
+    }
+    let mut i: i64 = 0
+    while i < records.len() {
+        let r = records.index_get(i)
+        if r.alive && r.conversation_id == cid { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn format_virtual_row_label(projects: Vec[SidebarProjectGroup], rec: SidebarConversationRecord) -> String {
+    let pidx = find_project_idx(projects, rec.project_id)
+    let pname = if pidx >= 0 {
+        projects.index_get(pidx).name
+    } else {
+        "P" + fmt_u64(rec.project_id)
+    }
+    let title = if byte_len(rec.title) > 0 {
+        rec.title
+    } else {
+        "会话#" + fmt_u64(rec.conversation_id)
+    }
+    return "[" + pname + "] " + title +
+        " (conv=" + fmt_u64(rec.conversation_id) +
+        " run=" + fmt_u64(rec.run_id) +
+        " pane=" + fmt_u64(rec.pane_id as u64) + ")"
+}
+
+impl VirtualSessionSidebar {
+    @io
+    pub fn create(
+        row_height_px: f32,
+        viewport_width_px: f32,
+        viewport_height_px: f32,
+        overscan_rows: i64,
+    ) -> Result[VirtualSessionSidebar, VirtualWorkbenchError] {
+        let vlist = VirtualWorkbenchList.create(
+            0,
+            row_height_px,
+            viewport_width_px,
+            viewport_height_px,
+            overscan_rows,
+        )?
+        let split_dock = PublicDockWorkspace.create(DockAxis.Horizontal, 0.24)
+        let _ = split_dock.register_content(1, "VirtualSessionSidebar")
+        let _ = split_dock.register_content(2, "TerminalMainWorkbench")
+        let _ = split_dock.mount_in_slot(1, 1)
+        let _ = split_dock.mount_in_slot(2, 2)
+
+        let store = SlotMap[VirtualSidebarState].with_capacity(1)
+        let key = store.insert(VirtualSidebarState {
+            projects: Vec[SidebarProjectGroup].new(),
+            records: Vec[SidebarConversationRecord].new(),
+            row_to_record_idx: Vec[i64].new(),
+            row_height_px: row_height_px,
+            viewport_width_px: viewport_width_px,
+            viewport_height_px: viewport_height_px,
+            overscan_rows: overscan_rows,
+            vlist: vlist,
+            split_dock: split_dock,
+            last_layout_snap: VirtualLayoutSnapshot {
+                total_rows: 0,
+                visible_begin: 0,
+                visible_end: 0,
+                render_begin: 0,
+                render_end: 0,
+                laid_out_count: 0,
+                full_tree_rebuilds: 1,
+                incremental_badge_patches: 0,
+            },
+        })
+        return Ok(VirtualSessionSidebar { store: store, key: key })
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let VirtualSessionSidebar { store, key } = self
+        if let Some(st) = store.remove(key) {
+            let VirtualSidebarState { projects, records, row_to_record_idx, vlist, split_dock, .. } = st
+            vlist.destroy_list()
+            vlist.free_storage()
+            split_dock.destroy()
+            projects.destroy()
+            records.destroy()
+            row_to_record_idx.destroy()
+        }
+        store.destroy()
+    }
+
+    /// Rebuilds the project-grouped virtual index mapping (pinned items first within each project,
+    /// archived items omitted unless `show_archived == true`) when structural membership changes.
+    @io
+    fn rebuild_virtual_index(self, mut st: VirtualSidebarState, preserve_scroll_px: f32) -> VirtualSidebarState {
+        let mut prev_focused_cid: ConversationId = 0
+        if let Some(prev_fk) = st.vlist.focused_key() {
+            let mut fi: i64 = 0
+            while fi < st.records.len() {
+                let fr = st.records.index_get(fi)
+                if fr.alive && fr.virtual_row_key == prev_fk {
+                    prev_focused_cid = fr.conversation_id
+                    break
+                }
+                fi = fi + 1
+            }
+        }
+        let old_map = st.row_to_record_idx
+        old_map.destroy()
+        let new_map = Vec[i64].with_capacity(st.records.len())
+
+        // Group by registered projects in project order: pinned first, then unpinned!
+        let mut pi: i64 = 0
+        while pi < st.projects.len() {
+            let pg = st.projects.index_get(pi)
+            if !pg.collapsed {
+                let mut pass_pin: u32 = 0
+                while pass_pin < 2 {
+                    let want_pin = pass_pin == 0
+                    let mut ri: i64 = 0
+                    while ri < st.records.len() {
+                        let rec = st.records.index_get(ri)
+                        if rec.alive && rec.project_id == pg.project_id &&
+                           (st.show_archived || !rec.archived) &&
+                           rec.pinned == want_pin {
+                            new_map.push(ri)
+                        }
+                        ri = ri + 1
+                    }
+                    pass_pin = pass_pin + 1
+                }
+            }
+            pi = pi + 1
+        }
+
+        // Include any records whose `project_id` wasn't explicitly pre-registered
+        let mut ui: i64 = 0
+        while ui < st.records.len() {
+            let rec = st.records.index_get(ui)
+            if rec.alive && (st.show_archived || !rec.archived) &&
+               find_project_idx(st.projects, rec.project_id) < 0 {
+                new_map.push(ui)
+            }
+            ui = ui + 1
+        }
+
+        // Clear all virtual bindings first (structural rebuild only)
+        let mut ci: i64 = 0
+        while ci < st.records.len() {
+            let mut r = st.records.index_get(ci)
+            r.virtual_row_index = -1
+            r.virtual_row_key = 0
+            r.detailed_observation_attached = false
+            let _ = st.records.set(ci, r)
+            ci = ci + 1
+        }
+        st.prev_obs_begin = 0
+        st.prev_obs_end = 0
+
+        let total_rows = new_map.len()
+        let old_vlist = st.vlist
+        old_vlist.destroy_list()
+        old_vlist.free_storage()
+
+        let next_vlist = VirtualWorkbenchList.create(
+            total_rows,
+            st.row_height_px,
+            st.viewport_width_px,
+            st.viewport_height_px,
+            st.overscan_rows,
+        ) catch {
+            st.row_to_record_idx = new_map
+            return st
+        }
+        let zero_f: f32 = 0.0
+        if preserve_scroll_px > zero_f {
+            let _ = next_vlist.scroll_to(preserve_scroll_px).is_ok()
+        }
+
+        let mut row_i: i64 = 0
+        while row_i < total_rows {
+            let rec_idx = new_map.index_get(row_i)
+            let mut rec = st.records.index_get(rec_idx)
+            let rkey = builtin.lossy_to[u64](100000 + row_i)
+            let btxt = agent_display_state_badge(rec.agent_state, rec.unread_count, rec.pinned)
+            rec.virtual_row_index = row_i
+            rec.virtual_row_key = rkey
+            rec.last_projected_badge = btxt
+            let _ = st.records.set(rec_idx, rec)
+            row_i = row_i + 1
+        }
+
+        if prev_focused_cid != 0 {
+            let fidx = find_conv_idx(st.records, prev_focused_cid)
+            if fidx >= 0 {
+                let frec = st.records.index_get(fidx)
+                if frec.virtual_row_key != 0 && (st.show_archived || !frec.archived) {
+                    let _ = next_vlist.set_focused_key(frec.virtual_row_key).is_ok()
+                }
+            }
+        }
+        st.vlist = next_vlist
+        st.row_to_record_idx = new_map
+        st.structural_rebuilds = st.structural_rebuilds + 1
+        return st
+    }
+
+    @io
+    pub fn upsert_project(self, project_id: ProjectId, name: String) -> bool {
+        if project_id == 0 { return false }
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_project_idx(st.projects, project_id)
+        if idx >= 0 {
+            let mut pg = st.projects.index_get(idx)
+            pg.name = name
+            let _ = st.projects.set(idx, pg)
+        } else {
+            st.projects.push(SidebarProjectGroup { project_id: project_id, name: name, collapsed: false })
+        }
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    /// Fast bulk seeding of `total_items` grouped across `project_count` projects with ZERO per-row
+    /// String concatenation churn during setup (labels formatted lazily ONLY for `visible + overscan` rows!).
+    @io
+    pub fn seed_bulk_project_conversations(
+        self,
+        project_count: u32,
+        total_items: u32,
+    ) -> bool {
+        if project_count == 0 || total_items == 0 { return false }
+        let mut st = self.store.get(self.key) ?? { return false }
+
+        let old_p = st.projects
+        let old_r = st.records
+        old_p.destroy()
+        old_r.destroy()
+        st.projects = Vec[SidebarProjectGroup].with_capacity(project_count as i64)
+        st.records = Vec[SidebarConversationRecord].with_capacity(total_items as i64)
+
+        let mut p: u32 = 1
+        while p <= project_count {
+            st.projects.push(SidebarProjectGroup {
+                project_id: p as u64,
+                name: "Proj-" + fmt_u64(p as u64),
+                collapsed: false,
+            })
+            p = p + 1
+        }
+
+        let old_map = st.row_to_record_idx
+        old_map.destroy()
+        let new_map = Vec[i64].with_capacity(total_items as i64)
+
+        let mut idx: u32 = 0
+        while idx < total_items {
+            let cid = (idx + 1) as u64
+            let pid = ((idx % project_count) + 1) as u64
+            let rid = 500000 + cid
+            let pane_id: SidebarPaneId = idx + 1
+            st.records.push(SidebarConversationRecord {
+                alive: true,
+                project_id: pid,
+                conversation_id: cid,
+                run_id: rid,
+                pane_id: pane_id,
+                view_id: cid,
+                session_id: cid,
+                // Empty `title` formats lazily in `format_virtual_row_label` ONLY for visible+overscan rows!
+                title: "",
+                host: "localhost",
+                pinned: false,
+                archived: false,
+                unread_count: 0,
+                pending_action_id: 0,
+                agent_connected: true,
+                agent_state: SidebarAgentDisplayState.Idle,
+                virtual_row_index: idx as i64,
+                virtual_row_key: (100000 + (idx as u64)),
+                last_projected_badge: "空闲",
+            })
+            new_map.push(idx as i64)
+            idx = idx + 1
+        }
+
+        let old_vl = st.vlist
+        old_vl.destroy_list()
+        old_vl.free_storage()
+        let next_vl = VirtualWorkbenchList.create(
+            total_items as i64,
+            st.row_height_px,
+            st.viewport_width_px,
+            st.viewport_height_px,
+            st.overscan_rows,
+        ) catch {
+            st.row_to_record_idx = new_map
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        st.vlist = next_vl
+        st.row_to_record_idx = new_map
+        st.prev_obs_begin = 0
+        st.prev_obs_end = 0
+        st.structural_rebuilds = 1
+        st.badge_invalidations = 0
+        let _ = self.store.set(self.key, st)
+        let _ = self.layout_and_sync_observations().is_ok()
+        return true
+    }
+
+    @io
+    pub fn create_conversation(
+        self,
+        project_id: ProjectId,
+        conversation_id: ConversationId,
+        run_id: RunId,
+        pane_id: SidebarPaneId,
+        view_id: SidebarViewId,
+        session_id: SidebarSessionId,
+        title: String,
+        host: String,
+        resume_token_hint: String,
+    ) -> bool {
+        if project_id == 0 || conversation_id == 0 { return false }
+        let mut st = self.store.get(self.key) ?? { return false }
+        if find_conv_idx(st.records, conversation_id) >= 0 { return false }
+        if find_project_idx(st.projects, project_id) < 0 {
+            st.projects.push(SidebarProjectGroup {
+                project_id: project_id,
+                name: "项目#" + fmt_u64(project_id),
+                collapsed: false,
+            })
+        }
+        let zero_scroll: f32 = 0.0
+        let cur_scroll: f32 = match st.vlist.scrollbar_metrics() {
+            Ok(m) => m.scroll_top_px,
+            Err(_) => zero_scroll,
+        }
+        st.records.push(SidebarConversationRecord {
+            alive: true,
+            project_id: project_id,
+            conversation_id: conversation_id,
+            run_id: run_id,
+            pane_id: pane_id,
+            view_id: view_id,
+            session_id: session_id,
+            title: title,
+            host: host,
+            resume_token_hint: resume_token_hint,
+            agent_connected: true,
+            agent_state: SidebarAgentDisplayState.Idle,
+        })
+        st = self.rebuild_virtual_index(st, cur_scroll)
+        let _ = self.store.set(self.key, st)
+        let _ = self.layout_and_sync_observations().is_ok()
+        return true
+    }
+
+    @io
+    pub fn bind_new_run_or_pane(
+        self,
+        conversation_id: ConversationId,
+        new_run_id: RunId,
+        new_pane_id: SidebarPaneId,
+        new_view_id: SidebarViewId,
+    ) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return false }
+        let mut rec = st.records.index_get(idx)
+        rec.run_id = new_run_id
+        rec.pane_id = new_pane_id
+        rec.view_id = new_view_id
+        let _ = st.records.set(idx, rec)
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    @io
+    pub fn rename_conversation(self, conversation_id: ConversationId, new_title: String) -> bool {
+        if byte_len(new_title) == 0 { return false }
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return false }
+        let mut rec = st.records.index_get(idx)
+        rec.title = new_title
+        let _ = st.records.set(idx, rec)
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    @io
+    pub fn set_pinned(self, conversation_id: ConversationId, pinned: bool) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return false }
+        let mut rec = st.records.index_get(idx)
+        if rec.pinned == pinned { return true }
+        rec.pinned = pinned
+        let _ = st.records.set(idx, rec)
+        let zero_scroll: f32 = 0.0
+        let cur_scroll: f32 = match st.vlist.scrollbar_metrics() {
+            Ok(m) => m.scroll_top_px,
+            Err(_) => zero_scroll,
+        }
+        st = self.rebuild_virtual_index(st, cur_scroll)
+        let _ = self.store.set(self.key, st)
+        let _ = self.layout_and_sync_observations().is_ok()
+        return true
+    }
+
+    @io
+    pub fn set_archived(self, conversation_id: ConversationId, archived: bool) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return false }
+        let mut rec = st.records.index_get(idx)
+        if rec.archived == archived { return true }
+        let old_key = rec.virtual_row_key
+        rec.archived = archived
+        rec.detailed_observation_attached = false
+        let _ = st.records.set(idx, rec)
+        if archived && old_key != 0 {
+            let _ = st.vlist.remove_and_restore_focus(old_key).is_ok()
+        }
+        let zero_scroll: f32 = 0.0
+        let cur_scroll: f32 = match st.vlist.scrollbar_metrics() {
+            Ok(m) => m.scroll_top_px,
+            Err(_) => zero_scroll,
+        }
+        st = self.rebuild_virtual_index(st, cur_scroll)
+        let _ = self.store.set(self.key, st)
+        let _ = self.layout_and_sync_observations().is_ok()
+        return true
+    }
+
+    /// Projects an incremental row badge change via `VirtualWorkbenchList.update_badge_by_key`
+    /// WITHOUT rebuilding the layout tree (`vlist` `full_tree_rebuilds` remains `1`)!
+    @io
+    fn patch_record_badge_incremental(
+        mut st: VirtualSidebarState,
+        rec_idx: i64,
+        mut rec: SidebarConversationRecord,
+    ) -> VirtualSidebarState {
+        let next_badge = agent_display_state_badge(rec.agent_state, rec.unread_count, rec.pinned)
+        if next_badge != rec.last_projected_badge && rec.virtual_row_key != 0 {
+            if st.vlist.update_badge_by_key(rec.virtual_row_key, next_badge).is_ok() {
+                rec.last_projected_badge = next_badge
+                st.badge_invalidations = st.badge_invalidations + 1
+            }
+        }
+        let _ = st.records.set(rec_idx, rec)
+        return st
+    }
+
+    @io
+    pub fn mark_unread(self, conversation_id: ConversationId, delta: u32) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return false }
+        let mut rec = st.records.index_get(idx)
+        rec.unread_count = rec.unread_count + delta
+        st = VirtualSessionSidebar.patch_record_badge_incremental(st, idx, rec)
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    /// Called on raw terminal/PTY log output chunks: NEVER triggers a full sidebar update or badge patch!
+    @io
+    pub fn notify_terminal_log_output_tick(self, _session_id: SidebarSessionId, _bytes_fed: usize) -> void {
+        if let Some(mut st) = self.store.get(self.key) {
+            st.ignored_log_output_ticks = st.ignored_log_output_ticks + 1
+            let _ = self.store.set(self.key, st)
+        }
+    }
+
+    /// Updates Agent status for `conversation_id` via single-row `update_badge_by_key` (`0` tree rebuilds).
+    @io
+    pub fn update_agent_status(
+        self,
+        conversation_id: ConversationId,
+        program_state: ProgramState,
+        _blocked_kind: BlockedKind,
+        pending_action_id: u64,
+        event_seq: u64,
+    ) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return false }
+        let mut rec = st.records.index_get(idx)
+        if event_seq > 0 && event_seq <= rec.last_event_cursor_seq {
+            return false
+        }
+        if event_seq > 0 {
+            rec.last_event_cursor_seq = event_seq
+        }
+        rec.agent_connected = true
+        rec.pending_action_id = pending_action_id
+        let next_disp = match program_state {
+            ProgramState.Blocked => SidebarAgentDisplayState.PendingApproval,
+            ProgramState.Error => SidebarAgentDisplayState.Failed,
+            ProgramState.Working => SidebarAgentDisplayState.Running,
+            ProgramState.Done => {
+                rec.unread_count = rec.unread_count + 1
+                SidebarAgentDisplayState.CompletedUnseen
+            },
+            ProgramState.Idle | ProgramState.Clear => {
+                if pending_action_id != 0 {
+                    SidebarAgentDisplayState.PendingApproval
+                } else if rec.agent_state == SidebarAgentDisplayState.Running {
+                    rec.unread_count = rec.unread_count + 1
+                    SidebarAgentDisplayState.CompletedUnseen
+                } else {
+                    SidebarAgentDisplayState.Idle
+                }
+            },
+        }
+        rec.agent_state = next_disp
+        st = VirtualSessionSidebar.patch_record_badge_incremental(st, idx, rec)
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    /// Hard TERMINA-43 guarantee: when an Agent or remote host disconnects, status MUST display
+    /// `Unknown` (`未知/断线`), NEVER remaining frozen on stale `Running`!
+    @io
+    pub fn notify_agent_disconnected(self, conversation_id: ConversationId) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return false }
+        let mut rec = st.records.index_get(idx)
+        rec.agent_connected = false
+        rec.agent_state = SidebarAgentDisplayState.Unknown
+        st = VirtualSessionSidebar.patch_record_badge_incremental(st, idx, rec)
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    /// Reconnects `conversation_id` to `SessionEventHub` using `rec.last_event_cursor_seq`,
+    /// coalescing all intermediate replay events into at most ONE net single-row badge update!
+    @io
+    pub fn reconnect_and_coalesce_from_hub(
+        self,
+        conversation_id: ConversationId,
+        mut hub: SessionEventHub,
+        session_id: u64,
+        generation: u64,
+    ) -> (SessionEventHub, u32) {
+        let mut st = self.store.get(self.key) ?? { return (hub, 0) }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return (hub, 0) }
+        let mut rec = st.records.index_get(idx)
+
+        let temp_sub = hub.subscribe(session_id, generation, rec.last_event_cursor_seq, 64)
+        if temp_sub == 0 {
+            let _ = self.store.set(self.key, st)
+            return (hub, 0)
+        }
+        let _ = hub.replay_from(temp_sub, rec.last_event_cursor_seq + 1)
+        let mut applied: u32 = 0
+        let mut rounds: u32 = 0
+        while rounds < 8 {
+            let polled = hub.poll(temp_sub, 64)
+            if polled.events.len() == 0 && !polled.critical_catchup_pending {
+                polled.events.destroy()
+                break
+            }
+            let mut ei: i64 = 0
+            while ei < polled.events.len() {
+                let ev = polled.events.index_get(ei)
+                if ev.seq > rec.last_event_cursor_seq {
+                    rec.last_event_cursor_seq = ev.seq
+                    rec.agent_connected = true
+                    applied = applied + 1
+                    match ev.kind {
+                        SessionEventKind.PendingAction => {
+                            rec.pending_action_id = ev.action_id
+                            rec.agent_state = SidebarAgentDisplayState.PendingApproval
+                        },
+                        SessionEventKind.SessionExited => {
+                            rec.pending_action_id = 0
+                            rec.agent_state = if ev.exit_code == 0 {
+                                SidebarAgentDisplayState.CompletedUnseen
+                            } else {
+                                SidebarAgentDisplayState.Failed
+                            }
+                        },
+                        SessionEventKind.StatusUpdate => {
+                            if rec.pending_action_id == 0 {
+                                rec.agent_state = if ev.status_code == 1 {
+                                    SidebarAgentDisplayState.Running
+                                } else {
+                                    SidebarAgentDisplayState.Idle
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                ei = ei + 1
+            }
+            polled.events.destroy()
+            rounds = rounds + 1
+        }
+        let _ = hub.unsubscribe(temp_sub)
+        if applied > 0 {
+            st.cursor_coalesced_events = st.cursor_coalesced_events + (applied as u64)
+            st = VirtualSessionSidebar.patch_record_badge_incremental(st, idx, rec)
+        }
+        let _ = self.store.set(self.key, st)
+        return (hub, applied)
+    }
+
+    /// Lays out ONLY `visible + overscan` rows via `VirtualWorkbenchList.layout_window`, and
+    /// immediately releases detailed observation on any off-screen conversations!
+    @io
+    pub fn layout_and_sync_observations(self) -> Result[VirtualLayoutSnapshot, VirtualWorkbenchError] {
+        let mut st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        let snap = st.vlist.layout_window(|row_idx: i64, rkey: u64| {
+            if row_idx >= 0 && row_idx < st.row_to_record_idx.len() {
+                let rec_i = st.row_to_record_idx.index_get(row_idx)
+                let rec = st.records.index_get(rec_i)
+                return VirtualRowItem {
+                    key: rkey,
+                    label: format_virtual_row_label(st.projects, rec),
+                    badge: rec.last_projected_badge,
+                }
+            }
+            return VirtualRowItem { key: rkey, label: "", badge: "" }
+        })?
+
+        // O(visible + overscan) window-delta observation sync: NEVER scans all 10,000 off-screen records!
+        let map_len = st.row_to_record_idx.len()
+        let mut released_now: u64 = 0
+        let mut old_r = st.prev_obs_begin
+        while old_r < st.prev_obs_end && old_r < map_len {
+            if old_r >= 0 && (old_r < snap.render_begin || old_r >= snap.render_end) {
+                let rec_i = st.row_to_record_idx.index_get(old_r)
+                let mut rec = st.records.index_get(rec_i)
+                if rec.alive && rec.detailed_observation_attached {
+                    rec.detailed_observation_attached = false
+                    let _ = st.records.set(rec_i, rec)
+                    released_now = released_now + 1
+                }
+            }
+            old_r = old_r + 1
+        }
+        let mut active_obs: u32 = 0
+        let mut new_r = snap.render_begin
+        while new_r < snap.render_end && new_r < map_len {
+            if new_r >= 0 {
+                let rec_i = st.row_to_record_idx.index_get(new_r)
+                let mut rec = st.records.index_get(rec_i)
+                if rec.alive {
+                    if !rec.detailed_observation_attached {
+                        rec.detailed_observation_attached = true
+                        let _ = st.records.set(rec_i, rec)
+                    }
+                    active_obs = active_obs + 1
+                }
+            }
+            new_r = new_r + 1
+        }
+        st.prev_obs_begin = snap.render_begin
+        st.prev_obs_end = snap.render_end
+        st.active_detailed_observations = active_obs
+        st.offscreen_observations_released = st.offscreen_observations_released + released_now
+        st.last_layout_snap = snap
+        let _ = self.store.set(self.key, st)
+        return Ok(snap)
+    }
+
+    @io
+    pub fn scroll_to_px(self, requested_top_px: f32) -> Result[VirtualLayoutSnapshot, VirtualWorkbenchError] {
+        let st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        let _ = st.vlist.scroll_to(requested_top_px)?
+        return self.layout_and_sync_observations()
+    }
+
+    @io
+    pub fn focus_conversation(self, conversation_id: ConversationId) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return false }
+        let mut rec = st.records.index_get(idx)
+        if rec.virtual_row_key == 0 { return false }
+        if st.vlist.set_focused_key(rec.virtual_row_key).is_err() { return false }
+        if rec.unread_count > 0 || rec.agent_state == SidebarAgentDisplayState.CompletedUnseen {
+            rec.unread_count = 0
+            if rec.agent_state == SidebarAgentDisplayState.CompletedUnseen {
+                rec.agent_state = SidebarAgentDisplayState.Idle
+            }
+            st = VirtualSessionSidebar.patch_record_badge_incremental(st, idx, rec)
+        }
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    pub fn focused_conversation_id(self) -> Option[ConversationId] {
+        let st = self.store.get(self.key) ?? { return None }
+        let fkey = st.vlist.focused_key() ?? { return None }
+        let mut i: i64 = 0
+        while i < st.records.len() {
+            let r = st.records.index_get(i)
+            if r.alive && !r.archived && r.virtual_row_key == fkey {
+                return Some(r.conversation_id)
+            }
+            i = i + 1
+        }
+        return None
+    }
+
+    /// Keyboard pending-action jump: cycles across urgent conversations (`PendingApproval > Failed > CompletedUnseen > Unread`),
+    /// scrolls `VirtualWorkbenchList` so the target row is visible, focuses it, and returns its target `PaneId`/`ViewId`.
+    @io
+    pub fn jump_to_next_pending_keyboard(self) -> PendingJumpResult {
+        let mut st = self.store.get(self.key) ?? { return PendingJumpResult {} }
+        let total = st.row_to_record_idx.len()
+        if total == 0 { return PendingJumpResult {} }
+
+        let mut start_row: i64 = 0
+        if st.last_jumped_conv_id != 0 {
+            let prev_idx = find_conv_idx(st.records, st.last_jumped_conv_id)
+            if prev_idx >= 0 {
+                let prev_r = st.records.index_get(prev_idx).virtual_row_index
+                if prev_r >= 0 { start_row = (prev_r + 1) % total }
+            }
+        }
+
+        let mut best_rec_idx: i64 = -1
+        let mut best_score: u32 = 0
+        let mut step: i64 = 0
+        while step < total {
+            let row_i = (start_row + step) % total
+            let rec_i = st.row_to_record_idx.index_get(row_i)
+            let rec = st.records.index_get(rec_i)
+            let sc = sidebar_urgency_score(rec)
+            if sc > best_score {
+                best_score = sc
+                best_rec_idx = rec_i
+            }
+            step = step + 1
+        }
+
+        if best_rec_idx < 0 || best_score == 0 {
+            return PendingJumpResult {}
+        }
+
+        let target = st.records.index_get(best_rec_idx)
+        let target_top = builtin.lossy_to[f32](target.virtual_row_index) * st.row_height_px
+        let zero_px: f32 = 0.0
+        let scrolled_px: f32 = st.vlist.scroll_to(target_top) catch { zero_px }
+        let _ = st.vlist.set_focused_key(target.virtual_row_key).is_ok()
+        st.last_jumped_conv_id = target.conversation_id
+        let _ = self.store.set(self.key, st)
+        let _ = self.layout_and_sync_observations().is_ok()
+
+        return PendingJumpResult {
+            found: true,
+            conversation_id: target.conversation_id,
+            run_id: target.run_id,
+            pane_id: target.pane_id,
+            view_id: target.view_id,
+            session_id: target.session_id,
+            virtual_row_key: target.virtual_row_key,
+            scroll_top_px: scrolled_px,
+        }
+    }
+
+    /// Removes `conversation_id` from the virtual list and deterministically restores keyboard focus
+    /// to the nearest surviving neighbor via `VirtualWorkbenchList.remove_and_restore_focus`.
+    @io
+    pub fn close_conversation_and_restore_focus(
+        self,
+        conversation_id: ConversationId,
+    ) -> Option[ConversationId] {
+        let mut st = self.store.get(self.key) ?? { return None }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return None }
+        let mut rec = st.records.index_get(idx)
+        let old_key = rec.virtual_row_key
+        rec.alive = false
+        rec.detailed_observation_attached = false
+        let _ = st.records.set(idx, rec)
+
+        let mut restored_cid: Option[ConversationId] = None
+        if old_key != 0 {
+            if let Ok(Some(next_key)) = st.vlist.remove_and_restore_focus(old_key) {
+                let mut k: i64 = 0
+                while k < st.records.len() {
+                    let cand = st.records.index_get(k)
+                    if cand.alive && !cand.archived && cand.virtual_row_key == next_key {
+                        restored_cid = Some(cand.conversation_id)
+                        break
+                    }
+                    k = k + 1
+                }
+            }
+        }
+        let _ = self.store.set(self.key, st)
+        return restored_cid
+    }
+
+    /// Handles target terminal `PaneId` closure: clears dangling `pane_id`/`view_id` bindings cleanly
+    /// while preserving `ConversationId` history, and restores neighbor focus if `remove_if_ephemeral == true`.
+    @io
+    pub fn handle_target_pane_closed(
+        self,
+        closed_pane_id: SidebarPaneId,
+        remove_if_ephemeral: bool,
+    ) -> Option[ConversationId] {
+        if closed_pane_id == 0 { return None }
+        let mut st = self.store.get(self.key) ?? { return None }
+        let mut hit_cid: ConversationId = 0
+        let mut i: i64 = 0
+        while i < st.records.len() {
+            let mut r = st.records.index_get(i)
+            if r.alive && r.pane_id == closed_pane_id {
+                r.pane_id = 0
+                r.view_id = 0
+                if r.agent_state == SidebarAgentDisplayState.Running {
+                    r.agent_connected = false
+                    r.agent_state = SidebarAgentDisplayState.Unknown
+                }
+                hit_cid = r.conversation_id
+                st = VirtualSessionSidebar.patch_record_badge_incremental(st, i, r)
+                break
+            }
+            i = i + 1
+        }
+        let _ = self.store.set(self.key, st)
+        if remove_if_ephemeral && hit_cid != 0 {
+            return self.close_conversation_and_restore_focus(hit_cid)
+        }
+        return self.focused_conversation_id()
+    }
+
+    /// Sidebar sash drag resize via public `PublicDockWorkspace`.
+    @io
+    pub fn drag_sidebar_sash(
+        self,
+        start_px: f64,
+        end_px: f64,
+        window_width_px: f64,
+        window_height_px: f64,
+    ) -> SplitPair {
+        let st = self.store.get(self.key) ?? {
+            return PublicDockWorkspace.create(DockAxis.Horizontal, 0.24).compute_geometry(
+                DockRect { x: 0.0, y: 0.0, w: window_width_px, h: window_height_px },
+            )
+        }
+        st.split_dock.begin_sash_drag(start_px)
+        let _ = st.split_dock.update_sash_drag(end_px, window_width_px)
+        st.split_dock.end_sash_drag()
+        return st.split_dock.compute_geometry(DockRect {
+            x: 0.0,
+            y: 0.0,
+            w: window_width_px,
+            h: window_height_px,
+        })
+    }
+
+    pub fn scrollbar_metrics(self) -> Result[VirtualScrollbarMetrics, VirtualWorkbenchError] {
+        let st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        return st.vlist.scrollbar_metrics()
+    }
+
+    @io
+    pub fn project_visible_overlays(self) -> Result[Vec[VirtualOverlayProjection], VirtualWorkbenchError] {
+        let st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        return st.vlist.project_visible_overlays()
+    }
+
+    @io
+    pub fn project_virtual_a11y(self) -> Result[Vec[VirtualAccessNode], VirtualWorkbenchError] {
+        let st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        return st.vlist.project_virtual_ax(|row_idx: i64, _rk: u64| {
+            if row_idx >= 0 && row_idx < st.row_to_record_idx.len() {
+                let rec = st.records.index_get(st.row_to_record_idx.index_get(row_idx))
+                return format_virtual_row_label(st.projects, rec)
+            }
+            return ""
+        })
+    }
+
+    pub fn get_conversation(self, conversation_id: ConversationId) -> Option[SidebarConversationRecord] {
+        let st = self.store.get(self.key) ?? { return None }
+        let idx = find_conv_idx(st.records, conversation_id)
+        if idx < 0 { return None }
+        return Some(st.records.index_get(idx))
+    }
+
+    pub fn telemetry(self) -> SidebarTelemetry {
+        let st = self.store.get(self.key) ?? { return SidebarTelemetry {} }
+        return SidebarTelemetry {
+            total_conversations: st.records.len(),
+            active_virtual_rows: st.last_layout_snap.total_rows,
+            laid_out_rows: st.last_layout_snap.laid_out_count,
+            visible_rows: st.last_layout_snap.visible_end - st.last_layout_snap.visible_begin,
+            full_tree_rebuilds: st.last_layout_snap.full_tree_rebuilds,
+            incremental_badge_patches: st.badge_invalidations,
+            ignored_log_output_ticks: st.ignored_log_output_ticks,
+            active_detailed_observations: st.active_detailed_observations,
+            offscreen_observations_released: st.offscreen_observations_released,
+            cursor_coalesced_events: st.cursor_coalesced_events,
+        }
+    }
+
+    /// Exports GUI restart recovery metadata (`ConversationId`, `RunId`, `PaneId`, project groups,
+    /// pinned/archived/unread state, OSC 7577 `resume_token_hint`, and `last_event_cursor_seq`).
+    pub fn export_recovery_snapshot(self) -> SidebarRecoverySnapshot {
+        let projs = Vec[SidebarProjectGroup].new()
+        let ents = Vec[SidebarRecoveryEntry].new()
+        let st = self.store.get(self.key) ?? {
+            return SidebarRecoverySnapshot { projects: projs, entries: ents }
+        }
+        let mut pi: i64 = 0
+        while pi < st.projects.len() {
+            projs.push(st.projects.index_get(pi))
+            pi = pi + 1
+        }
+        let mut ri: i64 = 0
+        while ri < st.records.len() {
+            let r = st.records.index_get(ri)
+            if r.alive {
+                ents.push(SidebarRecoveryEntry {
+                    project_id: r.project_id,
+                    conversation_id: r.conversation_id,
+                    run_id: r.run_id,
+                    pane_id: r.pane_id,
+                    session_id: r.session_id,
+                    title: r.title,
+                    host: r.host,
+                    pinned: r.pinned,
+                    archived: r.archived,
+                    unread_count: r.unread_count,
+                    pending_action_id: r.pending_action_id,
+                    was_agent_running: r.agent_state == SidebarAgentDisplayState.Running,
+                    resume_token_hint: r.resume_token_hint,
+                    last_event_cursor_seq: r.last_event_cursor_seq,
+                })
+            }
+            ri = ri + 1
+        }
+        let fcid = self.focused_conversation_id() ?? 0
+        return SidebarRecoverySnapshot {
+            projects: projs,
+            entries: ents,
+            focused_conversation_id: fcid,
+            sidebar_split_ratio: st.split_dock.split_ratio(),
+        }
+    }
+
+    /// Restores sidebar from `SidebarRecoverySnapshot`: any entry that was `Running` before restart
+    /// recovers explicitly as `Unknown` (`未知/断线`) until live Agent heartbeat/cursor reconnects!
+    @io
+    pub fn restore_from_recovery_snapshot(self, snap: SidebarRecoverySnapshot) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let old_p = st.projects
+        let old_r = st.records
+        old_p.destroy()
+        old_r.destroy()
+        st.projects = Vec[SidebarProjectGroup].new()
+        st.records = Vec[SidebarConversationRecord].new()
+
+        let mut pi: i64 = 0
+        while pi < snap.projects.len() {
+            st.projects.push(snap.projects.index_get(pi))
+            pi = pi + 1
+        }
+        let mut ei: i64 = 0
+        while ei < snap.entries.len() {
+            let e = snap.entries.index_get(ei)
+            let recovered_state = if e.pending_action_id != 0 {
+                SidebarAgentDisplayState.PendingApproval
+            } else if e.was_agent_running {
+                SidebarAgentDisplayState.Unknown
+            } else if e.unread_count > 0 {
+                SidebarAgentDisplayState.CompletedUnseen
+            } else {
+                SidebarAgentDisplayState.Idle
+            }
+            st.records.push(SidebarConversationRecord {
+                alive: true,
+                project_id: e.project_id,
+                conversation_id: e.conversation_id,
+                run_id: e.run_id,
+                pane_id: e.pane_id,
+                view_id: e.conversation_id,
+                session_id: e.session_id,
+                title: e.title,
+                host: e.host,
+                pinned: e.pinned,
+                archived: e.archived,
+                unread_count: e.unread_count,
+                pending_action_id: e.pending_action_id,
+                agent_connected: !e.was_agent_running,
+                agent_state: recovered_state,
+                resume_token_hint: e.resume_token_hint,
+                last_event_cursor_seq: e.last_event_cursor_seq,
+            })
+            ei = ei + 1
+        }
+        st = self.rebuild_virtual_index(st, 0.0)
+        let _ = self.store.set(self.key, st)
+        let _ = self.layout_and_sync_observations().is_ok()
+        if snap.focused_conversation_id != 0 {
+            let _ = self.focus_conversation(snap.focused_conversation_id)
+        }
+        return true
+    }
+
+    /// Renders the public `x.ui` sidebar view mounting ONLY the `visible + overscan` windowed items!
+    @io
+    pub fn render_ui(self, width_px: i32, header_summary: String) -> UiNode {
+        let snap = self.layout_and_sync_observations() catch {
+            return Container(ContainerProps { children: UiChildren.from_slice([]) })
+        }
+        let st = self.store.get(self.key) ?? {
+            return Container(ContainerProps { children: UiChildren.from_slice([]) })
+        }
+        let win_rows = Vec[VirtualRowItem].with_capacity(snap.laid_out_count)
+        let mut r = snap.render_begin
+        while r < snap.render_end {
+            if r >= 0 && r < st.row_to_record_idx.len() {
+                let rec = st.records.index_get(st.row_to_record_idx.index_get(r))
+                win_rows.push(VirtualRowItem {
+                    key: rec.virtual_row_key,
+                    label: format_virtual_row_label(st.projects, rec),
+                    badge: rec.last_projected_badge,
+                })
+            }
+            r = r + 1
+        }
+        let n_win = win_rows.len()
+        let list_items = ListItems[VirtualRowItem] {
+            len: n_win,
+            at: |i: i64| win_rows.index_get(i),
+        }
+        let list_view = Scroll(ScrollProps {
+            role: Role.List,
+            style: Style { flex: 1.0 },
+            children: UiChildren.from_slice([
+                Each(EachProps[VirtualRowItem, i64] {
+                    items: Rx.const(list_items),
+                    key: |item: VirtualRowItem| builtin.bitcast[i64](item.key),
+                    render: |item: VirtualRowItem| Row(RowProps {
+                        role: Role.ListItem,
+                        style: Style { height: builtin.lossy_to[i32](st.row_height_px), gap: 6 },
+                        children: UiChildren.from_slice([
+                            Text(TextProps { text: Rx.const(item.label), font: FontToken.Mono }),
+                            Text(TextProps { text: Rx.const("[" + item.badge + "]"), font: FontToken.Mono }),
+                        ]),
+                    }),
+                }),
+            ]),
+        })
+        return Column(ColumnProps {
+            style: Style { width: width_px, gap: 6 },
+            children: UiChildren.from_slice([
+                Text(TextProps { text: Rx.const(header_summary), font: FontToken.Mono }),
+                list_view,
+            ]),
+        })
+    }
+}

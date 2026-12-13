@@ -1,0 +1,380 @@
+//! TERMINA-43 (Terrim H06) End-to-End Verification & 10,000-Row Benchmark:
+//!   1. Project grouping, independent `(ConversationId, RunId, PaneId)` lifecycle (create/rename/pin/
+//!      archive/unread), and GUI restart recovery metadata (`Running -> Unknown` on restart!).
+//!   2. Agent status single-row badge projection (`full_tree_rebuilds == 1`), explicit `Unknown` on
+//!      Agent disconnect, and cursor-coalesced reconnect via `SessionEventHub`.
+//!   3. 10,000-item virtualization (`laid_out_rows == visible + overscan`), off-screen observation
+//!      release, sash drag geometry, `AgenticInboxSidebar` virtualized upgrade, and Before/After
+//!      eager-10k vs virtualized-10k latency comparison.
+//!   4. 30-session output storm immunity (30,000 PTY log ticks = 0 rebuilds/patches; bounded badge updates).
+//!   5. Keyboard pending jump, deterministic focus recovery on target close, and `VirtualAccessNode` A11y.
+
+package tests.workbench.test_virtual_session_sidebar
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_at, byte_len}
+import x.terminal.agent.inbox_rollup.{AgentPaneInboxEntry, AgenticInboxStore}
+import x.terminal.agent.program_status.{BlockedKind, ProgramState}
+import x.terminal.pal.pal_core.{pal_monotonic_now_ns}
+import x.terminal.session.event_bus.{
+    SessionEventHub, SessionEventKind, SessionSubscriptionEvent,
+}
+import x.terminal.workbench.agent_sidebar.{AgentSidebarViewProps, AgenticInboxSidebar}
+import x.terminal.workbench.virtual_session_sidebar.{
+    SidebarAgentDisplayState, VirtualSessionSidebar,
+}
+import x.ui.{PrimitiveKind, Role}
+import x.ui.workbench.window.{VirtualRowItem, VirtualWorkbenchError}
+
+fn contains_sub(haystack: String, needle: String) -> bool {
+    let hlen = byte_len(haystack)
+    let nlen = byte_len(needle)
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    let mut pos: i64 = 0
+    while pos + nlen <= hlen {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < nlen {
+            if byte_at(haystack, pos + k) != byte_at(needle, k) {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if ok { return true }
+        pos = pos + 1
+    }
+    return false
+}
+
+// ============================================================================
+// [1/5] Project Grouping, Independent IDs, Lifecycle & Restart Recovery Snapshot
+// ============================================================================
+
+@io
+fn test_project_grouping_lifecycle_and_restart_recovery() -> void {
+    // Negative check: invalid 0px row height MUST fail closed with `InvalidViewport`
+    match VirtualSessionSidebar.create(0.0, 280.0, 336.0, 4) {
+        Err(e) => { assert(e == VirtualWorkbenchError.InvalidViewport) },
+        Ok(_) => { assert(false) },
+    }
+
+    let sb = VirtualSessionSidebar.create(28.0, 280.0, 336.0, 4) catch { assert(false); return }
+    assert(sb.upsert_project(10, "Terrim-Core"))
+    assert(sb.upsert_project(20, "Kova-UI"))
+
+    // Independent ConversationId != RunId != PaneId
+    assert(sb.create_conversation(10, 1001, 5001, 11, 11, 901, "后台 PTY 调度", "localhost", "tok-sha256-1001"))
+    assert(sb.create_conversation(10, 1002, 5002, 12, 12, 902, "初始标题", "prod-edge-01", "tok-sha256-1002"))
+    assert(sb.create_conversation(20, 2001, 6001, 21, 21, 903, "虚拟列表接入", "localhost", "tok-sha256-2001"))
+
+    // Rename, pin (moves 1002 above 1001 within project 10!), rebind RunId/PaneId, unread, archive
+    assert(sb.rename_conversation(1002, "SSH 断线恢复验证"))
+    assert(sb.set_pinned(1002, true))
+    let c1002 = sb.get_conversation(1002) ?? { assert(false); sb.destroy(); return }
+    let c1001 = sb.get_conversation(1001) ?? { assert(false); sb.destroy(); return }
+    assert(c1002.title == "SSH 断线恢复验证" && c1002.pinned)
+    assert(c1002.virtual_row_index == 0 && c1001.virtual_row_index == 1)
+
+    // Rebind RunId & PaneId independently while keeping ConversationId=1001 stable
+    assert(sb.bind_new_run_or_pane(1001, 5099, 99, 199))
+    let c1001_rebound = sb.get_conversation(1001) ?? { assert(false); sb.destroy(); return }
+    assert(c1001_rebound.conversation_id == 1001 && c1001_rebound.run_id == 5099 && c1001_rebound.pane_id == 99)
+
+    assert(sb.mark_unread(2001, 3))
+    assert(sb.update_agent_status(1001, ProgramState.Working, BlockedKind.NoneKind, 0, 1))
+    assert(sb.focus_conversation(1002))
+
+    // Archive 2001 -> active virtual rows drop from 3 to 2
+    assert(sb.set_archived(2001, true))
+    assert(sb.telemetry().active_virtual_rows == 2)
+
+    // Export restart recovery metadata while 1001 is `Running`, then restore into a fresh sidebar:
+    // 1001 MUST recover as `Unknown` (`未知/断线`), NEVER stale `Running`!
+    let snap = sb.export_recovery_snapshot()
+    sb.destroy()
+
+    let sb_restored = VirtualSessionSidebar.create(28.0, 280.0, 336.0, 4) catch {
+        snap.destroy()
+        assert(false)
+        return
+    }
+    assert(sb_restored.restore_from_recovery_snapshot(snap))
+    snap.destroy()
+
+    assert(sb_restored.telemetry().active_virtual_rows == 2)
+    assert(sb_restored.focused_conversation_id() == Some(1002))
+    let r1001 = sb_restored.get_conversation(1001) ?? { assert(false); sb_restored.destroy(); return }
+    assert(r1001.agent_state == SidebarAgentDisplayState.Unknown && !r1001.agent_connected)
+    assert(r1001.resume_token_hint == "tok-sha256-1001" && r1001.run_id == 5099 && r1001.pane_id == 99)
+    assert(contains_sub(r1001.last_projected_badge, "未知/断线"))
+
+    sb_restored.destroy()
+}
+
+// ============================================================================
+// [2/5] Agent Disconnect -> `Unknown`, Single-Row Patching & Cursor Reconnect
+// ============================================================================
+
+@io
+fn test_agent_disconnect_unknown_and_cursor_coalesced_reconnect() -> void {
+    let sb = VirtualSessionSidebar.create(28.0, 280.0, 336.0, 4) catch { assert(false); return }
+    assert(sb.seed_bulk_project_conversations(4, 40))
+
+    let tel0 = sb.telemetry()
+    assert(tel0.full_tree_rebuilds == 1)
+
+    // Transition conversation #3 -> Running -> Disconnect (`Unknown`) without rebuilding tree!
+    assert(sb.update_agent_status(3, ProgramState.Working, BlockedKind.NoneKind, 0, 5))
+    let c3_run = sb.get_conversation(3) ?? { assert(false); sb.destroy(); return }
+    assert(c3_run.agent_state == SidebarAgentDisplayState.Running)
+    assert(sb.telemetry().full_tree_rebuilds == 1)
+
+    assert(sb.notify_agent_disconnected(3))
+    let c3_disc = sb.get_conversation(3) ?? { assert(false); sb.destroy(); return }
+    assert(c3_disc.agent_state == SidebarAgentDisplayState.Unknown && !c3_disc.agent_connected)
+    assert(contains_sub(c3_disc.last_projected_badge, "未知/断线"))
+
+    // While disconnected after seq=5, hub receives stale seq 1..5, 25 status updates (seq 6..30),
+    // and 1 PendingAction approval (seq 31, action_id=7701). Reconnect coalesces by cursor > 5!
+    let mut hub = SessionEventHub.create(128)
+    let mut s: u64 = 1
+    while s <= 30 {
+        hub.publish(SessionSubscriptionEvent {
+            session_id: 3,
+            generation: 1,
+            seq: s,
+            kind: SessionEventKind.StatusUpdate,
+            status_code: if (s % 2) == 0 { 1 } else { 0 },
+        })
+        s = s + 1
+    }
+    hub.publish(SessionSubscriptionEvent {
+        session_id: 3,
+        generation: 1,
+        seq: 31,
+        kind: SessionEventKind.PendingAction,
+        action_id: 7701,
+    })
+
+    let patches_before = sb.telemetry().incremental_badge_patches
+    let (hub_after, applied_n) = sb.reconnect_and_coalesce_from_hub(3, hub, 3, 1)
+    let mut hub_cleanup = hub_after
+    hub_cleanup.destroy()
+
+    // Coalesced inside hub + cursor filter (> 5), resulting in EXACTLY 1 incremental badge patch!
+    assert(applied_n >= 1)
+    let tel_after = sb.telemetry()
+    assert(tel_after.full_tree_rebuilds == 1)
+    assert(tel_after.incremental_badge_patches == patches_before + 1)
+    let c3_rec = sb.get_conversation(3) ?? { assert(false); sb.destroy(); return }
+    assert(c3_rec.agent_connected && c3_rec.agent_state == SidebarAgentDisplayState.PendingApproval)
+    assert(c3_rec.pending_action_id == 7701 && c3_rec.last_event_cursor_seq == 31)
+
+    sb.destroy()
+}
+
+// ============================================================================
+// [3/5] 10,000-Item Virtualization, Off-Screen Release & Before/After Benchmark
+// ============================================================================
+
+@io
+fn test_10k_items_visible_only_layout_offscreen_release_and_perf() -> void {
+    // 12 visible rows (336px / 28px = 12), overscan = 4 rows each side
+    let sb = VirtualSessionSidebar.create(28.0, 280.0, 336.0, 4) catch { assert(false); return }
+    assert(sb.seed_bulk_project_conversations(25, 10000))
+
+    let t_top = sb.telemetry()
+    assert(t_top.total_conversations == 10000 && t_top.active_virtual_rows == 10000)
+    assert(t_top.visible_rows == 12)
+    // At top (scroll=0): visible [0..12) + 4 bottom overscan = 16 rows laid out (0.16% of 10,000!)
+    assert(t_top.laid_out_rows == 16)
+    assert(t_top.active_detailed_observations == 16)
+    assert(t_top.full_tree_rebuilds == 1)
+
+    let c1_top = sb.get_conversation(1) ?? { assert(false); sb.destroy(); return }
+    let c5001_top = sb.get_conversation(5001) ?? { assert(false); sb.destroy(); return }
+    assert(c1_top.detailed_observation_attached && !c5001_top.detailed_observation_attached)
+
+    // Scroll into middle of 10,000 items (row 5000 * 28px = 140,000px):
+    // Visible [5000..5012), render [4996..5016) -> 20 rows laid out; top 16 off-screen observations released!
+    let mid_snap = sb.scroll_to_px(140000.0) catch { assert(false); sb.destroy(); return }
+    assert(mid_snap.visible_begin == 5000 && mid_snap.visible_end == 5012)
+    assert(mid_snap.laid_out_count == 20)
+    let t_mid = sb.telemetry()
+    assert(t_mid.active_detailed_observations == 20)
+    assert(t_mid.offscreen_observations_released == 16)
+    let c1_after = sb.get_conversation(1) ?? { assert(false); sb.destroy(); return }
+    let c5001_after = sb.get_conversation(5001) ?? { assert(false); sb.destroy(); return }
+    assert(!c1_after.detailed_observation_attached && c5001_after.detailed_observation_attached)
+
+    // Verify scrollbar metrics, UI node mount, sash drag resize, and upgraded AgenticInboxSidebar
+    let sbar = sb.scrollbar_metrics() catch { assert(false); sb.destroy(); return }
+    assert(sbar.visible && sbar.content_height_px > 279999.0 && sbar.thumb_height_px >= 16.0)
+    let ui_node = sb.render_ui(280, "10k Sessions")
+    assert(ui_node.kind != PrimitiveKind.Canvas)
+    let split_geom = sb.drag_sidebar_sash(288.0, 360.0, 1200.0, 800.0)
+    assert(split_geom.first.w > 350.0 && split_geom.second.w > 800.0)
+
+    // Verify `AgenticInboxSidebar` with 500 items lays out via VirtualWorkbenchList without truncating to 2 fixed Text nodes
+    let mut inbox = AgenticInboxStore.create()
+    let mut ai: u32 = 1
+    while ai <= 500 {
+        inbox.entries.push(AgentPaneInboxEntry {
+            workspace_id: 1,
+            tab_id: 1,
+            pane_id: ai,
+            host: "localhost",
+            agent_id: "claude",
+            summary: "task",
+            state: ProgramState.Working,
+        })
+        ai = ai + 1
+    }
+    let inbox_node = AgenticInboxSidebar(inbox, AgentSidebarViewProps {
+        sidebar_width_px: 280,
+        viewport_height_px: 280.0,
+        row_height_px: 28.0,
+        overscan_rows: 2,
+    })
+    assert(inbox_node.kind != PrimitiveKind.Canvas)
+    inbox.destroy()
+
+    // Before vs After Performance Benchmark (50 layout + badge update frames on 10,000 items):
+    // Before (Eager full-list scan formatting & laying out all 10,000 rows per status update):
+    let t_eager_0 = pal_monotonic_now_ns()
+    let mut ef: u32 = 0
+    let mut sink_len: i64 = 0
+    while ef < 50 {
+        let mut r: u32 = 0
+        while r < 10000 {
+            let item = VirtualRowItem {
+                key: (100000 + r) as u64,
+                label: "[Proj] 会话#" + fmt_u64(r as u64),
+                badge: "空闲",
+            }
+            sink_len = sink_len + byte_len(item.label)
+            r = r + 1
+        }
+        ef = ef + 1
+    }
+    let eager_50frames_us = (pal_monotonic_now_ns() - t_eager_0) / 1000
+    assert(sink_len > 0)
+
+    // After (Virtualized `VirtualSessionSidebar`: single-key badge update + 20-row windowed layout):
+    let t_virt_0 = pal_monotonic_now_ns()
+    let mut vf: u32 = 0
+    while vf < 50 {
+        let st_prog = if (vf % 2) == 0 { ProgramState.Working } else { ProgramState.Idle }
+        let _ = sb.update_agent_status(5002, st_prog, BlockedKind.NoneKind, 0, (vf + 10) as u64)
+        let _ = sb.layout_and_sync_observations().is_ok()
+        vf = vf + 1
+    }
+    let virt_50frames_us = (pal_monotonic_now_ns() - t_virt_0) / 1000
+    println(
+        "  h06_10k_perf_compare (50 frames @ 10,000 items): eager_full_10k_us=" +
+        fmt_u64(eager_50frames_us) +
+        " virtual_windowed_us=" +
+        fmt_u64(virt_50frames_us) +
+        " laid_out_rows=20/10000"
+    )
+    assert(virt_50frames_us * 5 < eager_50frames_us)
+    sb.destroy()
+}
+
+// ============================================================================
+// [4/5] 30-Session Output Storm Bounded Invalidations
+// ============================================================================
+
+@io
+fn test_30_session_output_storm_bounded_invalidations() -> void {
+    let sb = VirtualSessionSidebar.create(28.0, 280.0, 336.0, 4) catch { assert(false); return }
+    assert(sb.seed_bulk_project_conversations(10, 10000))
+    let before = sb.telemetry()
+    assert(before.full_tree_rebuilds == 1 && before.incremental_badge_patches == 0)
+
+    // 30 active sessions x 1,000 high-frequency PTY log output chunks = 30,000 log ticks,
+    // interleaved with ONLY 15 actual Agent state changes (sessions 1..15 entering Working)!
+    let mut wave: u32 = 0
+    while wave < 1000 {
+        let mut s: u64 = 1
+        while s <= 30 {
+            sb.notify_terminal_log_output_tick(s, 4096)
+            if wave == 500 && s <= 15 {
+                assert(sb.update_agent_status(s, ProgramState.Working, BlockedKind.NoneKind, 0, 1))
+            }
+            s = s + 1
+        }
+        wave = wave + 1
+    }
+
+    let after = sb.telemetry()
+    assert(after.ignored_log_output_ticks == 30000)
+    // Zero full-tree rebuilds (`full_tree_rebuilds` stays 1) and at most 15 row badge patches!
+    assert(after.full_tree_rebuilds == 1)
+    assert(after.incremental_badge_patches == 15)
+    sb.destroy()
+}
+
+// ============================================================================
+// [5/5] Keyboard Pending Jump, Focus Restore, Target Close & Virtual A11y
+// ============================================================================
+
+@io
+fn test_keyboard_pending_jump_focus_restore_target_close_and_a11y() -> void {
+    let sb = VirtualSessionSidebar.create(28.0, 280.0, 336.0, 4) catch { assert(false); return }
+    assert(sb.seed_bulk_project_conversations(20, 10000))
+
+    // Mark conversation #8750 as Failed (rank 400) and #4200 as PendingApproval (rank 500)
+    assert(sb.update_agent_status(8750, ProgramState.Error, BlockedKind.NoneKind, 0, 1))
+    assert(sb.update_agent_status(4200, ProgramState.Blocked, BlockedKind.Permission, 991, 1))
+
+    // 1. Keyboard jump selects highest urgency (#4200 PendingApproval), scrolls viewport, and focuses it!
+    let j1 = sb.jump_to_next_pending_keyboard()
+    assert(j1.found && j1.conversation_id == 4200 && j1.pane_id == 4200 && j1.run_id == 504200)
+    assert(sb.focused_conversation_id() == Some(4200))
+
+    // 2. Visible overlay & VirtualAccessNode A11y tree strictly cover visible viewport (12 rows)
+    let ovs = sb.project_visible_overlays() catch { assert(false); sb.destroy(); return }
+    assert(ovs.len() == 1 && contains_sub(ovs.index_get(0).badge, "待处理审批"))
+    ovs.destroy()
+
+    let ax = sb.project_virtual_a11y() catch { assert(false); sb.destroy(); return }
+    assert(ax.len() == 12)
+    let ax0 = ax.index_get(0)
+    assert(ax0.role == Role.ListItem)
+    assert(ax0.value == "focused,selected" && ax0.role_description == "active-item")
+    assert(contains_sub(ax0.label, "conv=4200") && contains_sub(ax0.label, "待处理审批"))
+    ax.destroy()
+
+    // 3. Target pane close (`remove_if_ephemeral = false`) clears dangling `pane_id` while keeping conversation
+    let _ = sb.handle_target_pane_closed(4200, false)
+    let c4200_unbound = sb.get_conversation(4200) ?? { assert(false); sb.destroy(); return }
+    assert(c4200_unbound.pane_id == 0 && c4200_unbound.view_id == 0)
+
+    // 4. Close focused conversation #4200 -> focus deterministically restores to nearest neighbor #4201!
+    let restored = sb.close_conversation_and_restore_focus(4200)
+    assert(restored == Some(4201) && sb.focused_conversation_id() == Some(4201))
+
+    // 5. Next keyboard pending jump now lands on remaining urgent conversation #8750 (`Failed`)!
+    let j2 = sb.jump_to_next_pending_keyboard()
+    assert(j2.found && j2.conversation_id == 8750 && sb.focused_conversation_id() == Some(8750))
+
+    sb.destroy()
+}
+
+fn main() {
+    println("[1/5] test_project_grouping_lifecycle_and_restart_recovery")
+    test_project_grouping_lifecycle_and_restart_recovery()
+    println("[2/5] test_agent_disconnect_unknown_and_cursor_coalesced_reconnect")
+    test_agent_disconnect_unknown_and_cursor_coalesced_reconnect()
+    println("[3/5] test_10k_items_visible_only_layout_offscreen_release_and_perf")
+    test_10k_items_visible_only_layout_offscreen_release_and_perf()
+    println("[4/5] test_30_session_output_storm_bounded_invalidations")
+    test_30_session_output_storm_bounded_invalidations()
+    println("[5/5] test_keyboard_pending_jump_focus_restore_target_close_and_a11y")
+    test_keyboard_pending_jump_focus_restore_target_close_and_a11y()
+    println("test_virtual_session_sidebar (TERMINA-43): ALL PASS")
+}
