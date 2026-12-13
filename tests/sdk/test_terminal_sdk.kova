@@ -1,16 +1,16 @@
-//! Pure-Kova Embeddable TerminalView SDK & 100-Cycle Zero-Leak Tests (TERMINA-24).
+//! Pure-Kova Embeddable TerminalView SDK, Multi-View 14px/20px Separation & 100-Cycle Zero-Leak Tests (TERMINA-24 / TERMINA-62).
 
 package tests.sdk.test_terminal_sdk
 
-import x.infra.render.{RectF}
 import x.terminal.sdk.{
     FocusOwnerKind, KeyRouteDecision, TERMINAL_SDK_ABI_VERSION,
-    TerminalSdkConfig, TerminalSdkHostContext, terminal_sdk_abi_version,
+    TerminalSdkConfig, TerminalSdkHostContext, sdk_rect, terminal_sdk_abi_version,
     terminal_sdk_query_capabilities, terminal_sdk_verify_abi_compat,
 }
 import x.terminal.view.multipane_embed_profile.{EmbedCapabilityLevel, EmbedHostTarget}
 
 @test("TERMINA-24: frozen SDK ABI, zero-singleton isolation, 2 independent + 1 mirror shared GPU/atlas & focus arbitration")
+@io
 fn test_sdk_embed_and_focus_arbitration() {
     assert(terminal_sdk_abi_version() == TERMINAL_SDK_ABI_VERSION)
     assert(terminal_sdk_verify_abi_compat(TERMINAL_SDK_ABI_VERSION))
@@ -74,9 +74,12 @@ fn test_sdk_embed_and_focus_arbitration() {
     assert(host_a.focus.ime_owner_id == m2)
     assert(host_a.route_key_event(m2) == KeyRouteDecision.DeliverToTerminalMirror)
 
-    // Feed t1 -> marks t1 + m1 + m2 dirty; t2 is hidden and skips GPU render
+    // Legacy simulation byte counter explicitly tracked separately from real_bytes_fed
     assert(host_a.feed_instance_bytes(t1, 256))
     assert(host_a.feed_instance_bytes(t2, 64))
+    let inst1_sim = host_a.get_instance(t1) ?? { assert(false); return }
+    assert(inst1_sim.simulation_bytes_fed == 256 && inst1_sim.real_bytes_fed == 0)
+
     assert(host_a.set_mirror_scroll_offset(m1, 42))
     let pass1 = host_a.render_shared_frame_pass()
     assert(pass1.instances_rendered == 1)
@@ -85,27 +88,23 @@ fn test_sdk_embed_and_focus_arbitration() {
     assert(pass1.total_rendered == 3)
     assert(pass1.shared_gpu_device_id == 0x1001 && pass1.shared_glyph_atlas_id == 0x2002)
 
-    // Second idle pass with no new bytes renders 0 surfaces
     let pass_idle = host_a.render_shared_frame_pass()
     assert(pass_idle.total_rendered == 0 && pass_idle.hidden_skipped == 1)
 
-    // Independent mirror scroll offset & resize coalescing/propagation
     let mir1_after = host_a.get_mirror(m1) ?? { assert(false); return }
     let mir2_after = host_a.get_mirror(m2) ?? { assert(false); return }
     assert(mir1_after.scroll_offset_lines == 42 && mir2_after.scroll_offset_lines == 0)
 
-    let same_bounds = RectF { x: 0.0, y: 0.0, w: 812.0, h: 522.0 }
+    let same_bounds = sdk_rect(0.0, 0.0, 812.0, 522.0)
     assert(!host_a.resize_instance_bounds(t1, same_bounds))
-    let bigger_bounds = RectF { x: 0.0, y: 0.0, w: 972.0, h: 692.0 }
+    let bigger_bounds = sdk_rect(0.0, 0.0, 972.0, 692.0)
     assert(host_a.resize_instance_bounds(t1, bigger_bounds))
     let mir1_resized = host_a.get_mirror(m1) ?? { assert(false); return }
     assert(mir1_resized.cols == 120 && mir1_resized.rows == 40)
 
-    // Real TerminalView UiNode mounting works for both instance and mirror
     let _v1 = host_a.build_instance_view(t1) ?? { assert(false); return }
     let _vm = host_a.build_mirror_view(m1) ?? { assert(false); return }
 
-    // Destroying m1 preserves t1; destroying t1 auto-detaches m2 and clears dangling focus!
     assert(host_a.destroy_mirror(m1))
     let inst1_mid = host_a.get_instance(t1) ?? { assert(false); return }
     assert(inst1_mid.alive && inst1_mid.active_mirror_count == 1)
@@ -122,20 +121,161 @@ fn test_sdk_embed_and_focus_arbitration() {
     host_a.destroy()
 }
 
-@test("TERMINA-24: 100-cycle open/feed/render/destroy zero-leak & bounded slot reuse")
+@test("TERMINA-62: simultaneous 14px + 20px views on same session, independent viewport state, leases, crop/margin, hidden catch-up & close_view")
+@io
+fn test_termina_62_multiview_leases_and_lifecycle() {
+    let mut host = TerminalSdkHostContext.create(11, EmbedHostTarget.DesktopNativeGpu, 0x5501, 0x6602)
+    let v14 = host.spawn_instance_with_vt(TerminalSdkConfig {
+        cols: 40,
+        rows: 8,
+        font_size_px: 14.0,
+        padding_px: 6.0,
+        dpi_scale: 1.0,
+    }, true)
+    assert(v14 > 0)
+    // Attach simultaneous 20px read-only mirror + 20px interactive mirror to the exact same session
+    let m20_ro = host.attach_mirror_with_font(v14, false, true, 20.0, 1.0)
+    let m20_rw = host.attach_mirror_with_font(v14, true, true, 20.0, 1.25)
+    assert(m20_ro > 0 && m20_rw > 0)
+
+    // Feed real VT lines (enough to populate scrollback + active screen)
+    assert(host.feed_instance_real_str(
+        v14,
+        "HIST-01\r\nHIST-02\r\nHIST-03\r\nLIVE-A-SHARED-TEXT\r\nLIVE-B-1234567890",
+    ))
+    let p0 = host.render_shared_frame_pass()
+    assert(p0.instances_rendered == 1 && p0.mirrors_rendered == 2)
+
+    // Verify per-view 14px and 20px renderers hold distinct font instances with zero thrashing across frames!
+    let (f14, c14) = host.get_surface_renderer_font_info(v14)
+    let (f20, c20) = host.get_surface_renderer_font_info(m20_ro)
+    let (f20_hidpi, c20_hidpi) = host.get_surface_renderer_font_info(m20_rw)
+    assert(f14 != 0 && f20 != 0 && f14 != f20 && f20 != f20_hidpi)
+    assert(c14 == 1 && c20 == 1 && c20_hidpi == 1)
+
+    // Both 14px and 20px views observe identical live session text
+    let row_v14 = host.read_surface_row_ascii(v14, 3)
+    let row_m20 = host.read_surface_row_ascii(m20_ro, 3)
+    assert(row_v14 == "LIVE-A-SHARED-TEXT")
+    assert(row_m20 == "LIVE-A-SHARED-TEXT")
+
+    // Independent selection, search, IME preedit, and scrollback anchor between 14px and 20px views
+    assert(host.set_surface_selection(v14, 0, 3, 6, 3))
+    assert(host.set_surface_selection(m20_ro, 7, 4, 15, 4))
+    assert(host.set_surface_search(v14, 0xABCD, 3, 1))
+    assert(host.set_surface_search(m20_ro, 0x9999, 1, 0))
+    assert(host.set_surface_ime_preedit(v14, "zhongwen"))
+    assert(host.set_surface_scroll_anchor(m20_ro, 2, 1001))
+
+    let vp14 = host.get_surface_viewport(v14) ?? { assert(false); return }
+    let vp20 = host.get_surface_viewport(m20_ro) ?? { assert(false); return }
+    assert(vp14.sel_start_col == 0 && vp20.sel_start_col == 7)
+    assert(vp14.search_query_hash == 0xABCD && vp20.search_query_hash == 0x9999)
+    assert(vp14.ime_preedit.len == 8 && vp20.ime_preedit.len == 0)
+    assert(vp14.scroll_offset_lines == 0 && vp20.scroll_offset_lines == 2)
+
+    // Render another frame -> font_create_count stays 1 (no cross-view font destruction/recreation!)
+    let _ = host.render_shared_frame_pass()
+    let (_, c14_after) = host.get_surface_renderer_font_info(v14)
+    let (_, c20_after) = host.get_surface_renderer_font_info(m20_ro)
+    assert(c14_after == 1 && c20_after == 1)
+
+    // Read-only mirror strictly rejected from claiming input lease or submitting input
+    assert(host.claim_input_lease(m20_ro) == 0)
+    assert(!host.submit_input_str_with_lease(m20_ro, 1, None, "forbidden"))
+
+    // Epoch-guarded input lease & stale delayed callback rejection after focus switch!
+    assert(host.focus_instance(v14))
+    let lease_v14 = host.claim_input_lease(v14)
+    assert(lease_v14 > 0)
+    assert(host.submit_input_str_with_lease(v14, lease_v14, None, "ok1"))
+
+    // Focus switches to interactive mirror m20_rw -> delayed callback from v14 with old lease_v14 MUST fail!
+    assert(host.focus_mirror(m20_rw))
+    assert(!host.submit_input_str_with_lease(v14, lease_v14, None, "stale_after_switch"))
+    let inst_mid = host.get_instance(v14) ?? { assert(false); return }
+    assert(inst_mid.accepted_input_bytes == 3)
+    let lease_m20 = host.claim_input_lease(m20_rw)
+    assert(lease_m20 > lease_v14)
+    assert(host.submit_input_str_with_lease(m20_rw, lease_m20, None, "ok22"))
+    let inst_mid2 = host.get_instance(v14) ?? { assert(false); return }
+    assert(inst_mid2.accepted_input_bytes == 7)
+
+    // Resize lease + mirror crop/margin: only v14 owns resize lease; m20_ro crops when narrow and adds margins when wide!
+    let rlease_v14 = host.claim_resize_lease(v14)
+    assert(rlease_v14 > 0)
+    // Non-owner m20_ro passes small bounds (140x120 at 20px) -> does NOT resize session (40x8), crops mirror instead!
+    assert(!host.recompute_surface_layout_with_lease(m20_ro, 999, sdk_rect(0.0, 0.0, 140.0, 120.0), 20.0, 6.0, 1.0, None))
+    let inst_unchanged = host.get_instance(v14) ?? { assert(false); return }
+    assert(inst_unchanged.cols == 40 && inst_unchanged.rows == 8)
+    let vp20_cropped = host.get_surface_viewport(m20_ro) ?? { assert(false); return }
+    assert(vp20_cropped.projection.cropped_cols > 0 && vp20_cropped.projection.visible_cols < 40)
+    // Wide bounds (1200x600 at 20px) on non-owner m20_ro -> still does NOT resize session, records positive margins!
+    assert(!host.recompute_surface_layout_with_lease(m20_ro, 0, sdk_rect(0.0, 0.0, 1200.0, 600.0), 20.0, 6.0, 1.0, None))
+    let vp20_margin = host.get_surface_viewport(m20_ro) ?? { assert(false); return }
+    assert(vp20_margin.projection.cropped_cols == 0 && vp20_margin.projection.margin_right_px > 100.0)
+    // Lease-owner v14 resizes window/font/padding/DPI -> session resizes!
+    assert(host.recompute_surface_layout_with_lease(v14, rlease_v14, sdk_rect(0.0, 0.0, 600.0, 300.0), 14.0, 8.0, 1.0, None))
+    let inst_resized = host.get_instance(v14) ?? { assert(false); return }
+    assert(inst_resized.cols > 40 && inst_resized.rows > 8)
+
+    let _ = host.recompute_surface_layout_with_lease(m20_rw, 0, sdk_rect(0.0, 0.0, 640.0, 360.0), 20.0, 6.0, 1.25, None)
+    // Hidden output catch-up across >10 revisions (exceeding 8-slot pool capacity)
+    assert(host.set_mirror_visibility(m20_rw, false))
+    let mut burst: u32 = 0
+    while burst < 12 {
+        assert(host.feed_instance_real_str(v14, "\r\nBURST-LINE"))
+        let _ = host.render_shared_frame_pass()
+        burst = burst + 1
+    }
+    assert(host.feed_instance_real_str(v14, "\x1b[1;1H\x1b[2KCAUGHT-UP-REV"))
+    assert(host.set_mirror_visibility(m20_rw, true))
+    let _ = host.render_shared_frame_pass()
+    let vp_rw_caught = host.get_surface_viewport(m20_rw) ?? { assert(false); return }
+    let inst_latest = host.get_instance(v14) ?? { assert(false); return }
+    assert(vp_rw_caught.last_seen_revision == inst_latest.latest_revision)
+    assert(host.read_surface_row_ascii(m20_rw, 0) == "CAUGHT-UP-REV")
+
+    // Closing primary view ONLY closes that view/renderer while keeping session & mirrors alive!
+    assert(host.close_view(v14))
+    let inst_headless = host.get_instance(v14) ?? { assert(false); return }
+    assert(inst_headless.alive && !inst_headless.view_open && inst_headless.renderer_handle == 0)
+    assert(host.feed_instance_real_str(v14, "\x1b[2;1H\x1b[2KAFTER-PRIMARY-VIEW-CLOSED"))
+    let _ = host.render_shared_frame_pass()
+    assert(host.read_surface_row_ascii(m20_rw, 1) == "AFTER-PRIMARY-VIEW-CLOSED")
+
+    // Reopen primary view and then explicitly terminate session
+    assert(host.reopen_instance_view(v14, 16.0, 1.0))
+    let _ = host.render_shared_frame_pass()
+    assert(host.read_surface_row_ascii(v14, 1) == "AFTER-PRIMARY-VIEW-CLOSED")
+
+    let ledger_pre = host.resource_ledger()
+    assert(ledger_pre.stale_callbacks_rejected >= 2)
+    assert(ledger_pre.readonly_inputs_denied >= 2)
+
+    assert(host.explicit_terminate_session(v14, None))
+    let ledger_end = host.resource_ledger()
+    assert(ledger_end.live_instances == 0 && ledger_end.live_mirrors == 0 && ledger_end.live_renderers == 0)
+    assert(ledger_end.total_renderers_created == ledger_end.total_renderers_destroyed)
+    host.destroy()
+}
+
+@test("TERMINA-24 & TERMINA-62: 100-cycle open/feed/render/destroy zero-leak & bounded slot/renderer reuse")
+@io
 fn test_sdk_100_cycle_zero_leak() {
     let mut host = TerminalSdkHostContext.create(7, EmbedHostTarget.DesktopNativeGpu, 0xAAAA, 0xBBBB)
     let mut cycle: u32 = 0
     while cycle < 100 {
-        let inst_id = host.spawn_instance(TerminalSdkConfig { cols: 80, rows: 24 }, true)
+        let inst_id = host.spawn_instance_with_vt(TerminalSdkConfig { cols: 40, rows: 10, font_size_px: 14.0 }, true)
         assert(inst_id > 0)
-        let mir_id = host.attach_mirror(inst_id, false, true)
+        let mir_id = host.attach_mirror_with_font(inst_id, false, true, 20.0, 1.0)
         assert(mir_id > 0)
         assert(host.focus_instance(inst_id))
-        assert(host.feed_instance_bytes(inst_id, 512))
+        assert(host.feed_instance_real_str(inst_id, "cycle-output-ok\r\n"))
         let st = host.render_shared_frame_pass()
         assert(st.instances_rendered == 1 && st.mirrors_rendered == 1)
-        assert(host.destroy_instance(inst_id))
+        assert(host.close_view(mir_id))
+        assert(host.explicit_terminate_session(inst_id, None))
         assert(host.active_handle_count() == 0)
         assert(host.focus.owner_kind == FocusOwnerKind.Unfocused)
         cycle = cycle + 1
@@ -143,14 +283,17 @@ fn test_sdk_100_cycle_zero_leak() {
 
     let ledger = host.resource_ledger()
     assert(ledger.live_instances == 0 && ledger.live_mirrors == 0 && ledger.active_handles == 0)
+    assert(ledger.live_renderers == 0)
     assert(ledger.total_instances_created == 100 && ledger.total_instances_destroyed == 100)
     assert(ledger.total_mirrors_created == 100 && ledger.total_mirrors_destroyed == 100)
-    // Slot reuse keeps internal Vec capacity O(concurrent), never O(100)!
+    assert(ledger.total_renderers_created == 200 && ledger.total_renderers_destroyed == 200)
     assert(ledger.instance_slot_capacity <= 2 && ledger.mirror_slot_capacity <= 2)
     host.destroy()
 }
 
+@io
 fn main() {
     test_sdk_embed_and_focus_arbitration()
+    test_termina_62_multiview_leases_and_lifecycle()
     test_sdk_100_cycle_zero_leak()
 }

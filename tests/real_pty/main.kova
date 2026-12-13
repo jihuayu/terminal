@@ -1,17 +1,149 @@
-//! Linux PTY round trip through the real OS transport and standalone session.
+//! Linux PTY round trip & TERMINA-62 multi-view (14px + 20px) + 100-cycle FD/memory check on real OS PTY.
 package tests.real_pty
 
 import std.text.{byte_at, byte_len}
 import x.terminal.core.raw_mem.{RawBuf, VtCellC, kova_pty_pal_calloc, kova_pty_pal_free}
 import x.terminal.core.vt_engine.{VtSessionObj, vt_session_create_obj, vt_session_destroy_obj}
 import x.terminal.pal.pal_core.{pal_alloc_cstr, pal_free, pal_sleep_ms}
+import x.terminal.sdk.{
+    TerminalSdkConfig, TerminalSdkHostContext, sdk_rect,
+}
 import x.terminal.session.session.{
     PtyActorObj, Transport, session_attach, session_detach, session_has_exited,
     session_pump, session_resize, session_write,
 }
+import x.terminal.testing.os_test_metrics.{current_handle_count}
 import x.terminal.transport.pty.{
     kova_pal_pty_destroy, kova_pal_pty_poll_exit, kova_pal_pty_read,
     kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
+}
+import x.terminal.view.multipane_embed_profile.{EmbedHostTarget}
+
+fn line_has_token(hay: String, needle: String) -> bool {
+    let hlen = byte_len(hay)
+    let nlen = byte_len(needle)
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    let mut i: i64 = 0
+    while i <= hlen - nlen {
+        let mut j: i64 = 0
+        while j < nlen {
+            if byte_at(hay, i + j) != byte_at(needle, j) { break }
+            j = j + 1
+        }
+        if j == nlen { return true }
+        i = i + 1
+    }
+    return false
+}
+
+@io
+fn test_multiview_14px_20px_on_real_pty() -> void {
+    let t = Transport {
+        read_bytes: kova_pal_pty_read, write_bytes: kova_pal_pty_write,
+        resize: kova_pal_pty_resize, poll_exit: kova_pal_pty_poll_exit, close: kova_pal_pty_destroy,
+    }
+    let shell = pal_alloc_cstr("/bin/sh")
+    let flag = pal_alloc_cstr("-c")
+    let cmd = pal_alloc_cstr("stty -echo 2>/dev/null || true; read a || exit 9; echo MV-$a; read b || exit 9; echo HID-$b; exit 5")
+    let argv = kova_pty_pal_calloc(4, builtin.bitcast[usize](sizeof[usize]()))
+    assert(shell != 0 && flag != 0 && cmd != 0 && argv != 0)
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](argv), 0, shell)
+        ptr_store[usize](builtin.bitcast[i64](argv), 1, flag)
+        ptr_store[usize](builtin.bitcast[i64](argv), 2, cmd)
+    }
+    let pty = kova_pal_pty_spawn(shell, argv, 48, 8)
+    pal_free(shell)
+    pal_free(flag)
+    pal_free(cmd)
+    kova_pty_pal_free(argv)
+    assert(pty != 0)
+
+    let vt = vt_session_create_obj(48, 8)
+    let actor = session_attach(pty, vt, 4096, 10)
+    assert(actor != 0)
+
+    let mut host = TerminalSdkHostContext.create(3, EmbedHostTarget.DesktopNativeGpu, 0x7701, 0x8802)
+    let v14 = host.spawn_instance(TerminalSdkConfig { cols: 48, rows: 8, font_size_px: 14.0, padding_px: 6.0 }, true)
+    assert(host.bind_instance_real_session(v14, actor, vt, 10, true))
+    let m20_ro = host.attach_mirror_with_font(v14, false, true, 20.0, 1.0)
+    let m20_rw = host.attach_mirror_with_font(v14, true, true, 20.0, 1.0)
+    assert(m20_ro > 0 && m20_rw > 0)
+
+    // Focus 14px primary view, acquire input + resize leases, verify non-owner 20px mirror resize is ignored by PTY
+    assert(host.focus_instance(v14))
+    let in_lease_14 = host.claim_input_lease(v14)
+    let rz_lease_14 = host.claim_resize_lease(v14)
+    assert(!host.recompute_surface_layout_with_lease(m20_ro, 0, sdk_rect(0.0, 0.0, 300.0, 140.0), 20.0, 6.0, 1.0, Some(t)))
+    assert(host.recompute_surface_layout_with_lease(v14, rz_lease_14, sdk_rect(0.0, 0.0, 520.0, 220.0), 14.0, 6.0, 1.0, Some(t)))
+    let resized_inst = host.get_instance(v14) ?? { assert(false); return }
+    assert(resized_inst.cols > 48)
+
+    // Send first line over real PTY via v14 lease; switch focus to m20_rw and verify stale v14 callback is rejected!
+    assert(host.submit_input_str_with_lease(v14, in_lease_14, Some(t), "alpha\n"))
+    assert(host.focus_mirror(m20_rw))
+    assert(!host.submit_input_str_with_lease(v14, in_lease_14, Some(t), "stale_must_drop\n"))
+
+    // Hide m20_ro, send second line via m20_rw's fresh lease, pump until child exits!
+    assert(host.set_mirror_visibility(m20_ro, false))
+    let in_lease_20 = host.claim_input_lease(m20_rw)
+    assert(host.submit_input_str_with_lease(m20_rw, in_lease_20, Some(t), "beta\n"))
+
+    let code_box = kova_pty_pal_calloc(1, 4)
+    let mut done = false
+    let mut step: i64 = 0
+    while step < 2500 {
+        let _ = host.pump_instance_transport(v14, t, 256)
+        let _ = host.render_shared_frame_pass()
+        if session_has_exited(actor, 10, t, code_box) {
+            let _ = host.pump_instance_transport(v14, t, 4096)
+            done = true
+            break
+        }
+        pal_sleep_ms(2)
+        step = step + 1
+    }
+    assert(done)
+    assert_eq(unsafe { ptr_load[i32](builtin.bitcast[i64](code_box), 0) }, 5)
+    kova_pty_pal_free(code_box)
+
+    let _ = host.recompute_surface_layout_with_lease(m20_ro, 0, sdk_rect(0.0, 0.0, 640.0, 360.0), 20.0, 6.0, 1.0, None)
+    // Un-hide 20px mirror -> catches up to latest revision; both 14px and 20px views see MV-alpha & HID-beta!
+    assert(host.set_mirror_visibility(m20_ro, true))
+    let _ = host.render_shared_frame_pass()
+
+    let mut saw_alpha_14 = false
+    let mut saw_beta_20 = false
+    let cur_inst = host.get_instance(v14) ?? { assert(false); return }
+    let mut r: u32 = 0
+    while r < cur_inst.rows {
+        let line14 = host.read_surface_row_ascii(v14, r)
+        let line20 = host.read_surface_row_ascii(m20_ro, r)
+        if line_has_token(line14, "MV-alpha") { saw_alpha_14 = true }
+        if line_has_token(line20, "HID-beta") { saw_beta_20 = true }
+        r = r + 1
+    }
+    assert(saw_alpha_14 && saw_beta_20)
+
+    // 100-cycle view open/close FD & handle stability check against the live bound session!
+    let fd_before = current_handle_count()
+    let mut cyc: u32 = 0
+    while cyc < 100 {
+        let tmp_m = host.attach_mirror_with_font(v14, false, true, 20.0, 1.0)
+        assert(tmp_m > 0)
+        let _ = host.render_shared_frame_pass()
+        assert(host.close_view(tmp_m))
+        cyc = cyc + 1
+    }
+    let fd_after = current_handle_count()
+    if fd_before > 0 && fd_after > 0 {
+        assert(fd_after <= fd_before + 2)
+    }
+
+    assert(host.explicit_terminate_session(v14, Some(t)))
+    kova_pty_pal_free(actor)
+    host.destroy()
 }
 
 @io
@@ -84,5 +216,7 @@ pub fn main() -> void {
     assert_eq(status, 7)
     assert_eq(stats.dropped_bytes, 0)
     assert(stats.total_fed > 0 && found)
-    println("real PTY: RESULT-terrim, exit=7, dropped=0")
+
+    test_multiview_14px_20px_on_real_pty()
+    println("real PTY: RESULT-terrim, exit=7, dropped=0; multi-view 14px+20px & 100-cycle FD check PASS")
 }

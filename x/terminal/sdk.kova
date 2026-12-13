@@ -1,36 +1,58 @@
-//! Frozen Embeddable `TerminalView` SDK Facade (TERMINA-24 / Term F04).
+//! Frozen Embeddable `TerminalView` SDK Facade (TERMINA-24 / TERMINA-62).
 //!
 //! Public, versioned, zero-global-singleton host integration package designed for
 //! downstream applications (Relay, Kova Editor, IDEs, and custom workbenches).
 //!
-//! Architectural Guarantees:
-//!   1. Zero global singletons: every resource and focus owner lives inside an
-//!      explicit caller-owned `TerminalSdkHostContext`. Multiple host contexts
-//!      coexist in one process with complete isolation.
-//!   2. Multi-instance + mirrored views on one shared GPU device & glyph atlas:
-//!      independent `EmbeddedTerminalInstance` handles and live
-//!      `EmbeddedTerminalMirror` projections share one GPU device/atlas ID and
-//!      coalesce rendering into a single visible-only frame pass.
-//!   3. Conflict-free focus arbitration: host native text inputs and splitters
-//!      explicitly claim/yield focus alongside embedded terminal surfaces so
-//!      keystrokes and IME composition never collide.
-//!   4. Deterministic lifecycle: destroying a mirror preserves its source
-//!      instance; destroying a source instance cleanly detaches all mirrors and
-//!      clears focus; slot reuse keeps memory bounded across 100+ open/close
-//!      cycles.
+//! TERMINA-62 Multi-View & Separation Guarantees:
+//!   1. Zero global singletons: every resource, lease, renderer port, and focus owner
+//!      lives inside an explicit caller-owned `TerminalSdkHostContext`.
+//!   2. Strict Session / Viewport / Renderer split:
+//!      - Session owns VT state, PTY actor, and an 8-slot immutable CoW `FrameSnapshot` pool.
+//!      - Each view (instance primary view + every mirror view) owns an isolated
+//!        `TerminalViewportState` (selection, search, scrollback anchor, IME preedit,
+//!        crop/margin projection) AND an isolated per-view `renderer_handle` (font, batch
+//!        buffers, caches, damage bitsets) via `ViewRendererPort`.
+//!   3. Real byte & real session binding alongside marked simulation-only legacy counters.
+//!   4. Read-only mirrors never submit input; input and resize ownership use explicit
+//!      epoch-guarded leases rejecting delayed callbacks after focus/lease switches.
+//!   5. Closing a view only unsubscribes, releases retained snapshots, and frees per-view
+//!      renderer resources; explicit detach and explicit terminate are distinct commands.
 
 package x.terminal.sdk
 
 import std.collections.{Vec}
+import std.text.{byte_len, byte_slice}
 import x.infra.render.{RectF}
+import x.terminal.core.raw_mem.{
+    GpuTextureHandleC, RawBuf, TerminalRenderOptsC, VtCellC,
+    kova_pty_pal_calloc, kova_pty_pal_free,
+}
+import x.terminal.core.vt_engine.{
+    VtSessionObj, plane_phys_row, vt_session_create_obj, vt_session_destroy_obj,
+    vt_session_feed_fast, vt_session_resize_obj,
+}
+import x.terminal.session.session.{
+    PtyActorObj, SessionFrameSnapshotC, SessionSnapshotPoolObj, Transport,
+    session_acquire_latest_snapshot, session_claim_input_lease, session_claim_resize_lease,
+    session_explicit_terminate, session_latest_revision, session_publish_snapshot,
+    session_pump, session_release_snapshot, session_resize_leased,
+    session_snapshot_pool, session_snapshot_pool_create, session_snapshot_pool_destroy,
+    session_snapshot_row_cells, session_write_leased,
+}
+import x.terminal.view.interaction_a11y.{
+    viewport_clear_selection, viewport_scroll_with_anchor,
+    viewport_set_ime_preedit, viewport_set_search_state, viewport_set_selection,
+}
 import x.terminal.view.multipane_embed_profile.{
     EmbedCapabilityLevel, EmbedHostTarget, TerminalEmbedCapabilityProfile,
     query_terminal_embed_profile,
 }
 import x.terminal.view.terminal_view.{
-    MonospaceCellMetrics, TerminalFrameSyncState, TerminalGridGeometry, TerminalView,
-    TerminalViewProps, derive_terminal_grid_geometry, frame_sync_create,
-    frame_sync_plan_resize,
+    MirrorViewportProjection, MonospaceCellMetrics, TerminalFrameSyncState,
+    TerminalGridGeometry, TerminalView, TerminalViewProps, TerminalViewportState,
+    ViewRendererPort, ViewportRenderOverrideC, compute_mirror_projection,
+    derive_font_cell_metrics, derive_terminal_grid_geometry, frame_sync_create,
+    frame_sync_plan_resize, make_headless_view_renderer_port,
 }
 import x.ui.{Style, UiNode}
 
@@ -43,6 +65,13 @@ pub const TERMINAL_SDK_MIN_COMPAT_ABI: u32 = 1
 pub const TERMINAL_SDK_SEMVER: String = "1.0.0"
 pub const TERMINAL_SDK_MAX_INSTANCES_PER_HOST: u32 = 64
 pub const TERMINAL_SDK_MAX_MIRRORS_PER_HOST: u32 = 64
+
+@pure
+@no_alloc
+@no_suspend
+pub fn sdk_rect(x: f32, y: f32, w: f32, h: f32) -> RectF {
+    return RectF { x: x, y: y, w: w, h: h }
+}
 
 @pure
 @no_alloc
@@ -66,7 +95,7 @@ pub fn terminal_sdk_query_capabilities(target: EmbedHostTarget) -> TerminalEmbed
 }
 
 // =============================================================================
-// Focus Arbitration (Host Native Inputs / Splitters vs Embedded Terminals)
+// Focus Arbitration & Lease Ownership State
 // =============================================================================
 
 pub enum FocusOwnerKind {
@@ -92,7 +121,7 @@ pub enum KeyRouteDecision {
 }
 
 // =============================================================================
-// Frozen Embedded Instance & Mirror Types
+// Frozen Embedded Instance & Mirror Types (with separated Viewport & Renderer)
 // =============================================================================
 
 pub struct TerminalSdkConfig {
@@ -100,6 +129,7 @@ pub struct TerminalSdkConfig {
     pub rows: u32 = 24,
     pub font_size_px: f32 = 14.0,
     pub padding_px: f32 = 6.0,
+    pub dpi_scale: f32 = 1.0,
     pub cell_width_px: f32 = 8.0,
     pub cell_height_px: f32 = 17.0,
     pub baseline_px: f32 = 13.0,
@@ -119,17 +149,35 @@ pub struct EmbeddedTerminalInstance {
     pub rows: u32,
     pub visible: bool,
     pub alive: bool,
+    pub view_open: bool = true,
     pub read_only: bool,
     pub dirty_repaint: bool,
     pub frame_epoch: u64,
     pub bytes_fed: u64,
+    pub real_bytes_fed: u64 = 0,
+    pub simulation_bytes_fed: u64 = 0,
+    pub accepted_input_bytes: u64 = 0,
     pub frames_rendered: u64,
     pub active_mirror_count: u32,
     pub font_size_px: f32,
     pub padding_px: f32,
+    pub dpi_scale: f32 = 1.0,
     pub cell_metrics: MonospaceCellMetrics,
     pub sync_state: TerminalFrameSyncState,
     pub role_description: String,
+    pub viewport: TerminalViewportState = TerminalViewportState {},
+    pub renderer_handle: usize = 0,
+    pub actor_ptr: usize = 0,
+    pub vt_ptr: usize = 0,
+    pub snapshot_pool_ptr: usize = 0,
+    pub session_generation: u64 = 0,
+    pub owns_vt: bool = false,
+    pub owns_pool: bool = false,
+    pub latest_revision: u64 = 0,
+    pub input_lease_owner: u64 = 0,
+    pub input_lease_epoch: u64 = 0,
+    pub resize_lease_owner: u64 = 0,
+    pub resize_lease_epoch: u64 = 0,
 }
 
 impl EmbeddedTerminalInstance {
@@ -172,7 +220,10 @@ pub struct EmbeddedTerminalMirror {
     pub last_synced_epoch: u64,
     pub font_size_px: f32,
     pub padding_px: f32,
+    pub dpi_scale: f32 = 1.0,
     pub role_description: String,
+    pub viewport: TerminalViewportState = TerminalViewportState {},
+    pub renderer_handle: usize = 0,
 }
 
 impl EmbeddedTerminalMirror {
@@ -211,12 +262,17 @@ pub struct TerminalSdkResourceLedger {
     pub live_instances: u32,
     pub live_mirrors: u32,
     pub active_handles: u32,
+    pub live_renderers: u32 = 0,
     pub instance_slot_capacity: u32,
     pub mirror_slot_capacity: u32,
     pub total_instances_created: u64,
     pub total_instances_destroyed: u64,
     pub total_mirrors_created: u64,
     pub total_mirrors_destroyed: u64,
+    pub total_renderers_created: u64 = 0,
+    pub total_renderers_destroyed: u64 = 0,
+    pub stale_callbacks_rejected: u64 = 0,
+    pub readonly_inputs_denied: u64 = 0,
     pub shared_gpu_device_id: u64,
     pub shared_glyph_atlas_id: u64,
 }
@@ -232,6 +288,10 @@ pub struct TerminalSdkHostContext {
     pub capability_profile: TerminalEmbedCapabilityProfile,
     pub shared_gpu_device_id: u64,
     pub shared_glyph_atlas_id: u64,
+    pub renderer_port: ViewRendererPort,
+    pub native_gpu_dev_ptr: usize = 0,
+    pub native_atlas_ptr: usize = 0,
+    pub native_target_tex: GpuTextureHandleC = GpuTextureHandleC { slot: 0, generation: 0, device_epoch: 0, width: 640, height: 360 },
     pub next_handle_id: u64,
     pub focus: FocusArbitrationState,
     pub instances: Vec[EmbeddedTerminalInstance],
@@ -240,9 +300,85 @@ pub struct TerminalSdkHostContext {
     pub total_instances_destroyed: u64,
     pub total_mirrors_created: u64,
     pub total_mirrors_destroyed: u64,
+    pub total_renderers_created: u64 = 0,
+    pub total_renderers_destroyed: u64 = 0,
+    pub live_renderers: u32 = 0,
+    pub stale_callbacks_rejected: u64 = 0,
+    pub readonly_inputs_denied: u64 = 0,
     pub live_instances: u32,
     pub live_mirrors: u32,
     pub total_frame_passes: u64,
+}
+
+@io
+fn release_viewport_snapshot_if_held(pool_ptr: usize, mut vp: TerminalViewportState) -> TerminalViewportState {
+    if pool_ptr != 0 && vp.retained_snapshot_slot >= 0 {
+        let _ = session_release_snapshot(pool_ptr, builtin.bitcast[u32](vp.retained_snapshot_slot))
+    }
+    vp.retained_snapshot_slot = -1
+    return vp
+}
+
+@io
+fn sync_viewport_to_latest_snapshot(pool_ptr: usize, mut vp: TerminalViewportState) -> TerminalViewportState {
+    if pool_ptr == 0 { return vp }
+    vp = release_viewport_snapshot_if_held(pool_ptr, vp)
+    let resync_box = kova_pty_pal_calloc(1, 4)
+    let snap_ptr = session_acquire_latest_snapshot(pool_ptr, vp.last_seen_revision, resync_box)
+    if resync_box != 0 {
+        let did_resync = unsafe { ptr_load[bool](builtin.bitcast[i64](resync_box), 0) }
+        if did_resync {
+            vp.resync_count = vp.resync_count + 1
+        }
+        kova_pty_pal_free(resync_box)
+    }
+    if snap_ptr != 0 {
+        let snap = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](snap_ptr), 0) }
+        vp.retained_snapshot_slot = builtin.bitcast[i32](snap.slot_index)
+        vp.last_seen_revision = snap.revision
+    }
+    return vp
+}
+
+@io
+fn invoke_port_render(
+    port: ViewRendererPort,
+    renderer_handle: usize,
+    dev_ptr: usize,
+    tex: GpuTextureHandleC,
+    atlas_ptr: usize,
+    vt_ptr: usize,
+    vp: TerminalViewportState,
+    frame_no: u64,
+) -> void {
+    if renderer_handle == 0 { return }
+    let opts_mem = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]()))
+    let ov_mem = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[ViewportRenderOverrideC]()))
+    if opts_mem != 0 && ov_mem != 0 {
+        let ov = vp.build_render_override()
+        unsafe {
+            ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_mem), 0, TerminalRenderOptsC {
+                cell_width_px: vp.cell_metrics.cell_width_px,
+                cell_height_px: vp.cell_metrics.cell_height_px,
+                font_size_px: vp.font_size_px,
+                padding_px: vp.padding_px,
+                sel_start_col: ov.sel_start_col,
+                sel_start_row: ov.sel_start_row,
+                sel_end_col: ov.sel_end_col,
+                sel_end_row: ov.sel_end_row,
+            })
+            ptr_store[ViewportRenderOverrideC](builtin.bitcast[i64](ov_mem), 0, ov)
+        }
+        if !port.is_native_gpu || (dev_ptr != 0 && atlas_ptr != 0 && vt_ptr != 0) {
+            let fn_render = port.render_viewport
+            let _ = fn_render(
+                renderer_handle, dev_ptr, tex, atlas_ptr, vt_ptr,
+                opts_mem, ov_mem, frame_no * 16, 50, frame_no, frame_no + 1, 0,
+            )
+        }
+    }
+    if opts_mem != 0 { kova_pty_pal_free(opts_mem) }
+    if ov_mem != 0 { kova_pty_pal_free(ov_mem) }
 }
 
 impl TerminalSdkHostContext {
@@ -260,6 +396,7 @@ impl TerminalSdkHostContext {
             capability_profile: profile,
             shared_gpu_device_id: shared_gpu_device_id,
             shared_glyph_atlas_id: shared_glyph_atlas_id,
+            renderer_port: make_headless_view_renderer_port(),
             next_handle_id: 1,
             focus: FocusArbitrationState {},
             instances: Vec[EmbeddedTerminalInstance].new(),
@@ -274,7 +411,29 @@ impl TerminalSdkHostContext {
         }
     }
 
-    pub fn destroy(self) -> void {
+    pub fn configure_native_renderer_port(
+        mut self,
+        port: ViewRendererPort,
+        gpu_dev_ptr: usize,
+        atlas_ptr: usize,
+        target_tex: GpuTextureHandleC,
+    ) -> void {
+        self.renderer_port = port
+        self.native_gpu_dev_ptr = gpu_dev_ptr
+        self.native_atlas_ptr = atlas_ptr
+        self.native_target_tex = target_tex
+    }
+
+    @io
+    pub fn destroy(mut self) -> void {
+        let mut ii: i64 = 0
+        while ii < self.instances.len() {
+            let inst = self.instances.get(ii) ?? { break }
+            if inst.alive {
+                let _ = self.destroy_instance(inst.instance_id)
+            }
+            ii = ii + 1
+        }
         let TerminalSdkHostContext { instances, mirrors, .. } = self
         instances.destroy()
         mirrors.destroy()
@@ -293,21 +452,51 @@ impl TerminalSdkHostContext {
             live_instances: self.live_instances,
             live_mirrors: self.live_mirrors,
             active_handles: self.live_instances + self.live_mirrors,
+            live_renderers: self.live_renderers,
             instance_slot_capacity: builtin.lossy_to[u32](self.instances.len()),
             mirror_slot_capacity: builtin.lossy_to[u32](self.mirrors.len()),
             total_instances_created: self.total_instances_created,
             total_instances_destroyed: self.total_instances_destroyed,
             total_mirrors_created: self.total_mirrors_created,
             total_mirrors_destroyed: self.total_mirrors_destroyed,
+            total_renderers_created: self.total_renderers_created,
+            total_renderers_destroyed: self.total_renderers_destroyed,
+            stale_callbacks_rejected: self.stale_callbacks_rejected,
+            readonly_inputs_denied: self.readonly_inputs_denied,
             shared_gpu_device_id: self.shared_gpu_device_id,
             shared_glyph_atlas_id: self.shared_glyph_atlas_id,
         }
     }
 
+    fn find_instance_index(self, instance_id: u64) -> i64 {
+        let mut i: i64 = 0
+        while i < self.instances.len() {
+            let cur = self.instances.get(i) ?? { break }
+            if cur.alive && cur.instance_id == instance_id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn find_mirror_index(self, mirror_id: u64) -> i64 {
+        let mut i: i64 = 0
+        while i < self.mirrors.len() {
+            let cur = self.mirrors.get(i) ?? { break }
+            if cur.alive && cur.mirror_id == mirror_id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
     // -------------------------------------------------------------------------
-    // Instance & Mirror Lifecycle (Slot-Reusing, Bounded Memory Across 100+ Cycles)
+    // Instance & Mirror Lifecycle (Per-View Renderer & Viewport, Bounded Slot Reuse)
     // -------------------------------------------------------------------------
 
+    @io
     pub fn spawn_instance(mut self, cfg: TerminalSdkConfig, visible: bool) -> u64 {
         if self.live_instances >= TERMINAL_SDK_MAX_INSTANCES_PER_HOST {
             return 0
@@ -316,6 +505,7 @@ impl TerminalSdkHostContext {
         self.next_handle_id = self.next_handle_id + 1
         let cols: u32 = if cfg.cols < 2 { 2 } else { cfg.cols }
         let rows: u32 = if cfg.rows < 1 { 1 } else { cfg.rows }
+        let eff_dpi: f32 = if cfg.dpi_scale >= 0.5 && cfg.dpi_scale <= 4.0 { cfg.dpi_scale } else { 1.0 }
         let metrics = MonospaceCellMetrics {
             cell_width_px: cfg.cell_width_px,
             cell_height_px: cfg.cell_height_px,
@@ -328,6 +518,17 @@ impl TerminalSdkHostContext {
             h: (builtin.lossy_to[f32](rows)) * metrics.cell_height_px + cfg.padding_px * 2.0,
         }
         let sync = frame_sync_create(init_bounds, metrics, cfg.padding_px)
+        let mut vp = TerminalViewportState.create(id, init_bounds, cfg.font_size_px, cfg.padding_px, eff_dpi, cols, rows)
+        vp.cell_metrics = metrics
+        vp.projection = compute_mirror_projection(cols, rows, init_bounds, metrics, cfg.padding_px)
+
+        let fn_create = self.renderer_port.create_renderer
+        let r_handle = fn_create()
+        if r_handle != 0 {
+            self.live_renderers = self.live_renderers + 1
+            self.total_renderers_created = self.total_renderers_created + 1
+        }
+
         let inst = EmbeddedTerminalInstance {
             instance_id: id,
             session_id: (self.host_id * 1000000) + id,
@@ -337,20 +538,30 @@ impl TerminalSdkHostContext {
             rows: rows,
             visible: visible,
             alive: true,
+            view_open: true,
             read_only: cfg.read_only,
             dirty_repaint: visible,
             frame_epoch: 1,
             bytes_fed: 0,
+            real_bytes_fed: 0,
+            simulation_bytes_fed: 0,
+            accepted_input_bytes: 0,
             frames_rendered: 0,
             active_mirror_count: 0,
             font_size_px: cfg.font_size_px,
             padding_px: cfg.padding_px,
+            dpi_scale: eff_dpi,
             cell_metrics: metrics,
             sync_state: sync,
             role_description: cfg.role_description,
+            viewport: vp,
+            renderer_handle: r_handle,
+            input_lease_owner: if cfg.read_only { 0 } else { id },
+            input_lease_epoch: 1,
+            resize_lease_owner: id,
+            resize_lease_epoch: 1,
         }
 
-        // Reuse any dead slot first so 100+ open/close cycles keep Vec length bounded!
         let mut reused = false
         let mut i: i64 = 0
         while i < self.instances.len() {
@@ -370,31 +581,150 @@ impl TerminalSdkHostContext {
         return id
     }
 
+    /// Spawns an instance backed by a real in-memory `VtSessionObj` and 8-slot `SessionSnapshotPoolObj`.
+    @io
+    pub fn spawn_instance_with_vt(mut self, cfg: TerminalSdkConfig, visible: bool) -> u64 {
+        let id = self.spawn_instance(cfg, visible)
+        if id == 0 { return 0 }
+        let idx = self.find_instance_index(id)
+        if idx < 0 { return 0 }
+        let mut inst = self.instances.get(idx) ?? { return 0 }
+        let vt = vt_session_create_obj(inst.cols, inst.rows)
+        if vt == 0 {
+            let _ = self.destroy_instance(id)
+            return 0
+        }
+        let s_gen: u64 = inst.session_id
+        let mut vt_obj = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt), 0) }
+        vt_obj.session_generation = s_gen
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](vt), 0, vt_obj) }
+        let pool = session_snapshot_pool_create(s_gen)
+        let rev = session_publish_snapshot(pool, vt)
+        inst.vt_ptr = vt
+        inst.snapshot_pool_ptr = pool
+        inst.session_generation = s_gen
+        inst.owns_vt = true
+        inst.owns_pool = pool != 0
+        inst.latest_revision = rev
+        if visible && pool != 0 {
+            inst.viewport = sync_viewport_to_latest_snapshot(pool, inst.viewport)
+        }
+        let _ = self.instances.set(idx, inst)
+        return id
+    }
+
+    /// Binds a real OS PTY `PtyActorObj` + `VtSessionObj` to an embedded instance.
+    @io
+    pub fn bind_instance_real_session(
+        mut self,
+        instance_id: u64,
+        actor_ptr: usize,
+        vt_ptr: usize,
+        session_generation: u64,
+        owns_vt: bool,
+    ) -> bool {
+        if vt_ptr == 0 || session_generation == 0 { return false }
+        let idx = self.find_instance_index(instance_id)
+        if idx < 0 { return false }
+        let mut inst = self.instances.get(idx) ?? { return false }
+
+        inst.viewport = release_viewport_snapshot_if_held(inst.snapshot_pool_ptr, inst.viewport)
+        if inst.owns_pool && inst.snapshot_pool_ptr != 0 {
+            session_snapshot_pool_destroy(inst.snapshot_pool_ptr)
+        }
+        if inst.owns_vt && inst.vt_ptr != 0 && inst.vt_ptr != vt_ptr {
+            vt_session_destroy_obj(inst.vt_ptr)
+        }
+
+        let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt_ptr), 0) }
+        let mut pool: usize = 0
+        let mut owns_pool = false
+        let mut rev: u64 = 0
+        if actor_ptr != 0 {
+            pool = session_snapshot_pool(actor_ptr, session_generation)
+            rev = session_latest_revision(actor_ptr, session_generation)
+        }
+        if pool == 0 {
+            pool = session_snapshot_pool_create(session_generation)
+            owns_pool = pool != 0
+            rev = session_publish_snapshot(pool, vt_ptr)
+        }
+        inst.actor_ptr = actor_ptr
+        inst.vt_ptr = vt_ptr
+        inst.snapshot_pool_ptr = pool
+        inst.session_generation = session_generation
+        inst.owns_vt = owns_vt
+        inst.owns_pool = owns_pool
+        inst.cols = s.cols
+        inst.rows = s.rows
+        inst.latest_revision = rev
+        inst.frame_epoch = inst.frame_epoch + 1
+        inst.dirty_repaint = true
+        inst.viewport = inst.viewport.recompute_layout(
+            inst.viewport.bounds, inst.font_size_px, inst.padding_px, inst.dpi_scale, s.cols, s.rows,
+        )
+        if inst.visible && pool != 0 {
+            inst.viewport = sync_viewport_to_latest_snapshot(pool, inst.viewport)
+        }
+        if actor_ptr != 0 {
+            if !inst.read_only {
+                let ep = session_claim_input_lease(actor_ptr, session_generation, inst.instance_id)
+                inst.input_lease_owner = inst.instance_id
+                inst.input_lease_epoch = ep
+            }
+            let rep = session_claim_resize_lease(actor_ptr, session_generation, inst.instance_id)
+            inst.resize_lease_owner = inst.instance_id
+            inst.resize_lease_epoch = rep
+        }
+        let _ = self.instances.set(idx, inst)
+        return true
+    }
+
+    @io
     pub fn attach_mirror(
         mut self,
         source_instance_id: u64,
         interactive_input: bool,
         visible: bool,
     ) -> u64 {
+        return self.attach_mirror_with_font(source_instance_id, interactive_input, visible, 0.0, 0.0)
+    }
+
+    @io
+    pub fn attach_mirror_with_font(
+        mut self,
+        source_instance_id: u64,
+        interactive_input: bool,
+        visible: bool,
+        font_size_px_override: f32,
+        dpi_scale_override: f32,
+    ) -> u64 {
         if self.live_mirrors >= TERMINAL_SDK_MAX_MIRRORS_PER_HOST {
             return 0
         }
-        let mut src_idx: i64 = -1
-        let mut i: i64 = 0
-        while i < self.instances.len() {
-            let cur = self.instances.get(i) ?? { break }
-            if cur.alive && cur.instance_id == source_instance_id {
-                src_idx = i
-                break
-            }
-            i = i + 1
-        }
+        let src_idx = self.find_instance_index(source_instance_id)
         if src_idx < 0 {
             return 0
         }
-        let src = self.instances.get(src_idx) ?? { return 0 }
+        let mut src = self.instances.get(src_idx) ?? { return 0 }
         let mid = self.next_handle_id
         self.next_handle_id = self.next_handle_id + 1
+
+        let m_font: f32 = if font_size_px_override >= 6.0 { font_size_px_override } else { src.font_size_px }
+        let m_dpi: f32 = if dpi_scale_override >= 0.5 && dpi_scale_override <= 4.0 { dpi_scale_override } else { src.dpi_scale }
+        let mut m_vp = TerminalViewportState.create(
+            mid, src.viewport.bounds, m_font, src.padding_px, m_dpi, src.cols, src.rows,
+        )
+        if visible && src.snapshot_pool_ptr != 0 {
+            m_vp = sync_viewport_to_latest_snapshot(src.snapshot_pool_ptr, m_vp)
+        }
+
+        let fn_create = self.renderer_port.create_renderer
+        let r_handle = fn_create()
+        if r_handle != 0 {
+            self.live_renderers = self.live_renderers + 1
+            self.total_renderers_created = self.total_renderers_created + 1
+        }
 
         let mirror = EmbeddedTerminalMirror {
             mirror_id: mid,
@@ -411,32 +741,16 @@ impl TerminalSdkHostContext {
             dirty_repaint: visible,
             frames_rendered: 0,
             last_synced_epoch: src.frame_epoch,
-            font_size_px: src.font_size_px,
+            font_size_px: m_font,
             padding_px: src.padding_px,
+            dpi_scale: m_dpi,
             role_description: "Mirrored Terminal Surface",
+            viewport: m_vp,
+            renderer_handle: r_handle,
         }
 
-        let _ = self.instances.set(src_idx, EmbeddedTerminalInstance {
-            instance_id: src.instance_id,
-            session_id: src.session_id,
-            shared_gpu_device_id: src.shared_gpu_device_id,
-            shared_glyph_atlas_id: src.shared_glyph_atlas_id,
-            cols: src.cols,
-            rows: src.rows,
-            visible: src.visible,
-            alive: src.alive,
-            read_only: src.read_only,
-            dirty_repaint: src.dirty_repaint,
-            frame_epoch: src.frame_epoch,
-            bytes_fed: src.bytes_fed,
-            frames_rendered: src.frames_rendered,
-            active_mirror_count: src.active_mirror_count + 1,
-            font_size_px: src.font_size_px,
-            padding_px: src.padding_px,
-            cell_metrics: src.cell_metrics,
-            sync_state: src.sync_state,
-            role_description: src.role_description,
-        })
+        src.active_mirror_count = src.active_mirror_count + 1
+        let _ = self.instances.set(src_idx, src)
 
         let mut reused = false
         let mut mi: i64 = 0
@@ -457,22 +771,41 @@ impl TerminalSdkHostContext {
         return mid
     }
 
+    @io
     pub fn destroy_mirror(mut self, mirror_id: u64) -> bool {
-        let mut found_idx: i64 = -1
-        let mut mi: i64 = 0
-        while mi < self.mirrors.len() {
-            let m = self.mirrors.get(mi) ?? { break }
-            if m.alive && m.mirror_id == mirror_id {
-                found_idx = mi
-                break
-            }
-            mi = mi + 1
-        }
+        let found_idx = self.find_mirror_index(mirror_id)
         if found_idx < 0 {
             return false
         }
-        let m = self.mirrors.get(found_idx) ?? { return false }
+        let mut m = self.mirrors.get(found_idx) ?? { return false }
         let src_id = m.source_instance_id
+
+        // Release retained snapshot slot and per-view renderer without touching the session!
+        let src_idx = self.find_instance_index(src_id)
+        if src_idx >= 0 {
+            let mut inst = self.instances.get(src_idx) ?? { return false }
+            m.viewport = release_viewport_snapshot_if_held(inst.snapshot_pool_ptr, m.viewport)
+            if inst.input_lease_owner == mirror_id {
+                inst.input_lease_owner = if inst.read_only { 0 } else { inst.instance_id }
+                inst.input_lease_epoch = inst.input_lease_epoch + 1
+            }
+            if inst.resize_lease_owner == mirror_id {
+                inst.resize_lease_owner = inst.instance_id
+                inst.resize_lease_epoch = inst.resize_lease_epoch + 1
+            }
+            inst.active_mirror_count = if inst.active_mirror_count > 0 { inst.active_mirror_count - 1 } else { 0 }
+            let _ = self.instances.set(src_idx, inst)
+        }
+        if m.viewport.ime_preedit.ptr != 0 && m.viewport.ime_preedit.cap > 0 { kova_pty_pal_free(m.viewport.ime_preedit.ptr) }
+        m.viewport.ime_preedit = RawBuf {}
+        m.viewport.retained_snapshot_slot = -1
+        if m.renderer_handle != 0 {
+            let fn_destroy = self.renderer_port.destroy_renderer
+            fn_destroy(m.renderer_handle)
+            m.renderer_handle = 0
+            if self.live_renderers > 0 { self.live_renderers = self.live_renderers - 1 }
+            self.total_renderers_destroyed = self.total_renderers_destroyed + 1
+        }
 
         let _ = self.mirrors.set(found_idx, EmbeddedTerminalMirror {
             mirror_id: 0,
@@ -497,54 +830,141 @@ impl TerminalSdkHostContext {
             self.live_mirrors = self.live_mirrors - 1
         }
         self.total_mirrors_destroyed = self.total_mirrors_destroyed + 1
-
-        // Decrement source instance mirror counter cleanly
-        let mut ii: i64 = 0
-        while ii < self.instances.len() {
-            let inst = self.instances.get(ii) ?? { break }
-            if inst.alive && inst.instance_id == src_id {
-                let next_mc: u32 = if inst.active_mirror_count > 0 { inst.active_mirror_count - 1 } else { 0 }
-                let _ = self.instances.set(ii, EmbeddedTerminalInstance {
-                    instance_id: inst.instance_id,
-                    session_id: inst.session_id,
-                    shared_gpu_device_id: inst.shared_gpu_device_id,
-                    shared_glyph_atlas_id: inst.shared_glyph_atlas_id,
-                    cols: inst.cols,
-                    rows: inst.rows,
-                    visible: inst.visible,
-                    alive: inst.alive,
-                    read_only: inst.read_only,
-                    dirty_repaint: inst.dirty_repaint,
-                    frame_epoch: inst.frame_epoch,
-                    bytes_fed: inst.bytes_fed,
-                    frames_rendered: inst.frames_rendered,
-                    active_mirror_count: next_mc,
-                    font_size_px: inst.font_size_px,
-                    padding_px: inst.padding_px,
-                    cell_metrics: inst.cell_metrics,
-                    sync_state: inst.sync_state,
-                    role_description: inst.role_description,
-                })
-                break
-            }
-            ii = ii + 1
-        }
-
         let _ = self.blur_if_owned(mirror_id)
         return true
     }
 
-    pub fn destroy_instance(mut self, instance_id: u64) -> bool {
-        let mut found_idx: i64 = -1
-        let mut ii: i64 = 0
-        while ii < self.instances.len() {
-            let inst = self.instances.get(ii) ?? { break }
-            if inst.alive && inst.instance_id == instance_id {
-                found_idx = ii
-                break
-            }
-            ii = ii + 1
+    /// TERMINA-62: Closes ONLY a view (`instance_id` primary view or `mirror_id` mirror view):
+    /// unsubscribes, releases its retained FrameSnapshot slot, and destroys its per-view Renderer,
+    /// NEVER terminating or detaching the underlying Session!
+    @io
+    pub fn close_view(mut self, surface_id: u64) -> bool {
+        if self.find_mirror_index(surface_id) >= 0 {
+            return self.destroy_mirror(surface_id)
         }
+        let idx = self.find_instance_index(surface_id)
+        if idx < 0 { return false }
+        let mut inst = self.instances.get(idx) ?? { return false }
+        if !inst.view_open { return false }
+
+        inst.viewport = release_viewport_snapshot_if_held(inst.snapshot_pool_ptr, inst.viewport)
+        if inst.viewport.ime_preedit.ptr != 0 && inst.viewport.ime_preedit.cap > 0 { kova_pty_pal_free(inst.viewport.ime_preedit.ptr) }
+        inst.viewport.ime_preedit = RawBuf {}
+        inst.viewport.retained_snapshot_slot = -1
+        if inst.renderer_handle != 0 {
+            let fn_destroy = self.renderer_port.destroy_renderer
+            fn_destroy(inst.renderer_handle)
+            inst.renderer_handle = 0
+            if self.live_renderers > 0 { self.live_renderers = self.live_renderers - 1 }
+            self.total_renderers_destroyed = self.total_renderers_destroyed + 1
+        }
+        inst.view_open = false
+        inst.visible = false
+        inst.dirty_repaint = false
+        if inst.input_lease_owner == surface_id {
+            inst.input_lease_owner = 0
+            inst.input_lease_epoch = inst.input_lease_epoch + 1
+        }
+        if inst.resize_lease_owner == surface_id {
+            inst.resize_lease_owner = 0
+            inst.resize_lease_epoch = inst.resize_lease_epoch + 1
+        }
+        let _ = self.instances.set(idx, inst)
+        let _ = self.blur_if_owned(surface_id)
+        return true
+    }
+
+    /// Reopens the primary view on a live session whose primary view was previously closed via `close_view`.
+    @io
+    pub fn reopen_instance_view(mut self, instance_id: u64, font_size_px: f32, dpi_scale: f32) -> bool {
+        let idx = self.find_instance_index(instance_id)
+        if idx < 0 { return false }
+        let mut inst = self.instances.get(idx) ?? { return false }
+        if inst.view_open { return false }
+        let fn_create = self.renderer_port.create_renderer
+        let r_handle = fn_create()
+        if r_handle != 0 {
+            self.live_renderers = self.live_renderers + 1
+            self.total_renderers_created = self.total_renderers_created + 1
+        }
+        let eff_font: f32 = if font_size_px >= 6.0 { font_size_px } else { inst.font_size_px }
+        let eff_dpi: f32 = if dpi_scale >= 0.5 && dpi_scale <= 4.0 { dpi_scale } else { inst.dpi_scale }
+        let mut vp = TerminalViewportState.create(
+            instance_id, inst.viewport.bounds, eff_font, inst.padding_px, eff_dpi, inst.cols, inst.rows,
+        )
+        if inst.snapshot_pool_ptr != 0 {
+            vp = sync_viewport_to_latest_snapshot(inst.snapshot_pool_ptr, vp)
+        }
+        inst.renderer_handle = r_handle
+        inst.font_size_px = eff_font
+        inst.dpi_scale = eff_dpi
+        inst.cell_metrics = vp.cell_metrics
+        inst.viewport = vp
+        inst.view_open = true
+        inst.visible = true
+        inst.dirty_repaint = true
+        let _ = self.instances.set(idx, inst)
+        return true
+    }
+
+    /// Explicit detach command: unbinds the session from the SDK instance and returns `vt_ptr`
+    /// without killing the underlying process/session.
+    @io
+    pub fn explicit_detach_session(mut self, instance_id: u64) -> usize {
+        let idx = self.find_instance_index(instance_id)
+        if idx < 0 { return 0 }
+        let mut inst = self.instances.get(idx) ?? { return 0 }
+
+        // Release all retained snapshots from mirrors & primary view first
+        let mut mi: i64 = 0
+        while mi < self.mirrors.len() {
+            let mut m = self.mirrors.get(mi) ?? { break }
+            if m.alive && m.source_instance_id == instance_id {
+                m.viewport = release_viewport_snapshot_if_held(inst.snapshot_pool_ptr, m.viewport)
+                let _ = self.mirrors.set(mi, m)
+            }
+            mi = mi + 1
+        }
+        inst.viewport = release_viewport_snapshot_if_held(inst.snapshot_pool_ptr, inst.viewport)
+        if inst.owns_pool && inst.snapshot_pool_ptr != 0 {
+            session_snapshot_pool_destroy(inst.snapshot_pool_ptr)
+        }
+        let ret_vt = inst.vt_ptr
+        inst.actor_ptr = 0
+        inst.vt_ptr = 0
+        inst.snapshot_pool_ptr = 0
+        inst.owns_vt = false
+        inst.owns_pool = false
+        let _ = self.instances.set(idx, inst)
+        return ret_vt
+    }
+
+    /// Explicit session termination command: terminates transport/actor (`session_explicit_terminate`),
+    /// closes all remaining views/mirrors, and destroys owned VT/snapshot resources.
+    @io
+    pub fn explicit_terminate_session(
+        mut self,
+        instance_id: u64,
+        transport_opt: Option[Transport],
+    ) -> bool {
+        let idx = self.find_instance_index(instance_id)
+        if idx < 0 { return false }
+        let mut inst = self.instances.get(idx) ?? { return false }
+        if inst.actor_ptr != 0 {
+            if let Some(t) = transport_opt {
+                let _ = session_explicit_terminate(inst.actor_ptr, inst.session_generation, t)
+                inst.actor_ptr = 0
+                inst.snapshot_pool_ptr = 0
+                inst.owns_pool = false
+            }
+        }
+        let _ = self.instances.set(idx, inst)
+        return self.destroy_instance(instance_id)
+    }
+
+    @io
+    pub fn destroy_instance(mut self, instance_id: u64) -> bool {
+        let found_idx = self.find_instance_index(instance_id)
         if found_idx < 0 {
             return false
         }
@@ -559,7 +979,25 @@ impl TerminalSdkHostContext {
             mi = mi + 1
         }
 
-        let inst = self.instances.get(found_idx) ?? { return false }
+        let mut inst = self.instances.get(found_idx) ?? { return false }
+        inst.viewport = release_viewport_snapshot_if_held(inst.snapshot_pool_ptr, inst.viewport)
+        if inst.viewport.ime_preedit.ptr != 0 && inst.viewport.ime_preedit.cap > 0 { kova_pty_pal_free(inst.viewport.ime_preedit.ptr) }
+        inst.viewport.ime_preedit = RawBuf {}
+        inst.viewport.retained_snapshot_slot = -1
+        if inst.renderer_handle != 0 {
+            let fn_destroy = self.renderer_port.destroy_renderer
+            fn_destroy(inst.renderer_handle)
+            inst.renderer_handle = 0
+            if self.live_renderers > 0 { self.live_renderers = self.live_renderers - 1 }
+            self.total_renderers_destroyed = self.total_renderers_destroyed + 1
+        }
+        if inst.owns_pool && inst.snapshot_pool_ptr != 0 {
+            session_snapshot_pool_destroy(inst.snapshot_pool_ptr)
+        }
+        if inst.owns_vt && inst.vt_ptr != 0 {
+            vt_session_destroy_obj(inst.vt_ptr)
+        }
+
         let _ = self.instances.set(found_idx, EmbeddedTerminalInstance {
             instance_id: 0,
             session_id: 0,
@@ -569,6 +1007,7 @@ impl TerminalSdkHostContext {
             rows: 0,
             visible: false,
             alive: false,
+            view_open: false,
             read_only: false,
             dirty_repaint: false,
             frame_epoch: 0,
@@ -590,256 +1029,819 @@ impl TerminalSdkHostContext {
     }
 
     // -------------------------------------------------------------------------
-    // Data Feed, Resize Coalescing, Mirror Scroll & Shared Frame Pass
+    // Real Bytes, Transport Pump, and Explicitly-Marked Simulation Byte Counter
     // -------------------------------------------------------------------------
 
-    pub fn feed_instance_bytes(mut self, instance_id: u64, byte_count: u64) -> bool {
-        let mut ii: i64 = 0
-        while ii < self.instances.len() {
-            let inst = self.instances.get(ii) ?? { break }
-            if inst.alive && inst.instance_id == instance_id {
-                let next_epoch = inst.frame_epoch + 1
-                let _ = self.instances.set(ii, EmbeddedTerminalInstance {
-                    instance_id: inst.instance_id,
-                    session_id: inst.session_id,
-                    shared_gpu_device_id: inst.shared_gpu_device_id,
-                    shared_glyph_atlas_id: inst.shared_glyph_atlas_id,
-                    cols: inst.cols,
-                    rows: inst.rows,
-                    visible: inst.visible,
-                    alive: true,
-                    read_only: inst.read_only,
-                    dirty_repaint: true,
-                    frame_epoch: next_epoch,
-                    bytes_fed: inst.bytes_fed + byte_count,
-                    frames_rendered: inst.frames_rendered,
-                    active_mirror_count: inst.active_mirror_count,
-                    font_size_px: inst.font_size_px,
-                    padding_px: inst.padding_px,
-                    cell_metrics: inst.cell_metrics,
-                    sync_state: inst.sync_state,
-                    role_description: inst.role_description,
-                })
-
-                // Propagate dirty epoch to all attached live mirrors sharing this session
-                let mut mi: i64 = 0
-                while mi < self.mirrors.len() {
-                    let m = self.mirrors.get(mi) ?? { break }
-                    if m.alive && m.source_instance_id == instance_id {
-                        let _ = self.mirrors.set(mi, EmbeddedTerminalMirror {
-                            mirror_id: m.mirror_id,
-                            source_instance_id: m.source_instance_id,
-                            source_session_id: m.source_session_id,
-                            shared_gpu_device_id: m.shared_gpu_device_id,
-                            shared_glyph_atlas_id: m.shared_glyph_atlas_id,
-                            cols: m.cols,
-                            rows: m.rows,
-                            scroll_offset_lines: m.scroll_offset_lines,
-                            visible: m.visible,
-                            alive: true,
-                            interactive_input: m.interactive_input,
-                            dirty_repaint: true,
-                            frames_rendered: m.frames_rendered,
-                            last_synced_epoch: next_epoch,
-                            font_size_px: m.font_size_px,
-                            padding_px: m.padding_px,
-                            role_description: m.role_description,
-                        })
-                    }
-                    mi = mi + 1
-                }
-                return true
-            }
-            ii = ii + 1
-        }
-        return false
-    }
-
-    pub fn resize_instance_bounds(mut self, instance_id: u64, bounds: RectF) -> bool {
-        let mut ii: i64 = 0
-        while ii < self.instances.len() {
-            let inst = self.instances.get(ii) ?? { break }
-            if inst.alive && inst.instance_id == instance_id {
-                let plan = frame_sync_plan_resize(inst.sync_state, bounds, inst.cell_metrics)
-                if !plan.should_apply {
-                    return false
-                }
-                let next_cols = plan.geometry.cols
-                let next_rows = plan.geometry.rows
-                let next_sync = TerminalFrameSyncState {
-                    cols: next_cols,
-                    rows: next_rows,
-                    padding_px: inst.sync_state.padding_px,
-                    frames_presented: inst.sync_state.frames_presented,
-                    idle_skips: inst.sync_state.idle_skips,
-                    sync_2026_holds: inst.sync_state.sync_2026_holds,
-                    sync_timeout_ms: inst.sync_state.sync_timeout_ms,
-                }
-                let next_epoch = inst.frame_epoch + 1
-                let _ = self.instances.set(ii, EmbeddedTerminalInstance {
-                    instance_id: inst.instance_id,
-                    session_id: inst.session_id,
-                    shared_gpu_device_id: inst.shared_gpu_device_id,
-                    shared_glyph_atlas_id: inst.shared_glyph_atlas_id,
-                    cols: next_cols,
-                    rows: next_rows,
-                    visible: inst.visible,
-                    alive: true,
-                    read_only: inst.read_only,
-                    dirty_repaint: true,
-                    frame_epoch: next_epoch,
-                    bytes_fed: inst.bytes_fed,
-                    frames_rendered: inst.frames_rendered,
-                    active_mirror_count: inst.active_mirror_count,
-                    font_size_px: inst.font_size_px,
-                    padding_px: inst.padding_px,
-                    cell_metrics: inst.cell_metrics,
-                    sync_state: next_sync,
-                    role_description: inst.role_description,
-                })
-
-                // Keep mirrors synced to updated grid dimensions
-                let mut mi: i64 = 0
-                while mi < self.mirrors.len() {
-                    let m = self.mirrors.get(mi) ?? { break }
-                    if m.alive && m.source_instance_id == instance_id {
-                        let _ = self.mirrors.set(mi, EmbeddedTerminalMirror {
-                            mirror_id: m.mirror_id,
-                            source_instance_id: m.source_instance_id,
-                            source_session_id: m.source_session_id,
-                            shared_gpu_device_id: m.shared_gpu_device_id,
-                            shared_glyph_atlas_id: m.shared_glyph_atlas_id,
-                            cols: next_cols,
-                            rows: next_rows,
-                            scroll_offset_lines: m.scroll_offset_lines,
-                            visible: m.visible,
-                            alive: true,
-                            interactive_input: m.interactive_input,
-                            dirty_repaint: true,
-                            frames_rendered: m.frames_rendered,
-                            last_synced_epoch: next_epoch,
-                            font_size_px: m.font_size_px,
-                            padding_px: m.padding_px,
-                            role_description: m.role_description,
-                        })
-                    }
-                    mi = mi + 1
-                }
-                return true
-            }
-            ii = ii + 1
-        }
-        return false
-    }
-
-    pub fn set_instance_visibility(mut self, instance_id: u64, visible: bool) -> bool {
-        let mut ii: i64 = 0
-        while ii < self.instances.len() {
-            let inst = self.instances.get(ii) ?? { break }
-            if inst.alive && inst.instance_id == instance_id {
-                let _ = self.instances.set(ii, EmbeddedTerminalInstance {
-                    instance_id: inst.instance_id,
-                    session_id: inst.session_id,
-                    shared_gpu_device_id: inst.shared_gpu_device_id,
-                    shared_glyph_atlas_id: inst.shared_glyph_atlas_id,
-                    cols: inst.cols,
-                    rows: inst.rows,
-                    visible: visible,
-                    alive: true,
-                    read_only: inst.read_only,
-                    dirty_repaint: if visible { true } else { inst.dirty_repaint },
-                    frame_epoch: inst.frame_epoch,
-                    bytes_fed: inst.bytes_fed,
-                    frames_rendered: inst.frames_rendered,
-                    active_mirror_count: inst.active_mirror_count,
-                    font_size_px: inst.font_size_px,
-                    padding_px: inst.padding_px,
-                    cell_metrics: inst.cell_metrics,
-                    sync_state: inst.sync_state,
-                    role_description: inst.role_description,
-                })
-                return true
-            }
-            ii = ii + 1
-        }
-        return false
-    }
-
-    pub fn set_mirror_visibility(mut self, mirror_id: u64, visible: bool) -> bool {
+    fn propagate_dirty_epoch_to_mirrors(mut self, instance_id: u64, next_epoch: u64) -> void {
         let mut mi: i64 = 0
         while mi < self.mirrors.len() {
-            let m = self.mirrors.get(mi) ?? { break }
-            if m.alive && m.mirror_id == mirror_id {
-                let _ = self.mirrors.set(mi, EmbeddedTerminalMirror {
-                    mirror_id: m.mirror_id,
-                    source_instance_id: m.source_instance_id,
-                    source_session_id: m.source_session_id,
-                    shared_gpu_device_id: m.shared_gpu_device_id,
-                    shared_glyph_atlas_id: m.shared_glyph_atlas_id,
-                    cols: m.cols,
-                    rows: m.rows,
-                    scroll_offset_lines: m.scroll_offset_lines,
-                    visible: visible,
-                    alive: true,
-                    interactive_input: m.interactive_input,
-                    dirty_repaint: if visible { true } else { m.dirty_repaint },
-                    frames_rendered: m.frames_rendered,
-                    last_synced_epoch: m.last_synced_epoch,
-                    font_size_px: m.font_size_px,
-                    padding_px: m.padding_px,
-                    role_description: m.role_description,
-                })
-                return true
+            let mut m = self.mirrors.get(mi) ?? { break }
+            if m.alive && m.source_instance_id == instance_id {
+                m.dirty_repaint = true
+                m.last_synced_epoch = next_epoch
+                let _ = self.mirrors.set(mi, m)
             }
             mi = mi + 1
         }
+    }
+
+    /// SIMULATION / TEST-ONLY: synthetic byte-count feed retained for legacy F04 ABI callers.
+    /// Does not prove real VT parsing; use `feed_instance_real_bytes` or `pump_instance_transport` for real sessions.
+    pub fn feed_instance_simulated_bytes(mut self, instance_id: u64, byte_count: u64) -> bool {
+        let ii = self.find_instance_index(instance_id)
+        if ii < 0 { return false }
+        let mut inst = self.instances.get(ii) ?? { return false }
+        let next_epoch = inst.frame_epoch + 1
+        inst.dirty_repaint = inst.view_open
+        inst.frame_epoch = next_epoch
+        inst.bytes_fed = inst.bytes_fed + byte_count
+        inst.simulation_bytes_fed = inst.simulation_bytes_fed + byte_count
+        let _ = self.instances.set(ii, inst)
+        self.propagate_dirty_epoch_to_mirrors(instance_id, next_epoch)
+        return true
+    }
+
+    /// Legacy F04 entry point (simulation/test-only byte-count model).
+    pub fn feed_instance_bytes(mut self, instance_id: u64, byte_count: u64) -> bool {
+        return self.feed_instance_simulated_bytes(instance_id, byte_count)
+    }
+
+    /// TERMINA-62: Feeds real UTF-8 / VT byte stream into the bound `VtSessionObj`,
+    /// publishes an immutable CoW `SessionFrameSnapshotC`, and marks attached views dirty.
+    @io
+    pub fn feed_instance_real_bytes(mut self, instance_id: u64, bytes_ptr: usize, len: usize) -> bool {
+        if bytes_ptr == 0 && len > 0 { return false }
+        let ii = self.find_instance_index(instance_id)
+        if ii < 0 { return false }
+        let mut inst = self.instances.get(ii) ?? { return false }
+        if inst.vt_ptr == 0 { return false }
+        if len > 0 {
+            if !vt_session_feed_fast(inst.vt_ptr, bytes_ptr, len) { return false }
+        }
+        let rev: u64 = if inst.snapshot_pool_ptr != 0 {
+            session_publish_snapshot(inst.snapshot_pool_ptr, inst.vt_ptr)
+        } else {
+            inst.latest_revision + 1
+        }
+        let next_epoch = inst.frame_epoch + 1
+        inst.latest_revision = rev
+        inst.frame_epoch = next_epoch
+        inst.bytes_fed = inst.bytes_fed + (len as u64)
+        inst.real_bytes_fed = inst.real_bytes_fed + (len as u64)
+        inst.dirty_repaint = inst.view_open
+        let _ = self.instances.set(ii, inst)
+        self.propagate_dirty_epoch_to_mirrors(instance_id, next_epoch)
+        return true
+    }
+
+    @io
+    pub fn feed_instance_real_str(mut self, instance_id: u64, text: String) -> bool {
+        let mut buf = RawBuf.empty()
+        if !buf.set_lit(text) { return false }
+        let ok = self.feed_instance_real_bytes(instance_id, buf.ptr, buf.len)
+        buf.destroy()
+        return ok
+    }
+
+    /// Pumps real OS PTY / transport bytes through `session_pump`, publishing a fresh `FrameSnapshot` when bytes arrive.
+    @io
+    pub fn pump_instance_transport(
+        mut self,
+        instance_id: u64,
+        transport: Transport,
+        max_batch_bytes: usize,
+    ) -> usize {
+        let ii = self.find_instance_index(instance_id)
+        if ii < 0 { return 0 }
+        let mut inst = self.instances.get(ii) ?? { return 0 }
+        if inst.actor_ptr == 0 { return 0 }
+        let got = session_pump(inst.actor_ptr, inst.session_generation, transport, max_batch_bytes)
+        let cur_rev = session_latest_revision(inst.actor_ptr, inst.session_generation)
+        if got > 0 || cur_rev > inst.latest_revision {
+            let rev = cur_rev
+            let next_epoch = inst.frame_epoch + 1
+            inst.latest_revision = rev
+            inst.frame_epoch = next_epoch
+            inst.bytes_fed = inst.bytes_fed + (got as u64)
+            inst.real_bytes_fed = inst.real_bytes_fed + (got as u64)
+            inst.dirty_repaint = inst.view_open
+            let _ = self.instances.set(ii, inst)
+            self.propagate_dirty_epoch_to_mirrors(instance_id, next_epoch)
+        }
+        return got
+    }
+
+    // -------------------------------------------------------------------------
+    // Epoch-Guarded Input & Resize Leases, Unified Layout Recompute & Mirror Crop/Margin
+    // -------------------------------------------------------------------------
+
+    pub fn claim_input_lease(mut self, surface_id: u64) -> u64 {
+        let inst_idx = self.find_instance_index(surface_id)
+        if inst_idx >= 0 {
+            let mut inst = self.instances.get(inst_idx) ?? { return 0 }
+            if inst.read_only || !inst.view_open {
+                self.readonly_inputs_denied = self.readonly_inputs_denied + 1
+                return 0
+            }
+            let next_ep = if inst.actor_ptr != 0 {
+                session_claim_input_lease(inst.actor_ptr, inst.session_generation, surface_id)
+            } else {
+                inst.input_lease_epoch + 1
+            }
+            inst.input_lease_owner = surface_id
+            inst.input_lease_epoch = next_ep
+            let _ = self.instances.set(inst_idx, inst)
+            return next_ep
+        }
+        let mir_idx = self.find_mirror_index(surface_id)
+        if mir_idx >= 0 {
+            let m = self.mirrors.get(mir_idx) ?? { return 0 }
+            if !m.interactive_input {
+                self.readonly_inputs_denied = self.readonly_inputs_denied + 1
+                return 0
+            }
+            let src_idx = self.find_instance_index(m.source_instance_id)
+            if src_idx < 0 { return 0 }
+            let mut inst = self.instances.get(src_idx) ?? { return 0 }
+            if inst.read_only {
+                self.readonly_inputs_denied = self.readonly_inputs_denied + 1
+                return 0
+            }
+            let next_ep = if inst.actor_ptr != 0 {
+                session_claim_input_lease(inst.actor_ptr, inst.session_generation, surface_id)
+            } else {
+                inst.input_lease_epoch + 1
+            }
+            inst.input_lease_owner = surface_id
+            inst.input_lease_epoch = next_ep
+            let _ = self.instances.set(src_idx, inst)
+            return next_ep
+        }
+        return 0
+    }
+
+    pub fn claim_resize_lease(mut self, surface_id: u64) -> u64 {
+        let inst_idx = self.find_instance_index(surface_id)
+        if inst_idx >= 0 {
+            let mut inst = self.instances.get(inst_idx) ?? { return 0 }
+            if !inst.view_open { return 0 }
+            let next_ep = if inst.actor_ptr != 0 {
+                session_claim_resize_lease(inst.actor_ptr, inst.session_generation, surface_id)
+            } else {
+                inst.resize_lease_epoch + 1
+            }
+            inst.resize_lease_owner = surface_id
+            inst.resize_lease_epoch = next_ep
+            let _ = self.instances.set(inst_idx, inst)
+            return next_ep
+        }
+        let mir_idx = self.find_mirror_index(surface_id)
+        if mir_idx >= 0 {
+            let m = self.mirrors.get(mir_idx) ?? { return 0 }
+            let src_idx = self.find_instance_index(m.source_instance_id)
+            if src_idx < 0 { return 0 }
+            let mut inst = self.instances.get(src_idx) ?? { return 0 }
+            let next_ep = if inst.actor_ptr != 0 {
+                session_claim_resize_lease(inst.actor_ptr, inst.session_generation, surface_id)
+            } else {
+                inst.resize_lease_epoch + 1
+            }
+            inst.resize_lease_owner = surface_id
+            inst.resize_lease_epoch = next_ep
+            let _ = self.instances.set(src_idx, inst)
+            return next_ep
+        }
+        return 0
+    }
+
+    /// Submits real input bytes under an explicit input lease `(surface_id, lease_epoch)`.
+    /// Read-only mirrors/instances are denied; delayed callbacks from stale lease epochs are rejected!
+    @io
+    pub fn submit_input_with_lease(
+        mut self,
+        surface_id: u64,
+        lease_epoch: u64,
+        transport_opt: Option[Transport],
+        bytes_ptr: usize,
+        len: usize,
+    ) -> bool {
+        if lease_epoch == 0 || (bytes_ptr == 0 && len > 0) {
+            self.stale_callbacks_rejected = self.stale_callbacks_rejected + 1
+            return false
+        }
+        let mut src_idx: i64 = -1
+        let inst_idx = self.find_instance_index(surface_id)
+        if inst_idx >= 0 {
+            let inst = self.instances.get(inst_idx) ?? { return false }
+            if inst.read_only || !inst.view_open {
+                self.readonly_inputs_denied = self.readonly_inputs_denied + 1
+                return false
+            }
+            src_idx = inst_idx
+        } else {
+            let mir_idx = self.find_mirror_index(surface_id)
+            if mir_idx < 0 { return false }
+            let m = self.mirrors.get(mir_idx) ?? { return false }
+            if !m.interactive_input {
+                self.readonly_inputs_denied = self.readonly_inputs_denied + 1
+                return false
+            }
+            src_idx = self.find_instance_index(m.source_instance_id)
+        }
+        if src_idx < 0 { return false }
+        let mut inst = self.instances.get(src_idx) ?? { return false }
+        if inst.read_only {
+            self.readonly_inputs_denied = self.readonly_inputs_denied + 1
+            return false
+        }
+        if inst.input_lease_owner != surface_id || inst.input_lease_epoch != lease_epoch {
+            self.stale_callbacks_rejected = self.stale_callbacks_rejected + 1
+            return false
+        }
+        // Also reject if focus moved to a host native input / splitter / different surface
+        if self.focus.owner_kind == FocusOwnerKind.HostNativeInput ||
+           self.focus.owner_kind == FocusOwnerKind.HostSplitter ||
+           (self.focus.owner_kind != FocusOwnerKind.Unfocused && self.focus.owner_id != surface_id) {
+            self.stale_callbacks_rejected = self.stale_callbacks_rejected + 1
+            return false
+        }
+        if inst.actor_ptr != 0 {
+            let t = transport_opt ?? { return false }
+            if !session_write_leased(inst.actor_ptr, inst.session_generation, surface_id, lease_epoch, t, bytes_ptr, len) {
+                self.stale_callbacks_rejected = self.stale_callbacks_rejected + 1
+                return false
+            }
+        }
+        inst.accepted_input_bytes = inst.accepted_input_bytes + (len as u64)
+        let _ = self.instances.set(src_idx, inst)
+        return true
+    }
+
+    @io
+    pub fn submit_input_str_with_lease(
+        mut self,
+        surface_id: u64,
+        lease_epoch: u64,
+        transport_opt: Option[Transport],
+        text: String,
+    ) -> bool {
+        let mut buf = RawBuf.empty()
+        if !buf.set_lit(text) { return false }
+        let ok = self.submit_input_with_lease(surface_id, lease_epoch, transport_opt, buf.ptr, buf.len)
+        buf.destroy()
+        return ok
+    }
+
+    /// Unified recomputation for window `bounds`, `font_size_px`, `padding_px`, and `dpi_scale`.
+    /// Returns `true` ONLY when `surface_id` holds the active `(resize_lease_owner, resize_lease_epoch)`
+    /// and applies a session grid resize; non-owning views update their own Viewport projection
+    /// (crop or margin) without resizing the PTY/VT session and return `false`.
+    @io
+    pub fn recompute_surface_layout_with_lease(
+        mut self,
+        surface_id: u64,
+        lease_epoch: u64,
+        bounds: RectF,
+        font_size_px: f32,
+        padding_px: f32,
+        dpi_scale: f32,
+        transport_opt: Option[Transport],
+    ) -> bool {
+        let eff_font: f32 = if font_size_px >= 6.0 { font_size_px } else { 14.0 }
+        let eff_pad: f32 = if padding_px >= 0.0 { padding_px } else { 0.0 }
+        let eff_dpi: f32 = if dpi_scale >= 0.5 && dpi_scale <= 4.0 { dpi_scale } else { 1.0 }
+        let metrics = derive_font_cell_metrics(eff_font, eff_dpi, 1.2)
+        let geom = derive_terminal_grid_geometry(bounds, metrics, eff_pad)
+
+        let inst_idx = self.find_instance_index(surface_id)
+        if inst_idx >= 0 {
+            let mut inst = self.instances.get(inst_idx) ?? { return false }
+            let owns_resize = lease_epoch != 0 &&
+                inst.resize_lease_owner == surface_id &&
+                inst.resize_lease_epoch == lease_epoch
+            if lease_epoch != 0 && !owns_resize {
+                self.stale_callbacks_rejected = self.stale_callbacks_rejected + 1
+            }
+
+            let mut did_session_resize = false
+            if owns_resize && (geom.cols != inst.cols || geom.rows != inst.rows) {
+                let mut ok = true
+                if inst.actor_ptr != 0 {
+                    if let Some(t) = transport_opt {
+                        ok = session_resize_leased(
+                            inst.actor_ptr, inst.session_generation, surface_id, lease_epoch,
+                            t, builtin.truncate[u16](geom.cols), builtin.truncate[u16](geom.rows),
+                        )
+                    } else {
+                        ok = vt_session_resize_obj(inst.vt_ptr, geom.cols, geom.rows)
+                    }
+                } else if inst.vt_ptr != 0 {
+                    ok = vt_session_resize_obj(inst.vt_ptr, geom.cols, geom.rows)
+                    if ok && inst.snapshot_pool_ptr != 0 {
+                        inst.latest_revision = session_publish_snapshot(inst.snapshot_pool_ptr, inst.vt_ptr)
+                    }
+                }
+                if ok {
+                    inst.cols = geom.cols
+                    inst.rows = geom.rows
+                    inst.frame_epoch = inst.frame_epoch + 1
+                    did_session_resize = true
+                }
+            }
+
+            inst.font_size_px = eff_font
+            inst.padding_px = eff_pad
+            inst.dpi_scale = eff_dpi
+            inst.cell_metrics = metrics
+            inst.sync_state = TerminalFrameSyncState {
+                cols: inst.cols,
+                rows: inst.rows,
+                padding_px: eff_pad,
+                frames_presented: inst.sync_state.frames_presented,
+                idle_skips: inst.sync_state.idle_skips,
+                sync_2026_holds: inst.sync_state.sync_2026_holds,
+                sync_timeout_ms: inst.sync_state.sync_timeout_ms,
+            }
+            inst.viewport = inst.viewport.recompute_layout(bounds, eff_font, eff_pad, eff_dpi, inst.cols, inst.rows)
+            inst.dirty_repaint = inst.view_open
+            let cur_cols = inst.cols
+            let cur_rows = inst.rows
+            let cur_epoch = inst.frame_epoch
+            let _ = self.instances.set(inst_idx, inst)
+
+            if did_session_resize {
+                self.reproject_mirrors_for_session(surface_id, cur_cols, cur_rows, cur_epoch)
+            }
+            return did_session_resize
+        }
+
+        let mir_idx = self.find_mirror_index(surface_id)
+        if mir_idx >= 0 {
+            let mut m = self.mirrors.get(mir_idx) ?? { return false }
+            let src_idx = self.find_instance_index(m.source_instance_id)
+            if src_idx < 0 { return false }
+            let mut inst = self.instances.get(src_idx) ?? { return false }
+
+            let owns_resize = lease_epoch != 0 &&
+                inst.resize_lease_owner == surface_id &&
+                inst.resize_lease_epoch == lease_epoch
+            if lease_epoch != 0 && !owns_resize {
+                self.stale_callbacks_rejected = self.stale_callbacks_rejected + 1
+            }
+
+            let mut did_session_resize = false
+            if owns_resize && (geom.cols != inst.cols || geom.rows != inst.rows) {
+                let mut ok = true
+                if inst.actor_ptr != 0 {
+                    if let Some(t) = transport_opt {
+                        ok = session_resize_leased(
+                            inst.actor_ptr, inst.session_generation, surface_id, lease_epoch,
+                            t, builtin.truncate[u16](geom.cols), builtin.truncate[u16](geom.rows),
+                        )
+                    } else {
+                        ok = vt_session_resize_obj(inst.vt_ptr, geom.cols, geom.rows)
+                    }
+                } else if inst.vt_ptr != 0 {
+                    ok = vt_session_resize_obj(inst.vt_ptr, geom.cols, geom.rows)
+                    if ok && inst.snapshot_pool_ptr != 0 {
+                        inst.latest_revision = session_publish_snapshot(inst.snapshot_pool_ptr, inst.vt_ptr)
+                    }
+                }
+                if ok {
+                    inst.cols = geom.cols
+                    inst.rows = geom.rows
+                    inst.frame_epoch = inst.frame_epoch + 1
+                    inst.viewport = inst.viewport.recompute_layout(
+                        inst.viewport.bounds, inst.font_size_px, inst.padding_px, inst.dpi_scale, inst.cols, inst.rows,
+                    )
+                    inst.dirty_repaint = inst.view_open
+                    let _ = self.instances.set(src_idx, inst)
+                    did_session_resize = true
+                }
+            }
+
+            let s_cols = inst.cols
+            let s_rows = inst.rows
+            let s_epoch = inst.frame_epoch
+            m.font_size_px = eff_font
+            m.padding_px = eff_pad
+            m.dpi_scale = eff_dpi
+            m.cols = s_cols
+            m.rows = s_rows
+            m.viewport = m.viewport.recompute_layout(bounds, eff_font, eff_pad, eff_dpi, s_cols, s_rows)
+            m.dirty_repaint = true
+            let _ = self.mirrors.set(mir_idx, m)
+
+            if did_session_resize {
+                self.reproject_mirrors_for_session(inst.instance_id, s_cols, s_rows, s_epoch)
+            }
+            return did_session_resize
+        }
         return false
+    }
+
+    fn reproject_mirrors_for_session(mut self, instance_id: u64, session_cols: u32, session_rows: u32, epoch: u64) -> void {
+        let mut mi: i64 = 0
+        while mi < self.mirrors.len() {
+            let mut m = self.mirrors.get(mi) ?? { break }
+            if m.alive && m.source_instance_id == instance_id {
+                m.cols = session_cols
+                m.rows = session_rows
+                m.viewport = m.viewport.recompute_layout(
+                    m.viewport.bounds, m.font_size_px, m.padding_px, m.dpi_scale, session_cols, session_rows,
+                )
+                m.dirty_repaint = true
+                m.last_synced_epoch = epoch
+                let _ = self.mirrors.set(mi, m)
+            }
+            mi = mi + 1
+        }
+    }
+
+    @io
+    pub fn resize_instance_bounds(mut self, instance_id: u64, bounds: RectF) -> bool {
+        let ii = self.find_instance_index(instance_id)
+        if ii < 0 { return false }
+        let mut inst = self.instances.get(ii) ?? { return false }
+        let plan = frame_sync_plan_resize(inst.sync_state, bounds, inst.cell_metrics)
+        if !plan.should_apply {
+            return false
+        }
+        let next_cols = plan.geometry.cols
+        let next_rows = plan.geometry.rows
+        if inst.vt_ptr != 0 {
+            let _ = vt_session_resize_obj(inst.vt_ptr, next_cols, next_rows)
+            if inst.snapshot_pool_ptr != 0 {
+                inst.latest_revision = session_publish_snapshot(inst.snapshot_pool_ptr, inst.vt_ptr)
+            }
+        }
+        let next_sync = TerminalFrameSyncState {
+            cols: next_cols,
+            rows: next_rows,
+            padding_px: inst.sync_state.padding_px,
+            frames_presented: inst.sync_state.frames_presented,
+            idle_skips: inst.sync_state.idle_skips,
+            sync_2026_holds: inst.sync_state.sync_2026_holds,
+            sync_timeout_ms: inst.sync_state.sync_timeout_ms,
+        }
+        let next_epoch = inst.frame_epoch + 1
+        inst.cols = next_cols
+        inst.rows = next_rows
+        inst.dirty_repaint = inst.view_open
+        inst.frame_epoch = next_epoch
+        inst.sync_state = next_sync
+        inst.viewport.bounds = bounds
+        inst.viewport.projection = compute_mirror_projection(
+            next_cols, next_rows, bounds, inst.cell_metrics, inst.padding_px,
+        )
+        let _ = self.instances.set(ii, inst)
+        self.reproject_mirrors_for_session(instance_id, next_cols, next_rows, next_epoch)
+        return true
+    }
+
+    @io
+    pub fn set_instance_visibility(mut self, instance_id: u64, visible: bool) -> bool {
+        let ii = self.find_instance_index(instance_id)
+        if ii < 0 { return false }
+        let mut inst = self.instances.get(ii) ?? { return false }
+        if !inst.view_open { return false }
+        if !visible {
+            // Release pinned snapshot while hidden so 8-slot pool never stalls during long hidden output bursts!
+            inst.viewport = release_viewport_snapshot_if_held(inst.snapshot_pool_ptr, inst.viewport)
+        } else if inst.snapshot_pool_ptr != 0 {
+            // Catch up immediately to latest revision upon becoming visible again!
+            inst.viewport = sync_viewport_to_latest_snapshot(inst.snapshot_pool_ptr, inst.viewport)
+        }
+        inst.visible = visible
+        if visible { inst.dirty_repaint = true }
+        let _ = self.instances.set(ii, inst)
+        return true
+    }
+
+    @io
+    pub fn set_mirror_visibility(mut self, mirror_id: u64, visible: bool) -> bool {
+        let mi = self.find_mirror_index(mirror_id)
+        if mi < 0 { return false }
+        let mut m = self.mirrors.get(mi) ?? { return false }
+        let src_idx = self.find_instance_index(m.source_instance_id)
+        let pool_ptr: usize = if src_idx >= 0 {
+            let src = self.instances.get(src_idx) ?? { EmbeddedTerminalInstance {
+                instance_id: 0, session_id: 0, shared_gpu_device_id: 0, shared_glyph_atlas_id: 0,
+                cols: 0, rows: 0, visible: false, alive: false, read_only: false, dirty_repaint: false,
+                frame_epoch: 0, bytes_fed: 0, frames_rendered: 0, active_mirror_count: 0,
+                font_size_px: 14.0, padding_px: 0.0, cell_metrics: MonospaceCellMetrics {},
+                sync_state: TerminalFrameSyncState { cols: 0, rows: 0, padding_px: 0.0 }, role_description: "",
+            } }
+            src.snapshot_pool_ptr
+        } else {
+            0
+        }
+        if !visible {
+            m.viewport = release_viewport_snapshot_if_held(pool_ptr, m.viewport)
+        } else if pool_ptr != 0 {
+            m.viewport = sync_viewport_to_latest_snapshot(pool_ptr, m.viewport)
+        }
+        m.visible = visible
+        if visible { m.dirty_repaint = true }
+        let _ = self.mirrors.set(mi, m)
+        return true
     }
 
     pub fn set_mirror_scroll_offset(mut self, mirror_id: u64, offset_lines: u32) -> bool {
-        let mut mi: i64 = 0
-        while mi < self.mirrors.len() {
-            let m = self.mirrors.get(mi) ?? { break }
-            if m.alive && m.mirror_id == mirror_id {
-                let _ = self.mirrors.set(mi, EmbeddedTerminalMirror {
-                    mirror_id: m.mirror_id,
-                    source_instance_id: m.source_instance_id,
-                    source_session_id: m.source_session_id,
-                    shared_gpu_device_id: m.shared_gpu_device_id,
-                    shared_glyph_atlas_id: m.shared_glyph_atlas_id,
-                    cols: m.cols,
-                    rows: m.rows,
-                    scroll_offset_lines: offset_lines,
-                    visible: m.visible,
-                    alive: true,
-                    interactive_input: m.interactive_input,
-                    dirty_repaint: true,
-                    frames_rendered: m.frames_rendered,
-                    last_synced_epoch: m.last_synced_epoch,
-                    font_size_px: m.font_size_px,
-                    padding_px: m.padding_px,
-                    role_description: m.role_description,
-                })
-                return true
-            }
-            mi = mi + 1
+        let mi = self.find_mirror_index(mirror_id)
+        if mi < 0 { return false }
+        let mut m = self.mirrors.get(mi) ?? { return false }
+        m.scroll_offset_lines = offset_lines
+        m.viewport = viewport_scroll_with_anchor(m.viewport, offset_lines, m.viewport.pinned_logical_line_id, 1000000)
+        m.dirty_repaint = true
+        let _ = self.mirrors.set(mi, m)
+        return true
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-Viewport Selection, Search, Scroll Anchor, Preedit & Snapshot Queries
+    // -------------------------------------------------------------------------
+
+    pub fn set_surface_selection(
+        mut self,
+        surface_id: u64,
+        start_col: i32,
+        start_row: i32,
+        end_col: i32,
+        end_row: i32,
+    ) -> bool {
+        let ii = self.find_instance_index(surface_id)
+        if ii >= 0 {
+            let mut inst = self.instances.get(ii) ?? { return false }
+            inst.viewport = viewport_set_selection(inst.viewport, start_col, start_row, end_col, end_row)
+            inst.dirty_repaint = inst.view_open
+            let _ = self.instances.set(ii, inst)
+            return true
+        }
+        let mi = self.find_mirror_index(surface_id)
+        if mi >= 0 {
+            let mut m = self.mirrors.get(mi) ?? { return false }
+            m.viewport = viewport_set_selection(m.viewport, start_col, start_row, end_col, end_row)
+            m.dirty_repaint = true
+            let _ = self.mirrors.set(mi, m)
+            return true
         }
         return false
+    }
+
+    pub fn clear_surface_selection(mut self, surface_id: u64) -> bool {
+        let ii = self.find_instance_index(surface_id)
+        if ii >= 0 {
+            let mut inst = self.instances.get(ii) ?? { return false }
+            inst.viewport = viewport_clear_selection(inst.viewport)
+            inst.dirty_repaint = inst.view_open
+            let _ = self.instances.set(ii, inst)
+            return true
+        }
+        let mi = self.find_mirror_index(surface_id)
+        if mi >= 0 {
+            let mut m = self.mirrors.get(mi) ?? { return false }
+            m.viewport = viewport_clear_selection(m.viewport)
+            m.dirty_repaint = true
+            let _ = self.mirrors.set(mi, m)
+            return true
+        }
+        return false
+    }
+
+    pub fn set_surface_search(
+        mut self,
+        surface_id: u64,
+        query_hash: u64,
+        match_count: u32,
+        active_index: u32,
+    ) -> bool {
+        let ii = self.find_instance_index(surface_id)
+        if ii >= 0 {
+            let mut inst = self.instances.get(ii) ?? { return false }
+            inst.viewport = viewport_set_search_state(inst.viewport, query_hash, match_count, active_index)
+            inst.dirty_repaint = inst.view_open
+            let _ = self.instances.set(ii, inst)
+            return true
+        }
+        let mi = self.find_mirror_index(surface_id)
+        if mi >= 0 {
+            let mut m = self.mirrors.get(mi) ?? { return false }
+            m.viewport = viewport_set_search_state(m.viewport, query_hash, match_count, active_index)
+            m.dirty_repaint = true
+            let _ = self.mirrors.set(mi, m)
+            return true
+        }
+        return false
+    }
+
+    pub fn set_surface_scroll_anchor(
+        mut self,
+        surface_id: u64,
+        offset_lines: u32,
+        pinned_line_id: u64,
+    ) -> bool {
+        let ii = self.find_instance_index(surface_id)
+        if ii >= 0 {
+            let mut inst = self.instances.get(ii) ?? { return false }
+            inst.viewport = viewport_scroll_with_anchor(inst.viewport, offset_lines, pinned_line_id, 1000000)
+            inst.dirty_repaint = inst.view_open
+            let _ = self.instances.set(ii, inst)
+            return true
+        }
+        let mi = self.find_mirror_index(surface_id)
+        if mi >= 0 {
+            let mut m = self.mirrors.get(mi) ?? { return false }
+            m.scroll_offset_lines = offset_lines
+            m.viewport = viewport_scroll_with_anchor(m.viewport, offset_lines, pinned_line_id, 1000000)
+            m.dirty_repaint = true
+            let _ = self.mirrors.set(mi, m)
+            return true
+        }
+        return false
+    }
+
+    @io
+    pub fn set_surface_ime_preedit(mut self, surface_id: u64, preedit_utf8: String) -> bool {
+        let ii = self.find_instance_index(surface_id)
+        if ii >= 0 {
+            let mut inst = self.instances.get(ii) ?? { return false }
+            inst.viewport = viewport_set_ime_preedit(inst.viewport, preedit_utf8)
+            inst.dirty_repaint = inst.view_open
+            let _ = self.instances.set(ii, inst)
+            return true
+        }
+        let mi = self.find_mirror_index(surface_id)
+        if mi >= 0 {
+            let mut m = self.mirrors.get(mi) ?? { return false }
+            m.viewport = viewport_set_ime_preedit(m.viewport, preedit_utf8)
+            m.dirty_repaint = true
+            let _ = self.mirrors.set(mi, m)
+            return true
+        }
+        return false
+    }
+
+    pub fn get_surface_viewport(self, surface_id: u64) -> Option[TerminalViewportState] {
+        let ii = self.find_instance_index(surface_id)
+        if ii >= 0 {
+            let inst = self.instances.get(ii) ?? { return None }
+            return Some(inst.viewport)
+        }
+        let mi = self.find_mirror_index(surface_id)
+        if mi >= 0 {
+            let m = self.mirrors.get(mi) ?? { return None }
+            return Some(m.viewport)
+        }
+        return None
+    }
+
+    @io
+    pub fn get_surface_renderer_font_info(self, surface_id: u64) -> (usize, u64) {
+        let mut handle: usize = 0
+        let ii = self.find_instance_index(surface_id)
+        if ii >= 0 {
+            let inst = self.instances.get(ii) ?? { return (0, 0) }
+            handle = inst.renderer_handle
+        } else {
+            let mi = self.find_mirror_index(surface_id)
+            if mi >= 0 {
+                let m = self.mirrors.get(mi) ?? { return (0, 0) }
+                handle = m.renderer_handle
+            }
+        }
+        if handle == 0 { return (0, 0) }
+        let fn_fp = self.renderer_port.renderer_font_ptr
+        let fn_fc = self.renderer_port.renderer_font_creates
+        return (fn_fp(handle), fn_fc(handle))
+    }
+
+    /// Reads visible ASCII text on `viewport_row` for `surface_id`, honoring its per-viewport
+    /// `scroll_offset_lines`, `projection.visible_cols` crop, and retained `SessionFrameSnapshotC`!
+    @io
+    pub fn read_surface_row_ascii(self, surface_id: u64, viewport_row: u32) -> String {
+        let mut vt_ptr: usize = 0
+        let mut pool_ptr: usize = 0
+        let mut vp = TerminalViewportState {}
+        let ii = self.find_instance_index(surface_id)
+        if ii >= 0 {
+            let inst = self.instances.get(ii) ?? { return "" }
+            vt_ptr = inst.vt_ptr
+            pool_ptr = inst.snapshot_pool_ptr
+            vp = inst.viewport
+        } else {
+            let mi = self.find_mirror_index(surface_id)
+            if mi < 0 { return "" }
+            let m = self.mirrors.get(mi) ?? { return "" }
+            let src_idx = self.find_instance_index(m.source_instance_id)
+            if src_idx < 0 { return "" }
+            let inst = self.instances.get(src_idx) ?? { return "" }
+            vt_ptr = inst.vt_ptr
+            pool_ptr = inst.snapshot_pool_ptr
+            vp = m.viewport
+        }
+        if vt_ptr == 0 { return "" }
+        let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt_ptr), 0) }
+        let max_rows = if vp.projection.visible_rows > 0 && vp.projection.visible_rows < s.rows {
+            vp.projection.visible_rows
+        } else {
+            s.rows
+        }
+        let max_cols = if vp.projection.visible_cols > 0 && vp.projection.visible_cols < s.cols {
+            vp.projection.visible_cols
+        } else {
+            s.cols
+        }
+        if viewport_row >= max_rows || max_cols == 0 { return "" }
+
+        let mut eff_off = vp.scroll_offset_lines
+        if !s.use_alternate && (eff_off as usize) > s.sb.lines_len {
+            eff_off = builtin.truncate[u32](s.sb.lines_len)
+        }
+        if s.use_alternate { eff_off = 0 }
+
+        let mut row_cells_ptr: usize = 0
+        let mut temp_sb_buf: usize = 0
+        let mut row_len: u32 = max_cols
+        if eff_off > 0 && (viewport_row < eff_off) {
+            let sb_idx = s.sb.lines_len - (eff_off as usize) + (viewport_row as usize)
+            let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+            temp_sb_buf = kova_pty_pal_calloc(max_cols as usize, cell_sz)
+            if temp_sb_buf != 0 {
+                let mut sb_copy = s.sb
+                let got = sb_copy.materialize_row(sb_idx, temp_sb_buf, max_cols as usize)
+                row_cells_ptr = temp_sb_buf
+                if builtin.truncate[u32](got) < row_len { row_len = builtin.truncate[u32](got) }
+            }
+        } else {
+            let live_row = viewport_row - eff_off
+            if pool_ptr != 0 && vp.retained_snapshot_slot >= 0 {
+                let pool = unsafe { ptr_load[SessionSnapshotPoolObj](builtin.bitcast[i64](pool_ptr), 0) }
+                if pool.slots_ptr != 0 {
+                    let elem = builtin.bitcast[usize](sizeof[SessionFrameSnapshotC]())
+                    let snap_addr = pool.slots_ptr.wrapping_add((builtin.bitcast[u32](vp.retained_snapshot_slot) as usize) * elem)
+                    row_cells_ptr = session_snapshot_row_cells(snap_addr, live_row)
+                }
+            }
+            if row_cells_ptr == 0 {
+                let plane = if s.use_alternate { s.alternate } else { s.primary }
+                let pr = plane_phys_row(plane, live_row)
+                let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+                row_cells_ptr = plane.cells_ptr.wrapping_add((pr as usize) * (s.cols as usize) * cell_sz)
+            }
+        }
+        if row_cells_ptr == 0 { return "" }
+
+        let mut out = ""
+        let mut last_non_space: i64 = -1
+        let mut c: u32 = 0
+        while c < row_len {
+            let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row_cells_ptr), c as i64) }
+            let cp = cell.codepoint
+            if cp > 32 && cp < 127 {
+                last_non_space = c as i64
+            }
+            c = c + 1
+        }
+        if last_non_space < 0 {
+            if temp_sb_buf != 0 { kova_pty_pal_free(temp_sb_buf) }
+            return ""
+        }
+        c = 0
+        while (c as i64) <= last_non_space {
+            let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](row_cells_ptr), c as i64) }
+            let cp = if cell.codepoint >= 32 && cell.codepoint < 127 { cell.codepoint } else { 32 }
+            let ch_str = ascii_byte_to_str(builtin.truncate[u8](cp))
+            out = out + ch_str
+            c = c + 1
+        }
+        if temp_sb_buf != 0 { kova_pty_pal_free(temp_sb_buf) }
+        return out
     }
 
     /// Executes a single shared GPU device + glyph atlas frame pass across all
     /// visible dirty instances and mirrors. Hidden surfaces continue absorbing
-    /// PTY bytes with zero GPU renders.
+    /// PTY bytes with zero GPU renders and catch up cleanly when re-shown.
+    @io
     pub fn render_shared_frame_pass(mut self) -> SharedFramePassStats {
         let mut inst_rendered: u32 = 0
         let mut mir_rendered: u32 = 0
         let mut skipped: u32 = 0
+        let frame_no = self.total_frame_passes + 1
 
         let mut ii: i64 = 0
         while ii < self.instances.len() {
-            let inst = self.instances.get(ii) ?? { break }
-            if inst.alive {
+            let mut inst = self.instances.get(ii) ?? { break }
+            if inst.alive && inst.view_open {
                 if inst.visible && inst.dirty_repaint {
+                    if inst.snapshot_pool_ptr != 0 {
+                        inst.viewport = sync_viewport_to_latest_snapshot(inst.snapshot_pool_ptr, inst.viewport)
+                    }
+                    invoke_port_render(
+                        self.renderer_port, inst.renderer_handle,
+                        self.native_gpu_dev_ptr, self.native_target_tex, self.native_atlas_ptr,
+                        inst.vt_ptr, inst.viewport, frame_no,
+                    )
                     let next_sync = TerminalFrameSyncState {
                         cols: inst.sync_state.cols,
                         rows: inst.sync_state.rows,
@@ -849,27 +1851,10 @@ impl TerminalSdkHostContext {
                         sync_2026_holds: inst.sync_state.sync_2026_holds,
                         sync_timeout_ms: inst.sync_state.sync_timeout_ms,
                     }
-                    let _ = self.instances.set(ii, EmbeddedTerminalInstance {
-                        instance_id: inst.instance_id,
-                        session_id: inst.session_id,
-                        shared_gpu_device_id: inst.shared_gpu_device_id,
-                        shared_glyph_atlas_id: inst.shared_glyph_atlas_id,
-                        cols: inst.cols,
-                        rows: inst.rows,
-                        visible: true,
-                        alive: true,
-                        read_only: inst.read_only,
-                        dirty_repaint: false,
-                        frame_epoch: inst.frame_epoch,
-                        bytes_fed: inst.bytes_fed,
-                        frames_rendered: inst.frames_rendered + 1,
-                        active_mirror_count: inst.active_mirror_count,
-                        font_size_px: inst.font_size_px,
-                        padding_px: inst.padding_px,
-                        cell_metrics: inst.cell_metrics,
-                        sync_state: next_sync,
-                        role_description: inst.role_description,
-                    })
+                    inst.dirty_repaint = false
+                    inst.frames_rendered = inst.frames_rendered + 1
+                    inst.sync_state = next_sync
+                    let _ = self.instances.set(ii, inst)
                     inst_rendered = inst_rendered + 1
                 } else if !inst.visible {
                     skipped = skipped + 1
@@ -880,28 +1865,28 @@ impl TerminalSdkHostContext {
 
         let mut mi: i64 = 0
         while mi < self.mirrors.len() {
-            let m = self.mirrors.get(mi) ?? { break }
+            let mut m = self.mirrors.get(mi) ?? { break }
             if m.alive {
                 if m.visible && m.dirty_repaint {
-                    let _ = self.mirrors.set(mi, EmbeddedTerminalMirror {
-                        mirror_id: m.mirror_id,
-                        source_instance_id: m.source_instance_id,
-                        source_session_id: m.source_session_id,
-                        shared_gpu_device_id: m.shared_gpu_device_id,
-                        shared_glyph_atlas_id: m.shared_glyph_atlas_id,
-                        cols: m.cols,
-                        rows: m.rows,
-                        scroll_offset_lines: m.scroll_offset_lines,
-                        visible: true,
-                        alive: true,
-                        interactive_input: m.interactive_input,
-                        dirty_repaint: false,
-                        frames_rendered: m.frames_rendered + 1,
-                        last_synced_epoch: m.last_synced_epoch,
-                        font_size_px: m.font_size_px,
-                        padding_px: m.padding_px,
-                        role_description: m.role_description,
-                    })
+                    let src_idx = self.find_instance_index(m.source_instance_id)
+                    let mut vt_ptr: usize = 0
+                    let mut pool_ptr: usize = 0
+                    if src_idx >= 0 {
+                        let src = self.instances.get(src_idx) ?? { break }
+                        vt_ptr = src.vt_ptr
+                        pool_ptr = src.snapshot_pool_ptr
+                    }
+                    if pool_ptr != 0 {
+                        m.viewport = sync_viewport_to_latest_snapshot(pool_ptr, m.viewport)
+                    }
+                    invoke_port_render(
+                        self.renderer_port, m.renderer_handle,
+                        self.native_gpu_dev_ptr, self.native_target_tex, self.native_atlas_ptr,
+                        vt_ptr, m.viewport, frame_no,
+                    )
+                    m.dirty_repaint = false
+                    m.frames_rendered = m.frames_rendered + 1
+                    let _ = self.mirrors.set(mi, m)
                     mir_rendered = mir_rendered + 1
                 } else if !m.visible {
                     skipped = skipped + 1
@@ -910,7 +1895,7 @@ impl TerminalSdkHostContext {
             mi = mi + 1
         }
 
-        self.total_frame_passes = self.total_frame_passes + 1
+        self.total_frame_passes = frame_no
         return SharedFramePassStats {
             instances_rendered: inst_rendered,
             mirrors_rendered: mir_rendered,
@@ -922,7 +1907,7 @@ impl TerminalSdkHostContext {
     }
 
     // -------------------------------------------------------------------------
-    // Conflict-Free Focus Arbitration
+    // Conflict-Free Focus Arbitration (Invalidates Stale Input Leases on Switch)
     // -------------------------------------------------------------------------
 
     pub fn focus_host_control(mut self, kind: FocusOwnerKind, control_id: u64) -> bool {
@@ -939,39 +1924,54 @@ impl TerminalSdkHostContext {
     }
 
     pub fn focus_instance(mut self, instance_id: u64) -> bool {
-        let mut ii: i64 = 0
-        while ii < self.instances.len() {
-            let inst = self.instances.get(ii) ?? { break }
-            if inst.alive && inst.instance_id == instance_id {
-                self.focus = FocusArbitrationState {
-                    owner_kind: FocusOwnerKind.TerminalInstance,
-                    owner_id: instance_id,
-                    focus_epoch: self.focus.focus_epoch + 1,
-                    ime_owner_id: if inst.read_only { 0 } else { instance_id },
-                }
-                return true
+        let ii = self.find_instance_index(instance_id)
+        if ii < 0 { return false }
+        let mut inst = self.instances.get(ii) ?? { return false }
+        if !inst.view_open { return false }
+        if !inst.read_only {
+            let next_ep = if inst.actor_ptr != 0 {
+                session_claim_input_lease(inst.actor_ptr, inst.session_generation, instance_id)
+            } else {
+                inst.input_lease_epoch + 1
             }
-            ii = ii + 1
+            inst.input_lease_owner = instance_id
+            inst.input_lease_epoch = next_ep
+            let _ = self.instances.set(ii, inst)
         }
-        return false
+        self.focus = FocusArbitrationState {
+            owner_kind: FocusOwnerKind.TerminalInstance,
+            owner_id: instance_id,
+            focus_epoch: self.focus.focus_epoch + 1,
+            ime_owner_id: if inst.read_only { 0 } else { instance_id },
+        }
+        return true
     }
 
     pub fn focus_mirror(mut self, mirror_id: u64) -> bool {
-        let mut mi: i64 = 0
-        while mi < self.mirrors.len() {
-            let m = self.mirrors.get(mi) ?? { break }
-            if m.alive && m.mirror_id == mirror_id {
-                self.focus = FocusArbitrationState {
-                    owner_kind: FocusOwnerKind.TerminalMirror,
-                    owner_id: mirror_id,
-                    focus_epoch: self.focus.focus_epoch + 1,
-                    ime_owner_id: if m.interactive_input { mirror_id } else { 0 },
+        let mi = self.find_mirror_index(mirror_id)
+        if mi < 0 { return false }
+        let m = self.mirrors.get(mi) ?? { return false }
+        let src_idx = self.find_instance_index(m.source_instance_id)
+        if src_idx >= 0 && m.interactive_input {
+            let mut inst = self.instances.get(src_idx) ?? { return false }
+            if !inst.read_only {
+                let next_ep = if inst.actor_ptr != 0 {
+                    session_claim_input_lease(inst.actor_ptr, inst.session_generation, mirror_id)
+                } else {
+                    inst.input_lease_epoch + 1
                 }
-                return true
+                inst.input_lease_owner = mirror_id
+                inst.input_lease_epoch = next_ep
+                let _ = self.instances.set(src_idx, inst)
             }
-            mi = mi + 1
         }
-        return false
+        self.focus = FocusArbitrationState {
+            owner_kind: FocusOwnerKind.TerminalMirror,
+            owner_id: mirror_id,
+            focus_epoch: self.focus.focus_epoch + 1,
+            ime_owner_id: if m.interactive_input { mirror_id } else { 0 },
+        }
+        return true
     }
 
     pub fn blur_if_owned(mut self, owner_id: u64) -> bool {
@@ -1000,7 +2000,7 @@ impl TerminalSdkHostContext {
         }
         if self.focus.owner_kind == FocusOwnerKind.TerminalInstance {
             let inst = self.get_instance(surface_id) ?? { return KeyRouteDecision.IgnoreUnfocused }
-            if inst.read_only {
+            if inst.read_only || !inst.view_open {
                 return KeyRouteDecision.YieldToHostControl
             }
             return KeyRouteDecision.DeliverToTerminalInstance
@@ -1020,27 +2020,15 @@ impl TerminalSdkHostContext {
     // -------------------------------------------------------------------------
 
     pub fn get_instance(self, instance_id: u64) -> Option[EmbeddedTerminalInstance] {
-        let mut ii: i64 = 0
-        while ii < self.instances.len() {
-            let inst = self.instances.get(ii) ?? { break }
-            if inst.alive && inst.instance_id == instance_id {
-                return Some(inst)
-            }
-            ii = ii + 1
-        }
-        return None
+        let ii = self.find_instance_index(instance_id)
+        if ii < 0 { return None }
+        return self.instances.get(ii)
     }
 
     pub fn get_mirror(self, mirror_id: u64) -> Option[EmbeddedTerminalMirror] {
-        let mut mi: i64 = 0
-        while mi < self.mirrors.len() {
-            let m = self.mirrors.get(mi) ?? { break }
-            if m.alive && m.mirror_id == mirror_id {
-                return Some(m)
-            }
-            mi = mi + 1
-        }
-        return None
+        let mi = self.find_mirror_index(mirror_id)
+        if mi < 0 { return None }
+        return self.mirrors.get(mi)
     }
 
     pub fn build_instance_view(self, instance_id: u64) -> Option[UiNode] {
@@ -1052,6 +2040,13 @@ impl TerminalSdkHostContext {
         let m = self.get_mirror(mirror_id) ?? { return None }
         return Some(m.mount_view())
     }
+}
+
+fn ascii_byte_to_str(b: u8) -> String {
+    let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    if b < 32 || b > 126 { return " " }
+    let idx = (b - 32) as i64
+    return byte_slice(table, idx, idx + 1)
 }
 
 @pure
