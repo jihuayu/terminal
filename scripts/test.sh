@@ -5,22 +5,14 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 KOVA_UI_DIR="${KOVA_UI_DIR:-${ROOT_DIR}/deps/kova-ui}"
-if [[ ! -d "${KOVA_UI_DIR}/x/ui" ]]; then
-    if [[ -d "${ROOT_DIR}/../kova-ui/x/ui" ]]; then
+if [[ ! -f "${KOVA_UI_DIR}/mod.kova" ]]; then
+    if [[ -f "${ROOT_DIR}/../kova-ui/mod.kova" ]]; then
         KOVA_UI_DIR="$(cd "${ROOT_DIR}/../kova-ui" && pwd)"
     else
         echo "ERROR: kova-pl/ui checkout not found. Set KOVA_UI_DIR or clone https://github.com/kova-pl/ui into deps/kova-ui." >&2
         exit 1
     fi
 fi
-
-mkdir -p "${ROOT_DIR}/deps"
-if [[ ! -e "${ROOT_DIR}/deps/kova-ui" && "${KOVA_UI_DIR}" != "${ROOT_DIR}/deps/kova-ui" ]]; then
-    ln -s "${KOVA_UI_DIR}" "${ROOT_DIR}/deps/kova-ui"
-fi
-ln -sfn "${KOVA_UI_DIR}/x/ui" "${ROOT_DIR}/x/ui"
-ln -sfn "${KOVA_UI_DIR}/x/infra" "${ROOT_DIR}/x/infra"
-ln -sfn "${KOVA_UI_DIR}/x/pal" "${ROOT_DIR}/x/pal"
 
 KOVA_BIN="${KOVA_BIN:-$(command -v kova || true)}"
 if [[ -z "${KOVA_BIN}" && -n "${KOVA_SDK_DIR:-}" && -x "${KOVA_SDK_DIR}/bin/kova" ]]; then
@@ -31,18 +23,30 @@ if [[ -z "${KOVA_BIN}" ]]; then
     exit 1
 fi
 
-echo "=== 0. Kova-Driven Native Package Build (mod.kova + build.kova) ==="
+mkdir -p "${ROOT_DIR}/deps"
+if [[ ! -e "${ROOT_DIR}/deps/kova-ui" && "${KOVA_UI_DIR}" != "${ROOT_DIR}/deps/kova-ui" ]]; then
+    ln -s "${KOVA_UI_DIR}" "${ROOT_DIR}/deps/kova-ui"
+fi
+
+echo "=== 0a. Stage Exported Kova UI Desktop SDK v1 ==="
+(cd "${KOVA_UI_DIR}" && "${KOVA_BIN}" build --release -Dnative=false -Dtools=false -Dobjects=false -Ddesktopsdk=true)
+ln -sfn "${KOVA_UI_DIR}/kova-out/desktop-sdk/x/app" "${ROOT_DIR}/x/app"
+ln -sfn "${KOVA_UI_DIR}/kova-out/desktop-sdk/x/ui" "${ROOT_DIR}/x/ui"
+ln -sfn "${KOVA_UI_DIR}/x/infra" "${ROOT_DIR}/x/infra"
+ln -sfn "${KOVA_UI_DIR}/x/pal" "${ROOT_DIR}/x/pal"
+
+echo "=== 0b. Kova-Driven Native Package Build (mod.kova + build.kova) ==="
 "${KOVA_BIN}" build --release
 "${ROOT_DIR}/kova-out/bin/kova-terminal-mux" --version
 test -x "${ROOT_DIR}/kova-out/bin/kova-ssh-askpass"
 
-echo "=== 1. Pure-Kova Engine + Kova-Linked Binaries, Warp Benchmarks & POSIX PTY E2E ==="
+echo "=== 1. Pure-Kova Engine + Public Desktop Host Binaries, Warp Benchmarks & POSIX PTY E2E ==="
 cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build" \
     -DCMAKE_BUILD_TYPE=Release \
     -DKOVA_UI_DIR="${KOVA_UI_DIR}" \
     -DKOVA_TERMINAL_KOVA_BIN="${KOVA_BIN}"
 if [[ "$(uname -s)" == "Linux" ]]; then
-    cmake --build "${ROOT_DIR}/build" --target kova_ui_sys_pal_static
+    cmake --build "${ROOT_DIR}/build" --target kova_pal_sys
     KOVA_BIN="$KOVA_BIN" bash scripts/test_session_linux.sh
 fi
 cmake --build "${ROOT_DIR}/build" --parallel

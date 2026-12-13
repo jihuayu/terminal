@@ -1,0 +1,938 @@
+//! TERMINA-37: Public Kova UI Desktop SDK Composition Root for Terrim (`kova-terminal`).
+//!
+//! Assembles `AppScopes`, `DesktopWindow` (1 host per window), `PublicTerminalInputAdapter` &
+//! `AsyncTerminalPasteController` (`TERMINA-65`), and `TerminalFontController` &
+//! `TerminalPublicSurfacePresenter` + `TerminalView` (`TERMINA-66`) without any private UI
+//! host/GPU/clipboard/font FFI or application-owned native window sources.
+
+package x.terminal.workbench.desktop_host_app
+
+import std.collections.{SlotKey, SlotMap, Vec}
+import std.text.{byte_len}
+import x.app.scope.{AppScopes}
+import x.terminal.core.input_encoder.{PasteNewlinePolicy}
+import x.terminal.core.pty_actor.{
+    PTY_BACKEND_LINUX_OPENPTY, PTY_BACKEND_MACOS_OPENPTY, PTY_BACKEND_WINDOWS_CONPTY,
+}
+import x.terminal.pal.pal_core.{OS_LINUX, OS_MACOS, OS_WIN32}
+import x.terminal.view.public_surface.{
+    FontResizeNotification, SurfaceRowInput, TerminalFontController,
+    TerminalPresentResult, TerminalPublicSurfacePresenter, TerminalSurfaceFrameInput,
+}
+import x.terminal.view.terminal_view.{
+    MonospaceCellMetrics, TerminalView, TerminalViewProps, derive_public_terminal_grid_geometry,
+}
+import x.terminal.workbench.config.{TerminalConfig, resolve_default_config_path}
+import x.terminal.workbench.desktop_host_logic.{
+    AsyncTerminalPasteController, PublicInputOutcome, PublicTerminalInputAdapter,
+    PublicTerminalProtocolModes,
+}
+import x.terminal.workbench.shortcut_router.{TerminalShortcutContext}
+import x.ui.{
+    AccessibilityBounds, AsyncClipboardService, ClipboardBackendMode, CompositionEvent,
+    DEFAULT_CLIPBOARD_LIMIT_BYTES, FontSpec, HostInputPlatform, KeyEvent, MOD_CONTROL,
+    MOD_META, MOD_SHIFT, PrimitiveKind, ReactiveGraph, UiNode, WriteCtx,
+}
+import x.ui.desktop.{
+    Availability, Backend, DesktopHostPlatform, DesktopMenuItem, DesktopServiceMatrix,
+    DesktopWindow, HostReport, LinuxDisplayBackend, LinuxHostProbe, MenuDispatchResult,
+    NotificationOutcome, NotificationReceipt, NotificationRequest, ServiceSupportLevel,
+    WindowError, WindowEvent, WindowEventKind, negotiate, query_desktop_service_matrix,
+    resolve_linux_host_report,
+}
+import x.ui.hybrid.{
+    Extent, HybridError, PresentClockSource, SurfaceBackendCaps, SurfacePixelFormat,
+}
+
+pub const MENU_ACTION_COPY: u32 = 1001
+pub const MENU_ACTION_PASTE: u32 = 1002
+pub const MENU_ACTION_SELECT_ALL: u32 = 1003
+pub const MENU_ACTION_CLEAR_SCREEN: u32 = 1004
+pub const MENU_ACTION_NEW_TAB: u32 = 1005
+pub const MENU_ACTION_SPLIT_RIGHT: u32 = 1006
+pub const MENU_ACTION_FONT_INCREASE: u32 = 1007
+pub const MENU_ACTION_FONT_RESET: u32 = 1008
+pub const MENU_ACTION_CLOSE_WINDOW: u32 = 1009
+
+/// Enforces `TERMINA-37` invariant: strictly 1 host attachment per logical window ID.
+pub struct SingleWindowHostRegistry {
+    claimed_windows: SlotMap[u64],
+}
+
+impl SingleWindowHostRegistry {
+    @io
+    pub fn create() -> SingleWindowHostRegistry {
+        return SingleWindowHostRegistry {
+            claimed_windows: SlotMap[u64].with_capacity(8),
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let m = self.claimed_windows
+        m.destroy()
+    }
+
+    @io
+    pub fn claim_window(self, window_id: u64, keys: Vec[SlotKey]) -> Result[SlotKey, WindowError] {
+        if window_id == 0 {
+            return Err(WindowError.InvalidReport)
+        }
+        let mut i: i64 = 0
+        while i < keys.len() {
+            let k = keys.index_get(i)
+            if let Some(existing) = self.claimed_windows.get(k) {
+                if existing == window_id {
+                    return Err(WindowError.InvalidReport)
+                }
+            }
+            i = i + 1
+        }
+        let k = self.claimed_windows.insert(window_id)
+        keys.push(k)
+        return Ok(k)
+    }
+
+    @io
+    pub fn release_window(self, key: SlotKey) -> bool {
+        return self.claimed_windows.remove(key).is_some()
+    }
+}
+
+/// Resolves the local configuration file path strictly from the LOCAL host OS (`OS_LINUX`, `OS_MACOS`, `OS_WIN32`),
+/// never from remote SSH target OS, Mux transport, or PTY backend kind (`TERMINA-37` Section 2).
+pub fn resolve_local_host_config_path(
+    local_os_kind: u32,
+    remote_or_pty_kind_ignored: u32,
+    home_dir: String,
+    xdg_config_home: String,
+    appdata_dir: String,
+) -> String {
+    let _ = remote_or_pty_kind_ignored
+    let local_backend = if local_os_kind == OS_WIN32 {
+        PTY_BACKEND_WINDOWS_CONPTY
+    } else if local_os_kind == OS_MACOS {
+        PTY_BACKEND_MACOS_OPENPTY
+    } else {
+        PTY_BACKEND_LINUX_OPENPTY
+    }
+    return resolve_default_config_path(local_backend, home_dir, xdg_config_home, appdata_dir)
+}
+
+pub struct NegotiatedDesktopEnvironment {
+    pub platform: DesktopHostPlatform,
+    pub linux_backend: LinuxDisplayBackend,
+    pub input_platform: HostInputPlatform,
+    pub report: HostReport,
+    pub service_matrix: DesktopServiceMatrix,
+    pub surface_caps: SurfaceBackendCaps,
+}
+
+/// Probes and negotiates the public Kova UI Desktop Host without masking missing display servers.
+pub fn probe_and_negotiate_desktop_host(
+    request: Backend,
+    local_os_kind: u32,
+    display_env: String,
+    wayland_env: String,
+    native_host_compiled: bool,
+    notification_daemon_present: bool,
+    notification_permission_granted: bool,
+) -> Result[NegotiatedDesktopEnvironment, WindowError] {
+    if request == Backend.Headless {
+        let rep = if local_os_kind == OS_LINUX {
+            resolve_linux_host_report(Backend.Headless, LinuxHostProbe {})?
+        } else {
+            negotiate(Backend.Headless, Some(HostReport {
+                backend: Backend.Headless,
+                recording: Availability.Available,
+                font_metrics: Availability.Available,
+            }))?
+        }
+        let in_plat = if local_os_kind == OS_WIN32 {
+            HostInputPlatform.Win32
+        } else if local_os_kind == OS_MACOS {
+            HostInputPlatform.AppKit
+        } else {
+            HostInputPlatform.Gtk4
+        }
+        let matrix = query_desktop_service_matrix(
+            DesktopHostPlatform.Headless,
+            rep,
+            false,
+            false,
+        )
+        return Ok(NegotiatedDesktopEnvironment {
+            platform: DesktopHostPlatform.Headless,
+            linux_backend: LinuxDisplayBackend.None,
+            input_platform: in_plat,
+            report: rep,
+            service_matrix: matrix,
+            surface_caps: SurfaceBackendCaps {
+                shared_texture: false,
+                partial_present: true,
+                ring_scroll: true,
+                target_format: SurfacePixelFormat.Rgba8Unorm,
+                clock_source: PresentClockSource.None,
+                max_in_flight: 2,
+            },
+        })
+    }
+
+    if !native_host_compiled {
+        return Err(WindowError.Unsupported)
+    }
+
+    if local_os_kind == OS_LINUX {
+        let has_wl = byte_len(wayland_env) > 0
+        let has_x11 = byte_len(display_env) > 0
+        let det = if has_wl {
+            LinuxDisplayBackend.Wayland
+        } else if has_x11 {
+            LinuxDisplayBackend.X11
+        } else {
+            LinuxDisplayBackend.None
+        }
+        let probe = LinuxHostProbe {
+            display_env: has_x11,
+            wayland_env: has_wl,
+            detected: det,
+            gtk4_compiled: native_host_compiled,
+            dmabuf: has_wl,
+            present_clock: true,
+        }
+        let rep = resolve_linux_host_report(Backend.Native, probe)?
+        let plat = if det == LinuxDisplayBackend.Wayland {
+            DesktopHostPlatform.Gtk4Wayland
+        } else {
+            DesktopHostPlatform.Gtk4X11
+        }
+        let matrix = query_desktop_service_matrix(
+            plat,
+            rep,
+            notification_daemon_present,
+            notification_permission_granted,
+        )
+        return Ok(NegotiatedDesktopEnvironment {
+            platform: plat,
+            linux_backend: det,
+            input_platform: HostInputPlatform.Gtk4,
+            report: rep,
+            service_matrix: matrix,
+            surface_caps: SurfaceBackendCaps {
+                shared_texture: has_wl,
+                partial_present: true,
+                ring_scroll: true,
+                target_format: SurfacePixelFormat.Rgba8Unorm,
+                clock_source: PresentClockSource.CompositorMonotonic,
+                max_in_flight: 2,
+            },
+        })
+    }
+
+    if local_os_kind == OS_MACOS {
+        let rep = negotiate(Backend.Native, Some(HostReport {
+            backend: Backend.Native,
+            recording: Availability.Available,
+            text_input: Availability.Available,
+            clipboard: Availability.Available,
+            menu: Availability.Available,
+            notification: Availability.Available,
+            font_metrics: Availability.Available,
+            virtual_ax: Availability.Available,
+            present: Availability.Available,
+            present_clock: Availability.Available,
+        }))?
+        let matrix = query_desktop_service_matrix(
+            DesktopHostPlatform.AppKit,
+            rep,
+            notification_daemon_present,
+            notification_permission_granted,
+        )
+        return Ok(NegotiatedDesktopEnvironment {
+            platform: DesktopHostPlatform.AppKit,
+            linux_backend: LinuxDisplayBackend.None,
+            input_platform: HostInputPlatform.AppKit,
+            report: rep,
+            service_matrix: matrix,
+            surface_caps: SurfaceBackendCaps {
+                shared_texture: true,
+                partial_present: true,
+                ring_scroll: true,
+                target_format: SurfacePixelFormat.Bgra8Unorm,
+                clock_source: PresentClockSource.CompositorMonotonic,
+                max_in_flight: 2,
+            },
+        })
+    }
+
+    let rep_win = negotiate(Backend.Native, Some(HostReport {
+        backend: Backend.Native,
+        recording: Availability.Available,
+        text_input: Availability.Available,
+        clipboard: Availability.Available,
+        menu: Availability.Available,
+        notification: Availability.Available,
+        font_metrics: Availability.Available,
+        virtual_ax: Availability.Available,
+        present: Availability.Available,
+        present_clock: Availability.Available,
+    }))?
+    let matrix_win = query_desktop_service_matrix(
+        DesktopHostPlatform.Win32,
+        rep_win,
+        notification_daemon_present,
+        notification_permission_granted,
+    )
+    return Ok(NegotiatedDesktopEnvironment {
+        platform: DesktopHostPlatform.Win32,
+        linux_backend: LinuxDisplayBackend.None,
+        input_platform: HostInputPlatform.Win32,
+        report: rep_win,
+        service_matrix: matrix_win,
+        surface_caps: SurfaceBackendCaps {
+            shared_texture: false,
+            partial_present: true,
+            ring_scroll: true,
+            target_format: SurfacePixelFormat.Bgra8Unorm,
+            clock_source: PresentClockSource.VSyncPredicted,
+            max_in_flight: 2,
+        },
+    })
+}
+
+pub fn build_terminal_desktop_menus(is_macos: bool, has_selection: bool) -> Vec[DesktopMenuItem] {
+    let items = Vec[DesktopMenuItem].with_capacity(6)
+    let primary_mod: u8 = if is_macos { MOD_META } else { MOD_CONTROL | MOD_SHIFT }
+    items.push(DesktopMenuItem {
+        action_id: MENU_ACTION_COPY,
+        label: "复制选区",
+        enabled: has_selection,
+        key_lower: 99,
+        mods: primary_mod,
+    })
+    items.push(DesktopMenuItem {
+        action_id: MENU_ACTION_PASTE,
+        label: "粘贴",
+        enabled: true,
+        key_lower: 118,
+        mods: primary_mod,
+    })
+    items.push(DesktopMenuItem {
+        action_id: MENU_ACTION_NEW_TAB,
+        label: "新建终端标签页",
+        enabled: true,
+        key_lower: 116,
+        mods: primary_mod,
+    })
+    items.push(DesktopMenuItem {
+        action_id: MENU_ACTION_SPLIT_RIGHT,
+        label: "向右分屏",
+        enabled: true,
+        key_lower: 100,
+        mods: primary_mod,
+    })
+    items.push(DesktopMenuItem {
+        action_id: MENU_ACTION_CLEAR_SCREEN,
+        label: "清屏",
+        enabled: true,
+        key_lower: 107,
+        mods: primary_mod,
+    })
+    items.push(DesktopMenuItem {
+        action_id: MENU_ACTION_CLOSE_WINDOW,
+        label: "关闭窗口",
+        enabled: true,
+        key_lower: 119,
+        mods: primary_mod,
+    })
+    return items
+}
+
+
+
+struct TerminalDesktopSessionState {
+    window_id: u64,
+    registry_key: SlotKey,
+    env: NegotiatedDesktopEnvironment,
+    window: DesktopWindow,
+    input: PublicTerminalInputAdapter,
+    paste: AsyncTerminalPasteController,
+    clipboard: AsyncClipboardService,
+    font: TerminalFontController,
+    surface: TerminalPublicSurfacePresenter,
+    width_px: u32,
+    height_px: u32,
+    dpi_scale: f32,
+    padding_px: f32,
+    font_size_pt: f32,
+    line_height: f32,
+    cols: u32,
+    rows: u32,
+    close_requested: bool = false,
+}
+
+pub struct TerminalDesktopComposition {
+    app: AppScopes,
+    registry: SingleWindowHostRegistry,
+    claimed_keys: Vec[SlotKey],
+    slots: SlotMap[TerminalDesktopSessionState],
+    key: SlotKey,
+}
+
+impl TerminalDesktopComposition {
+    @io
+    pub fn assemble(
+        write: WriteCtx,
+        window_id: u64,
+        env: NegotiatedDesktopEnvironment,
+        cfg: TerminalConfig,
+        width_px: u32,
+        height_px: u32,
+        dpi_scale: f32,
+        clipboard_test_mode: bool,
+    ) -> Result[TerminalDesktopComposition, WindowError] {
+        let app = AppScopes.create(32, 128) catch { return Err(WindowError.Full) }
+        let registry = SingleWindowHostRegistry.create()
+        let claimed_keys = Vec[SlotKey].new()
+        let reg_key = registry.claim_window(window_id, claimed_keys) catch err {
+            claimed_keys.destroy()
+            registry.destroy()
+            let _ = app.close(app.root())
+            let _ = app.retire(app.root()).is_ok()
+            app.destroy()
+            return Err(err)
+        }
+
+        let window = DesktopWindow.attach(app, write, env.report.backend, Some(env.report)) catch err {
+            let _ = registry.release_window(reg_key)
+            claimed_keys.destroy()
+            registry.destroy()
+            let _ = app.close(app.root())
+            let _ = app.retire(app.root()).is_ok()
+            app.destroy()
+            return Err(err)
+        }
+
+        let eff_w: u32 = if width_px >= 160 { width_px } else { 1024 }
+        let eff_h: u32 = if height_px >= 120 { height_px } else { 640 }
+        let eff_dpi: f32 = if dpi_scale >= 0.5 && dpi_scale <= 4.0 { dpi_scale } else { 1.0 }
+        let eff_font_pt: f32 = if cfg.font_size >= 8.0 && cfg.font_size <= 64.0 { cfg.font_size } else { 14.0 }
+        let bounds = AccessibilityBounds {
+            x: 0.0,
+            y: 0.0,
+            w: builtin.lossy_to[f32](eff_w),
+            h: builtin.lossy_to[f32](eff_h),
+        }
+
+        let fbs = Vec[String].new()
+        let mut fi: i64 = 0
+        while fi < cfg.font_fallback.len() {
+            let fb = cfg.font_fallback.index_get(fi)
+            if byte_len(fb) > 0 {
+                fbs.push(fb)
+            }
+            fi = fi + 1
+        }
+        fbs.push("Symbols Nerd Font Mono")
+        fbs.push("Noto Sans CJK SC")
+        fbs.push("Noto Color Emoji")
+        let font_ctrl = TerminalFontController.create(
+            FontSpec {
+                primary_family: if byte_len(cfg.font_family) > 0 { cfg.font_family } else { "JetBrains Mono" },
+                fallbacks: fbs,
+                size_pt: eff_font_pt,
+                dpi_scale: eff_dpi,
+                weight: 400,
+                italic: false,
+                features: if cfg.ligatures { "calt=1" } else { "calt=0" },
+                policy_generation: 1,
+                monospace: true,
+            },
+            cfg.line_height,
+            bounds,
+            cfg.padding,
+        )
+        fbs.destroy()
+
+        let metrics = font_ctrl.cell_metrics()
+        let (cols, rows) = font_ctrl.grid_size()
+        let surf_res = TerminalPublicSurfacePresenter.create(
+            eff_w,
+            eff_h,
+            eff_dpi,
+            cfg.padding,
+            metrics,
+            env.surface_caps,
+        )
+        let surface = surf_res catch {
+            font_ctrl.destroy()
+            let _ = window.close()
+            let _ = window.detach().is_ok()
+            let _ = registry.release_window(reg_key)
+            claimed_keys.destroy()
+            registry.destroy()
+            let _ = app.close(app.root())
+            let _ = app.retire(app.root()).is_ok()
+            app.destroy()
+            return Err(WindowError.Unavailable)
+        }
+
+        let input = PublicTerminalInputAdapter.create(env.input_platform)
+        let _ = input.focus_terminal(1, 1, false, 0)
+        let paste = AsyncTerminalPasteController.create()
+        let clip_mode = if clipboard_test_mode {
+            ClipboardBackendMode.ExplicitMemoryTest
+        } else {
+            ClipboardBackendMode.NativeHost
+        }
+        let clipboard = AsyncClipboardService.create(clip_mode, env.report.clipboard == Availability.Available)
+
+        let slots = SlotMap[TerminalDesktopSessionState].with_capacity(1)
+        let key = slots.insert(TerminalDesktopSessionState {
+            window_id: window_id,
+            registry_key: reg_key,
+            env: env,
+            window: window,
+            input: input,
+            paste: paste,
+            clipboard: clipboard,
+            font: font_ctrl,
+            surface: surface,
+            width_px: eff_w,
+            height_px: eff_h,
+            dpi_scale: eff_dpi,
+            padding_px: cfg.padding,
+            font_size_pt: eff_font_pt,
+            line_height: cfg.line_height,
+            cols: cols,
+            rows: rows,
+        })
+        return Ok(TerminalDesktopComposition {
+            app: app,
+            registry: registry,
+            claimed_keys: claimed_keys,
+            slots: slots,
+            key: key,
+        })
+    }
+
+    @io
+    pub fn try_claim_duplicate_host_on_window(self, window_id: u64) -> Result[SlotKey, WindowError] {
+        return self.registry.claim_window(window_id, self.claimed_keys)
+    }
+
+    pub fn mount_root_view(self, session_id: u64) -> UiNode {
+        let st = self.slots.get(self.key) ?? {
+            return TerminalView(TerminalViewProps { session_id: session_id })
+        }
+        let node = TerminalView(TerminalViewProps {
+            session_id: session_id,
+            font_size: st.font_size_pt,
+            padding_px: st.padding_px,
+        })
+        assert(node.kind == PrimitiveKind.Canvas)
+        return node
+    }
+
+    pub fn grid_dimensions(self) -> (u32, u32) {
+        let st = self.slots.get(self.key) ?? { return (80, 24) }
+        return (st.cols, st.rows)
+    }
+
+    pub fn pixel_dimensions(self) -> (u32, u32, f32) {
+        let st = self.slots.get(self.key) ?? { return (1024, 640, 1.0) }
+        return (st.width_px, st.height_px, st.dpi_scale)
+    }
+
+    pub fn cell_metrics(self) -> MonospaceCellMetrics {
+        let st = self.slots.get(self.key) ?? { return MonospaceCellMetrics {} }
+        return st.font.cell_metrics()
+    }
+
+    pub fn window_generation(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.window.generation()
+    }
+
+    pub fn focus_epoch(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.input.focus_epoch()
+    }
+
+    pub fn is_close_requested(self) -> bool {
+        let st = self.slots.get(self.key) ?? { return true }
+        return st.close_requested
+    }
+
+    pub fn service_matrix(self) -> DesktopServiceMatrix {
+        let st = self.slots.get(self.key) ?? {
+            return DesktopServiceMatrix {
+                platform: DesktopHostPlatform.Headless,
+                clipboard: ServiceSupportLevel.Unavailable,
+                menu: ServiceSupportLevel.Unavailable,
+                notification: ServiceSupportLevel.Unavailable,
+            }
+        }
+        return st.env.service_matrix
+    }
+
+    @io
+    pub fn post_window_event(self, ev: WindowEvent) -> Result[void, WindowError] {
+        let st = self.slots.get(self.key) ?? { return Err(WindowError.Inactive) }
+        return st.window.post_event(ev)
+    }
+
+    @io
+    pub fn dispatch_key_input(
+        self,
+        ev: KeyEvent,
+        ctx: TerminalShortcutContext,
+        proto: PublicTerminalProtocolModes,
+    ) -> PublicInputOutcome {
+        let st = self.slots.get(self.key) ?? { return PublicInputOutcome.RejectedUnfocused }
+        return st.input.handle_key_event(ev, ctx, proto)
+    }
+
+    @io
+    pub fn dispatch_ime_composition(self, ev: CompositionEvent) -> PublicInputOutcome {
+        let st = self.slots.get(self.key) ?? { return PublicInputOutcome.RejectedUnfocused }
+        return st.input.handle_composition_event(ev)
+    }
+
+    @io
+    pub fn switch_focus_target(
+        self,
+        session_id: u64,
+        view_id: u64,
+        focus_reporting: bool,
+        ts_ms: u64,
+    ) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        let rec = st.input.focus_terminal(session_id, view_id, focus_reporting, ts_ms)
+        return rec.focus_epoch
+    }
+
+    @io
+    pub fn dispatch_menu_shortcut(
+        self,
+        has_selection: bool,
+        key_lower: u32,
+        mods: u8,
+    ) -> Result[MenuDispatchResult, WindowError] {
+        let st = self.slots.get(self.key) ?? { return Err(WindowError.Inactive) }
+        let is_mac = st.env.platform == DesktopHostPlatform.AppKit
+        let pmod: u8 = if is_mac { MOD_META } else { MOD_CONTROL | MOD_SHIFT }
+        return st.window.dispatch_menu_shortcut(
+            [
+                DesktopMenuItem { action_id: MENU_ACTION_COPY, label: "复制选区", enabled: has_selection, key_lower: 99, mods: pmod },
+                DesktopMenuItem { action_id: MENU_ACTION_PASTE, label: "粘贴", enabled: true, key_lower: 118, mods: pmod },
+                DesktopMenuItem { action_id: MENU_ACTION_NEW_TAB, label: "新建终端标签页", enabled: true, key_lower: 116, mods: pmod },
+                DesktopMenuItem { action_id: MENU_ACTION_SPLIT_RIGHT, label: "向右分屏", enabled: true, key_lower: 100, mods: pmod },
+                DesktopMenuItem { action_id: MENU_ACTION_CLEAR_SCREEN, label: "清屏", enabled: true, key_lower: 107, mods: pmod },
+                DesktopMenuItem { action_id: MENU_ACTION_CLOSE_WINDOW, label: "关闭窗口", enabled: true, key_lower: 119, mods: pmod },
+            ],
+            key_lower,
+            mods,
+        )
+    }
+
+    @io
+    pub fn post_notification(self, req: NotificationRequest) -> NotificationReceipt {
+        let st = self.slots.get(self.key) ?? {
+            return NotificationReceipt {
+                notification_id: req.notification_id,
+                action_id: req.action_id,
+                outcome: NotificationOutcome.Unavailable,
+            }
+        }
+        return st.window.post_notification(st.env.service_matrix, req)
+    }
+
+    @io
+    pub fn seed_test_clipboard(self, text: String) -> bool {
+        let st = self.slots.get(self.key) ?? { return false }
+        return st.clipboard.seed_memory_test_data("text/plain", text).is_ok()
+    }
+
+    @io
+    pub fn paste_from_clipboard_bounded(
+        self,
+        session_id: u64,
+        view_id: u64,
+        bracketed_paste: bool,
+        chunk_budget: i64,
+        pump_test_source: bool,
+    ) -> Result[Vec[String], String] {
+        let st = self.slots.get(self.key) ?? { return Err("inactive") }
+        let epoch = st.input.focus_epoch()
+        let req = st.paste.begin_clipboard_paste(
+            st.clipboard,
+            session_id,
+            view_id,
+            epoch,
+            DEFAULT_CLIPBOARD_LIMIT_BYTES,
+            chunk_budget,
+            bracketed_paste,
+            PasteNewlinePolicy.PreserveLf,
+        ) catch { return Err("clipboard_begin_failed") }
+        if pump_test_source {
+            let _ = st.clipboard.pump_memory_test(req).is_ok()
+        }
+        let ready = st.paste.poll_and_commit_snapshot(st.clipboard, session_id, view_id, epoch) catch {
+            return Err("clipboard_commit_failed")
+        }
+        let chunks = Vec[String].new()
+        if !ready {
+            return Ok(chunks)
+        }
+        while st.paste.has_active_stream() {
+            let slice = st.paste.next_chunk(session_id, view_id, epoch) catch {
+                chunks.destroy()
+                return Err("paste_stream_aborted")
+            }
+            let blen = byte_len(slice.bytes)
+            if blen > 0 {
+                chunks.push(slice.bytes)
+                st.paste.advance_written(blen)
+            } else {
+                break
+            }
+        }
+        return Ok(chunks)
+    }
+
+    @io
+    pub fn apply_window_resize(
+        self,
+        new_width_px: u32,
+        new_height_px: u32,
+        new_dpi_scale: f32,
+    ) -> Result[(u32, u32), HybridError] {
+        let mut st = self.slots.get(self.key) ?? { return Err(HybridError.Inactive) }
+        let eff_w = if new_width_px >= 64 { new_width_px } else { 64 }
+        let eff_h = if new_height_px >= 64 { new_height_px } else { 64 }
+        let eff_dpi = if new_dpi_scale >= 0.5 && new_dpi_scale <= 4.0 { new_dpi_scale } else { st.dpi_scale }
+        let bounds = AccessibilityBounds {
+            x: 0.0,
+            y: 0.0,
+            w: builtin.lossy_to[f32](eff_w),
+            h: builtin.lossy_to[f32](eff_h),
+        }
+        if eff_dpi != st.dpi_scale {
+            let fbs = Vec[String].new()
+            fbs.push("Symbols Nerd Font Mono")
+            fbs.push("Noto Sans CJK SC")
+            fbs.push("Noto Color Emoji")
+            let notif = st.font.reconfigure_font(
+                FontSpec {
+                    primary_family: "JetBrains Mono",
+                    fallbacks: fbs,
+                    size_pt: st.font_size_pt,
+                    dpi_scale: eff_dpi,
+                    weight: 400,
+                    italic: false,
+                    features: "calt=0",
+                    policy_generation: 1,
+                    monospace: true,
+                },
+                st.line_height,
+                bounds,
+                st.padding_px,
+            )
+            fbs.destroy()
+            st.cols = notif.new_cols
+            st.rows = notif.new_rows
+        } else {
+            let geom = derive_public_terminal_grid_geometry(bounds, st.font.cell_metrics(), st.padding_px)
+            st.cols = geom.cols
+            st.rows = geom.rows
+        }
+        st.width_px = eff_w
+        st.height_px = eff_h
+        st.dpi_scale = eff_dpi
+        let _ = st.surface.notify_resize_or_scale(eff_w, eff_h, eff_dpi, st.font.cell_metrics())?
+        let out = (st.cols, st.rows)
+        let _ = self.slots.set(self.key, st)
+        return Ok(out)
+    }
+
+    @io
+    pub fn hot_reload_font(
+        self,
+        family: String,
+        fallback: String,
+        size_pt: f32,
+        line_height: f32,
+        ligatures: bool,
+    ) -> Result[FontResizeNotification, HybridError] {
+        let mut st = self.slots.get(self.key) ?? { return Err(HybridError.Inactive) }
+        let eff_pt = if size_pt >= 8.0 && size_pt <= 64.0 { size_pt } else { st.font_size_pt }
+        let bounds = AccessibilityBounds {
+            x: 0.0,
+            y: 0.0,
+            w: builtin.lossy_to[f32](st.width_px),
+            h: builtin.lossy_to[f32](st.height_px),
+        }
+        let fbs = Vec[String].new()
+        if byte_len(fallback) > 0 {
+            fbs.push(fallback)
+        }
+        fbs.push("Symbols Nerd Font Mono")
+        fbs.push("Noto Sans CJK SC")
+        fbs.push("Noto Color Emoji")
+        let notif = st.font.reconfigure_font(
+            FontSpec {
+                primary_family: if byte_len(family) > 0 { family } else { "JetBrains Mono" },
+                fallbacks: fbs,
+                size_pt: eff_pt,
+                dpi_scale: st.dpi_scale,
+                weight: 400,
+                italic: false,
+                features: if ligatures { "calt=1" } else { "calt=0" },
+                policy_generation: 1,
+                monospace: true,
+            },
+            line_height,
+            bounds,
+            st.padding_px,
+        )
+        fbs.destroy()
+        st.font_size_pt = eff_pt
+        st.line_height = line_height
+        st.cols = notif.new_cols
+        st.rows = notif.new_rows
+        let _ = st.surface.notify_resize_or_scale(st.width_px, st.height_px, st.dpi_scale, notif.metrics)?
+        let _ = self.slots.set(self.key, st)
+        return Ok(notif)
+    }
+
+    @io
+    pub fn drain_window_events(self) -> u32 {
+        let mut st = self.slots.get(self.key) ?? { return 0 }
+        let mut processed: u32 = 0
+        while let Some(ev) = st.window.next_event() {
+            processed = processed + 1
+            match ev.kind {
+                .Focus => {
+                    let _ = st.input.focus_terminal(1, 1, false, 0)
+                },
+                .Blur => {
+                    let _ = st.input.blur_terminal(0)
+                },
+                .Resize | .ScaleChanged => {
+                    let pw = if ev.physical_width >= 64 {
+                        ev.physical_width
+                    } else if ev.logical_size.width > 0 {
+                        builtin.lossy_to[u32](ev.logical_size.width)
+                    } else {
+                        st.width_px
+                    }
+                    let ph = if ev.physical_height >= 64 {
+                        ev.physical_height
+                    } else if ev.logical_size.height > 0 {
+                        builtin.lossy_to[u32](ev.logical_size.height)
+                    } else {
+                        st.height_px
+                    }
+                    let sc = if ev.scale >= 0.5 && ev.scale <= 4.0 { ev.scale } else { st.dpi_scale }
+                    let _ = self.slots.set(self.key, st)
+                    let _ = self.apply_window_resize(pw, ph, sc).is_ok()
+                    st = self.slots.get(self.key) ?? { return processed }
+                },
+                .MenuAction => {
+                    if ev.action_id == MENU_ACTION_CLOSE_WINDOW {
+                        st.close_requested = true
+                    }
+                },
+                .CloseRequested => {
+                    st.close_requested = true
+                },
+                _ => {},
+            }
+        }
+        let _ = self.slots.set(self.key, st)
+        return processed
+    }
+
+    @io
+    pub fn present_visible_rows(
+        self,
+        session_generation: u64,
+        scroll_delta_rows: i32,
+        cursor_visible: bool,
+        cursor_col: u32,
+        cursor_row: u32,
+        cursor_rgb: u32,
+        has_selection: bool,
+        sel_start_row: u32,
+        sel_end_row: u32,
+        sel_rgb: u32,
+        rows_vec: Vec[SurfaceRowInput],
+        submit_mono_ns: u64,
+        observed_present_ns: u64,
+    ) -> Result[TerminalPresentResult, HybridError] {
+        let st = self.slots.get(self.key) ?? { return Err(HybridError.Inactive) }
+        return st.surface.present_frame(
+            st.font.cache_key(),
+            TerminalSurfaceFrameInput {
+                session_generation: session_generation,
+                cols: st.cols,
+                rows: st.rows,
+                scroll_delta_rows: scroll_delta_rows,
+                cursor_visible: cursor_visible,
+                cursor_col: cursor_col,
+                cursor_row: cursor_row,
+                cursor_rgb: cursor_rgb,
+                has_selection: has_selection,
+                sel_start_row: sel_start_row,
+                sel_end_row: sel_end_row,
+                sel_rgb: sel_rgb,
+                visible_rows: rows_vec,
+                submit_mono_ns: submit_mono_ns,
+                observed_present_ns: observed_present_ns,
+            },
+        )
+    }
+
+    @io
+    pub fn readback_surface_for_screenshot(self) -> Result[Vec[u32], HybridError] {
+        let st = self.slots.get(self.key) ?? { return Err(HybridError.Inactive) }
+        return st.surface.explicit_readback_for_verification()
+    }
+
+    pub fn surface_readback_count(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.surface.readback_count()
+    }
+
+    pub fn surface_full_swizzle_count(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.surface.full_color_swizzle_count()
+    }
+
+    @io
+    pub fn close_and_destroy(self) -> void {
+        let TerminalDesktopComposition { app, registry, claimed_keys, slots, key } = self
+        if let Some(st) = slots.remove(key) {
+            let TerminalDesktopSessionState {
+                registry_key, window, input, paste, clipboard, font, surface, ..
+            } = st
+            surface.mark_closed()
+            surface.close_and_destroy()
+            font.destroy()
+            paste.cancel(clipboard)
+            paste.destroy()
+            clipboard.destroy()
+            input.destroy()
+            let _ = window.close()
+            let _ = window.detach().is_ok()
+            let _ = registry.release_window(registry_key)
+        }
+        slots.destroy()
+        claimed_keys.destroy()
+        registry.destroy()
+        let _ = app.close(app.root())
+        let _ = app.retire(app.root()).is_ok()
+        app.destroy()
+    }
+}
