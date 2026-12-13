@@ -10,8 +10,24 @@
 
 package x.terminal.workbench.desktop_host_logic
 
-import std.collections.{Vec}
+import std.collections.{SlotKey, SlotMap, Vec}
 import std.text.{byte_at, byte_len, byte_slice}
+import x.terminal.core.input_encoder.{
+    ChunkedPasteStreamer, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP,
+    KEY_BACKSPACE, KEY_DELETE, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_EVENT_PRESS,
+    KEY_EVENT_RELEASE, KEY_EVENT_REPEAT, KEY_F1, KEY_F12, KEY_HOME, KEY_INSERT,
+    KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_TAB, PasteChunkSlice, PasteNewlinePolicy, PasteStreamError,
+}
+import x.terminal.workbench.shortcut_router.{
+    PublicTerminalProtocolModes, ShortcutDispatchTarget, TerminalShortcutContext,
+    route_public_key_to_shortcut_or_vt,
+}
+import x.ui.{
+    AsyncClipboardRequest, AsyncClipboardService, ClipboardReadSpec, CompositionEvent,
+    CompositionPhase, HostInputPlatform, ImeCandidateAnchor, InputDispatchOutcome, KeyAction,
+    KeyEvent, MIME_TEXT, MOD_ALT, MOD_ALT_GR, MOD_CAPS_LOCK, MOD_CONTROL, MOD_META, MOD_SHIFT,
+    PhysicalKey, TransferError, classify_key_outcome, convert_ime_candidate_once,
+}
 
 // Unified desktop window event tags emitted by the native desktop PALs.
 pub const HOST_EV_KEYDOWN: u32 = 1
@@ -41,6 +57,10 @@ pub const VK_LEFT: u32 = 0x25
 pub const VK_UP: u32 = 0x26
 pub const VK_RIGHT: u32 = 0x27
 pub const VK_DOWN: u32 = 0x28
+pub const VK_INSERT: u32 = 0x2D
+pub const VK_DELETE: u32 = 0x2E
+pub const VK_F1: u32 = 0x70
+pub const VK_F12: u32 = 0x7B
 
 pub const TRIPLE_CLICK_WINDOW_MS: u64 = 450
 
@@ -356,18 +376,23 @@ pub struct TranslatedKey {
 @no_alloc
 @no_suspend
 pub fn translate_win32_keydown(vk: u32, mods: u8) -> TranslatedKey {
-    if vk == VK_RETURN { return TranslatedKey { valid: true, key_code: 0x110000, modifiers: mods } }
-    if vk == VK_TAB { return TranslatedKey { valid: true, key_code: 0x110001, modifiers: mods } }
-    if vk == VK_ESCAPE { return TranslatedKey { valid: true, key_code: 0x110002, modifiers: mods } }
-    if vk == VK_BACK { return TranslatedKey { valid: true, key_code: 0x110003, modifiers: mods } }
-    if vk == VK_LEFT { return TranslatedKey { valid: true, key_code: 0x11000a, modifiers: mods } }
-    if vk == VK_RIGHT { return TranslatedKey { valid: true, key_code: 0x11000b, modifiers: mods } }
-    if vk == VK_UP { return TranslatedKey { valid: true, key_code: 0x11000c, modifiers: mods } }
-    if vk == VK_DOWN { return TranslatedKey { valid: true, key_code: 0x11000d, modifiers: mods } }
-    if vk == VK_PRIOR { return TranslatedKey { valid: true, key_code: 0x11000e, modifiers: mods } }
-    if vk == VK_NEXT { return TranslatedKey { valid: true, key_code: 0x11000f, modifiers: mods } }
-    if vk == VK_HOME { return TranslatedKey { valid: true, key_code: 0x110010, modifiers: mods } }
-    if vk == VK_END { return TranslatedKey { valid: true, key_code: 0x110011, modifiers: mods } }
+    if vk == VK_RETURN { return TranslatedKey { valid: true, key_code: KEY_ENTER, modifiers: mods } }
+    if vk == VK_TAB { return TranslatedKey { valid: true, key_code: KEY_TAB, modifiers: mods } }
+    if vk == VK_ESCAPE { return TranslatedKey { valid: true, key_code: KEY_ESCAPE, modifiers: mods } }
+    if vk == VK_BACK { return TranslatedKey { valid: true, key_code: KEY_BACKSPACE, modifiers: mods } }
+    if vk == VK_DELETE { return TranslatedKey { valid: true, key_code: KEY_DELETE, modifiers: mods } }
+    if vk == VK_INSERT { return TranslatedKey { valid: true, key_code: KEY_INSERT, modifiers: mods } }
+    if vk == VK_HOME { return TranslatedKey { valid: true, key_code: KEY_HOME, modifiers: mods } }
+    if vk == VK_END { return TranslatedKey { valid: true, key_code: KEY_END, modifiers: mods } }
+    if vk == VK_PRIOR { return TranslatedKey { valid: true, key_code: KEY_PAGE_UP, modifiers: mods } }
+    if vk == VK_NEXT { return TranslatedKey { valid: true, key_code: KEY_PAGE_DOWN, modifiers: mods } }
+    if vk == VK_LEFT { return TranslatedKey { valid: true, key_code: KEY_ARROW_LEFT, modifiers: mods } }
+    if vk == VK_RIGHT { return TranslatedKey { valid: true, key_code: KEY_ARROW_RIGHT, modifiers: mods } }
+    if vk == VK_UP { return TranslatedKey { valid: true, key_code: KEY_ARROW_UP, modifiers: mods } }
+    if vk == VK_DOWN { return TranslatedKey { valid: true, key_code: KEY_ARROW_DOWN, modifiers: mods } }
+    if vk >= VK_F1 && vk <= VK_F12 {
+        return TranslatedKey { valid: true, key_code: KEY_F1 + (vk - VK_F1), modifiers: mods }
+    }
 
     let ctrl = (mods & 0x02) != 0
     let alt = (mods & 0x04) != 0
@@ -777,4 +802,606 @@ pub fn decode_context_menu_command(
     if cmd == 7 { return ContextMenuAction.ToggleQuickHints }
     if cmd == 8 { return ContextMenuAction.CloseWindow }
     return ContextMenuAction.None
+}
+
+// =============================================================================
+// 6. TERMINA-65: Unified Public x.ui Event -> Terminal Protocol Adapter &
+//    Single-Read Focus-Fenced Async Paste Controller
+// =============================================================================
+
+fn decode_first_utf8_cp(s: String) -> u32 {
+    let n = byte_len(s)
+    if n <= 0 { return 0 }
+    let b0 = builtin.truncate[u32](byte_at(s, 0) & 0xff)
+    if b0 < 0x80 { return b0 }
+    if (b0 & 0xe0) == 0xc0 && n >= 2 {
+        let b1 = builtin.truncate[u32](byte_at(s, 1) & 0x3f)
+        return ((b0 & 0x1f) << 6) | b1
+    }
+    if (b0 & 0xf0) == 0xe0 && n >= 3 {
+        let b1 = builtin.truncate[u32](byte_at(s, 1) & 0x3f)
+        let b2 = builtin.truncate[u32](byte_at(s, 2) & 0x3f)
+        return ((b0 & 0x0f) << 12) | (b1 << 6) | b2
+    }
+    if (b0 & 0xf8) == 0xf0 && n >= 4 {
+        let b1 = builtin.truncate[u32](byte_at(s, 1) & 0x3f)
+        let b2 = builtin.truncate[u32](byte_at(s, 2) & 0x3f)
+        let b3 = builtin.truncate[u32](byte_at(s, 3) & 0x3f)
+        return ((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3
+    }
+    return 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compose_paste_owner_token(session_id: u64, view_id: u64) -> u64 {
+    let tok = session_id.wrapping_mul(0x9e3779b97f4a7c15) ^ view_id.wrapping_add(1).wrapping_mul(0xbf58476d1ce4e5b9)
+    return if tok == 0 { 1 } else { tok }
+}
+
+pub struct PublicFocusSwitchReceipt {
+    pub prev_session_id: u64 = 0,
+    pub prev_view_id: u64 = 0,
+    pub new_session_id: u64 = 0,
+    pub new_view_id: u64 = 0,
+    pub focus_epoch: u64 = 0,
+    pub focus_out_bytes: String = "",
+    pub focus_in_bytes: String = "",
+    pub cancelled_ime: bool = false,
+    pub released_held_key: bool = false,
+}
+
+pub enum PublicInputOutcome {
+    WritePtyBytes(u64, String),
+    TriggerCopySelection(u64, u64),
+    TriggerPasteClipboard(u64, u64, u64),
+    TriggerNewTab,
+    TriggerCloseSession(bool),
+    TriggerFocusNextSibling,
+    ImePreeditUpdated(String),
+    ImePreeditCancelled,
+    RejectedStaleFocus,
+    RejectedDuplicate,
+    RejectedUnfocused,
+    Ignored,
+}
+
+struct PublicTerminalInputState {
+    platform: HostInputPlatform = HostInputPlatform.Gtk4,
+    session_id: u64 = 0,
+    view_id: u64 = 0,
+    focus_epoch: u64 = 1,
+    focus_reporting_enabled: bool = false,
+    composing: bool = false,
+    preedit_text: String = "",
+    held_code: PhysicalKey = 0,
+    held_logical: u32 = 0,
+    last_seq: u64 = 0,
+    last_ime_commit_seq: u64 = 0,
+    last_ime_commit_text: String = "",
+    candidate_platform_anchor: Option[ImeCandidateAnchor] = None,
+}
+
+pub struct PublicTerminalInputAdapter {
+    slots: SlotMap[PublicTerminalInputState],
+    key: SlotKey,
+}
+
+impl PublicTerminalInputAdapter {
+    @io
+    pub fn create(platform: HostInputPlatform) -> PublicTerminalInputAdapter {
+        let slots = SlotMap[PublicTerminalInputState].with_capacity(1)
+        let key = slots.insert(PublicTerminalInputState {
+            platform: platform,
+            focus_epoch: 1,
+        })
+        return PublicTerminalInputAdapter { slots: slots, key: key }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let slots = self.slots
+        slots.destroy()
+    }
+
+    pub fn active_session_id(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.session_id
+    }
+
+    pub fn active_view_id(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.view_id
+    }
+
+    pub fn focus_epoch(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.focus_epoch
+    }
+
+    pub fn preedit_text(self) -> String {
+        let st = self.slots.get(self.key) ?? { return "" }
+        return st.preedit_text
+    }
+
+    @io
+    pub fn focus_terminal(
+        self,
+        session_id: u64,
+        view_id: u64,
+        focus_reporting: bool,
+        ts_ms: u64,
+    ) -> PublicFocusSwitchReceipt {
+        let _ = ts_ms
+        let mut st = self.slots.get(self.key) ?? { return PublicFocusSwitchReceipt {} }
+        let prev_sid = st.session_id
+        let prev_vid = st.view_id
+        let prev_rep = st.focus_reporting_enabled
+        let changed = prev_sid != session_id || prev_vid != view_id
+        let mut cancelled_ime = false
+        let mut released_held = false
+        if changed {
+            if st.composing {
+                st.composing = false
+                st.preedit_text = ""
+                cancelled_ime = true
+            }
+            if st.held_code != 0 {
+                st.held_code = 0
+                st.held_logical = 0
+                released_held = true
+            }
+            st.focus_epoch = st.focus_epoch + 1
+            st.session_id = session_id
+            st.view_id = view_id
+            st.candidate_platform_anchor = None
+        }
+        st.focus_reporting_enabled = focus_reporting
+        let new_epoch = st.focus_epoch
+        let _ = self.slots.set(self.key, st)
+
+        let out_bytes = if changed && prev_sid != 0 && prev_rep { "\x1b[O" } else { "" }
+        let in_bytes = if changed && session_id != 0 && focus_reporting { "\x1b[I" } else { "" }
+        return PublicFocusSwitchReceipt {
+            prev_session_id: prev_sid,
+            prev_view_id: prev_vid,
+            new_session_id: session_id,
+            new_view_id: view_id,
+            focus_epoch: new_epoch,
+            focus_out_bytes: out_bytes,
+            focus_in_bytes: in_bytes,
+            cancelled_ime: cancelled_ime,
+            released_held_key: released_held,
+        }
+    }
+
+    @io
+    pub fn blur_terminal(self, ts_ms: u64) -> PublicFocusSwitchReceipt {
+        return self.focus_terminal(0, 0, false, ts_ms)
+    }
+
+    @io
+    pub fn update_ime_candidate_anchor(
+        self,
+        logical_x: f32,
+        logical_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+        scale: f32,
+    ) -> Option[ImeCandidateAnchor] {
+        let mut st = self.slots.get(self.key) ?? { return None }
+        let converted = convert_ime_candidate_once(ImeCandidateAnchor {
+            logical_x: logical_x,
+            logical_y: logical_y,
+            logical_w: logical_w,
+            logical_h: logical_h,
+            scale: scale,
+            converted: false,
+        })
+        st.candidate_platform_anchor = converted
+        let _ = self.slots.set(self.key, st)
+        return converted
+    }
+
+    @io
+    pub fn handle_composition_event(self, ev: CompositionEvent) -> PublicInputOutcome {
+        let mut st = self.slots.get(self.key) ?? { return PublicInputOutcome.RejectedUnfocused }
+        if ev.seq != 0 && ev.seq <= st.last_seq {
+            return PublicInputOutcome.RejectedDuplicate
+        }
+        if ev.focus_generation != 0 && ev.focus_generation != st.focus_epoch {
+            return PublicInputOutcome.RejectedStaleFocus
+        }
+        let sid = st.session_id
+        if sid == 0 {
+            return PublicInputOutcome.RejectedUnfocused
+        }
+        if ev.seq != 0 { st.last_seq = ev.seq } else { st.last_seq = st.last_seq + 1 }
+        match ev.phase {
+            .Begin | .Update => {
+                st.composing = true
+                st.preedit_text = ev.text
+            },
+            .Cancel => {
+                st.composing = false
+                st.preedit_text = ""
+            },
+            .Commit => {
+                st.composing = false
+                st.preedit_text = ""
+                st.last_ime_commit_seq = st.last_seq
+                st.last_ime_commit_text = ev.text
+            },
+        }
+        let _ = self.slots.set(self.key, st)
+        return match ev.phase {
+            .Begin | .Update => PublicInputOutcome.ImePreeditUpdated(ev.text),
+            .Cancel => PublicInputOutcome.ImePreeditCancelled,
+            .Commit => {
+                if byte_len(ev.text) > 0 {
+                    PublicInputOutcome.WritePtyBytes(sid, ev.text)
+                } else {
+                    PublicInputOutcome.Ignored
+                }
+            },
+        }
+    }
+
+    @io
+    pub fn handle_key_event(
+        self,
+        ev: KeyEvent,
+        ctx: TerminalShortcutContext,
+        proto: PublicTerminalProtocolModes,
+    ) -> PublicInputOutcome {
+        let mut st = self.slots.get(self.key) ?? { return PublicInputOutcome.RejectedUnfocused }
+        if ev.seq != 0 && ev.seq <= st.last_seq {
+            return PublicInputOutcome.RejectedDuplicate
+        }
+        if ev.focus_generation != 0 && ev.focus_generation != st.focus_epoch {
+            return PublicInputOutcome.RejectedStaleFocus
+        }
+        let sid = st.session_id
+        let vid = st.view_id
+        if sid == 0 {
+            return PublicInputOutcome.RejectedUnfocused
+        }
+        let was_composing = st.composing
+        let last_commit_seq = st.last_ime_commit_seq
+        let last_commit_txt = st.last_ime_commit_text
+        if ev.seq != 0 { st.last_seq = ev.seq } else { st.last_seq = st.last_seq + 1 }
+        let cur_seq = st.last_seq
+        let cur_epoch = st.focus_epoch
+
+        let outcome = classify_key_outcome(st.platform, ev, false)
+        if outcome == InputDispatchOutcome.SystemReserved {
+            if ev.action == KeyAction.Up && st.held_code == ev.code {
+                st.held_code = 0
+                st.held_logical = 0
+            }
+            let _ = self.slots.set(self.key, st)
+            return PublicInputOutcome.Ignored
+        }
+        match ev.action {
+            .Down | .Repeat => {
+                if ev.code != 0 {
+                    st.held_code = ev.code
+                    st.held_logical = ev.key
+                }
+            },
+            .Up | .Reset => {
+                if st.held_code == ev.code {
+                    st.held_code = 0
+                    st.held_logical = 0
+                }
+            },
+        }
+        let now_composing = st.composing
+        let _ = self.slots.set(self.key, st)
+
+        if was_composing || now_composing {
+            return PublicInputOutcome.Ignored
+        }
+
+        // Suppress duplicate printable KeyEvent immediately following an IME Commit
+        if byte_len(ev.text) > 0 && last_commit_seq != 0 &&
+            cur_seq <= last_commit_seq + 1 && ev.text == last_commit_txt {
+            return PublicInputOutcome.Ignored
+        }
+
+        let shift = (ev.mods & MOD_SHIFT) != 0
+        let ctrl = (ev.mods & MOD_CONTROL) != 0
+        let alt = (ev.mods & MOD_ALT) != 0
+        let meta = (ev.mods & MOD_META) != 0
+        let caps = (ev.mods & MOD_CAPS_LOCK) != 0
+        let is_alt_gr = (ev.mods & MOD_ALT_GR) != 0 ||
+            (ctrl && alt && byte_len(ev.text) > 0 && byte_at(ev.text, 0) >= 32)
+
+        let ev_type: u8 = match ev.action {
+            .Down => if ev.repeat { KEY_EVENT_REPEAT } else { KEY_EVENT_PRESS },
+            .Repeat => KEY_EVENT_REPEAT,
+            .Up | .Reset => KEY_EVENT_RELEASE,
+        }
+
+        let text_cp = decode_first_utf8_cp(ev.text)
+
+        // Direct multi-byte/AltGr committed printable text when Kitty CSI u is inactive
+        if proto.kitty_kbd_flags == 0 && proto.modify_other_keys == 0 &&
+            ev_type != KEY_EVENT_RELEASE && byte_len(ev.text) > 0 && byte_at(ev.text, 0) >= 32 {
+            if is_alt_gr && !meta {
+                return PublicInputOutcome.WritePtyBytes(sid, ev.text)
+            }
+            if !ctrl && !alt && !meta && ev.key < 0x110000 && byte_len(ev.text) > 1 {
+                return PublicInputOutcome.WritePtyBytes(sid, ev.text)
+            }
+        }
+
+        let shifted_cp: u32 = if shift && text_cp >= 32 && text_cp != ev.key { text_cp } else { 0 }
+        let logical_key: u32 = if is_alt_gr && text_cp >= 32 && ev.key < 0x110000 { text_cp } else { ev.key }
+
+        let target = route_public_key_to_shortcut_or_vt(
+            ctx,
+            proto,
+            logical_key,
+            shifted_cp,
+            ev.key,
+            text_cp,
+            shift,
+            ctrl,
+            alt,
+            meta,
+            caps,
+            is_alt_gr,
+            ev_type,
+        )
+        return match target {
+            .SendRawToPty(bytes) => {
+                if byte_len(bytes) > 0 {
+                    PublicInputOutcome.WritePtyBytes(sid, bytes)
+                } else {
+                    PublicInputOutcome.Ignored
+                }
+            },
+            .CopySelectionToClipboard => PublicInputOutcome.TriggerCopySelection(sid, vid),
+            .PasteClipboardToPty => PublicInputOutcome.TriggerPasteClipboard(sid, vid, cur_epoch),
+            .NewTerminalTab => PublicInputOutcome.TriggerNewTab,
+            .RequestCloseSession(confirm) => PublicInputOutcome.TriggerCloseSession(confirm),
+            .MoveFocusToNextSibling => PublicInputOutcome.TriggerFocusNextSibling,
+            .UnhandledPassToHost => PublicInputOutcome.Ignored,
+        }
+    }
+}
+
+struct AsyncTerminalPasteState {
+    has_pending_read: bool = false,
+    pending_req: Option[AsyncClipboardRequest] = None,
+    req_session_id: u64 = 0,
+    req_view_id: u64 = 0,
+    req_focus_epoch: u64 = 0,
+    req_max_bytes: i64 = 1048576,
+    req_chunk_budget: i64 = 16384,
+    req_bracketed: bool = false,
+    req_newline_policy: PasteNewlinePolicy = PasteNewlinePolicy.PreserveLf,
+    has_active_stream: bool = false,
+    streamer: ChunkedPasteStreamer = ChunkedPasteStreamer {},
+    clipboard_reads_started: u64 = 0,
+    clipboard_snapshots_committed: u64 = 0,
+}
+
+pub struct AsyncTerminalPasteController {
+    slots: SlotMap[AsyncTerminalPasteState],
+    key: SlotKey,
+}
+
+impl AsyncTerminalPasteController {
+    @io
+    pub fn create() -> AsyncTerminalPasteController {
+        let slots = SlotMap[AsyncTerminalPasteState].with_capacity(1)
+        let key = slots.insert(AsyncTerminalPasteState {})
+        return AsyncTerminalPasteController { slots: slots, key: key }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let slots = self.slots
+        slots.destroy()
+    }
+
+    pub fn clipboard_reads_started(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.clipboard_reads_started
+    }
+
+    pub fn clipboard_snapshots_committed(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.clipboard_snapshots_committed
+    }
+
+    pub fn has_active_stream(self) -> bool {
+        let st = self.slots.get(self.key) ?? { return false }
+        return st.has_active_stream && !st.streamer.is_finished()
+    }
+
+    pub fn backpressure_pauses(self) -> u64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.streamer.backpressure_pauses
+    }
+
+    pub fn total_wire_bytes_written(self) -> i64 {
+        let st = self.slots.get(self.key) ?? { return 0 }
+        return st.streamer.total_wire_bytes_written
+    }
+
+    @io
+    pub fn begin_clipboard_paste(
+        self,
+        svc: AsyncClipboardService,
+        session_id: u64,
+        view_id: u64,
+        focus_epoch: u64,
+        max_bytes: i64,
+        chunk_budget: i64,
+        bracketed_paste: bool,
+        newline_policy: PasteNewlinePolicy,
+    ) -> Result[AsyncClipboardRequest, TransferError] {
+        let mut st = self.slots.get(self.key) ?? { return Err(TransferError.Unavailable) }
+        if st.has_pending_read {
+            if let Some(old_req) = st.pending_req {
+                let _ = svc.cancel(old_req)
+                let _ = svc.release_request(old_req)
+            }
+            st.has_pending_read = false
+            st.pending_req = None
+        }
+        let owner_tok = compose_paste_owner_token(session_id, view_id)
+        let req = svc.begin_read(ClipboardReadSpec {
+            mime: MIME_TEXT,
+            max_bytes: max_bytes,
+            owner_token: owner_tok,
+            generation: focus_epoch,
+        })?
+        st.has_pending_read = true
+        st.pending_req = Some(req)
+        st.req_session_id = session_id
+        st.req_view_id = view_id
+        st.req_focus_epoch = focus_epoch
+        st.req_max_bytes = max_bytes
+        st.req_chunk_budget = if chunk_budget > 0 { chunk_budget } else { 16384 }
+        st.req_bracketed = bracketed_paste
+        st.req_newline_policy = newline_policy
+        st.clipboard_reads_started = st.clipboard_reads_started + 1
+        let _ = self.slots.set(self.key, st)
+        return Ok(req)
+    }
+
+    @io
+    pub fn poll_and_commit_snapshot(
+        self,
+        svc: AsyncClipboardService,
+        live_session_id: u64,
+        live_view_id: u64,
+        live_focus_epoch: u64,
+    ) -> Result[bool, PasteStreamError] {
+        let mut st = self.slots.get(self.key) ?? { return Err(PasteStreamError.TransportClosed) }
+        if !st.has_pending_read {
+            return Ok(st.has_active_stream)
+        }
+        let req = st.pending_req ?? {
+            st.has_pending_read = false
+            let _ = self.slots.set(self.key, st)
+            return Err(PasteStreamError.EmptyPayload)
+        }
+
+        // Re-verify session, view, and focusEpoch BEFORE committing clipboard snapshot!
+        if live_session_id != st.req_session_id ||
+            live_view_id != st.req_view_id ||
+            live_focus_epoch != st.req_focus_epoch {
+            let _ = svc.cancel(req)
+            let _ = svc.release_request(req)
+            st.has_pending_read = false
+            st.pending_req = None
+            let _ = self.slots.set(self.key, st)
+            return Err(PasteStreamError.StaleFocusBeforeStart)
+        }
+
+        let live_owner = compose_paste_owner_token(live_session_id, live_view_id)
+        let polled = svc.poll_snapshot(req, live_owner, live_focus_epoch)
+        match polled {
+            Ok(opt_snap) => {
+                match opt_snap {
+                    None => { return Ok(false) },
+                    Some(snap) => {
+                        let _ = svc.release_request(req)
+                        st.has_pending_read = false
+                        st.pending_req = None
+                        st.clipboard_snapshots_committed = st.clipboard_snapshots_committed + 1
+                        let stream_res = ChunkedPasteStreamer.begin(
+                            snap.text,
+                            st.req_session_id,
+                            st.req_view_id,
+                            st.req_focus_epoch,
+                            live_session_id,
+                            live_view_id,
+                            live_focus_epoch,
+                            st.req_max_bytes,
+                            st.req_chunk_budget,
+                            st.req_bracketed,
+                            st.req_newline_policy,
+                        )
+                        match stream_res {
+                            Ok(streamer) => {
+                                st.streamer = streamer
+                                st.has_active_stream = true
+                                let _ = self.slots.set(self.key, st)
+                                return Ok(true)
+                            },
+                            Err(err) => {
+                                st.has_active_stream = false
+                                let _ = self.slots.set(self.key, st)
+                                return Err(err)
+                            },
+                        }
+                    },
+                }
+            },
+            Err(terr) => {
+                let _ = svc.release_request(req)
+                st.has_pending_read = false
+                st.pending_req = None
+                let _ = self.slots.set(self.key, st)
+                return Err(match terr {
+                    .ExceedsLimit => PasteStreamError.ExceedsLimitBeforeStart,
+                    .Cancelled => PasteStreamError.CancelledBeforeStart,
+                    .StaleOwner => PasteStreamError.StaleFocusBeforeStart,
+                    _ => PasteStreamError.EmptyPayload,
+                })
+            },
+        }
+    }
+
+    @io
+    pub fn next_chunk(
+        self,
+        live_session_id: u64,
+        live_view_id: u64,
+        live_focus_epoch: u64,
+    ) -> Result[PasteChunkSlice, PasteStreamError] {
+        let mut st = self.slots.get(self.key) ?? { return Err(PasteStreamError.TransportClosed) }
+        if !st.has_active_stream {
+            return Err(PasteStreamError.EmptyPayload)
+        }
+        let (next_st, res) = st.streamer.next_chunk(live_session_id, live_view_id, live_focus_epoch)
+        st.streamer = next_st
+        if st.streamer.is_finished() {
+            st.has_active_stream = false
+        }
+        let _ = self.slots.set(self.key, st)
+        return res
+    }
+
+    @io
+    pub fn advance_written(self, actual_bytes: i64) -> void {
+        let mut st = self.slots.get(self.key) ?? { return }
+        if !st.has_active_stream { return }
+        st.streamer = st.streamer.advance_written(actual_bytes)
+        let _ = self.slots.set(self.key, st)
+    }
+
+    @io
+    pub fn cancel(self, svc: AsyncClipboardService) -> void {
+        let mut st = self.slots.get(self.key) ?? { return }
+        if st.has_pending_read {
+            if let Some(req) = st.pending_req {
+                let _ = svc.cancel(req)
+                let _ = svc.release_request(req)
+            }
+            st.has_pending_read = false
+            st.pending_req = None
+        }
+        if st.has_active_stream {
+            st.streamer = st.streamer.request_cancel()
+        }
+        let _ = self.slots.set(self.key, st)
+    }
 }
