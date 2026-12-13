@@ -1,0 +1,1131 @@
+//! Explicit-Enable & Lazy First-Use Native Plugin Loader for Terrim v1 ABI (TERMINA-41).
+//!
+//! Architecture & Safety Guarantees:
+//!   1. Strictly independent of `x.terminal.workbench` and `x.terminal.view`: manifest registration
+//!      is separated from opening `.dll` / `.dylib` / `.so` files.
+//!   2. Disabled plugins (and safe-mode or restart-disabled boots) perform ZERO directory scans,
+//!      ZERO `dlopen`/`LoadLibraryW` calls, ZERO background threads, and ZERO polling.
+//!   3. Deterministic state sequence:
+//!        `Disabled -> Available -> Loading -> Ready | Failed -> Stopped`
+//!      Concurrent first-open requests for the same plugin coalesce onto a single dynamic load
+//!      and a single `provider->open(generation, granted, &handle)` call.
+//!   4. Scope-managed initialization and shutdown: disabling/stopping disconnects active
+//!      subscriptions immediately, cancels outstanding requests, closes the provider instance
+//!      when quiescent, rejects late completions from prior generations, and retains the OS
+//!      library handle until process exit (no hot unload in v1).
+
+package x.terminal.plugin.loader
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii}
+import x.terminal.core.raw_mem.{RawBuf, kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.pal.pal_core.{
+    keel_os_mutex_destroy, keel_os_mutex_init, keel_os_mutex_lock, keel_os_mutex_unlock,
+    pal_dyn_fn, pal_next_session_generation, pal_plugin_dynlib_open, pal_plugin_dynlib_symbol,
+}
+import x.terminal.plugin.contract.{
+    ABI_V1, CAP_HOST_DIRECTORY, Decision, MAX_BYTES, PluginGate, REPLY_PREFIX, TABLE_PREFIX, compatible,
+}
+
+// ============================================================================
+// Frozen Terrim v1 C11 Wire Structs (`include/terrim/plugin_v1.h`)
+// ============================================================================
+
+pub const TERRIM_OK: i32 = 0
+pub const TERRIM_PENDING: i32 = 1
+pub const TERRIM_INVALID: i32 = -1
+pub const TERRIM_BUSY: i32 = -2
+pub const TERRIM_STALE: i32 = -3
+pub const TERRIM_DENIED: i32 = -4
+pub const TERRIM_TOO_LARGE: i32 = -5
+pub const TERRIM_FAILED: i32 = -6
+pub const TERRIM_CANCELLED: i32 = -7
+pub const TERRIM_TIMEOUT: i32 = -8
+
+pub const TERRIM_OP_LIST_HOSTS: u32 = 1
+pub const REQUEST_V1_SIZE: u32 = 40
+pub const REPLY_V1_SIZE: u32 = 24
+
+@repr(c)
+pub struct TerrimRequestV1C {
+    pub size: u32,
+    pub operation: u32,
+    pub generation: u64,
+    pub request_id: u64,
+    pub bytes: usize,
+    pub length: u32,
+    pub timeout_ms: u32,
+}
+
+@repr(c)
+pub struct TerrimReplyV1C {
+    pub size: u32,
+    pub length: u32,
+    pub generation: u64,
+    pub request_id: u64,
+}
+
+@repr(c)
+pub struct TerrimPluginV1PrefixC {
+    pub size: u32,
+    pub abi: u32,
+    pub capabilities: u64,
+    pub open_fn: usize,
+    pub begin_fn: usize,
+    pub poll_fn: usize,
+    pub cancel_fn: usize,
+    pub close_fn: usize,
+}
+
+// ============================================================================
+// Lifecycle States, Failure Reasons, Manifest & Host Settings
+// ============================================================================
+
+pub enum PluginLifecycleState {
+    Disabled,
+    Available,
+    Loading,
+    Ready,
+    Failed,
+    Stopped,
+}
+
+@pure
+@no_suspend
+pub fn lifecycle_state_name(st: PluginLifecycleState) -> String {
+    if st == PluginLifecycleState.Disabled { return "Disabled" }
+    if st == PluginLifecycleState.Available { return "Available" }
+    if st == PluginLifecycleState.Loading { return "Loading" }
+    if st == PluginLifecycleState.Ready { return "Ready" }
+    if st == PluginLifecycleState.Failed { return "Failed" }
+    return "Stopped"
+}
+
+pub enum PluginFailureKind {
+    NoneFailure,
+    InvalidManifest,
+    DuplicateId,
+    UntrustedOrSafeMode,
+    MissingLibrary,
+    MissingEntrySymbol,
+    NullProviderQuery,
+    AbiIncompatible,
+    CapabilityDenied,
+    OpenInitFailed,
+}
+
+pub struct PluginManifestDescriptor {
+    pub id: String = "",
+    pub abi: u32 = 0,
+    pub mode: String = "",
+    pub required_mask: u64 = 0,
+    pub has_unknown_capability: bool = false,
+    pub entry_symbol: String = "",
+}
+
+/// Host-owned settings (a manifest can never grant itself enablement, path, trust, or capabilities).
+pub struct PluginHostSettings {
+    pub enabled: bool = false,
+    pub trusted: bool = false,
+    pub library_path: String = "",
+    pub allowed_capabilities: u64 = 0,
+    pub restart_disabled: bool = false,
+}
+
+/// Persisted disable list carried across simulated or real host restarts.
+pub struct PluginRestartPersistence {
+    pub disabled_plugin_ids: Vec[String],
+}
+
+impl PluginRestartPersistence {
+    pub fn create() -> PluginRestartPersistence {
+        return PluginRestartPersistence { disabled_plugin_ids: Vec[String].new() }
+    }
+
+    pub fn destroy(self) -> void {
+        let PluginRestartPersistence { disabled_plugin_ids } = self
+        disabled_plugin_ids.destroy()
+    }
+
+    pub fn is_disabled_on_restart(self, plugin_id: String) -> bool {
+        let mut i: i64 = 0
+        while i < self.disabled_plugin_ids.len() {
+            let cur = self.disabled_plugin_ids.get(i) ?? { break }
+            if cur == plugin_id { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn mark_disabled(mut self, plugin_id: String) -> void {
+        if !self.is_disabled_on_restart(plugin_id) {
+            self.disabled_plugin_ids.push(plugin_id)
+        }
+    }
+}
+
+pub struct HostDirectoryEntry {
+    pub alias: String = "",
+    pub label: String = "",
+}
+
+pub struct PluginPollOutcome {
+    pub status: i32 = TERRIM_INVALID,
+    pub decision: Decision = Decision.Invalid,
+    pub generation: u64 = 0,
+    pub request_id: u64 = 0,
+    pub payload_utf8: String = "",
+    pub hosts: Vec[HostDirectoryEntry],
+}
+
+pub struct PluginResultSubscription {
+    pub sub_id: u64 = 0,
+    pub plugin_id: String = "",
+    pub scope_generation: u64 = 0,
+    pub connected: bool = false,
+    pub delivered_count: u32 = 0,
+    pub last_payload_utf8: String = "",
+}
+
+pub struct PluginSlot {
+    pub manifest: PluginManifestDescriptor,
+    pub settings: PluginHostSettings,
+    pub state: PluginLifecycleState = PluginLifecycleState.Disabled,
+    pub failure: PluginFailureKind = PluginFailureKind.NoneFailure,
+    pub scope_generation: u64 = 0,
+    pub coalesced_waiters: u32 = 0,
+    pub dynlib_handle: usize = 0,
+    pub provider_table_ptr: usize = 0,
+    pub table: TerrimPluginV1PrefixC = TerrimPluginV1PrefixC {
+        size: 0, abi: 0, capabilities: 0, open_fn: 0, begin_fn: 0, poll_fn: 0, cancel_fn: 0, close_fn: 0,
+    },
+    pub instance_handle: u64 = 0,
+    pub quarantined: bool = false,
+    pub gate: PluginGate = PluginGate { generation: 0 },
+    pub active_operation: u32 = 0,
+    pub next_request_id: u64 = 1,
+    pub open_attempts: u32 = 0,
+    pub coalesced_open_hits: u32 = 0,
+    pub late_results_rejected: u32 = 0,
+}
+
+// ============================================================================
+// Manifest Validation & Lightweight JSON Descriptor / Host-List Parser
+// ============================================================================
+
+pub fn is_valid_plugin_id(id: String) -> bool {
+    let n = byte_len(id)
+    if n < 1 || n > 128 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(id, i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                 (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn is_valid_c_symbol(sym: String) -> bool {
+    let n = byte_len(sym)
+    if n < 1 || n > 128 { return false }
+    let b0 = byte_at(sym, 0)
+    if !((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 95) {
+        return false
+    }
+    let mut i: i64 = 1
+    while i < n {
+        let b = byte_at(sym, i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                 (b >= 48 && b <= 57) || b == 95
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn extract_json_string_field(json: String, key: String) -> (String, bool) {
+    let needle = "\"" + key + "\""
+    let pos_opt = find_byte_offset(json, needle, 0)
+    if pos_opt == None { return ("", false) }
+    let pos = (pos_opt ?? { 0 }) + byte_len(needle)
+    let n = byte_len(json)
+    let mut i = pos
+    while i < n && byte_at(json, i) <= 32 { i = i + 1 }
+    if i >= n || byte_at(json, i) != 58 { return ("", false) } // ':'
+    i = i + 1
+    while i < n && byte_at(json, i) <= 32 { i = i + 1 }
+    if i >= n || byte_at(json, i) != 34 { return ("", false) } // '"'
+    i = i + 1
+    let start = i
+    while i < n {
+        let b = byte_at(json, i)
+        if b == 92 { return ("", false) } // reject escaped control tricks in manifest fields
+        if b == 34 {
+            return (byte_slice(json, start, i), true)
+        }
+        if b < 32 || b == 127 { return ("", false) }
+        i = i + 1
+    }
+    return ("", false)
+}
+
+fn extract_json_u32_field(json: String, key: String) -> (u32, bool) {
+    let needle = "\"" + key + "\""
+    let pos_opt = find_byte_offset(json, needle, 0)
+    if pos_opt == None { return (0, false) }
+    let pos = (pos_opt ?? { 0 }) + byte_len(needle)
+    let n = byte_len(json)
+    let mut i = pos
+    while i < n && byte_at(json, i) <= 32 { i = i + 1 }
+    if i >= n || byte_at(json, i) != 58 { return (0, false) }
+    i = i + 1
+    while i < n && byte_at(json, i) <= 32 { i = i + 1 }
+    let mut val: u32 = 0
+    let mut saw = false
+    while i < n {
+        let b = byte_at(json, i)
+        if b < 48 || b > 57 { break }
+        val = val * 10 + (builtin.lossy_to[u32](b - 48))
+        saw = true
+        i = i + 1
+    }
+    return (val, saw)
+}
+
+pub fn parse_plugin_manifest_json(json_text: String) -> (PluginManifestDescriptor, bool) {
+    let (id, ok_id) = extract_json_string_field(json_text, "id")
+    let (abi, ok_abi) = extract_json_u32_field(json_text, "abi")
+    let (mode, ok_mode) = extract_json_string_field(json_text, "mode")
+    let (entry, ok_entry) = extract_json_string_field(json_text, "entry")
+    if !ok_id || !ok_abi || !ok_mode || !ok_entry {
+        return (PluginManifestDescriptor {}, false)
+    }
+
+    // Parse `"required": [ ... ]`
+    let req_opt = find_byte_offset(json_text, "\"required\"", 0)
+    if req_opt == None { return (PluginManifestDescriptor {}, false) }
+    let n = byte_len(json_text)
+    let mut i = (req_opt ?? { 0 }) + 10
+    while i < n && byte_at(json_text, i) != 91 { i = i + 1 } // '['
+    if i >= n { return (PluginManifestDescriptor {}, false) }
+    i = i + 1
+
+    let mut req_mask: u64 = 0
+    let mut unknown_cap = false
+    let mut saw_close = false
+    while i < n {
+        let b = byte_at(json_text, i)
+        if b == 93 { // ']'
+            saw_close = true
+            break
+        }
+        if b == 34 {
+            let s_start = i + 1
+            let mut s_end = s_start
+            while s_end < n && byte_at(json_text, s_end) != 34 {
+                s_end = s_end + 1
+            }
+            if s_end >= n { return (PluginManifestDescriptor {}, false) }
+            let cap_name = byte_slice(json_text, s_start, s_end)
+            if cap_name == "host-directory" {
+                req_mask = req_mask | CAP_HOST_DIRECTORY
+            } else {
+                unknown_cap = true
+            }
+            i = s_end + 1
+        } else {
+            i = i + 1
+        }
+    }
+    if !saw_close { return (PluginManifestDescriptor {}, false) }
+
+    let desc = PluginManifestDescriptor {
+        id: id,
+        abi: abi,
+        mode: mode,
+        required_mask: req_mask,
+        has_unknown_capability: unknown_cap,
+        entry_symbol: entry,
+    }
+    return (desc, validate_plugin_manifest(desc))
+}
+
+pub fn validate_plugin_manifest(desc: PluginManifestDescriptor) -> bool {
+    if !is_valid_plugin_id(desc.id) { return false }
+    if desc.abi != ABI_V1 { return false }
+    if desc.mode != "in-process" { return false }
+    if desc.has_unknown_capability || desc.required_mask != CAP_HOST_DIRECTORY { return false }
+    if !is_valid_c_symbol(desc.entry_symbol) { return false }
+    return true
+}
+
+/// Validates `TERRIM_LIST_HOSTS` UTF-8 JSON array of `{"alias":"...","label":"..."}` objects,
+/// rejecting malformed syntax, control bytes, empty aliases, or duplicate aliases.
+pub fn parse_and_validate_host_directory_json(payload: String) -> (Vec[HostDirectoryEntry], bool) {
+    let mut out = Vec[HostDirectoryEntry].new()
+    let trimmed = trim_ascii(payload)
+    let n = byte_len(trimmed)
+    if n < 2 || byte_at(trimmed, 0) != 91 || byte_at(trimmed, n - 1) != 93 {
+        return (out, false)
+    }
+    let mut i: i64 = 1
+    while i < n - 1 {
+        while i < n - 1 && (byte_at(trimmed, i) <= 32 || byte_at(trimmed, i) == 44) {
+            i = i + 1
+        }
+        if i >= n - 1 { break }
+        if byte_at(trimmed, i) != 123 { // '{'
+            out.destroy()
+            return (Vec[HostDirectoryEntry].new(), false)
+        }
+        let obj_start = i
+        let mut in_str = false
+        while i < n - 1 {
+            let b = byte_at(trimmed, i)
+            if b < 32 || b == 127 {
+                out.destroy()
+                return (Vec[HostDirectoryEntry].new(), false)
+            }
+            if b == 34 { in_str = !in_str }
+            if !in_str && b == 125 { break } // '}'
+            i = i + 1
+        }
+        if i >= n - 1 || byte_at(trimmed, i) != 125 {
+            out.destroy()
+            return (Vec[HostDirectoryEntry].new(), false)
+        }
+        let obj_str = byte_slice(trimmed, obj_start, i + 1)
+        let (alias_val, ok_alias) = extract_json_string_field(obj_str, "alias")
+        if !ok_alias || byte_len(alias_val) == 0 {
+            out.destroy()
+            return (Vec[HostDirectoryEntry].new(), false)
+        }
+        // Reject duplicate aliases
+        let mut di: i64 = 0
+        while di < out.len() {
+            let prev = out.get(di) ?? { break }
+            if prev.alias == alias_val {
+                out.destroy()
+                return (Vec[HostDirectoryEntry].new(), false)
+            }
+            di = di + 1
+        }
+        let (label_val, _) = extract_json_string_field(obj_str, "label")
+        out.push(HostDirectoryEntry { alias: alias_val, label: label_val })
+        i = i + 1
+    }
+    return (out, true)
+}
+
+// ============================================================================
+// Workbench-Independent Plugin Registry & Lazy First-Use Loader
+// ============================================================================
+
+pub struct PluginLoaderRegistry {
+    pub safe_mode: bool = false,
+    pub mutex_ptr: usize = 0,
+    pub slots: Vec[PluginSlot],
+    pub retained_lib_handles: Vec[usize],
+    pub subscriptions: Vec[PluginResultSubscription],
+    next_sub_id: u64 = 1,
+    pub total_dynlib_opens: u32 = 0,
+    pub total_directory_scans: u32 = 0,
+    pub total_background_polls: u32 = 0,
+    pub total_coalesced_requests: u32 = 0,
+    pub total_late_results_rejected: u32 = 0,
+}
+
+impl PluginLoaderRegistry {
+    @io
+    pub fn create(safe_mode: bool) -> PluginLoaderRegistry {
+        let mu = kova_pty_pal_calloc(1, 128)
+        if mu != 0 {
+            let _ = unsafe { keel_os_mutex_init(mu) }
+        }
+        return PluginLoaderRegistry {
+            safe_mode: safe_mode,
+            mutex_ptr: mu,
+            slots: Vec[PluginSlot].new(),
+            retained_lib_handles: Vec[usize].new(),
+            subscriptions: Vec[PluginResultSubscription].new(),
+            next_sub_id: 1,
+            total_dynlib_opens: 0,
+            total_directory_scans: 0,
+            total_background_polls: 0,
+            total_coalesced_requests: 0,
+            total_late_results_rejected: 0,
+        }
+    }
+
+    /// Shuts down active plugin instances without calling `dlclose`/`FreeLibrary`
+    /// (v1 retains dynamic library images until process exit).
+    @io
+    pub fn destroy(mut self) -> void {
+        let mut i: i64 = 0
+        while i < self.slots.len() {
+            let sl = self.slots.get(i) ?? { break }
+            if sl.state == PluginLifecycleState.Ready {
+                let _ = self.stop_plugin_scope(sl.manifest.id, false, None)
+            }
+            i = i + 1
+        }
+        if self.mutex_ptr != 0 {
+            unsafe { keel_os_mutex_destroy(self.mutex_ptr) }
+            kova_pty_pal_free(self.mutex_ptr)
+            self.mutex_ptr = 0
+        }
+        let PluginLoaderRegistry { slots, retained_lib_handles, subscriptions, .. } = self
+        slots.destroy()
+        retained_lib_handles.destroy()
+        subscriptions.destroy()
+    }
+
+    pub fn loaded_library_count(self) -> u32 {
+        return builtin.lossy_to[u32](self.retained_lib_handles.len())
+    }
+
+    fn find_slot_index(self, plugin_id: String) -> i64 {
+        let mut i: i64 = 0
+        while i < self.slots.len() {
+            let sl = self.slots.get(i) ?? { break }
+            if sl.manifest.id == plugin_id { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    pub fn get_plugin_state(self, plugin_id: String) -> Option[PluginLifecycleState] {
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 { return None }
+        let sl = self.slots.get(idx) ?? { return None }
+        return Some(sl.state)
+    }
+
+    pub fn get_plugin_failure(self, plugin_id: String) -> Option[PluginFailureKind] {
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 { return None }
+        let sl = self.slots.get(idx) ?? { return None }
+        return Some(sl.failure)
+    }
+
+    pub fn get_slot_copy(self, plugin_id: String) -> Option[PluginSlot] {
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 { return None }
+        return self.slots.get(idx)
+    }
+
+    /// Registers an explicit manifest + host settings WITHOUT touching the filesystem or loading any `.dll/.dylib/.so`.
+    /// - If `safe_mode`, `!settings.enabled`, `settings.restart_disabled`, or listed in `restart_persistence`: state is `Disabled`.
+    /// - If enabled & trusted: state is `Available` (still 0 libraries loaded until first feature open!).
+    pub fn register_manifest(
+        mut self,
+        manifest: PluginManifestDescriptor,
+        settings: PluginHostSettings,
+        restart_opt: Option[PluginRestartPersistence],
+    ) -> (bool, PluginFailureKind) {
+        if !validate_plugin_manifest(manifest) {
+            return (false, PluginFailureKind.InvalidManifest)
+        }
+        if self.find_slot_index(manifest.id) >= 0 {
+            return (false, PluginFailureKind.DuplicateId)
+        }
+        let mut persisted_off = settings.restart_disabled
+        if let Some(rp) = restart_opt {
+            if rp.is_disabled_on_restart(manifest.id) {
+                persisted_off = true
+            }
+        }
+        let initial_state = if self.safe_mode || !settings.enabled || persisted_off {
+            PluginLifecycleState.Disabled
+        } else if !settings.trusted {
+            PluginLifecycleState.Disabled
+        } else {
+            PluginLifecycleState.Available
+        }
+        let fail_reason = if !self.safe_mode && settings.enabled && !persisted_off && !settings.trusted {
+            PluginFailureKind.UntrustedOrSafeMode
+        } else {
+            PluginFailureKind.NoneFailure
+        }
+        self.slots.push(PluginSlot {
+            manifest: manifest,
+            settings: settings,
+            state: initial_state,
+            failure: fail_reason,
+        })
+        return (true, fail_reason)
+    }
+
+    /// Step 1 of two-phase lazy first-use open (also used internally by `open_on_first_use`):
+    /// Transitions `Available -> Loading` (or `Stopped -> Loading` on explicit re-enable) and coalesces
+    /// concurrent first-open callers onto the same `(scope_generation)` without duplicate `dlopen`!
+    @io
+    pub fn begin_lazy_open(mut self, plugin_id: String) -> (PluginLifecycleState, u64, bool) {
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 { return (PluginLifecycleState.Failed, 0, false) }
+        let mut sl = self.slots.get(idx) ?? { return (PluginLifecycleState.Failed, 0, false) }
+
+        if sl.state == PluginLifecycleState.Disabled {
+            return (PluginLifecycleState.Disabled, 0, false)
+        }
+        if sl.state == PluginLifecycleState.Ready {
+            // Repeated open when already Ready: zero reload, reuse active scope!
+            sl.coalesced_open_hits = sl.coalesced_open_hits + 1
+            let sgen = sl.scope_generation
+            let _ = self.slots.set(idx, sl)
+            return (PluginLifecycleState.Ready, sgen, false)
+        }
+        if sl.state == PluginLifecycleState.Loading {
+            // Concurrent first-open request while Loading: coalesce onto in-flight ticket!
+            sl.coalesced_waiters = sl.coalesced_waiters + 1
+            sl.coalesced_open_hits = sl.coalesced_open_hits + 1
+            self.total_coalesced_requests = self.total_coalesced_requests + 1
+            let sgen = sl.scope_generation
+            let _ = self.slots.set(idx, sl)
+            return (PluginLifecycleState.Loading, sgen, false)
+        }
+        if sl.state == PluginLifecycleState.Failed || sl.state == PluginLifecycleState.Stopped {
+            return (sl.state, 0, false)
+        }
+
+        // State is `Available`: transition `Available -> Loading` with fresh scope generation!
+        let fresh_gen = pal_next_session_generation()
+        sl.state = PluginLifecycleState.Loading
+        sl.scope_generation = fresh_gen
+        sl.coalesced_waiters = 1
+        sl.open_attempts = sl.open_attempts + 1
+        let _ = self.slots.set(idx, sl)
+        return (PluginLifecycleState.Loading, fresh_gen, true)
+    }
+
+    /// Step 2 of lazy first-use open: loads `.dll/.dylib/.so` (if not already retained),
+    /// resolves `entry_symbol`, validates 56-byte `terrim_plugin_v1` prefix & capability grants,
+    /// and invokes `provider->open(generation, required_mask, &instance_handle)`.
+    @io
+    pub fn finish_lazy_open(mut self, plugin_id: String) -> PluginLifecycleState {
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 { return PluginLifecycleState.Failed }
+        let mut sl = self.slots.get(idx) ?? { return PluginLifecycleState.Failed }
+        if sl.state == PluginLifecycleState.Ready {
+            return PluginLifecycleState.Ready
+        }
+        if sl.state != PluginLifecycleState.Loading {
+            return sl.state
+        }
+
+        if self.safe_mode || !sl.settings.trusted {
+            sl.state = PluginLifecycleState.Failed
+            sl.failure = PluginFailureKind.UntrustedOrSafeMode
+            sl.coalesced_waiters = 0
+            let _ = self.slots.set(idx, sl)
+            return PluginLifecycleState.Failed
+        }
+
+        // Open shared library only once; retain handle until process exit even across stop/re-enable!
+        let mut lib_h = sl.dynlib_handle
+        if lib_h == 0 {
+            lib_h = pal_plugin_dynlib_open(sl.settings.library_path)
+            if lib_h == 0 {
+                sl.state = PluginLifecycleState.Failed
+                sl.failure = PluginFailureKind.MissingLibrary
+                sl.coalesced_waiters = 0
+                let _ = self.slots.set(idx, sl)
+                return PluginLifecycleState.Failed
+            }
+            sl.dynlib_handle = lib_h
+            self.retained_lib_handles.push(lib_h)
+            self.total_dynlib_opens = self.total_dynlib_opens + 1
+        }
+
+        let query_sym = pal_plugin_dynlib_symbol(lib_h, sl.manifest.entry_symbol)
+        if query_sym == 0 {
+            sl.state = PluginLifecycleState.Failed
+            sl.failure = PluginFailureKind.MissingEntrySymbol
+            sl.coalesced_waiters = 0
+            let _ = self.slots.set(idx, sl)
+            return PluginLifecycleState.Failed
+        }
+
+        let fn_query = pal_dyn_fn[extern "C" fn(u32) -> usize](query_sym)
+        let tbl_ptr = unsafe { fn_query(ABI_V1) }
+        if tbl_ptr == 0 {
+            sl.state = PluginLifecycleState.Failed
+            sl.failure = PluginFailureKind.NullProviderQuery
+            sl.coalesced_waiters = 0
+            let _ = self.slots.set(idx, sl)
+            return PluginLifecycleState.Failed
+        }
+
+        // CRITICAL (docs/plugin-v1.md): Read first 32-bit `size` word BEFORE reading the 56-byte prefix!
+        let declared_size = unsafe { ptr_load[u32](builtin.bitcast[i64](tbl_ptr), 0) }
+        if declared_size < TABLE_PREFIX {
+            sl.state = PluginLifecycleState.Failed
+            sl.failure = PluginFailureKind.AbiIncompatible
+            sl.coalesced_waiters = 0
+            let _ = self.slots.set(idx, sl)
+            return PluginLifecycleState.Failed
+        }
+
+        let prefix = unsafe { ptr_load[TerrimPluginV1PrefixC](builtin.bitcast[i64](tbl_ptr), 0) }
+        if prefix.abi != ABI_V1 ||
+           prefix.open_fn == 0 || prefix.begin_fn == 0 || prefix.poll_fn == 0 ||
+           prefix.cancel_fn == 0 || prefix.close_fn == 0 {
+            sl.state = PluginLifecycleState.Failed
+            sl.failure = PluginFailureKind.AbiIncompatible
+            sl.coalesced_waiters = 0
+            let _ = self.slots.set(idx, sl)
+            return PluginLifecycleState.Failed
+        }
+
+        if !compatible(
+            prefix.size, prefix.abi, prefix.capabilities,
+            sl.manifest.required_mask, sl.settings.allowed_capabilities,
+        ) {
+            let reason = if (sl.settings.allowed_capabilities & sl.manifest.required_mask) != sl.manifest.required_mask ||
+                            (prefix.capabilities & sl.manifest.required_mask) != sl.manifest.required_mask {
+                PluginFailureKind.CapabilityDenied
+            } else {
+                PluginFailureKind.AbiIncompatible
+            }
+            sl.state = PluginLifecycleState.Failed
+            sl.failure = reason
+            sl.coalesced_waiters = 0
+            let _ = self.slots.set(idx, sl)
+            return PluginLifecycleState.Failed
+        }
+
+        // Call `provider->open(generation, required_granted_mask, &handle_out)`
+        let out_handle_box = kova_pty_pal_calloc(1, 8)
+        if out_handle_box == 0 {
+            sl.state = PluginLifecycleState.Failed
+            sl.failure = PluginFailureKind.OpenInitFailed
+            sl.coalesced_waiters = 0
+            let _ = self.slots.set(idx, sl)
+            return PluginLifecycleState.Failed
+        }
+        let fn_open = pal_dyn_fn[extern "C" fn(u64, u64, usize) -> i32](prefix.open_fn)
+        let rc = unsafe { fn_open(sl.scope_generation, sl.manifest.required_mask, out_handle_box) }
+        let inst_h = unsafe { ptr_load[u64](builtin.bitcast[i64](out_handle_box), 0) }
+        kova_pty_pal_free(out_handle_box)
+
+        if rc != TERRIM_OK || inst_h == 0 {
+            sl.state = PluginLifecycleState.Failed
+            sl.failure = PluginFailureKind.OpenInitFailed
+            sl.coalesced_waiters = 0
+            let _ = self.slots.set(idx, sl)
+            return PluginLifecycleState.Failed
+        }
+
+        sl.provider_table_ptr = tbl_ptr
+        sl.table = prefix
+        sl.instance_handle = inst_h
+        sl.gate = PluginGate { generation: sl.scope_generation }
+        sl.next_request_id = 1
+        sl.failure = PluginFailureKind.NoneFailure
+        sl.state = PluginLifecycleState.Ready
+        sl.coalesced_waiters = 0
+        let _ = self.slots.set(idx, sl)
+        return PluginLifecycleState.Ready
+    }
+
+    /// Mutex-protected first-use open (safe across concurrent OS threads and repeated opens).
+    @io
+    pub fn open_on_first_use(mut self, plugin_id: String) -> PluginLifecycleState {
+        let mu = self.mutex_ptr
+        if mu != 0 { unsafe { keel_os_mutex_lock(mu) } }
+        let (st, _gen, is_leader) = self.begin_lazy_open(plugin_id)
+        let final_st = if is_leader {
+            self.finish_lazy_open(plugin_id)
+        } else {
+            st
+        }
+        if mu != 0 { unsafe { keel_os_mutex_unlock(mu) } }
+        return final_st
+    }
+
+    /// Explicitly re-enables a `Disabled` or `Stopped` plugin back into `Available` without loading yet.
+    pub fn set_plugin_enabled(mut self, plugin_id: String, enabled: bool) -> bool {
+        if self.safe_mode && enabled { return false }
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 { return false }
+        let mut sl = self.slots.get(idx) ?? { return false }
+        if !enabled {
+            sl.settings.enabled = false
+            let _ = self.slots.set(idx, sl)
+            return true
+        }
+        if sl.quarantined || !sl.settings.trusted { return false }
+        if sl.state == PluginLifecycleState.Disabled || sl.state == PluginLifecycleState.Stopped {
+            sl.settings.enabled = true
+            sl.settings.restart_disabled = false
+            sl.state = PluginLifecycleState.Available
+            sl.failure = PluginFailureKind.NoneFailure
+            let _ = self.slots.set(idx, sl)
+            return true
+        }
+        return sl.state == PluginLifecycleState.Available || sl.state == PluginLifecycleState.Ready
+    }
+
+    pub fn subscribe_results(mut self, plugin_id: String) -> u64 {
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 { return 0 }
+        let sl = self.slots.get(idx) ?? { return 0 }
+        if sl.state != PluginLifecycleState.Ready && sl.state != PluginLifecycleState.Available {
+            return 0
+        }
+        let sid = self.next_sub_id
+        self.next_sub_id = sid + 1
+        self.subscriptions.push(PluginResultSubscription {
+            sub_id: sid,
+            plugin_id: plugin_id,
+            scope_generation: sl.scope_generation,
+            connected: true,
+            delivered_count: 0,
+            last_payload_utf8: "",
+        })
+        return sid
+    }
+
+    pub fn get_subscription(self, sub_id: u64) -> Option[PluginResultSubscription] {
+        let mut i: i64 = 0
+        while i < self.subscriptions.len() {
+            let sub = self.subscriptions.get(i) ?? { break }
+            if sub.sub_id == sub_id { return Some(sub) }
+            i = i + 1
+        }
+        return None
+    }
+
+    /// Submits a single-flight v1 request (e.g. `TERRIM_OP_LIST_HOSTS`) on a `Ready` plugin.
+    @io
+    pub fn submit_request(
+        mut self,
+        plugin_id: String,
+        operation: u32,
+        bytes_ptr: usize,
+        length: u32,
+        now_ms: u64,
+        timeout_ms: u32,
+    ) -> (u64, i32, Decision) {
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 { return (0, TERRIM_INVALID, Decision.Invalid) }
+        let mut sl = self.slots.get(idx) ?? { return (0, TERRIM_INVALID, Decision.Invalid) }
+        if sl.state != PluginLifecycleState.Ready || sl.instance_handle == 0 {
+            return (0, TERRIM_STALE, Decision.Closed)
+        }
+        if operation != TERRIM_OP_LIST_HOSTS || (sl.manifest.required_mask & CAP_HOST_DIRECTORY) == 0 {
+            return (0, TERRIM_DENIED, Decision.Invalid)
+        }
+        let req_id = sl.next_request_id
+        let adm = sl.gate.admit(req_id, length, now_ms, timeout_ms)
+        if adm != Decision.Accepted {
+            let code = if adm == Decision.Busy { TERRIM_BUSY } else { TERRIM_INVALID }
+            let _ = self.slots.set(idx, sl)
+            return (0, code, adm)
+        }
+        sl.next_request_id = req_id + 1
+        sl.active_operation = operation
+
+        let req_box = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerrimRequestV1C]()))
+        if req_box == 0 {
+            let _ = sl.gate.finish(sl.scope_generation, req_id, now_ms, 0, 0, 0)
+            let _ = self.slots.set(idx, sl)
+            return (0, TERRIM_FAILED, Decision.Invalid)
+        }
+        unsafe {
+            ptr_store[TerrimRequestV1C](builtin.bitcast[i64](req_box), 0, TerrimRequestV1C {
+                size: REQUEST_V1_SIZE,
+                operation: operation,
+                generation: sl.scope_generation,
+                request_id: req_id,
+                bytes: if length == 0 { 0 } else { bytes_ptr },
+                length: length,
+                timeout_ms: timeout_ms,
+            })
+        }
+        let fn_begin = pal_dyn_fn[extern "C" fn(u64, usize) -> i32](sl.table.begin_fn)
+        let rc = unsafe { fn_begin(sl.instance_handle, req_box) }
+        kova_pty_pal_free(req_box)
+
+        if rc != TERRIM_OK {
+            // Retire slot immediately without publishing a result
+            let _ = sl.gate.finish(sl.scope_generation, req_id, now_ms, 0, 0, 0)
+            let _ = self.slots.set(idx, sl)
+            return (0, rc, Decision.Invalid)
+        }
+        let _ = self.slots.set(idx, sl)
+        return (req_id, TERRIM_OK, Decision.Accepted)
+    }
+
+    /// Cancels an in-flight request (`TERRIM_PENDING`), suppressing delivery immediately.
+    @io
+    pub fn cancel_active_request(mut self, plugin_id: String, generation: u64, request_id: u64, now_ms: u64) -> (i32, Decision) {
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 { return (TERRIM_STALE, Decision.Stale) }
+        let mut sl = self.slots.get(idx) ?? { return (TERRIM_STALE, Decision.Stale) }
+        let dec = sl.gate.cancel(generation, request_id)
+        if dec != Decision.Cancelled {
+            let _ = self.slots.set(idx, sl)
+            return (TERRIM_STALE, dec)
+        }
+        let fn_cancel = pal_dyn_fn[extern "C" fn(u64, u64) -> i32](sl.table.cancel_fn)
+        let rc = unsafe { fn_cancel(sl.instance_handle, request_id) }
+        if rc == TERRIM_OK || rc == TERRIM_STALE {
+            let _ = sl.gate.finish(generation, request_id, now_ms, REPLY_V1_SIZE, 0, 0)
+        } else {
+            sl.quarantined = true
+        }
+        let _ = self.slots.set(idx, sl)
+        return (rc, Decision.Cancelled)
+    }
+
+    /// Polls an active request ONLY while active (never polls disabled/idle plugins!).
+    @io
+    pub fn poll_active_request(mut self, plugin_id: String, now_ms: u64, capacity: u32) -> PluginPollOutcome {
+        let empty_hosts = Vec[HostDirectoryEntry].new()
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 {
+            return PluginPollOutcome { status: TERRIM_INVALID, decision: Decision.Invalid, hosts: empty_hosts }
+        }
+        let mut sl = self.slots.get(idx) ?? {
+            return PluginPollOutcome { status: TERRIM_INVALID, decision: Decision.Invalid, hosts: empty_hosts }
+        }
+        if sl.state != PluginLifecycleState.Ready || !sl.gate.busy {
+            return PluginPollOutcome { status: TERRIM_STALE, decision: Decision.Stale, hosts: empty_hosts }
+        }
+        let eff_cap: u32 = if capacity == 0 { 4096 } else if capacity > MAX_BYTES { MAX_BYTES } else { capacity }
+        let reply_box = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerrimReplyV1C]()))
+        let out_buf = kova_pty_pal_calloc(eff_cap as usize, 1)
+        if reply_box == 0 || out_buf == 0 {
+            kova_pty_pal_free(reply_box)
+            kova_pty_pal_free(out_buf)
+            return PluginPollOutcome { status: TERRIM_FAILED, decision: Decision.Invalid, hosts: empty_hosts }
+        }
+        unsafe {
+            ptr_store[TerrimReplyV1C](builtin.bitcast[i64](reply_box), 0, TerrimReplyV1C {
+                size: REPLY_V1_SIZE,
+                length: 0,
+                generation: 0,
+                request_id: 0,
+            })
+        }
+
+        let fn_poll = pal_dyn_fn[extern "C" fn(u64, usize, usize, u32) -> i32](sl.table.poll_fn)
+        let rc = unsafe { fn_poll(sl.instance_handle, reply_box, out_buf, eff_cap) }
+        let rep = unsafe { ptr_load[TerrimReplyV1C](builtin.bitcast[i64](reply_box), 0) }
+        kova_pty_pal_free(reply_box)
+
+        if rc == TERRIM_PENDING {
+            kova_pty_pal_free(out_buf)
+            // Enforce monotonic timeout even while provider returns PENDING
+            if sl.gate.expired(now_ms) {
+                let active_id = sl.gate.last_id
+                let active_gen = sl.scope_generation
+                let _ = self.slots.set(idx, sl)
+                let _ = self.cancel_active_request(plugin_id, active_gen, active_id, now_ms)
+                return PluginPollOutcome {
+                    status: TERRIM_TIMEOUT, decision: Decision.Timeout,
+                    generation: active_gen, request_id: active_id, hosts: empty_hosts,
+                }
+            }
+            let _ = self.slots.set(idx, sl)
+            return PluginPollOutcome {
+                status: TERRIM_PENDING, decision: Decision.Accepted,
+                generation: sl.scope_generation, request_id: sl.gate.last_id, hosts: empty_hosts,
+            }
+        }
+
+        if rc != TERRIM_OK {
+            kova_pty_pal_free(out_buf)
+            let expected_id = sl.gate.last_id
+            let expected_gen = sl.scope_generation
+            let _ = sl.gate.finish(expected_gen, expected_id, now_ms, 0, 0, eff_cap)
+            let _ = self.slots.set(idx, sl)
+            return PluginPollOutcome {
+                status: rc, decision: Decision.Invalid,
+                generation: expected_gen, request_id: expected_id, hosts: empty_hosts,
+            }
+        }
+
+        // Validate reply envelope BEFORE reading output bytes!
+        let fin = sl.gate.finish(rep.generation, rep.request_id, now_ms, rep.size, rep.length, eff_cap)
+        if fin != Decision.Accepted {
+            kova_pty_pal_free(out_buf)
+            if fin == Decision.Stale {
+                sl.late_results_rejected = sl.late_results_rejected + 1
+                self.total_late_results_rejected = self.total_late_results_rejected + 1
+                // Malformed/mismatched envelope on active ticket must not leave gate wedged if IDs differed:
+                // if provider returned garbage generation/id for the active call, retire active ticket as error!
+                if sl.gate.busy {
+                    let cur_gen = sl.scope_generation
+                    let cur_id = sl.gate.last_id
+                    let _ = sl.gate.finish(cur_gen, cur_id, now_ms, 0, 0, eff_cap)
+                }
+            }
+            let _ = self.slots.set(idx, sl)
+            return PluginPollOutcome {
+                status: TERRIM_STALE, decision: fin,
+                generation: rep.generation, request_id: rep.request_id, hosts: empty_hosts,
+            }
+        }
+
+        // Convert UTF-8 bytes and validate `LIST_HOSTS` JSON schema
+        let mut raw = RawBuf.empty()
+        if rep.length > 0 {
+            let _ = raw.set_bytes(out_buf, rep.length as usize)
+        }
+        kova_pty_pal_free(out_buf)
+        let mut payload = ""
+        let mut bi: usize = 0
+        let ascii_tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        while bi < raw.len {
+            let b = unsafe { ptr_load[u8](builtin.bitcast[i64](raw.ptr), builtin.bitcast[i64](bi)) }
+            if b == 10 || b == 13 || b == 9 {
+                payload = payload + " "
+            } else if b >= 32 && b <= 126 {
+                let aidx = (b - 32) as i64
+                payload = payload + byte_slice(ascii_tbl, aidx, aidx + 1)
+            } else {
+                raw.destroy()
+                let _ = self.slots.set(idx, sl)
+                return PluginPollOutcome {
+                    status: TERRIM_INVALID, decision: Decision.Invalid,
+                    generation: rep.generation, request_id: rep.request_id, hosts: empty_hosts,
+                }
+            }
+            bi = bi + 1
+        }
+        raw.destroy()
+
+        let _ = self.slots.set(idx, sl)
+        empty_hosts.destroy()
+        let (parsed_hosts, ok_hosts) = parse_and_validate_host_directory_json(payload)
+        if !ok_hosts {
+            parsed_hosts.destroy()
+            return PluginPollOutcome {
+                status: TERRIM_INVALID, decision: Decision.Invalid,
+                generation: rep.generation, request_id: rep.request_id, hosts: Vec[HostDirectoryEntry].new(),
+            }
+        }
+
+        // Fan out to connected subscriptions in the matching scope generation
+        let mut si: i64 = 0
+        while si < self.subscriptions.len() {
+            let mut sub = self.subscriptions.get(si) ?? { break }
+            if sub.connected && sub.plugin_id == plugin_id &&
+               (sub.scope_generation == 0 || sub.scope_generation == rep.generation) {
+                sub.delivered_count = sub.delivered_count + 1
+                sub.last_payload_utf8 = payload
+                let _ = self.subscriptions.set(si, sub)
+            }
+            si = si + 1
+        }
+
+        return PluginPollOutcome {
+            status: TERRIM_OK,
+            decision: Decision.Accepted,
+            generation: rep.generation,
+            request_id: rep.request_id,
+            payload_utf8: payload,
+            hosts: parsed_hosts,
+        }
+    }
+
+    /// Rejects any late result envelope arriving after scope stop/disable or generation rollover.
+    pub fn accept_external_worker_envelope(
+        mut self,
+        plugin_id: String,
+        generation: u64,
+        request_id: u64,
+        now_ms: u64,
+    ) -> Decision {
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 {
+            self.total_late_results_rejected = self.total_late_results_rejected + 1
+            return Decision.Stale
+        }
+        let mut sl = self.slots.get(idx) ?? { return Decision.Stale }
+        if sl.state != PluginLifecycleState.Ready || sl.scope_generation != generation {
+            sl.late_results_rejected = sl.late_results_rejected + 1
+            self.total_late_results_rejected = self.total_late_results_rejected + 1
+            let _ = self.slots.set(idx, sl)
+            return Decision.Stale
+        }
+        let dec = sl.gate.finish(generation, request_id, now_ms, REPLY_V1_SIZE, 0, 4096)
+        if dec != Decision.Accepted {
+            sl.late_results_rejected = sl.late_results_rejected + 1
+            self.total_late_results_rejected = self.total_late_results_rejected + 1
+        }
+        let _ = self.slots.set(idx, sl)
+        return dec
+    }
+
+    /// Scope-managed stop / disable:
+    ///   1. Disconnects all subscriptions for `plugin_id` immediately.
+    ///   2. Revokes `PluginGate` admission and cancels any active provider request.
+    ///   3. Calls `provider->close(instance)` once quiescent (or quarantines if `TERRIM_BUSY`).
+    ///   4. Retains `dynlib_handle` until process exit (no `dlclose` hot unload in v1).
+    @io
+    pub fn stop_plugin_scope(
+        mut self,
+        plugin_id: String,
+        disable_for_restart: bool,
+        mut restart_opt: Option[PluginRestartPersistence],
+    ) -> (bool, Option[PluginRestartPersistence]) {
+        let idx = self.find_slot_index(plugin_id)
+        if idx < 0 { return (false, restart_opt) }
+        let mut sl = self.slots.get(idx) ?? { return (false, restart_opt) }
+
+        // 1. Disconnect all active subscriptions for this plugin immediately
+        let mut si: i64 = 0
+        while si < self.subscriptions.len() {
+            let mut sub = self.subscriptions.get(si) ?? { break }
+            if sub.plugin_id == plugin_id && sub.connected {
+                sub.connected = false
+                let _ = self.subscriptions.set(si, sub)
+            }
+            si = si + 1
+        }
+
+        // 2. Stop admission, cancel outstanding work, then close instance handle once
+        if sl.state == PluginLifecycleState.Ready && sl.instance_handle != 0 {
+            let disc = sl.gate.disconnect()
+            if disc == Decision.Cancelled && sl.table.cancel_fn != 0 {
+                let fn_cancel = pal_dyn_fn[extern "C" fn(u64, u64) -> i32](sl.table.cancel_fn)
+                let crc = unsafe { fn_cancel(sl.instance_handle, sl.gate.last_id) }
+                if crc == TERRIM_OK || crc == TERRIM_STALE {
+                    let _ = sl.gate.finish(sl.scope_generation, sl.gate.last_id, sl.gate.started_ms, REPLY_V1_SIZE, 0, 0)
+                } else {
+                    sl.quarantined = true
+                }
+            }
+            if !sl.quarantined && sl.gate.close() == Decision.Accepted && sl.table.close_fn != 0 {
+                let fn_close = pal_dyn_fn[extern "C" fn(u64) -> i32](sl.table.close_fn)
+                let cl_rc = unsafe { fn_close(sl.instance_handle) }
+                if cl_rc == TERRIM_BUSY {
+                    sl.quarantined = true
+                } else {
+                    sl.instance_handle = 0
+                }
+            }
+        }
+
+        if disable_for_restart {
+            sl.settings.enabled = false
+            sl.settings.restart_disabled = true
+            sl.state = PluginLifecycleState.Disabled
+            if let Some(mut rp) = restart_opt {
+                rp.mark_disabled(plugin_id)
+                restart_opt = Some(rp)
+            }
+        } else {
+            sl.state = PluginLifecycleState.Stopped
+        }
+        // Invalidate scope_generation so any late worker completions are unconditionally rejected!
+        sl.scope_generation = 0
+        let _ = self.slots.set(idx, sl)
+        return (true, restart_opt)
+    }
+}

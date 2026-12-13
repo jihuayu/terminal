@@ -1,0 +1,338 @@
+//! Real Dynamic Shared-Library (`.so` / `.dylib` / `.dll`) Lazy Loader Verification CLI (TERMINA-41).
+//!
+//! Invoked by `python3 tests/plugin/test_lazy_loader.py` with compiled C11 v1 shared libraries:
+//!   `--good-lib=<path> --bad-abi-lib=<path> --init-fail-lib=<path>`
+
+package tests.plugin.test_lazy_loader_cli
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.process.{current_args}
+import std.text.{byte_at, byte_len, byte_slice, contains, starts_with}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.pal.pal_core.{
+    fopen, fread, fclose, keel_os_thread_join, keel_os_thread_start,
+    pal_alloc_cstr, pal_free, pal_monotonic_now_ns,
+}
+import x.terminal.plugin.contract.{CAP_HOST_DIRECTORY, Decision}
+import x.terminal.plugin.loader.{
+    PluginFailureKind, PluginHostSettings, PluginLifecycleState,
+    PluginLoaderRegistry, PluginRestartPersistence,
+    TERRIM_OK, TERRIM_OP_LIST_HOSTS, TERRIM_PENDING,
+    parse_and_validate_host_directory_json, parse_plugin_manifest_json,
+}
+
+@io
+fn count_proc_maps_matching(substr: String) -> u32 {
+    let p = pal_alloc_cstr("/proc/self/maps")
+    let mode = pal_alloc_cstr("rb")
+    if p == 0 || mode == 0 {
+        pal_free(p)
+        pal_free(mode)
+        return 0
+    }
+    let fp = unsafe { fopen(p, mode) }
+    pal_free(p)
+    pal_free(mode)
+    if fp == 0 { return 0 }
+
+    let buf = kova_pty_pal_calloc(65536, 1)
+    if buf == 0 {
+        let _ = unsafe { fclose(fp) }
+        return 0
+    }
+    let mut text = ""
+    let ascii_tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    while true {
+        let got = unsafe { fread(buf, 1, 8192, fp) }
+        if got == 0 { break }
+        let mut i: usize = 0
+        while i < got {
+            let b = unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i)) }
+            if b == 10 {
+                text = text + "\n"
+            } else if b >= 32 && b <= 126 {
+                let idx = builtin.lossy_to[i64](b - 32)
+                text = text + byte_slice(ascii_tbl, idx, idx + 1)
+            }
+            i = i + 1
+        }
+    }
+    kova_pty_pal_free(buf)
+    let _ = unsafe { fclose(fp) }
+    return if contains(text, substr) { 1 } else { 0 }
+}
+
+@repr(c)
+struct ThreadRaceArgC {
+    pub reg_ptr: usize,
+    pub ready_hits: u32,
+}
+
+fn concurrent_open_worker(arg: usize) -> void {
+    if arg == 0 { return }
+    let mut a = unsafe { ptr_load[ThreadRaceArgC](builtin.bitcast[i64](arg), 0) }
+    if a.reg_ptr == 0 { return }
+    let mut reg = unsafe { ptr_load[PluginLoaderRegistry](builtin.bitcast[i64](a.reg_ptr), 0) }
+    let st = reg.open_on_first_use("terrim.hosts")
+    unsafe { ptr_store[PluginLoaderRegistry](builtin.bitcast[i64](a.reg_ptr), 0, reg) }
+    if st == PluginLifecycleState.Ready || st == PluginLifecycleState.Loading {
+        a.ready_hits = a.ready_hits + 1
+        unsafe { ptr_store[ThreadRaceArgC](builtin.bitcast[i64](arg), 0, a) }
+    }
+}
+
+fn test_manifest_and_host_json_validation() -> void {
+    let valid_json = "{\"id\":\"terrim.hosts\",\"abi\":1,\"mode\":\"in-process\",\"required\":[\"host-directory\"],\"entry\":\"terrim_plugin_query\",\"vendor\":\"terrim\"}"
+    let (m, ok) = parse_plugin_manifest_json(valid_json)
+    assert(ok)
+    assert_eq(m.id, "terrim.hosts")
+    assert_eq(m.abi, 1)
+    assert_eq(m.entry_symbol, "terrim_plugin_query")
+
+    // Reject incompatible ABI, unknown capability, separate-process mode in v1 in-process loader, bad symbol
+    let (_, ok_abi2) = parse_plugin_manifest_json("{\"id\":\"terrim.hosts\",\"abi\":2,\"mode\":\"in-process\",\"required\":[\"host-directory\"],\"entry\":\"terrim_plugin_query\"}")
+    assert(!ok_abi2)
+    let (_, ok_cap) = parse_plugin_manifest_json("{\"id\":\"terrim.hosts\",\"abi\":1,\"mode\":\"in-process\",\"required\":[\"raw-pty\"],\"entry\":\"terrim_plugin_query\"}")
+    assert(!ok_cap)
+    let (_, ok_mode) = parse_plugin_manifest_json("{\"id\":\"terrim.hosts\",\"abi\":1,\"mode\":\"separate-process\",\"required\":[\"host-directory\"],\"entry\":\"terrim_plugin_query\"}")
+    assert(!ok_mode)
+    let (_, ok_sym) = parse_plugin_manifest_json("{\"id\":\"terrim.hosts\",\"abi\":1,\"mode\":\"in-process\",\"required\":[\"host-directory\"],\"entry\":\"9bad_sym\"}")
+    assert(!ok_sym)
+
+    // Reject duplicate aliases in LIST_HOSTS output
+    let (dup_hosts, ok_dup) = parse_and_validate_host_directory_json("[{\"alias\":\"a\"},{\"alias\":\"a\"}]")
+    assert(!ok_dup)
+    dup_hosts.destroy()
+}
+
+@io
+pub fn main() -> void {
+    let args = current_args()
+    let mut good_lib = ""
+    let mut bad_abi_lib = ""
+    let mut init_fail_lib = ""
+    let mut ai: i64 = 0
+    while ai < args.len() {
+        let a = args.get(ai) ?? { "" }
+        if starts_with(a, "--good-lib=") {
+            good_lib = byte_slice(a, 11, byte_len(a))
+        } else if starts_with(a, "--bad-abi-lib=") {
+            bad_abi_lib = byte_slice(a, 14, byte_len(a))
+        } else if starts_with(a, "--init-fail-lib=") {
+            init_fail_lib = byte_slice(a, 16, byte_len(a))
+        }
+        ai = ai + 1
+    }
+    args.destroy()
+
+    test_manifest_and_host_json_validation()
+    assert(byte_len(good_lib) > 0 && byte_len(bad_abi_lib) > 0 && byte_len(init_fail_lib) > 0)
+
+    let (manifest_hosts, ok_mh) = parse_plugin_manifest_json(
+        "{\"id\":\"terrim.hosts\",\"abi\":1,\"mode\":\"in-process\",\"required\":[\"host-directory\"],\"entry\":\"terrim_plugin_query\"}"
+    )
+    assert(ok_mh)
+
+    // 1. Safe-Mode Startup Verification: forces Disabled, 0 scans, 0 loads!
+    let t_safe0 = pal_monotonic_now_ns()
+    let mut safe_reg = PluginLoaderRegistry.create(true)
+    let (reg_safe_ok, _) = safe_reg.register_manifest(manifest_hosts, PluginHostSettings {
+        enabled: true, trusted: true, library_path: good_lib, allowed_capabilities: CAP_HOST_DIRECTORY,
+    }, None)
+    assert(reg_safe_ok)
+    assert(safe_reg.get_plugin_state("terrim.hosts") == Some(PluginLifecycleState.Disabled))
+    assert(safe_reg.open_on_first_use("terrim.hosts") == PluginLifecycleState.Disabled)
+    assert_eq(safe_reg.loaded_library_count(), 0)
+    assert_eq(safe_reg.total_dynlib_opens, 0)
+    assert_eq(safe_reg.total_directory_scans, 0)
+    assert_eq(safe_reg.total_background_polls, 0)
+    let safe_boot_ns = pal_monotonic_now_ns() - t_safe0
+    safe_reg.destroy()
+
+    // 2. Disabled Baseline Cold-Start Measurement (0 scans, 0 polls, 0 dlopen, 0 /proc/self/maps hits)
+    let t_dis0 = pal_monotonic_now_ns()
+    let mut dis_reg = PluginLoaderRegistry.create(false)
+    let (ok_dis, _) = dis_reg.register_manifest(manifest_hosts, PluginHostSettings {
+        enabled: false, trusted: true, library_path: good_lib, allowed_capabilities: CAP_HOST_DIRECTORY,
+    }, None)
+    let disabled_boot_ns = pal_monotonic_now_ns() - t_dis0
+    assert(ok_dis)
+    assert(dis_reg.get_plugin_state("terrim.hosts") == Some(PluginLifecycleState.Disabled))
+    assert_eq(dis_reg.loaded_library_count(), 0)
+    assert_eq(count_proc_maps_matching("libhosts_good"), 0)
+    dis_reg.destroy()
+
+    // 3. Enabled & Registered Cold-Start (State == Available, STILL 0 libraries loaded before first feature open!)
+    let t_avail0 = pal_monotonic_now_ns()
+    let mut reg = PluginLoaderRegistry.create(false)
+    let (ok_av, _) = reg.register_manifest(manifest_hosts, PluginHostSettings {
+        enabled: true, trusted: true, library_path: good_lib, allowed_capabilities: CAP_HOST_DIRECTORY,
+    }, None)
+    let available_boot_ns = pal_monotonic_now_ns() - t_avail0
+    assert(ok_av)
+    assert(reg.get_plugin_state("terrim.hosts") == Some(PluginLifecycleState.Available))
+    assert_eq(reg.loaded_library_count(), 0)
+    assert_eq(reg.total_dynlib_opens, 0)
+    assert_eq(reg.total_directory_scans, 0)
+    assert_eq(reg.total_background_polls, 0)
+    assert_eq(count_proc_maps_matching("libhosts_good"), 0)
+
+    // Duplicate registration rejected
+    let (dup_ok, dup_reason) = reg.register_manifest(manifest_hosts, PluginHostSettings {
+        enabled: true, trusted: true, library_path: good_lib, allowed_capabilities: CAP_HOST_DIRECTORY,
+    }, None)
+    assert(!dup_ok && dup_reason == PluginFailureKind.DuplicateId)
+
+    // 4. Concurrent First-Open Coalescing (`Available -> Loading` across 8 concurrent callers -> 1 `finish_lazy_open` -> `Ready`)
+    let t_open0 = pal_monotonic_now_ns()
+    let (st_l0, gen0, leader0) = reg.begin_lazy_open("terrim.hosts")
+    assert(leader0 && st_l0 == PluginLifecycleState.Loading && gen0 > 0)
+    let mut cw: u32 = 0
+    while cw < 7 {
+        let (st_c, gen_c, leader_c) = reg.begin_lazy_open("terrim.hosts")
+        assert(!leader_c && st_c == PluginLifecycleState.Loading && gen_c == gen0)
+        cw = cw + 1
+    }
+    assert_eq(reg.total_coalesced_requests, 7)
+    let ready_st = reg.finish_lazy_open("terrim.hosts")
+    let first_open_ns = pal_monotonic_now_ns() - t_open0
+    assert(ready_st == PluginLifecycleState.Ready)
+    assert_eq(reg.loaded_library_count(), 1)
+    assert_eq(reg.total_dynlib_opens, 1)
+    assert_eq(count_proc_maps_matching("libhosts_good"), 1)
+
+    // Also race 4 real OS threads calling `open_on_first_use` + measure repeated open latency
+    let reg_box = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[PluginLoaderRegistry]()))
+    let arg0 = kova_pty_pal_calloc(4, builtin.bitcast[usize](sizeof[ThreadRaceArgC]()))
+    let thr_handles = kova_pty_pal_calloc(4, 8)
+    assert(reg_box != 0 && arg0 != 0 && thr_handles != 0)
+    unsafe { ptr_store[PluginLoaderRegistry](builtin.bitcast[i64](reg_box), 0, reg) }
+    let mut ti: usize = 0
+    while ti < 4 {
+        let ap = arg0.wrapping_add(ti * builtin.bitcast[usize](sizeof[ThreadRaceArgC]()))
+        unsafe { ptr_store[ThreadRaceArgC](builtin.bitcast[i64](ap), 0, ThreadRaceArgC { reg_ptr: reg_box, ready_hits: 0 }) }
+        let tp = thr_handles.wrapping_add(ti * 8)
+        assert(unsafe { keel_os_thread_start(tp, concurrent_open_worker, ap) })
+        ti = ti + 1
+    }
+    ti = 0
+    while ti < 4 {
+        let thr_val = unsafe { ptr_load[usize](builtin.bitcast[i64](thr_handles), builtin.bitcast[i64](ti)) }
+        unsafe { keel_os_thread_join(thr_val) }
+        ti = ti + 1
+    }
+    reg = unsafe { ptr_load[PluginLoaderRegistry](builtin.bitcast[i64](reg_box), 0) }
+    kova_pty_pal_free(thr_handles)
+    kova_pty_pal_free(arg0)
+    kova_pty_pal_free(reg_box)
+
+    let t_rep0 = pal_monotonic_now_ns()
+    assert(reg.open_on_first_use("terrim.hosts") == PluginLifecycleState.Ready)
+    let repeated_open_ns = pal_monotonic_now_ns() - t_rep0
+    assert_eq(reg.total_dynlib_opens, 1)
+    assert_eq(reg.loaded_library_count(), 1)
+
+    // 5. Subscribe, Submit Request #1 (PENDING -> Cancel), Submit Request #2 (PENDING -> Ready JSON)
+    let sub_id = reg.subscribe_results("terrim.hosts")
+    assert(sub_id > 0)
+
+    // Request #1: first poll returns TERRIM_PENDING (C provider becomes ready after 1st poll), cancel immediately!
+    let (req1, rc1, dec1) = reg.submit_request("terrim.hosts", TERRIM_OP_LIST_HOSTS, 0, 0, 100, 500)
+    assert(rc1 == TERRIM_OK && dec1 == Decision.Accepted && req1 == 1)
+    let p1 = reg.poll_active_request("terrim.hosts", 105, 4096)
+    assert_eq(p1.status, TERRIM_PENDING)
+    p1.hosts.destroy()
+
+    let (canc_rc, canc_dec) = reg.cancel_active_request("terrim.hosts", gen0, req1, 106)
+    assert_eq(canc_rc, TERRIM_OK)
+    assert(canc_dec == Decision.Cancelled)
+    let sub_after_cancel = reg.get_subscription(sub_id) ?? { assert(false); return }
+    assert_eq(sub_after_cancel.delivered_count, 0)
+
+    // Request #2: succeeds across 2 polls (1st PENDING, 2nd OK with validated JSON hosts)
+    let (req2, rc2, dec2) = reg.submit_request("terrim.hosts", TERRIM_OP_LIST_HOSTS, 0, 0, 200, 500)
+    assert(rc2 == TERRIM_OK && dec2 == Decision.Accepted && req2 == 2)
+    let p2_pend = reg.poll_active_request("terrim.hosts", 205, 4096)
+    assert_eq(p2_pend.status, TERRIM_PENDING)
+    p2_pend.hosts.destroy()
+
+    let p2_ok = reg.poll_active_request("terrim.hosts", 210, 4096)
+    assert_eq(p2_ok.status, TERRIM_OK)
+    assert_eq(p2_ok.hosts.len(), 2)
+    let h0 = p2_ok.hosts.get(0) ?? { assert(false); return }
+    let h1 = p2_ok.hosts.get(1) ?? { assert(false); return }
+    assert_eq(h0.alias, "prod-1")
+    assert_eq(h1.alias, "staging-1")
+    p2_ok.hosts.destroy()
+
+    let sub_after_ok = reg.get_subscription(sub_id) ?? { assert(false); return }
+    assert(sub_after_ok.connected)
+    assert_eq(sub_after_ok.delivered_count, 1)
+
+    // 6. Isolated Failure Modes: Missing Library, ABI Incompatible, and Open Init Failure!
+    let (m_miss, _) = parse_plugin_manifest_json("{\"id\":\"terrim.missing\",\"abi\":1,\"mode\":\"in-process\",\"required\":[\"host-directory\"],\"entry\":\"terrim_plugin_query\"}")
+    let (m_bad_abi, _) = parse_plugin_manifest_json("{\"id\":\"terrim.bad_abi\",\"abi\":1,\"mode\":\"in-process\",\"required\":[\"host-directory\"],\"entry\":\"terrim_plugin_query\"}")
+    let (m_init_fail, _) = parse_plugin_manifest_json("{\"id\":\"terrim.init_fail\",\"abi\":1,\"mode\":\"in-process\",\"required\":[\"host-directory\"],\"entry\":\"terrim_plugin_query\"}")
+
+    let _ = reg.register_manifest(m_miss, PluginHostSettings {
+        enabled: true, trusted: true, library_path: "/nonexistent/terrim_missing_v1.so", allowed_capabilities: CAP_HOST_DIRECTORY,
+    }, None)
+    let _ = reg.register_manifest(m_bad_abi, PluginHostSettings {
+        enabled: true, trusted: true, library_path: bad_abi_lib, allowed_capabilities: CAP_HOST_DIRECTORY,
+    }, None)
+    let _ = reg.register_manifest(m_init_fail, PluginHostSettings {
+        enabled: true, trusted: true, library_path: init_fail_lib, allowed_capabilities: CAP_HOST_DIRECTORY,
+    }, None)
+
+    assert(reg.open_on_first_use("terrim.missing") == PluginLifecycleState.Failed)
+    assert(reg.get_plugin_failure("terrim.missing") == Some(PluginFailureKind.MissingLibrary))
+
+    assert(reg.open_on_first_use("terrim.bad_abi") == PluginLifecycleState.Failed)
+    assert(reg.get_plugin_failure("terrim.bad_abi") == Some(PluginFailureKind.AbiIncompatible))
+
+    assert(reg.open_on_first_use("terrim.init_fail") == PluginLifecycleState.Failed)
+    assert(reg.get_plugin_failure("terrim.init_fail") == Some(PluginFailureKind.OpenInitFailed))
+
+    // Healthy `terrim.hosts` remains `Ready` despite sibling plugin load/init failures!
+    assert(reg.get_plugin_state("terrim.hosts") == Some(PluginLifecycleState.Ready))
+
+    // 7. Scope Stop / Disable for Restart: Disconnects Subscriptions, Rejects Late Results, Retains Library Handle!
+    let persistence = PluginRestartPersistence.create()
+    let (stopped_ok, pers_after_opt) = reg.stop_plugin_scope("terrim.hosts", true, Some(persistence))
+    assert(stopped_ok)
+    let pers_after = pers_after_opt ?? { PluginRestartPersistence.create() }
+
+    let sub_disconnected = reg.get_subscription(sub_id) ?? { assert(false); return }
+    assert(!sub_disconnected.connected)
+
+    // Late completion from old generation `gen0` MUST be rejected!
+    let late_dec = reg.accept_external_worker_envelope("terrim.hosts", gen0, req2, 300)
+    assert(late_dec == Decision.Stale)
+    assert_eq(reg.total_late_results_rejected, 1)
+
+    // V1 retains library image until process exit (no dlclose hot unload)!
+    assert_eq(count_proc_maps_matching("libhosts_good"), 1)
+    assert_eq(reg.loaded_library_count(), 3) // good_lib + bad_abi_lib + init_fail_lib retained
+    reg.destroy()
+
+    // 8. Simulated Restart With Persisted Disable -> Boots into Disabled with 0 loads!
+    let mut restart_reg = PluginLoaderRegistry.create(false)
+    let (ok_rest, _) = restart_reg.register_manifest(manifest_hosts, PluginHostSettings {
+        enabled: true, trusted: true, library_path: good_lib, allowed_capabilities: CAP_HOST_DIRECTORY,
+    }, Some(pers_after))
+    assert(ok_rest)
+    assert(restart_reg.get_plugin_state("terrim.hosts") == Some(PluginLifecycleState.Disabled))
+    assert(restart_reg.open_on_first_use("terrim.hosts") == PluginLifecycleState.Disabled)
+    assert_eq(restart_reg.loaded_library_count(), 0)
+    assert_eq(restart_reg.total_dynlib_opens, 0)
+    restart_reg.destroy()
+
+    println("TERMINA-41 METRICS: safe_boot_ns=" + fmt_u64(safe_boot_ns) +
+        " disabled_boot_ns=" + fmt_u64(disabled_boot_ns) +
+        " available_boot_ns=" + fmt_u64(available_boot_ns) +
+        " first_open_ns=" + fmt_u64(first_open_ns) +
+        " repeated_open_ns=" + fmt_u64(repeated_open_ns) +
+        " disabled_libs=0 available_libs=0 first_open_libs=1")
+    println("TERMINA-41: manifest registry, lazy first-use dlopen, coalescing, cancel, failure isolation, scope stop & restart-disable PASS")
+}
