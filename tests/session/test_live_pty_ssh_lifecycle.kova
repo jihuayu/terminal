@@ -1,0 +1,475 @@
+//! TERMINA-40 End-to-End Verification: Public Desktop Entry, Live Local PTY + Controlled SSH
+//! Process Double + KMUX Persistent Lifecycle, Focus Lease Fencing, Per-View Scrollback Anchor,
+//! Distinct Close Semantics & Single-vs-Dual Session Overhead Benchmark.
+
+package tests.session.test_live_pty_ssh_lifecycle
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_at, byte_len}
+import x.terminal.core.remote_ssh_broker.{SshLaunchSpec}
+import x.terminal.mux.kmux_protocol.{KMUX_MSG_ATTACH_REQ, KMUX_MSG_DETACH_REQ}
+import x.terminal.pal.pal_core.{pal_monotonic_now_ns, pal_sleep_ms}
+import x.terminal.session.session.{Transport}
+import x.terminal.session.session_manager.{
+    CloseActionOutcome, SessionConnectionState, SessionEvidenceCategory,
+    SessionKind, SessionManager, ViewId,
+}
+import x.terminal.workbench.split_tabs_workbench.{DockSessionWorkbench}
+import x.ui.{PrimitiveKind, ReactiveGraph, WriteCtx}
+import x.ui.workbench.dock_model.{DockAxis, DockNavKey, DockRect}
+
+fn contains_sub(haystack: String, needle: String) -> bool {
+    let hlen = byte_len(haystack)
+    let nlen = byte_len(needle)
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    let mut pos: i64 = 0
+    while pos + nlen <= hlen {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < nlen {
+            if byte_at(haystack, pos + k) != byte_at(needle, k) {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if ok { return true }
+        pos = pos + 1
+    }
+    return false
+}
+
+@io
+fn pump_until_view_contains(
+    wb: DockSessionWorkbench,
+    vid: ViewId,
+    needle: String,
+    max_iters: u32,
+) -> bool {
+    let mut i: u32 = 0
+    while i < max_iters {
+        let _ = wb.pump_all(65536)
+        if wb.sessions.view_visible_contains(vid, needle) {
+            return true
+        }
+        pal_sleep_ms(10)
+        i = i + 1
+    }
+    return false
+}
+
+@io
+fn test_negative_ssh_option_injection_and_wrong_close_kind() -> void {
+    let wb = DockSessionWorkbench.create(DockAxis.Horizontal, 0.5)
+    let empty_args = Vec[String].new()
+
+    // 1. Negative test: OpenSSH option injection `-oProxyCommand=id` MUST be blocked pre-spawn!
+    let bad_res = wb.open_plain_ssh_in_slot(
+        2,
+        2,
+        "InjectedSSH",
+        SshLaunchSpec { host: "-oProxyCommand=id", user: "root" },
+        "/bin/sh",
+        empty_args,
+        80,
+        24,
+    )
+    assert(bad_res.is_err())
+    assert(wb.evidence_ledger().controlled_ssh_double_sessions == 0)
+    assert(wb.evidence_ledger().real_system_ssh_sessions == 0)
+    empty_args.destroy()
+
+    // 2. Negative test: `detach_mux` on a LocalPty MUST return `RejectedWrongSessionKind`
+    let sh_args = Vec[String].new()
+    sh_args.push("-c")
+    sh_args.push("sleep 1")
+    let (loc_sid, loc_vid, _) = wb.open_local_pty_in_slot(1, 1, "Local", "/bin/sh", sh_args, 80, 24) catch {
+        sh_args.destroy()
+        wb.destroy()
+        assert(false)
+        return
+    }
+    sh_args.destroy()
+    let wrong_detach = wb.detach_mux_session(1, loc_vid, loc_sid)
+    assert(wrong_detach == CloseActionOutcome.RejectedWrongSessionKind)
+
+    let term = wb.terminate_session_process(loc_vid, loc_sid)
+    assert(term == CloseActionOutcome.ProcessTerminatedWithFinalDrain)
+    wb.destroy()
+}
+
+@io
+fn test_side_by_side_local_pty_and_plain_ssh_focus_sash_drag_and_scroll_anchor(write: WriteCtx) -> void {
+    let _ = write
+    let wb = DockSessionWorkbench.create(DockAxis.Horizontal, 0.5)
+
+    // Slot 1: Live Local POSIX PTY interactive loop
+    let loc_args = Vec[String].new()
+    loc_args.push("-c")
+    loc_args.push(
+        "stty -echo 2>/dev/null || true; printf 'LOCAL_BOOT_READY\\n'; " +
+        "while IFS= read -r line; do " +
+        "if [ \"$line\" = \"BURST40\" ]; then i=1; while [ $i -le 40 ]; do printf 'HIST_LINE_%02d\\n' $i; i=$((i+1)); done; " +
+        "elif [ \"$line\" = \"BURST6\" ]; then i=41; while [ $i -le 46 ]; do printf 'HIST_LINE_%02d\\n' $i; i=$((i+1)); done; " +
+        "elif [ \"$line\" = \"QUIT\" ]; then printf 'LOCAL_CLEAN_BYE\\n'; exit 0; " +
+        "else printf 'LOCAL_ACK:%s\\n' \"$line\"; fi; done"
+    )
+    let (loc_sid, loc_vid, lease_local_1) = wb.open_local_pty_in_slot(
+        1, 1, "LocalShell", "/bin/sh", loc_args, 60, 16,
+    ) catch {
+        loc_args.destroy()
+        wb.destroy()
+        assert(false)
+        return
+    }
+    loc_args.destroy()
+
+    // Slot 2: Controlled Local SSH Process Double over real OS PTY
+    let ssh_args = Vec[String].new()
+    ssh_args.push("-c")
+    ssh_args.push(
+        "stty -echo 2>/dev/null || true; printf 'SSH-2.0-TerrimControlledDouble dev@prod-edge-01\\n'; " +
+        "while IFS= read -r cmd; do " +
+        "if [ \"$cmd\" = \"DROP255\" ]; then printf 'SSH_FINAL_TAIL_BEFORE_DROP\\n'; exit 255; " +
+        "else printf 'SSH_REMOTE_ACK:%s\\n' \"$cmd\"; fi; done"
+    )
+    let (ssh_sid, ssh_vid, lease_ssh_1) = wb.open_plain_ssh_in_slot(
+        2,
+        2,
+        "ProdEdgeSSH",
+        SshLaunchSpec { host: "prod-edge-01", user: "dev", port: 2222 },
+        "/bin/sh",
+        ssh_args,
+        60,
+        16,
+    ) catch {
+        ssh_args.destroy()
+        wb.destroy()
+        assert(false)
+        return
+    }
+    ssh_args.destroy()
+
+    assert(pump_until_view_contains(wb, loc_vid, "LOCAL_BOOT_READY", 150))
+    assert(pump_until_view_contains(wb, ssh_vid, "SSH-2.0-TerrimControlledDouble", 150))
+
+    let loc_info = wb.sessions.get_session_info(loc_sid) ?? { assert(false); wb.destroy(); return }
+    let ssh_info = wb.sessions.get_session_info(ssh_sid) ?? { assert(false); wb.destroy(); return }
+    assert(loc_info.kind == SessionKind.LocalPty)
+    assert(loc_info.evidence == SessionEvidenceCategory.LiveLocalOsPty)
+    assert(loc_info.state == SessionConnectionState.Connected)
+    assert(ssh_info.kind == SessionKind.PlainSsh)
+    assert(ssh_info.evidence == SessionEvidenceCategory.ControlledLocalSshProcessDouble)
+    assert(ssh_info.state == SessionConnectionState.Connected)
+    assert(contains_sub(wb.sessions.format_session_status_badge(loc_sid), "本地 PTY · 已连接"))
+    assert(contains_sub(wb.sessions.format_session_status_badge(ssh_sid), "普通 SSH dev@prod-edge-01 · 已连接"))
+
+    // Verify public DockArea UI composition mounts cleanly
+    let dock_node = wb.render_dock_ui()
+    assert(dock_node.kind != PrimitiveKind.Canvas)
+
+    // Stale `lease_local_1` from before opening Slot 2 MUST be rejected!
+    assert(!wb.sessions.write_input_with_lease(lease_local_1, "STALE_LOCAL_WRITE\n"))
+    assert(wb.evidence_ledger().late_inputs_rejected == 1)
+
+    // Active SSH lease writes exclusively to SSH session
+    assert(wb.sessions.write_input_with_lease(lease_ssh_1, "uname_check\n"))
+    assert(pump_until_view_contains(wb, ssh_vid, "SSH_REMOTE_ACK:uname_check", 150))
+    assert(!wb.sessions.view_visible_contains(loc_vid, "uname_check"))
+
+    // Navigate split focus back to Slot 1 (`DockNavKey.NextSplit`) -> `lease_ssh_1` becomes stale immediately!
+    let lease_local_2 = wb.navigate_and_focus(DockNavKey.NextSplit) catch {
+        assert(false)
+        wb.destroy()
+        return
+    }
+    assert(lease_local_2.session_id == loc_sid && lease_local_2.manager_focus_epoch > lease_ssh_1.manager_focus_epoch)
+    assert(!wb.sessions.write_input_with_lease(lease_ssh_1, "LATE_SSH_AFTER_SWITCH\n"))
+    assert(wb.evidence_ledger().late_inputs_rejected == 2)
+
+    assert(wb.sessions.write_input_with_lease(lease_local_2, "hello_local\n"))
+    assert(pump_until_view_contains(wb, loc_vid, "LOCAL_ACK:hello_local", 150))
+    assert(!wb.sessions.view_visible_contains(ssh_vid, "hello_local"))
+
+    // Sash drag resize updates split geometry and propagates leased PTY/VT grid dimensions
+    let (c1, r1, c2, r2) = wb.drag_sash_and_resize(
+        480.0,
+        624.0,
+        960.0,
+        DockRect { x: 0.0, y: 0.0, w: 960.0, h: 400.0 },
+        8.0,
+        18.0,
+        4.0,
+    )
+    assert(c1 > c2 && r1 == r2 && c1 > 60 && c2 > 20)
+    let loc_resized = wb.sessions.get_session_info(loc_sid) ?? { assert(false); wb.destroy(); return }
+    assert(loc_resized.cols == c1 && loc_resized.rows == r1)
+
+    // Scrollback anchor preservation + read-only mirror view reuse on same `loc_sid`
+    assert(wb.sessions.write_input_with_lease(lease_local_2, "BURST40\n"))
+    assert(pump_until_view_contains(wb, loc_vid, "HIST_LINE_40", 150))
+    assert(wb.sessions.scroll_view_history(loc_vid, 10))
+    let pinned_top_line = wb.sessions.extract_view_visible_row_utf8(loc_vid, 0)
+    assert(contains_sub(pinned_top_line, "HIST_LINE_"))
+
+    // Open a read-only mirror view on `loc_sid`: mirror stays at live bottom and denies writes
+    let (mirror_vid, mirror_lease) = wb.attach_mirror_or_reopen_in_slot(
+        2, 3, loc_sid, 0, true, "LocalMirror", c2, r2,
+    ) catch {
+        assert(false)
+        wb.destroy()
+        return
+    }
+    assert(!wb.sessions.write_input_with_lease(mirror_lease, "MIRROR_DENIED\n"))
+    assert(wb.evidence_ledger().readonly_inputs_rejected == 1)
+    let mirror_view = wb.sessions.get_view(mirror_vid) ?? { assert(false); wb.destroy(); return }
+    assert(mirror_view.scroll_anchor.follow_bottom && mirror_view.scroll_anchor.scroll_offset_lines == 0)
+
+    // Re-focus Slot 1 and emit 6 more lines (`BURST6`): `loc_vid` MUST keep `pinned_top_line` at row 0!
+    let lease_local_3 = wb.focus_slot(1) catch { assert(false); wb.destroy(); return }
+    assert(wb.sessions.write_input_with_lease(lease_local_3, "BURST6\n"))
+    assert(pump_until_view_contains(wb, mirror_vid, "HIST_LINE_46", 150))
+    let after_burst_top = wb.sessions.extract_view_visible_row_utf8(loc_vid, 0)
+    assert(after_burst_top == pinned_top_line)
+    let loc_view_after = wb.sessions.get_view(loc_vid) ?? { assert(false); wb.destroy(); return }
+    assert(loc_view_after.scroll_anchor.scroll_offset_lines == 16)
+
+    // Close view (`close_view_only` with host veto first, then allow) & reopen/reuse view without killing session!
+    assert(wb.close_view_only(1, loc_vid, true) == CloseActionOutcome.NotFound)
+    assert(wb.close_view_only(1, loc_vid, false) == CloseActionOutcome.ViewClosedSessionKeptAlive)
+    let loc_alive = wb.sessions.get_session_info(loc_sid) ?? { assert(false); wb.destroy(); return }
+    assert(loc_alive.state == SessionConnectionState.Connected)
+
+    let (reopened_vid, _) = wb.attach_mirror_or_reopen_in_slot(
+        1, 4, loc_sid, loc_vid, false, "LocalReopened", c1, r1,
+    ) catch {
+        assert(false)
+        wb.destroy()
+        return
+    }
+    assert(reopened_vid == loc_vid && wb.evidence_ledger().view_reuses == 1)
+    assert(wb.sessions.extract_view_visible_row_utf8(reopened_vid, 0) == pinned_top_line)
+
+    // Drag content across slots without destroying session
+    let _ = wb.close_view_only(2, mirror_vid, false)
+    let dragged_lease = wb.drag_move_view_between_slots(1, 2, reopened_vid) catch {
+        assert(false)
+        wb.destroy()
+        return
+    }
+    assert(dragged_lease.session_id == loc_sid)
+
+    // Plain SSH disconnect (`exit 255`) drains final trailing line AND transitions explicitly to `Disconnected`!
+    let _ = wb.dock.mount_in_slot(2, ssh_vid)
+    let ssh_focus = wb.sessions.focus_pane(2) catch { assert(false); wb.destroy(); return }
+    assert(wb.sessions.write_input_with_lease(ssh_focus, "DROP255\n"))
+    assert(pump_until_view_contains(wb, ssh_vid, "SSH_FINAL_TAIL_BEFORE_DROP", 150))
+    let mut wait_disc: u32 = 0
+    while wait_disc < 100 {
+        let _ = wb.pump_all(65536)
+        if let Some(info) = wb.sessions.get_session_info(ssh_sid) {
+            if info.state == SessionConnectionState.Disconnected {
+                break
+            }
+        }
+        pal_sleep_ms(10)
+        wait_disc = wait_disc + 1
+    }
+    let ssh_disc = wb.sessions.get_session_info(ssh_sid) ?? { assert(false); wb.destroy(); return }
+    assert(ssh_disc.state == SessionConnectionState.Disconnected && ssh_disc.exit_code == 255 && ssh_disc.final_output_drained)
+    assert(contains_sub(wb.sessions.format_session_status_badge(ssh_sid), "已断线"))
+
+    let _ = wb.terminate_session_process(reopened_vid, loc_sid)
+    wb.destroy()
+}
+
+@io
+fn test_kmux_persistent_detach_reattach_and_exit_final_output_drain() -> void {
+    let wb = DockSessionWorkbench.create(DockAxis.Horizontal, 0.5)
+
+    // 1. KMUX persistent session: `detach_mux_session` preserves live background session; `reattach_mux_in_slot` resumes it!
+    let mux_args = Vec[String].new()
+    mux_args.push("-c")
+    mux_args.push(
+        "stty -echo 2>/dev/null || true; printf 'KMUX_READY_PANE7\\n'; " +
+        "while IFS= read -r m; do " +
+        "if [ \"$m\" = \"BG_WORK\" ]; then sleep 0.05; printf 'KMUX_SURVIVED_DETACH_OK\\n'; " +
+        "else printf 'KMUX_ECHO:%s\\n' \"$m\"; fi; done"
+    )
+    let (mux_sid, mux_vid, mux_lease) = wb.open_kmux_in_slot(
+        1, 1, "KmuxPersist", "/tmp/kmux-termina40.sock", 7, "/bin/sh", mux_args, 80, 20,
+    ) catch {
+        mux_args.destroy()
+        wb.destroy()
+        assert(false)
+        return
+    }
+    mux_args.destroy()
+    assert(pump_until_view_contains(wb, mux_vid, "KMUX_READY_PANE7", 150))
+
+    assert(wb.sessions.write_input_with_lease(mux_lease, "BG_WORK\n"))
+    let det_out = wb.detach_mux_session(1, mux_vid, mux_sid)
+    assert(det_out == CloseActionOutcome.MuxClientDetachedSessionPreserved)
+    let det_info = wb.sessions.get_session_info(mux_sid) ?? { assert(false); wb.destroy(); return }
+    assert(det_info.kind == SessionKind.MuxPersistent)
+    assert(det_info.evidence == SessionEvidenceCategory.RealKmuxDaemonProtocol)
+    assert(det_info.state == SessionConnectionState.DetachedMux)
+    assert(det_info.last_kmux_msg_type == KMUX_MSG_DETACH_REQ)
+    assert(det_info.open_view_count == 0)
+    assert(contains_sub(wb.sessions.format_session_status_badge(mux_sid), "已分离(后台存活)"))
+
+    pal_sleep_ms(80)
+    let (reatt_vid, _) = wb.reattach_mux_in_slot(1, 5, mux_sid, "KmuxReattached", 80, 20) catch {
+        assert(false)
+        wb.destroy()
+        return
+    }
+    assert(pump_until_view_contains(wb, reatt_vid, "KMUX_SURVIVED_DETACH_OK", 150))
+    let reatt_info = wb.sessions.get_session_info(mux_sid) ?? { assert(false); wb.destroy(); return }
+    assert(reatt_info.state == SessionConnectionState.Connected)
+    assert(reatt_info.last_kmux_msg_type == KMUX_MSG_ATTACH_REQ)
+    assert(wb.evidence_ledger().mux_detaches == 1 && wb.evidence_ledger().mux_reattaches == 1)
+
+    // 2. Child immediate burst + exit(7): verify final trailing output is drained completely before `Exited(7)`
+    let burst_args = Vec[String].new()
+    burst_args.push("-c")
+    burst_args.push("printf 'BURST_HEAD_1\\nBURST_FINAL_TAIL_EXIT7\\n'; exit 7")
+    let (exit_sid, exit_vid, _) = wb.open_local_pty_in_slot(2, 6, "ShortJob", "/bin/sh", burst_args, 80, 20) catch {
+        burst_args.destroy()
+        wb.destroy()
+        assert(false)
+        return
+    }
+    burst_args.destroy()
+    assert(pump_until_view_contains(wb, exit_vid, "BURST_FINAL_TAIL_EXIT7", 150))
+    let mut tries: u32 = 0
+    while tries < 100 {
+        let _ = wb.pump_all(65536)
+        if let Some(inf) = wb.sessions.get_session_info(exit_sid) {
+            if inf.state == SessionConnectionState.Exited {
+                break
+            }
+        }
+        pal_sleep_ms(10)
+        tries = tries + 1
+    }
+    let exit_info = wb.sessions.get_session_info(exit_sid) ?? { assert(false); wb.destroy(); return }
+    assert(exit_info.state == SessionConnectionState.Exited && exit_info.exit_code == 7 && exit_info.final_output_drained)
+
+    let _ = wb.terminate_session_process(reatt_vid, mux_sid)
+    wb.destroy()
+}
+
+@io
+fn noop_mem_read(_h: usize, _dst: usize, _cap: usize) -> i64 { return 0 }
+@io
+fn noop_mem_write(_h: usize, _src: usize, len: usize) -> i64 { return builtin.lossy_to[i64](len) }
+@io
+fn noop_mem_resize(_h: usize, _c: u16, _r: u16) -> bool { return true }
+@io
+fn noop_mem_poll(_h: usize, _out: usize) -> bool { return false }
+@io
+fn noop_mem_close(_h: usize) -> void {}
+
+@io
+fn benchmark_single_vs_dual_dock_pump_overhead() -> void {
+    let model_tr = Transport {
+        read_bytes: noop_mem_read,
+        write_bytes: noop_mem_write,
+        resize: noop_mem_resize,
+        poll_exit: noop_mem_poll,
+        close: noop_mem_close,
+    }
+
+    let single_mgr = SessionManager.create()
+    let s1 = single_mgr.spawn_custom_transport_session(
+        SessionKind.LocalPty,
+        SessionEvidenceCategory.InMemoryModelTransport,
+        SessionConnectionState.Connected,
+        "SingleBaseline",
+        "",
+        "",
+        0,
+        model_tr,
+        1,
+        120,
+        36,
+        65536,
+    ) catch { assert(false); single_mgr.destroy(); return }
+    assert(single_mgr.open_view_for_session(s1, 1, 120, 36, false).is_ok())
+    let t0 = pal_monotonic_now_ns()
+    let mut i: u32 = 0
+    while i < 2000 {
+        let _ = single_mgr.pump_all(65536)
+        i = i + 1
+    }
+    let single_ns = pal_monotonic_now_ns() - t0
+    single_mgr.destroy()
+
+    let dual_mgr = SessionManager.create()
+    let d1 = dual_mgr.spawn_custom_transport_session(
+        SessionKind.LocalPty,
+        SessionEvidenceCategory.InMemoryModelTransport,
+        SessionConnectionState.Connected,
+        "DualLocal",
+        "",
+        "",
+        0,
+        model_tr,
+        1,
+        60,
+        36,
+        65536,
+    ) catch { assert(false); dual_mgr.destroy(); return }
+    let d2 = dual_mgr.spawn_custom_transport_session(
+        SessionKind.PlainSsh,
+        SessionEvidenceCategory.InMemoryModelTransport,
+        SessionConnectionState.Connected,
+        "DualSsh",
+        "dev@prod-edge-01",
+        "",
+        0,
+        model_tr,
+        2,
+        60,
+        36,
+        65536,
+    ) catch { assert(false); dual_mgr.destroy(); return }
+    assert(dual_mgr.open_view_for_session(d1, 1, 60, 36, false).is_ok())
+    assert(dual_mgr.open_view_for_session(d2, 2, 60, 36, false).is_ok())
+    let t1 = pal_monotonic_now_ns()
+    let mut j: u32 = 0
+    while j < 2000 {
+        let _ = dual_mgr.pump_all(65536)
+        j = j + 1
+    }
+    let dual_ns = pal_monotonic_now_ns() - t1
+    assert(dual_mgr.evidence_ledger().simulated_model_sessions == 2)
+    dual_mgr.destroy()
+
+    println(
+        "  perf_compare (2000 pump ticks): single_total_us=" + fmt_u64(single_ns / 1000) +
+        " dual_total_us=" + fmt_u64(dual_ns / 1000) +
+        " single_per_tick_ns=" + fmt_u64(single_ns / 2000) +
+        " dual_per_tick_ns=" + fmt_u64(dual_ns / 2000)
+    )
+}
+
+@io
+fn main() {
+    println("[1/4] test_negative_ssh_option_injection_and_wrong_close_kind")
+    test_negative_ssh_option_injection_and_wrong_close_kind()
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| {
+        println("[2/4] test_side_by_side_local_pty_and_plain_ssh_focus_sash_drag_and_scroll_anchor")
+        test_side_by_side_local_pty_and_plain_ssh_focus_sash_drag_and_scroll_anchor(write)
+    })
+    graph.destroy()
+    println("[3/4] test_kmux_persistent_detach_reattach_and_exit_final_output_drain")
+    test_kmux_persistent_detach_reattach_and_exit_final_output_drain()
+    println("[4/4] benchmark_single_vs_dual_dock_pump_overhead")
+    benchmark_single_vs_dual_dock_pump_overhead()
+    println("test_live_pty_ssh_lifecycle (TERMINA-40): ALL PASS")
+}

@@ -12,7 +12,9 @@ package cmd.kova_terminal
 
 import std.collections.{SlotMap, Vec}
 import std.fmt.{fmt_u64}
-import std.text.{byte_at, byte_len}
+import std.text.{byte_at, byte_len, byte_slice}
+import x.terminal.core.remote_ssh_broker.{SshLaunchSpec}
+import x.terminal.session.session_manager.{SessionConnectionState}
 import x.terminal.core.pty_actor.{
     DEFAULT_COLORTERM_ENV, DEFAULT_PTY_RING_CAPACITY_BYTES, DEFAULT_TERM_ENV,
     PTY_BACKEND_WINDOWS_CONPTY, ShellProbeHints, plan_shell_integration_injection,
@@ -38,7 +40,8 @@ import x.terminal.workbench.desktop_host_logic.{
     host_arg_cstr, host_cstr_eq_lit, host_cstr_len, host_parse_u32_cstr, plan_shell_argv,
     split_posix_path_candidates,
 }
-import x.terminal.workbench.split_tabs_workbench.{lookup_builtin_theme}
+import x.terminal.workbench.split_tabs_workbench.{DockSessionWorkbench, lookup_builtin_theme}
+import x.ui.workbench.dock_model.{DockAxis, DockRect}
 import x.ui.{PrimitiveKind, ReactiveGraph, WriteCtx}
 import x.ui.desktop.{Backend, WindowError}
 import x.ui.hybrid.{PresentClockSource}
@@ -366,6 +369,8 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     let mut font_size_u32: u32 = 0
     let mut auto_exit_ms: u32 = 0
     let mut disable_shell_integration = false
+    let mut ssh_target = ""
+    let mut ssh_double_cmd = ""
 
     let mut argi: i32 = 1
     while argi < argc {
@@ -415,6 +420,12 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
             auto_exit_ms = host_parse_u32_cstr(host_arg_cstr(argv, argi), 0)
         } else if arg_matches(a, "--no-shell-integration") {
             disable_shell_integration = true
+        } else if arg_matches(a, "--ssh") && (argi + 1) < argc {
+            argi = argi + 1
+            ssh_target = cstr_to_owned_string(host_arg_cstr(argv, argi))
+        } else if arg_matches(a, "--ssh-double-cmd") && (argi + 1) < argc {
+            argi = argi + 1
+            ssh_double_cmd = cstr_to_owned_string(host_arg_cstr(argv, argi))
         }
         argi = argi + 1
     }
@@ -441,6 +452,8 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
         println("  --screenshot <path>      Save rendered frame PNG")
         println("  --auto-exit-ms <ms>      Auto-exit after milliseconds")
         println("  --no-shell-integration   Disable zero-config shell integration")
+        println("  --ssh <user@host>        Open side-by-side local PTY + plain SSH Dock workbench")
+        println("  --ssh-double-cmd <cmd>   Run controlled local SSH process double over real OS PTY")
         return 0
     }
     if want_smoke {
@@ -548,24 +561,43 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     let app_rc_key = app_rc_slots.insert(1)
     let mut app_graph = ReactiveGraph.create()
     app_graph.with_write(|write: WriteCtx| {
-        let rc = run_app_session_with_write(
-            write,
-            desktop_env,
-            active_cfg,
-            cfg_path,
-            cfg_last_mtime_ns,
-            width_px,
-            height_px,
-            headless,
-            local_os,
-            backend_kind,
-            shell_override,
-            cmd_override,
-            send_input_line,
-            screenshot_path,
-            auto_exit_ms,
-            disable_shell_integration,
-        )
+        let rc = if byte_len(ssh_target) > 0 {
+            run_dual_dock_ssh_session_with_write(
+                write,
+                desktop_env,
+                active_cfg,
+                width_px,
+                height_px,
+                headless,
+                local_os,
+                backend_kind,
+                shell_override,
+                cmd_override,
+                ssh_target,
+                ssh_double_cmd,
+                send_input_line,
+                auto_exit_ms,
+            )
+        } else {
+            run_app_session_with_write(
+                write,
+                desktop_env,
+                active_cfg,
+                cfg_path,
+                cfg_last_mtime_ns,
+                width_px,
+                height_px,
+                headless,
+                local_os,
+                backend_kind,
+                shell_override,
+                cmd_override,
+                send_input_line,
+                screenshot_path,
+                auto_exit_ms,
+                disable_shell_integration,
+            )
+        }
         let _ = app_rc_slots.set(app_rc_key, rc)
     })
     app_graph.destroy()
@@ -911,6 +943,165 @@ fn run_app_session_with_write(
     }
     comp.close_and_destroy()
     return child_exit_code
+}
+
+
+fn parse_cli_ssh_target(raw: String) -> SshLaunchSpec {
+    let n = byte_len(raw)
+    if n == 0 || byte_at(raw, 0) == 45 {
+        return SshLaunchSpec { host: raw, user: "" }
+    }
+    let mut at_idx: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(raw, i) == 64 {
+            at_idx = i
+            break
+        }
+        i = i + 1
+    }
+    if at_idx > 0 && at_idx + 1 < n {
+        return SshLaunchSpec {
+            host: byte_slice(raw, at_idx + 1, n),
+            user: byte_slice(raw, 0, at_idx),
+        }
+    }
+    return SshLaunchSpec { host: raw, user: "" }
+}
+
+@io
+fn run_dual_dock_ssh_session_with_write(
+    write: WriteCtx,
+    desktop_env: NegotiatedDesktopEnvironment,
+    active_cfg: TerminalConfig,
+    width_px: u32,
+    height_px: u32,
+    headless: bool,
+    local_os: u32,
+    backend_kind: u32,
+    shell_override: String,
+    cmd_override: String,
+    ssh_target: String,
+    ssh_double_cmd: String,
+    send_input_line: String,
+    auto_exit_ms: u32,
+) -> i32 {
+    let comp = TerminalDesktopComposition.assemble(
+        write,
+        1,
+        desktop_env,
+        active_cfg,
+        width_px,
+        height_px,
+        1.0,
+        headless,
+    ) catch {
+        println("kova-terminal: failed to assemble public Kova UI desktop window")
+        return 1
+    }
+    let _ = comp.mount_root_view(1)
+    let (full_cols, full_rows) = comp.grid_dimensions()
+    let pane_cols: u32 = if full_cols > 24 { full_cols / 2 } else { 40 }
+    let pane_rows: u32 = if full_rows > 4 { full_rows } else { 20 }
+
+    let env_shell = pal_getenv_str("SHELL")
+    let shell_str = if byte_len(shell_override) > 0 {
+        shell_override
+    } else if local_os != OS_WIN32 && byte_len(env_shell) > 0 && probe_program(env_shell, local_os) {
+        env_shell
+    } else {
+        resolve_default_shell(backend_kind, ShellProbeHints {
+            has_pwsh: local_os == OS_WIN32 && probe_program("pwsh.exe", local_os),
+            has_powershell: local_os == OS_WIN32 && probe_program("powershell.exe", local_os),
+            has_zsh: local_os != OS_WIN32 && probe_program("/bin/zsh", local_os),
+            has_bash: local_os != OS_WIN32 && probe_program("/bin/bash", local_os),
+        })
+    }
+
+    let wb = DockSessionWorkbench.create(DockAxis.Horizontal, 0.5)
+    let loc_args = Vec[String].new()
+    if byte_len(cmd_override) > 0 {
+        loc_args.push("-c")
+        loc_args.push(cmd_override)
+    }
+    let (loc_sid, _, _) = wb.open_local_pty_in_slot(
+        1, 1, "Local", shell_str, loc_args, pane_cols, pane_rows,
+    ) catch err {
+        println("kova-terminal: failed to open local PTY slot (" + err + ")")
+        loc_args.destroy()
+        wb.destroy()
+        comp.close_and_destroy()
+        return 2
+    }
+    loc_args.destroy()
+
+    let ssh_spec = parse_cli_ssh_target(ssh_target)
+    let double_prog = if byte_len(ssh_double_cmd) > 0 { "/bin/sh" } else { "" }
+    let double_args = Vec[String].new()
+    if byte_len(ssh_double_cmd) > 0 {
+        double_args.push("-c")
+        double_args.push(ssh_double_cmd)
+    }
+    let (ssh_sid, _, ssh_lease) = wb.open_plain_ssh_in_slot(
+        2, 2, "SSH", ssh_spec, double_prog, double_args, pane_cols, pane_rows,
+    ) catch err {
+        println("kova-terminal: rejected --ssh target (" + err + ")")
+        double_args.destroy()
+        let _ = wb.sessions.terminate_process(loc_sid)
+        wb.destroy()
+        comp.close_and_destroy()
+        return 4
+    }
+    double_args.destroy()
+
+    let _ = wb.dock.compute_geometry(DockRect {
+        x: 0.0,
+        y: 0.0,
+        w: width_px as f64,
+        h: height_px as f64,
+    })
+    let _ = wb.render_dock_ui()
+
+    if byte_len(send_input_line) > 0 {
+        let _ = wb.sessions.write_input_with_lease(ssh_lease, send_input_line + "\n")
+    }
+
+    let start_ms = pal_monotonic_ms()
+    let eff_timeout_ms: u64 = if auto_exit_ms > 0 { auto_exit_ms as u64 } else { 60000 }
+    let mut running = true
+    while running {
+        let _ = comp.drain_window_events()
+        if comp.is_close_requested() {
+            break
+        }
+        let fed = wb.pump_all(65536)
+        if let Some(sinfo) = wb.sessions.get_session_info(ssh_sid) {
+            if sinfo.state == SessionConnectionState.Exited ||
+               sinfo.state == SessionConnectionState.Disconnected ||
+               sinfo.state == SessionConnectionState.Error {
+                running = false
+                break
+            }
+        }
+        let now_ms = pal_monotonic_ms()
+        if now_ms >= start_ms + eff_timeout_ms {
+            running = false
+            break
+        }
+        pal_sleep_ms(if fed > 0 { 2 } else { 10 })
+    }
+
+    println(
+        "kova-terminal dual-dock ready: slot1=" +
+        wb.sessions.format_session_status_badge(loc_sid) +
+        " slot2=" +
+        wb.sessions.format_session_status_badge(ssh_sid)
+    )
+    let _ = wb.sessions.terminate_process(ssh_sid)
+    let _ = wb.sessions.terminate_process(loc_sid)
+    wb.destroy()
+    comp.close_and_destroy()
+    return 0
 }
 
 fn main() {

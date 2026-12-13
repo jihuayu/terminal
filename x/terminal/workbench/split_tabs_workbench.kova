@@ -3,13 +3,25 @@
 
 package x.terminal.workbench.split_tabs_workbench
 
-import std.collections.{Vec}
+import std.collections.{SlotKey, SlotMap, Vec}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len}
 import x.terminal.agent.inbox_rollup.{AgenticInboxStore}
+import x.terminal.core.remote_ssh_broker.{SshLaunchSpec}
+import x.terminal.session.session_manager.{
+    CloseActionOutcome, InputFocusLease, PaneId, SessionEvidenceLedger,
+    SessionId, SessionManager, ViewId,
+}
+import x.terminal.view.terminal_view.{TerminalView, TerminalViewProps}
 import x.terminal.workbench.agent_sidebar.{AgentSidebarViewProps, AgenticInboxSidebar}
 import x.ui.{
-    Column, ColumnProps, FontToken, Row, RowProps, Rx, Style, Text, TextProps, UiChildren, UiNode,
+    Column, ColumnProps, Container, ContainerProps, FontToken, ListItems, Row, RowProps, Rx, Style,
+    Text, TextProps, UiChildren, UiNode,
+}
+import x.ui.workbench.dock_area.{DockArea, DockGroup, DockGroupProps, DockSplitProps, DockTab}
+import x.ui.workbench.dock_model.{
+    DockAxis, DockCloseDecision, DockCloseIntent, DockNavKey, DockRect, DockSlotId,
+    PublicDockWorkspace,
 }
 
 pub enum SplitDirection {
@@ -1227,4 +1239,491 @@ pub fn SplitTabsWorkbenchWithAgentInbox(
         style: Style { flex: 1.0, gap: 8 },
         children: UiChildren.from_slice([sidebar, main_pane]),
     })
+}
+
+
+// ============================================================================
+// TERMINA-40: Public Dock/Tab + SessionManager Live PTY / SSH / KMUX Workbench
+// ============================================================================
+
+struct DockPaneSlotBinding {
+    slot_id: DockSlotId,
+    pane_id: PaneId,
+    view_id: ViewId,
+    session_id: SessionId,
+    title: String,
+    active: bool = true,
+}
+
+struct DockSessionBindingsState {
+    bindings: Vec[DockPaneSlotBinding],
+    next_pane_id: PaneId = 1,
+}
+
+pub struct DockSessionWorkbench {
+    pub dock: PublicDockWorkspace,
+    pub sessions: SessionManager,
+    store: SlotMap[DockSessionBindingsState],
+    key: SlotKey,
+}
+
+fn dock_allow_close_cb(_intent: DockCloseIntent) -> DockCloseDecision {
+    return DockCloseDecision.AllowDetachLayout
+}
+
+fn dock_veto_close_cb(_intent: DockCloseIntent) -> DockCloseDecision {
+    return DockCloseDecision.VetoKeepOpen
+}
+
+impl DockSessionWorkbench {
+    @io
+    pub fn create(axis: DockAxis, initial_ratio: f64) -> DockSessionWorkbench {
+        let store = SlotMap[DockSessionBindingsState].with_capacity(1)
+        let key = store.insert(DockSessionBindingsState {
+            bindings: Vec[DockPaneSlotBinding].new(),
+            next_pane_id: 1,
+        })
+        return DockSessionWorkbench {
+            dock: PublicDockWorkspace.create(axis, initial_ratio),
+            sessions: SessionManager.create(),
+            store: store,
+            key: key,
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let DockSessionWorkbench { dock, sessions, store, key } = self
+        if let Some(st) = store.remove(key) {
+            let DockSessionBindingsState { bindings, .. } = st
+            bindings.destroy()
+        }
+        dock.destroy()
+        sessions.destroy()
+        store.destroy()
+    }
+
+    pub fn evidence_ledger(self) -> SessionEvidenceLedger {
+        return self.sessions.evidence_ledger()
+    }
+
+    @io
+    fn bind_view_to_slot(
+        self,
+        slot_id: DockSlotId,
+        requested_pane_id: PaneId,
+        view_id: ViewId,
+        session_id: SessionId,
+        title: String,
+    ) -> Result[(PaneId, InputFocusLease), String] {
+        let mut st = self.store.get(self.key) ?? { return Err("workbench_inactive") }
+        let pid: PaneId = if requested_pane_id != 0 {
+            if requested_pane_id >= st.next_pane_id {
+                st.next_pane_id = requested_pane_id + 1
+            }
+            requested_pane_id
+        } else {
+            let p = st.next_pane_id
+            st.next_pane_id = st.next_pane_id + 1
+            p
+        }
+        let badge = self.sessions.format_session_status_badge(session_id)
+        let full_title = title + " " + badge
+        let _ = self.dock.register_content(view_id, full_title)
+        if !self.dock.mount_in_slot(slot_id, view_id) {
+            let _ = self.store.set(self.key, st)
+            return Err("dock_mount_failed")
+        }
+        if self.dock.focused_slot() != slot_id {
+            let _ = self.dock.navigate_key(DockNavKey.NextSplit)
+        }
+
+        let mut updated = false
+        let mut i: i64 = 0
+        while i < st.bindings.len() {
+            let b = st.bindings.index_get(i)
+            if b.view_id == view_id {
+                let _ = st.bindings.set(i, DockPaneSlotBinding {
+                    slot_id: slot_id,
+                    pane_id: pid,
+                    view_id: view_id,
+                    session_id: session_id,
+                    title: title,
+                    active: true,
+                })
+                updated = true
+                break
+            }
+            i = i + 1
+        }
+        if !updated {
+            st.bindings.push(DockPaneSlotBinding {
+                slot_id: slot_id,
+                pane_id: pid,
+                view_id: view_id,
+                session_id: session_id,
+                title: title,
+                active: true,
+            })
+        }
+        let _ = self.store.set(self.key, st)
+        let lease = self.sessions.focus_pane(pid)?
+        return Ok((pid, lease))
+    }
+
+    @io
+    pub fn open_local_pty_in_slot(
+        self,
+        slot_id: DockSlotId,
+        pane_id: PaneId,
+        title: String,
+        prog: String,
+        args: Vec[String],
+        cols: u32,
+        rows: u32,
+    ) -> Result[(SessionId, ViewId, InputFocusLease), String] {
+        let st = self.store.get(self.key) ?? { return Err("workbench_inactive") }
+        let eff_pid: PaneId = if pane_id != 0 { pane_id } else { st.next_pane_id }
+        let sid = self.sessions.spawn_local_pty_session(title, prog, args, cols, rows, 65536)?
+        let vid = self.sessions.open_view_for_session(sid, eff_pid, cols, rows, false)?
+        let (_, lease) = self.bind_view_to_slot(slot_id, eff_pid, vid, sid, title)?
+        return Ok((sid, vid, lease))
+    }
+
+    @io
+    pub fn open_plain_ssh_in_slot(
+        self,
+        slot_id: DockSlotId,
+        pane_id: PaneId,
+        title: String,
+        spec: SshLaunchSpec,
+        controlled_double_prog: String,
+        controlled_double_args: Vec[String],
+        cols: u32,
+        rows: u32,
+    ) -> Result[(SessionId, ViewId, InputFocusLease), String] {
+        let st = self.store.get(self.key) ?? { return Err("workbench_inactive") }
+        let eff_pid: PaneId = if pane_id != 0 { pane_id } else { st.next_pane_id }
+        let sid = self.sessions.spawn_plain_ssh_session(
+            title, spec, controlled_double_prog, controlled_double_args, cols, rows, 65536,
+        )?
+        let vid = self.sessions.open_view_for_session(sid, eff_pid, cols, rows, false)?
+        let (_, lease) = self.bind_view_to_slot(slot_id, eff_pid, vid, sid, title)?
+        return Ok((sid, vid, lease))
+    }
+
+    @io
+    pub fn open_kmux_in_slot(
+        self,
+        slot_id: DockSlotId,
+        pane_id: PaneId,
+        title: String,
+        mux_endpoint: String,
+        mux_pane_id: u32,
+        prog: String,
+        args: Vec[String],
+        cols: u32,
+        rows: u32,
+    ) -> Result[(SessionId, ViewId, InputFocusLease), String] {
+        let st = self.store.get(self.key) ?? { return Err("workbench_inactive") }
+        let eff_pid: PaneId = if pane_id != 0 { pane_id } else { st.next_pane_id }
+        let sid = self.sessions.spawn_kmux_persistent_session(
+            title, mux_endpoint, mux_pane_id, prog, args, cols, rows, 65536,
+        )?
+        let vid = self.sessions.open_view_for_session(sid, eff_pid, cols, rows, false)?
+        let (_, lease) = self.bind_view_to_slot(slot_id, eff_pid, vid, sid, title)?
+        return Ok((sid, vid, lease))
+    }
+
+    @io
+    pub fn attach_mirror_or_reopen_in_slot(
+        self,
+        slot_id: DockSlotId,
+        pane_id: PaneId,
+        session_id: SessionId,
+        existing_view_id: ViewId,
+        read_only_mirror: bool,
+        title: String,
+        cols: u32,
+        rows: u32,
+    ) -> Result[(ViewId, InputFocusLease), String] {
+        let st = self.store.get(self.key) ?? { return Err("workbench_inactive") }
+        let eff_pid: PaneId = if pane_id != 0 { pane_id } else { st.next_pane_id }
+        let vid = if existing_view_id != 0 {
+            if !self.sessions.reuse_view_on_pane(existing_view_id, eff_pid) {
+                return Err("reuse_view_failed")
+            }
+            existing_view_id
+        } else {
+            self.sessions.open_view_for_session(session_id, eff_pid, cols, rows, read_only_mirror)?
+        }
+        let (_, lease) = self.bind_view_to_slot(slot_id, eff_pid, vid, session_id, title)?
+        return Ok((vid, lease))
+    }
+
+    pub fn pane_for_view(self, view_id: ViewId) -> PaneId {
+        let st = self.store.get(self.key) ?? { return 0 }
+        let mut i: i64 = 0
+        while i < st.bindings.len() {
+            let b = st.bindings.index_get(i)
+            if b.active && b.view_id == view_id {
+                return b.pane_id
+            }
+            i = i + 1
+        }
+        return 0
+    }
+
+    pub fn active_pane_in_slot(self, slot_id: DockSlotId) -> PaneId {
+        let vid = self.dock.active_content(slot_id) ?? { return 0 }
+        return self.pane_for_view(vid)
+    }
+
+    @io
+    pub fn focus_slot(self, slot_id: DockSlotId) -> Result[InputFocusLease, String] {
+        if self.dock.focused_slot() != slot_id {
+            let _ = self.dock.navigate_key(DockNavKey.NextSplit)
+        }
+        let pid = self.active_pane_in_slot(slot_id)
+        if pid == 0 { return Err("slot_empty") }
+        return self.sessions.focus_pane(pid)
+    }
+
+    @io
+    pub fn navigate_and_focus(self, nav: DockNavKey) -> Result[InputFocusLease, String] {
+        let slot = self.dock.navigate_key(nav)
+        let pid = self.active_pane_in_slot(slot)
+        if pid == 0 { return Err("slot_empty") }
+        return self.sessions.focus_pane(pid)
+    }
+
+    @io
+    pub fn drag_move_view_between_slots(
+        self,
+        from_slot: DockSlotId,
+        to_slot: DockSlotId,
+        view_id: ViewId,
+    ) -> Result[InputFocusLease, String] {
+        let mut st = self.store.get(self.key) ?? { return Err("workbench_inactive") }
+        if !self.dock.drag_move_content(from_slot, to_slot, view_id) {
+            return Err("drag_move_rejected")
+        }
+        let mut target_pid: PaneId = 0
+        let mut i: i64 = 0
+        while i < st.bindings.len() {
+            let mut b = st.bindings.index_get(i)
+            if b.active && b.view_id == view_id {
+                b.slot_id = to_slot
+                target_pid = b.pane_id
+                let _ = st.bindings.set(i, b)
+                break
+            }
+            i = i + 1
+        }
+        let _ = self.store.set(self.key, st)
+        if target_pid == 0 { return Err("pane_not_found") }
+        return self.sessions.focus_pane(target_pid)
+    }
+
+    @io
+    pub fn drag_sash_and_resize(
+        self,
+        start_px: f64,
+        end_px: f64,
+        total_extent_px: f64,
+        bounds: DockRect,
+        cell_w: f32,
+        cell_h: f32,
+        padding_px: f32,
+    ) -> (u32, u32, u32, u32) {
+        self.dock.begin_sash_drag(start_px)
+        let _ = self.dock.update_sash_drag(end_px, total_extent_px)
+        self.dock.end_sash_drag()
+        let pair = self.dock.compute_geometry(bounds)
+        let (c1, r1) = derive_pane_grid_cells(
+            builtin.lossy_to[f32](pair.first.w),
+            builtin.lossy_to[f32](pair.first.h),
+            cell_w, cell_h, padding_px,
+        )
+        let (c2, r2) = derive_pane_grid_cells(
+            builtin.lossy_to[f32](pair.second.w),
+            builtin.lossy_to[f32](pair.second.h),
+            cell_w, cell_h, padding_px,
+        )
+        let p1 = self.active_pane_in_slot(1)
+        let p2 = self.active_pane_in_slot(2)
+        if p1 != 0 {
+            let _ = self.sessions.resize_pane_leased(p1, c1, r1)
+        }
+        if p2 != 0 {
+            let _ = self.sessions.resize_pane_leased(p2, c2, r2)
+        }
+        return (c1, r1, c2, r2)
+    }
+
+    @io
+    pub fn close_view_only(
+        self,
+        slot_id: DockSlotId,
+        view_id: ViewId,
+        veto_close: bool,
+    ) -> CloseActionOutcome {
+        let mut st = self.store.get(self.key) ?? { return CloseActionOutcome.NotFound }
+        let dec = if veto_close {
+            self.dock.request_close(slot_id, view_id, dock_veto_close_cb)
+        } else {
+            self.dock.request_close(slot_id, view_id, dock_allow_close_cb)
+        }
+        if dec == DockCloseDecision.VetoKeepOpen {
+            return CloseActionOutcome.NotFound
+        }
+        let mut i: i64 = 0
+        while i < st.bindings.len() {
+            let mut b = st.bindings.index_get(i)
+            if b.view_id == view_id {
+                b.active = false
+                let _ = st.bindings.set(i, b)
+            }
+            i = i + 1
+        }
+        let _ = self.store.set(self.key, st)
+        return self.sessions.close_view(view_id)
+    }
+
+    @io
+    pub fn detach_mux_session(
+        self,
+        slot_id: DockSlotId,
+        view_id: ViewId,
+        session_id: SessionId,
+    ) -> CloseActionOutcome {
+        let mut st = self.store.get(self.key) ?? { return CloseActionOutcome.NotFound }
+        let out = self.sessions.detach_mux(session_id)
+        if out != CloseActionOutcome.MuxClientDetachedSessionPreserved {
+            return out
+        }
+        let _ = self.dock.request_close(slot_id, view_id, dock_allow_close_cb)
+        let mut i: i64 = 0
+        while i < st.bindings.len() {
+            let mut b = st.bindings.index_get(i)
+            if b.session_id == session_id {
+                b.active = false
+                let _ = st.bindings.set(i, b)
+            }
+            i = i + 1
+        }
+        let _ = self.store.set(self.key, st)
+        return out
+    }
+
+    @io
+    pub fn reattach_mux_in_slot(
+        self,
+        slot_id: DockSlotId,
+        pane_id: PaneId,
+        session_id: SessionId,
+        title: String,
+        cols: u32,
+        rows: u32,
+    ) -> Result[(ViewId, InputFocusLease), String] {
+        let st = self.store.get(self.key) ?? { return Err("workbench_inactive") }
+        let eff_pid: PaneId = if pane_id != 0 { pane_id } else { st.next_pane_id }
+        let vid = self.sessions.reattach_mux(session_id, eff_pid, cols, rows)?
+        let (_, lease) = self.bind_view_to_slot(slot_id, eff_pid, vid, session_id, title)?
+        return Ok((vid, lease))
+    }
+
+    @io
+    pub fn terminate_session_process(
+        self,
+        view_id: ViewId,
+        session_id: SessionId,
+    ) -> CloseActionOutcome {
+        let mut st = self.store.get(self.key) ?? { return CloseActionOutcome.NotFound }
+        let _ = self.dock.unregister_content(view_id)
+        let mut i: i64 = 0
+        while i < st.bindings.len() {
+            let mut b = st.bindings.index_get(i)
+            if b.session_id == session_id {
+                b.active = false
+                let _ = st.bindings.set(i, b)
+            }
+            i = i + 1
+        }
+        let _ = self.store.set(self.key, st)
+        return self.sessions.terminate_process(session_id)
+    }
+
+    @io
+    pub fn pump_all(self, max_batch_bytes_per_session: usize) -> usize {
+        return self.sessions.pump_all(max_batch_bytes_per_session)
+    }
+
+    @io
+    pub fn render_dock_ui(self) -> UiNode {
+        let st = self.store.get(self.key) ?? {
+            return Container(ContainerProps { children: UiChildren.from_slice([]) })
+        }
+        let s1_node = self.render_slot_group(st, 1)
+        let s2_node = self.render_slot_group(st, 2)
+        let sash = Container(ContainerProps {
+            style: Style { width: 6 },
+            children: UiChildren.from_slice([
+                Text(TextProps { text: Rx.const("│"), font: FontToken.Mono }),
+            ]),
+        })
+        return DockArea(DockSplitProps {
+            horizontal: true,
+            fraction: builtin.lossy_to[f32](self.dock.split_ratio()),
+            first: s1_node,
+            second: s2_node,
+            sash: sash,
+            style: Style { flex: 1.0 },
+        })
+    }
+
+    @io
+    fn render_slot_group(self, st: DockSessionBindingsState, slot_id: DockSlotId) -> UiNode {
+        let active_vid = self.dock.active_content(slot_id) ?? 0
+        let mut active_sid: SessionId = 0
+        let mut active_title = "空槽位"
+        let mut i: i64 = 0
+        while i < st.bindings.len() {
+            let b = st.bindings.index_get(i)
+            if b.active && b.slot_id == slot_id && b.view_id == active_vid {
+                active_sid = b.session_id
+                active_title = b.title + " " + self.sessions.format_session_status_badge(b.session_id)
+                break
+            }
+            i = i + 1
+        }
+        if active_vid == 0 {
+            return DockGroup(DockGroupProps {
+                tabs: ListItems[DockTab] {
+                    len: 0,
+                    at: |_idx: i64| DockTab {
+                        id: 0,
+                        title: "",
+                        content: || Container(ContainerProps { children: UiChildren.from_slice([]) }),
+                    },
+                },
+                active: None,
+                on_activate: |_id: i64| {},
+                on_close: |_id: i64| {},
+                style: Style { flex: 1.0 },
+            })
+        }
+        let tab = DockTab {
+            id: builtin.bitcast[i64](active_vid),
+            title: active_title,
+            content: || TerminalView(TerminalViewProps { session_id: active_sid }),
+        }
+        return DockGroup(DockGroupProps {
+            tabs: ListItems[DockTab] { len: 1, at: |_idx: i64| tab },
+            active: Some(tab),
+            on_activate: |_id: i64| {},
+            on_close: |_id: i64| {},
+            style: Style { flex: 1.0 },
+        })
+    }
 }

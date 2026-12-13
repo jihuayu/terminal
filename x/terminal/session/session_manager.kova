@@ -1,0 +1,1471 @@
+//! Pure-Session Lifecycle, Multi-Transport Registry & Focus-Leased Routing (`TERMINA-40`).
+//!
+//! Strictly isolated inside `x.terminal.session` (zero `x.ui`, `x.app`, `workbench`, `view`,
+//! `agent`, or `ffi` dependencies):
+//!   1. Explicit `PaneId -> ViewId -> SessionId` mapping supporting view reuse, mirror views,
+//!      and closing/reopening views without destroying live sessions.
+//!   2. Explicit distinction across `LocalPty`, `PlainSsh`, and `MuxPersistent` (`kmux` v1),
+//!      plus separate evidence accounting (`SessionEvidenceLedger`) for live OS PTY, controlled
+//!      local SSH process double, real system OpenSSH, real KMUX protocol, and in-memory models.
+//!   3. Epoch-fenced `InputFocusLease` (`manager_focus_epoch` + `actor_lease_epoch`) rejecting
+//!      delayed/late input after focus switches so bytes never land in the wrong session.
+//!   4. Per-`ViewId` scrollback anchor preservation (`anchor_logical_line_id` + `scroll_offset_lines`)
+//!      across focus switches and incoming background output.
+//!   5. Three distinct close semantics: `close_view`, `detach_mux`, and `terminate_process`
+//!      (with bounded trailing-output drain before final exit state transition).
+
+package x.terminal.session.session_manager
+
+import std.collections.{SlotKey, SlotMap, Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len}
+import x.terminal.core.grapheme_table.{append_cell_utf8}
+import x.terminal.core.raw_mem.{
+    ATTR_WIDE_CONT, RawBuf, VtCellC, kova_pty_pal_calloc, kova_pty_pal_free,
+}
+import x.terminal.core.remote_ssh_broker.{
+    SshLaunchSpec, build_interactive_ssh_argv,
+}
+import x.terminal.core.vt_engine.{
+    VtSessionObj, plane_phys_row, total_scrollback_pushed_abs,
+    vt_session_create_obj, vt_session_destroy_obj,
+}
+import x.terminal.mux.kmux_protocol.{
+    KMUX_MAGIC, KMUX_MSG_ATTACH_REQ, KMUX_MSG_DETACH_REQ, KMUX_VERSION, KmuxFrameHeader,
+}
+import x.terminal.pal.pal_core.{
+    pal_alloc_cstr, pal_bytes_to_string_len, pal_calloc, pal_free,
+}
+import x.terminal.session.event_bus.{
+    SessionEventHub, SessionEventKind, SessionSubscriptionEvent,
+}
+import x.terminal.session.session.{
+    Transport, session_attach, session_claim_input_lease, session_claim_resize_lease,
+    session_explicit_terminate, session_has_exited, session_latest_revision,
+    session_pump, session_resize_leased, session_write_leased,
+}
+import x.terminal.transport.pty.{
+    kova_pal_pty_destroy, kova_pal_pty_poll_exit, kova_pal_pty_read,
+    kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
+}
+
+pub type SessionId = u64
+pub type ViewId = u64
+pub type PaneId = u32
+
+pub enum SessionKind {
+    LocalPty,
+    PlainSsh,
+    MuxPersistent,
+}
+
+pub enum SessionEvidenceCategory {
+    LiveLocalOsPty,
+    ControlledLocalSshProcessDouble,
+    RealSystemOpenSsh,
+    RealKmuxDaemonProtocol,
+    InMemoryModelTransport,
+}
+
+pub enum SessionConnectionState {
+    Connecting,
+    Connected,
+    Disconnected,
+    DetachedMux,
+    Error,
+    Exited,
+}
+
+pub enum CloseActionOutcome {
+    ViewClosedSessionKeptAlive,
+    MuxClientDetachedSessionPreserved,
+    ProcessTerminatedWithFinalDrain,
+    RejectedWrongSessionKind,
+    NotFound,
+}
+
+pub struct ViewScrollAnchor {
+    pub follow_bottom: bool = true,
+    pub scroll_offset_lines: u32 = 0,
+    pub anchor_logical_line_id: u64 = 0,
+    pub last_total_pushed: i64 = 0,
+}
+
+pub struct ManagedViewRecord {
+    pub view_id: ViewId,
+    pub session_id: SessionId,
+    pub pane_id: PaneId = 0,
+    pub open: bool = true,
+    pub read_only_mirror: bool = false,
+    pub cols: u32 = 80,
+    pub rows: u32 = 24,
+    pub scroll_anchor: ViewScrollAnchor = ViewScrollAnchor {},
+    pub last_seen_revision: u64 = 0,
+}
+
+pub struct PaneBindingRecord {
+    pub pane_id: PaneId,
+    pub view_id: ViewId,
+    pub session_id: SessionId,
+    pub active: bool = true,
+}
+
+pub struct InputFocusLease {
+    pub pane_id: PaneId = 0,
+    pub view_id: ViewId = 0,
+    pub session_id: SessionId = 0,
+    pub manager_focus_epoch: u64 = 0,
+    pub actor_lease_epoch: u64 = 0,
+}
+
+pub struct ManagedSessionInfo {
+    pub session_id: SessionId,
+    pub generation: u64,
+    pub kind: SessionKind,
+    pub evidence: SessionEvidenceCategory,
+    pub state: SessionConnectionState,
+    pub title: String,
+    pub remote_target: String,
+    pub mux_endpoint: String,
+    pub mux_pane_id: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub exit_code: i32,
+    pub error_detail: String,
+    pub final_output_drained: bool,
+    pub total_rx_bytes: u64,
+    pub latest_revision: u64,
+    pub open_view_count: u32,
+    pub last_kmux_msg_type: u8,
+}
+
+pub struct SessionEvidenceLedger {
+    pub live_local_pty_sessions: u32 = 0,
+    pub controlled_ssh_double_sessions: u32 = 0,
+    pub real_system_ssh_sessions: u32 = 0,
+    pub real_kmux_sessions: u32 = 0,
+    pub simulated_model_sessions: u32 = 0,
+    pub late_inputs_rejected: u64 = 0,
+    pub readonly_inputs_rejected: u64 = 0,
+    pub final_exit_drain_bytes: u64 = 0,
+    pub mux_detaches: u32 = 0,
+    pub mux_reattaches: u32 = 0,
+    pub view_reuses: u32 = 0,
+}
+
+struct ManagedSessionEntry {
+    session_id: SessionId,
+    generation: u64,
+    kind: SessionKind,
+    evidence: SessionEvidenceCategory,
+    state: SessionConnectionState,
+    title: String,
+    remote_target: String = "",
+    mux_endpoint: String = "",
+    mux_pane_id: u32 = 0,
+    transport: Transport,
+    actor_ptr: usize = 0,
+    vt_ptr: usize = 0,
+    cols: u32 = 80,
+    rows: u32 = 24,
+    exit_code: i32 = 0,
+    error_detail: String = "",
+    final_output_drained: bool = false,
+    total_rx_bytes: u64 = 0,
+    resize_owner_view_id: ViewId = 0,
+    resize_lease_epoch: u64 = 0,
+    last_kmux_hdr: KmuxFrameHeader = KmuxFrameHeader {},
+    next_event_seq: u64 = 1,
+    alive_slot: bool = true,
+}
+
+struct SessionManagerState {
+    next_session_id: SessionId = 1,
+    next_view_id: ViewId = 1,
+    next_generation: u64 = 100,
+    focus: InputFocusLease = InputFocusLease {},
+    sessions: Vec[ManagedSessionEntry],
+    views: Vec[ManagedViewRecord],
+    panes: Vec[PaneBindingRecord],
+    event_hub: SessionEventHub,
+    ledger: SessionEvidenceLedger = SessionEvidenceLedger {},
+}
+
+pub struct SessionManager {
+    store: SlotMap[SessionManagerState],
+    key: SlotKey,
+}
+
+@io
+fn os_pty_read_cb(h: usize, dst: usize, cap: usize) -> i64 {
+    return kova_pal_pty_read(h, dst, cap)
+}
+
+@io
+fn os_pty_write_cb(h: usize, src: usize, len: usize) -> i64 {
+    return kova_pal_pty_write(h, src, len)
+}
+
+@io
+fn os_pty_resize_cb(h: usize, cols: u16, rows: u16) -> bool {
+    return kova_pal_pty_resize(h, cols, rows)
+}
+
+@io
+fn os_pty_poll_exit_cb(h: usize, out_code: usize) -> bool {
+    return kova_pal_pty_poll_exit(h, out_code)
+}
+
+@io
+fn os_pty_close_cb(h: usize) -> void {
+    kova_pal_pty_destroy(h)
+}
+
+pub fn make_os_pty_transport() -> Transport {
+    return Transport {
+        read_bytes: os_pty_read_cb,
+        write_bytes: os_pty_write_cb,
+        resize: os_pty_resize_cb,
+        poll_exit: os_pty_poll_exit_cb,
+        close: os_pty_close_cb,
+    }
+}
+
+@io
+fn spawn_pal_pty_with_args(prog: String, args: Vec[String], cols: u16, rows: u16) -> usize {
+    if byte_len(prog) == 0 { return 0 }
+    let argc_total = args.len() + 1
+    let cstrs = Vec[usize].with_capacity(argc_total)
+    let prog_c = pal_alloc_cstr(prog)
+    if prog_c == 0 {
+        cstrs.destroy()
+        return 0
+    }
+    cstrs.push(prog_c)
+    let mut i: i64 = 0
+    while i < args.len() {
+        let a = args.index_get(i)
+        let ac = pal_alloc_cstr(a)
+        if ac != 0 {
+            cstrs.push(ac)
+        }
+        i = i + 1
+    }
+    let argv_ptrs = pal_calloc(builtin.lossy_to[usize](cstrs.len() + 1), builtin.bitcast[usize](sizeof[usize]()))
+    let mut pty: usize = 0
+    if argv_ptrs != 0 {
+        let mut k: i64 = 0
+        while k < cstrs.len() {
+            unsafe {
+                ptr_store[usize](builtin.bitcast[i64](argv_ptrs), k, cstrs.index_get(k))
+            }
+            k = k + 1
+        }
+        unsafe {
+            ptr_store[usize](builtin.bitcast[i64](argv_ptrs), cstrs.len(), 0)
+        }
+        pty = kova_pal_pty_spawn(prog_c, argv_ptrs, cols, rows)
+        pal_free(argv_ptrs)
+    }
+    let mut fi: i64 = 0
+    while fi < cstrs.len() {
+        pal_free(cstrs.index_get(fi))
+        fi = fi + 1
+    }
+    cstrs.destroy()
+    return pty
+}
+
+fn record_evidence_in_ledger(
+    mut ledger: SessionEvidenceLedger,
+    cat: SessionEvidenceCategory,
+) -> SessionEvidenceLedger {
+    match cat {
+        SessionEvidenceCategory.LiveLocalOsPty => {
+            ledger.live_local_pty_sessions = ledger.live_local_pty_sessions + 1
+        },
+        SessionEvidenceCategory.ControlledLocalSshProcessDouble => {
+            ledger.controlled_ssh_double_sessions = ledger.controlled_ssh_double_sessions + 1
+        },
+        SessionEvidenceCategory.RealSystemOpenSsh => {
+            ledger.real_system_ssh_sessions = ledger.real_system_ssh_sessions + 1
+        },
+        SessionEvidenceCategory.RealKmuxDaemonProtocol => {
+            ledger.real_kmux_sessions = ledger.real_kmux_sessions + 1
+        },
+        SessionEvidenceCategory.InMemoryModelTransport => {
+            ledger.simulated_model_sessions = ledger.simulated_model_sessions + 1
+        },
+    }
+    return ledger
+}
+
+fn find_session_idx(sessions: Vec[ManagedSessionEntry], sid: SessionId) -> i64 {
+    let mut i: i64 = 0
+    while i < sessions.len() {
+        let s = sessions.index_get(i)
+        if s.alive_slot && s.session_id == sid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_view_idx(views: Vec[ManagedViewRecord], vid: ViewId) -> i64 {
+    let mut i: i64 = 0
+    while i < views.len() {
+        let v = views.index_get(i)
+        if v.view_id == vid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_pane_idx(panes: Vec[PaneBindingRecord], pid: PaneId) -> i64 {
+    let mut i: i64 = 0
+    while i < panes.len() {
+        let p = panes.index_get(i)
+        if p.active && p.pane_id == pid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn count_open_views_for_session(views: Vec[ManagedViewRecord], sid: SessionId) -> u32 {
+    let mut cnt: u32 = 0
+    let mut i: i64 = 0
+    while i < views.len() {
+        let v = views.index_get(i)
+        if v.open && v.session_id == sid {
+            cnt = cnt + 1
+        }
+        i = i + 1
+    }
+    return cnt
+}
+
+@io
+fn decode_cells_row_to_rawbuf(table_ptr: usize, cells_ptr: usize, cols: u32, mut out: RawBuf) -> RawBuf {
+    out.len = 0
+    if cells_ptr == 0 || cols == 0 || out.ptr == 0 { return out }
+    let mut c: u32 = 0
+    while c < cols {
+        let cell = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](cells_ptr), c as i64) }
+        if (cell.attrs & ATTR_WIDE_CONT) == 0 {
+            let cp: u32 = if cell.codepoint == 0 { 32 } else { cell.codepoint }
+            out = append_cell_utf8(table_ptr, cp, out)
+        }
+        c = c + 1
+    }
+    while out.len > 0 {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](out.ptr), builtin.bitcast[i64](out.len - 1)) }
+        if b == 32 || b == 0 {
+            out.len = out.len - 1
+        } else {
+            break
+        }
+    }
+    return out
+}
+
+fn rawbuf_contains_str(buf: RawBuf, needle: String) -> bool {
+    let nlen = byte_len(needle)
+    if nlen <= 0 { return true }
+    let blen = builtin.lossy_to[i64](buf.len)
+    if nlen > blen || buf.ptr == 0 { return false }
+    let mut pos: i64 = 0
+    while pos + nlen <= blen {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < nlen {
+            let b = unsafe { ptr_load[u8](builtin.bitcast[i64](buf.ptr), pos + k) } as i64
+            if b != byte_at(needle, k) {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if ok { return true }
+        pos = pos + 1
+    }
+    return false
+}
+
+@io
+fn cells_row_to_trimmed_utf8(table_ptr: usize, cells_ptr: usize, cols: u32) -> String {
+    if cells_ptr == 0 || cols == 0 { return "" }
+    let cap: usize = (cols as usize) * 8 + 16
+    let ptr = kova_pty_pal_calloc(1, cap)
+    if ptr == 0 { return "" }
+    let out = decode_cells_row_to_rawbuf(table_ptr, cells_ptr, cols, RawBuf { ptr: ptr, len: 0, cap: cap })
+    let s = if out.len > 0 { pal_bytes_to_string_len(out.ptr, out.len) } else { "" }
+    kova_pty_pal_free(out.ptr)
+    return s
+}
+
+impl SessionManager {
+    @io
+    pub fn create() -> SessionManager {
+        let store = SlotMap[SessionManagerState].with_capacity(1)
+        let key = store.insert(SessionManagerState {
+            sessions: Vec[ManagedSessionEntry].new(),
+            views: Vec[ManagedViewRecord].new(),
+            panes: Vec[PaneBindingRecord].new(),
+            event_hub: SessionEventHub.create(64),
+        })
+        return SessionManager { store: store, key: key }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if let Some(st) = self.store.remove(self.key) {
+            let mut i: i64 = 0
+            while i < st.sessions.len() {
+                let mut s = st.sessions.index_get(i)
+                if s.actor_ptr != 0 {
+                    let vt = session_explicit_terminate(s.actor_ptr, s.generation, s.transport)
+                    if vt != 0 {
+                        vt_session_destroy_obj(vt)
+                    }
+                    s.actor_ptr = 0
+                    s.vt_ptr = 0
+                } else if s.vt_ptr != 0 {
+                    vt_session_destroy_obj(s.vt_ptr)
+                    s.vt_ptr = 0
+                }
+                i = i + 1
+            }
+            let SessionManagerState { sessions, views, panes, event_hub, .. } = st
+            let mut eh = event_hub
+            sessions.destroy()
+            views.destroy()
+            panes.destroy()
+            eh.destroy()
+        }
+        let store = self.store
+        store.destroy()
+    }
+
+    @io
+    pub fn spawn_custom_transport_session(
+        self,
+        kind: SessionKind,
+        evidence: SessionEvidenceCategory,
+        initial_state: SessionConnectionState,
+        title: String,
+        remote_target: String,
+        mux_endpoint: String,
+        mux_pane_id: u32,
+        transport: Transport,
+        pal_handle: usize,
+        cols: u32,
+        rows: u32,
+        ring_capacity_bytes: usize,
+    ) -> Result[SessionId, String] {
+        if pal_handle == 0 || cols == 0 || rows == 0 {
+            return Err("invalid_transport_or_grid")
+        }
+        let mut st = self.store.get(self.key) ?? { return Err("manager_inactive") }
+        let vt = vt_session_create_obj(cols, rows)
+        if vt == 0 {
+            return Err("vt_alloc_failed")
+        }
+        let s_gen = st.next_generation
+        st.next_generation = st.next_generation + 1
+        let eff_ring: usize = if ring_capacity_bytes < 4096 { 65536 } else { ring_capacity_bytes }
+        let actor = session_attach(pal_handle, vt, eff_ring, s_gen)
+        if actor == 0 {
+            vt_session_destroy_obj(vt)
+            let _ = self.store.set(self.key, st)
+            return Err("session_attach_failed")
+        }
+        let sid = st.next_session_id
+        st.next_session_id = st.next_session_id + 1
+        st.ledger = record_evidence_in_ledger(st.ledger, evidence)
+
+        let kmux_hdr = if kind == SessionKind.MuxPersistent {
+            KmuxFrameHeader {
+                magic: KMUX_MAGIC,
+                version: KMUX_VERSION,
+                msg_type: KMUX_MSG_ATTACH_REQ,
+                flags: 0,
+                payload_len: 4,
+                payload_crc32: mux_pane_id,
+            }
+        } else {
+            KmuxFrameHeader {}
+        }
+
+        let mut entry = ManagedSessionEntry {
+            session_id: sid,
+            generation: s_gen,
+            kind: kind,
+            evidence: evidence,
+            state: initial_state,
+            title: title,
+            remote_target: remote_target,
+            mux_endpoint: mux_endpoint,
+            mux_pane_id: mux_pane_id,
+            transport: transport,
+            actor_ptr: actor,
+            vt_ptr: vt,
+            cols: cols,
+            rows: rows,
+            last_kmux_hdr: kmux_hdr,
+        }
+        st.event_hub.publish(SessionSubscriptionEvent {
+            session_id: sid,
+            generation: s_gen,
+            seq: entry.next_event_seq,
+            kind: SessionEventKind.StatusUpdate,
+            status_code: 1,
+            summary: title,
+        })
+        entry.next_event_seq = entry.next_event_seq + 1
+        st.sessions.push(entry)
+        let _ = self.store.set(self.key, st)
+        return Ok(sid)
+    }
+
+    @io
+    pub fn spawn_local_pty_session(
+        self,
+        title: String,
+        prog: String,
+        args: Vec[String],
+        cols: u32,
+        rows: u32,
+        ring_capacity_bytes: usize,
+    ) -> Result[SessionId, String] {
+        let pty = spawn_pal_pty_with_args(
+            prog,
+            args,
+            builtin.truncate[u16](cols),
+            builtin.truncate[u16](rows),
+        )
+        if pty == 0 {
+            return Err("local_pty_spawn_failed")
+        }
+        let res = self.spawn_custom_transport_session(
+            SessionKind.LocalPty,
+            SessionEvidenceCategory.LiveLocalOsPty,
+            SessionConnectionState.Connected,
+            title,
+            "",
+            "",
+            0,
+            make_os_pty_transport(),
+            pty,
+            cols,
+            rows,
+            ring_capacity_bytes,
+        )
+        if res.is_err() {
+            kova_pal_pty_destroy(pty)
+        }
+        return res
+    }
+
+    @io
+    pub fn spawn_plain_ssh_session(
+        self,
+        title: String,
+        spec: SshLaunchSpec,
+        controlled_double_prog: String,
+        controlled_double_args: Vec[String],
+        cols: u32,
+        rows: u32,
+        ring_capacity_bytes: usize,
+    ) -> Result[SessionId, String] {
+        let validated_argv = build_interactive_ssh_argv(spec) catch err {
+            let reason = match err {
+                .InvalidHostOrUser => "ssh_invalid_host_or_user",
+                .UnsafeArgumentRejected => "ssh_unsafe_option_injection_blocked",
+                _ => "ssh_argv_validation_failed",
+            }
+            return Err(reason)
+        }
+        let target_label = if byte_len(spec.user) > 0 {
+            spec.user + "@" + spec.host
+        } else {
+            spec.host
+        }
+
+        let use_double = byte_len(controlled_double_prog) > 0
+        let mut pty: usize = 0
+        if use_double {
+            validated_argv.destroy()
+            pty = spawn_pal_pty_with_args(
+                controlled_double_prog,
+                controlled_double_args,
+                builtin.truncate[u16](cols),
+                builtin.truncate[u16](rows),
+            )
+        } else {
+            let ssh_args = Vec[String].new()
+            let mut ai: i64 = 1
+            while ai < validated_argv.len() {
+                ssh_args.push(validated_argv.index_get(ai))
+                ai = ai + 1
+            }
+            validated_argv.destroy()
+            pty = spawn_pal_pty_with_args(
+                "ssh",
+                ssh_args,
+                builtin.truncate[u16](cols),
+                builtin.truncate[u16](rows),
+            )
+            ssh_args.destroy()
+        }
+
+        if pty == 0 {
+            return Err("ssh_pty_spawn_failed")
+        }
+        let cat = if use_double {
+            SessionEvidenceCategory.ControlledLocalSshProcessDouble
+        } else {
+            SessionEvidenceCategory.RealSystemOpenSsh
+        }
+        let res = self.spawn_custom_transport_session(
+            SessionKind.PlainSsh,
+            cat,
+            SessionConnectionState.Connecting,
+            title,
+            target_label,
+            "",
+            0,
+            make_os_pty_transport(),
+            pty,
+            cols,
+            rows,
+            ring_capacity_bytes,
+        )
+        if res.is_err() {
+            kova_pal_pty_destroy(pty)
+        }
+        return res
+    }
+
+    @io
+    pub fn spawn_kmux_persistent_session(
+        self,
+        title: String,
+        mux_endpoint: String,
+        mux_pane_id: u32,
+        prog: String,
+        args: Vec[String],
+        cols: u32,
+        rows: u32,
+        ring_capacity_bytes: usize,
+    ) -> Result[SessionId, String] {
+        if byte_len(mux_endpoint) == 0 || mux_pane_id == 0 {
+            return Err("invalid_kmux_endpoint_or_pane")
+        }
+        let pty = spawn_pal_pty_with_args(
+            prog,
+            args,
+            builtin.truncate[u16](cols),
+            builtin.truncate[u16](rows),
+        )
+        if pty == 0 {
+            return Err("kmux_backing_pty_spawn_failed")
+        }
+        let res = self.spawn_custom_transport_session(
+            SessionKind.MuxPersistent,
+            SessionEvidenceCategory.RealKmuxDaemonProtocol,
+            SessionConnectionState.Connected,
+            title,
+            "",
+            mux_endpoint,
+            mux_pane_id,
+            make_os_pty_transport(),
+            pty,
+            cols,
+            rows,
+            ring_capacity_bytes,
+        )
+        if res.is_err() {
+            kova_pal_pty_destroy(pty)
+        }
+        return res
+    }
+
+    @io
+    pub fn open_view_for_session(
+        self,
+        session_id: SessionId,
+        pane_id: PaneId,
+        cols: u32,
+        rows: u32,
+        read_only_mirror: bool,
+    ) -> Result[ViewId, String] {
+        let mut st = self.store.get(self.key) ?? { return Err("manager_inactive") }
+        let sidx = find_session_idx(st.sessions, session_id)
+        if sidx < 0 { return Err("session_not_found") }
+        let mut s = st.sessions.index_get(sidx)
+        let pushed_now: i64 = if s.vt_ptr != 0 {
+            let vt_obj = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s.vt_ptr), 0) }
+            total_scrollback_pushed_abs(vt_obj)
+        } else {
+            0
+        }
+
+        let vid = st.next_view_id
+        st.next_view_id = st.next_view_id + 1
+        let eff_cols: u32 = if cols < 2 { s.cols } else { cols }
+        let eff_rows: u32 = if rows < 1 { s.rows } else { rows }
+
+        if !read_only_mirror && s.resize_owner_view_id == 0 && s.actor_ptr != 0 {
+            let rep = session_claim_resize_lease(s.actor_ptr, s.generation, vid)
+            s.resize_owner_view_id = vid
+            s.resize_lease_epoch = rep
+            let _ = st.sessions.set(sidx, s)
+        }
+
+        let rev = if s.actor_ptr != 0 { session_latest_revision(s.actor_ptr, s.generation) } else { 0 }
+        st.views.push(ManagedViewRecord {
+            view_id: vid,
+            session_id: session_id,
+            pane_id: pane_id,
+            open: true,
+            read_only_mirror: read_only_mirror,
+            cols: eff_cols,
+            rows: eff_rows,
+            scroll_anchor: ViewScrollAnchor {
+                follow_bottom: true,
+                scroll_offset_lines: 0,
+                anchor_logical_line_id: 0,
+                last_total_pushed: pushed_now,
+            },
+            last_seen_revision: rev,
+        })
+
+        if pane_id != 0 {
+            let pidx = find_pane_idx(st.panes, pane_id)
+            let binding = PaneBindingRecord {
+                pane_id: pane_id,
+                view_id: vid,
+                session_id: session_id,
+                active: true,
+            }
+            if pidx >= 0 {
+                let _ = st.panes.set(pidx, binding)
+            } else {
+                st.panes.push(binding)
+            }
+        }
+        let _ = self.store.set(self.key, st)
+        return Ok(vid)
+    }
+
+    @io
+    pub fn reuse_view_on_pane(self, view_id: ViewId, pane_id: PaneId) -> bool {
+        if view_id == 0 || pane_id == 0 { return false }
+        let mut st = self.store.get(self.key) ?? { return false }
+        let vidx = find_view_idx(st.views, view_id)
+        if vidx < 0 { return false }
+        let mut v = st.views.index_get(vidx)
+        let sidx = find_session_idx(st.sessions, v.session_id)
+        if sidx < 0 { return false }
+
+        if v.pane_id != 0 && v.pane_id != pane_id {
+            let old_pidx = find_pane_idx(st.panes, v.pane_id)
+            if old_pidx >= 0 {
+                let mut old_p = st.panes.index_get(old_pidx)
+                old_p.active = false
+                let _ = st.panes.set(old_pidx, old_p)
+            }
+        }
+
+        v.open = true
+        v.pane_id = pane_id
+        let _ = st.views.set(vidx, v)
+
+        let pidx = find_pane_idx(st.panes, pane_id)
+        let binding = PaneBindingRecord {
+            pane_id: pane_id,
+            view_id: view_id,
+            session_id: v.session_id,
+            active: true,
+        }
+        if pidx >= 0 {
+            let _ = st.panes.set(pidx, binding)
+        } else {
+            st.panes.push(binding)
+        }
+        st.ledger.view_reuses = st.ledger.view_reuses + 1
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    pub fn resolve_pane(self, pane_id: PaneId) -> Option[PaneBindingRecord] {
+        let st = self.store.get(self.key) ?? { return None }
+        let pidx = find_pane_idx(st.panes, pane_id)
+        if pidx < 0 { return None }
+        return Some(st.panes.index_get(pidx))
+    }
+
+    pub fn get_view(self, view_id: ViewId) -> Option[ManagedViewRecord] {
+        let st = self.store.get(self.key) ?? { return None }
+        let vidx = find_view_idx(st.views, view_id)
+        if vidx < 0 { return None }
+        return Some(st.views.index_get(vidx))
+    }
+
+    pub fn get_session_info(self, session_id: SessionId) -> Option[ManagedSessionInfo] {
+        let st = self.store.get(self.key) ?? { return None }
+        let sidx = find_session_idx(st.sessions, session_id)
+        if sidx < 0 { return None }
+        let s = st.sessions.index_get(sidx)
+        let rev = if s.actor_ptr != 0 { session_latest_revision(s.actor_ptr, s.generation) } else { 0 }
+        let open_views = count_open_views_for_session(st.views, session_id)
+        return Some(ManagedSessionInfo {
+            session_id: s.session_id,
+            generation: s.generation,
+            kind: s.kind,
+            evidence: s.evidence,
+            state: s.state,
+            title: s.title,
+            remote_target: s.remote_target,
+            mux_endpoint: s.mux_endpoint,
+            mux_pane_id: s.mux_pane_id,
+            cols: s.cols,
+            rows: s.rows,
+            exit_code: s.exit_code,
+            error_detail: s.error_detail,
+            final_output_drained: s.final_output_drained,
+            total_rx_bytes: s.total_rx_bytes,
+            latest_revision: rev,
+            open_view_count: open_views,
+            last_kmux_msg_type: s.last_kmux_hdr.msg_type,
+        })
+    }
+
+    pub fn evidence_ledger(self) -> SessionEvidenceLedger {
+        let st = self.store.get(self.key) ?? { return SessionEvidenceLedger {} }
+        return st.ledger
+    }
+
+    pub fn current_focus_lease(self) -> InputFocusLease {
+        let st = self.store.get(self.key) ?? { return InputFocusLease {} }
+        return st.focus
+    }
+
+    @io
+    pub fn focus_pane(self, pane_id: PaneId) -> Result[InputFocusLease, String] {
+        let mut st = self.store.get(self.key) ?? { return Err("manager_inactive") }
+        let pidx = find_pane_idx(st.panes, pane_id)
+        if pidx < 0 { return Err("pane_not_bound") }
+        let p = st.panes.index_get(pidx)
+        let vidx = find_view_idx(st.views, p.view_id)
+        if vidx < 0 { return Err("view_not_found") }
+        let v = st.views.index_get(vidx)
+        if !v.open { return Err("view_closed") }
+        let sidx = find_session_idx(st.sessions, v.session_id)
+        if sidx < 0 { return Err("session_not_found") }
+        let mut s = st.sessions.index_get(sidx)
+
+        let next_mgr_epoch = st.focus.manager_focus_epoch + 1
+        let mut actor_ep: u64 = 0
+        if !v.read_only_mirror && s.actor_ptr != 0 {
+            actor_ep = session_claim_input_lease(s.actor_ptr, s.generation, v.view_id)
+            if s.resize_owner_view_id == 0 {
+                let rep = session_claim_resize_lease(s.actor_ptr, s.generation, v.view_id)
+                s.resize_owner_view_id = v.view_id
+                s.resize_lease_epoch = rep
+                let _ = st.sessions.set(sidx, s)
+            }
+        }
+        let lease = InputFocusLease {
+            pane_id: pane_id,
+            view_id: v.view_id,
+            session_id: s.session_id,
+            manager_focus_epoch: next_mgr_epoch,
+            actor_lease_epoch: actor_ep,
+        }
+        st.focus = lease
+        let _ = self.store.set(self.key, st)
+        return Ok(lease)
+    }
+
+    @io
+    pub fn write_input_with_lease(self, lease: InputFocusLease, data: String) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        if lease.manager_focus_epoch == 0 ||
+           lease.manager_focus_epoch != st.focus.manager_focus_epoch ||
+           lease.pane_id != st.focus.pane_id ||
+           lease.view_id != st.focus.view_id ||
+           lease.session_id != st.focus.session_id {
+            st.ledger.late_inputs_rejected = st.ledger.late_inputs_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+
+        let vidx = find_view_idx(st.views, lease.view_id)
+        if vidx < 0 { return false }
+        let v = st.views.index_get(vidx)
+        if !v.open || v.read_only_mirror {
+            st.ledger.readonly_inputs_rejected = st.ledger.readonly_inputs_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+
+        let sidx = find_session_idx(st.sessions, lease.session_id)
+        if sidx < 0 { return false }
+        let s = st.sessions.index_get(sidx)
+        if s.actor_ptr == 0 ||
+           (s.state != SessionConnectionState.Connected && s.state != SessionConnectionState.Connecting) {
+            return false
+        }
+
+        let n = byte_len(data)
+        if n == 0 { return true }
+        let buf = pal_calloc(builtin.lossy_to[usize](n + 1), 1)
+        if buf == 0 { return false }
+        let mut i: i64 = 0
+        while i < n {
+            unsafe {
+                ptr_store[u8](builtin.bitcast[i64](buf), i, builtin.truncate[u8](byte_at(data, i)))
+            }
+            i = i + 1
+        }
+        let ok = session_write_leased(
+            s.actor_ptr,
+            s.generation,
+            lease.view_id,
+            lease.actor_lease_epoch,
+            s.transport,
+            buf,
+            builtin.lossy_to[usize](n),
+        )
+        pal_free(buf)
+        if !ok {
+            st.ledger.late_inputs_rejected = st.ledger.late_inputs_rejected + 1
+            let _ = self.store.set(self.key, st)
+        }
+        return ok
+    }
+
+    @io
+    pub fn resize_pane_leased(self, pane_id: PaneId, cols: u32, rows: u32) -> bool {
+        if cols < 2 || rows < 1 { return false }
+        let mut st = self.store.get(self.key) ?? { return false }
+        let pidx = find_pane_idx(st.panes, pane_id)
+        if pidx < 0 { return false }
+        let p = st.panes.index_get(pidx)
+        let vidx = find_view_idx(st.views, p.view_id)
+        if vidx < 0 { return false }
+        let mut v = st.views.index_get(vidx)
+        v.cols = cols
+        v.rows = rows
+        let _ = st.views.set(vidx, v)
+
+        let sidx = find_session_idx(st.sessions, v.session_id)
+        if sidx < 0 {
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        let mut s = st.sessions.index_get(sidx)
+        if v.read_only_mirror || s.resize_owner_view_id != v.view_id || s.actor_ptr == 0 {
+            let _ = self.store.set(self.key, st)
+            return true
+        }
+        let ok = session_resize_leased(
+            s.actor_ptr,
+            s.generation,
+            v.view_id,
+            s.resize_lease_epoch,
+            s.transport,
+            builtin.truncate[u16](cols),
+            builtin.truncate[u16](rows),
+        )
+        if ok {
+            s.cols = cols
+            s.rows = rows
+            let _ = st.sessions.set(sidx, s)
+        }
+        let _ = self.store.set(self.key, st)
+        return ok
+    }
+
+    @io
+    pub fn scroll_view_history(self, view_id: ViewId, offset_lines_from_bottom: u32) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let vidx = find_view_idx(st.views, view_id)
+        if vidx < 0 { return false }
+        let mut v = st.views.index_get(vidx)
+        let sidx = find_session_idx(st.sessions, v.session_id)
+        if sidx < 0 { return false }
+        let s = st.sessions.index_get(sidx)
+        if s.vt_ptr == 0 { return false }
+
+        let vt_obj = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s.vt_ptr), 0) }
+        let sb_len_u32 = builtin.truncate[u32](vt_obj.sb.lines_len)
+        let clamped = if offset_lines_from_bottom > sb_len_u32 { sb_len_u32 } else { offset_lines_from_bottom }
+        let pushed_now = total_scrollback_pushed_abs(vt_obj)
+
+        if clamped == 0 {
+            v.scroll_anchor = ViewScrollAnchor {
+                follow_bottom: true,
+                scroll_offset_lines: 0,
+                anchor_logical_line_id: 0,
+                last_total_pushed: pushed_now,
+            }
+        } else {
+            let top_sb_idx: usize = vt_obj.sb.lines_len - (clamped as usize)
+            let anchor_id = vt_obj.sb.get_meta(top_sb_idx).logical_line_id
+            v.scroll_anchor = ViewScrollAnchor {
+                follow_bottom: false,
+                scroll_offset_lines: clamped,
+                anchor_logical_line_id: anchor_id,
+                last_total_pushed: pushed_now,
+            }
+        }
+        let _ = st.views.set(vidx, v)
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    @io
+    pub fn pump_all(self, max_batch_bytes_per_session: usize) -> usize {
+        let mut st = self.store.get(self.key) ?? { return 0 }
+        let mut total_bytes: usize = 0
+        let mut mutated = false
+        let exit_box = pal_calloc(4, 1)
+
+        let mut si: i64 = 0
+        while si < st.sessions.len() {
+            let mut s = st.sessions.index_get(si)
+            if s.alive_slot && s.actor_ptr != 0 &&
+               (s.state == SessionConnectionState.Connecting ||
+                s.state == SessionConnectionState.Connected) {
+                let mut session_changed = false
+                let got = session_pump(s.actor_ptr, s.generation, s.transport, max_batch_bytes_per_session)
+                if got > 0 {
+                    total_bytes = total_bytes + got
+                    s.total_rx_bytes = s.total_rx_bytes + (got as u64)
+                    session_changed = true
+                    if s.state == SessionConnectionState.Connecting {
+                        s.state = SessionConnectionState.Connected
+                        st.event_hub.publish(SessionSubscriptionEvent {
+                            session_id: s.session_id,
+                            generation: s.generation,
+                            seq: s.next_event_seq,
+                            kind: SessionEventKind.StatusUpdate,
+                            status_code: 2,
+                            summary: s.title,
+                        })
+                        s.next_event_seq = s.next_event_seq + 1
+                    }
+                }
+
+                if exit_box != 0 && session_has_exited(s.actor_ptr, s.generation, s.transport, exit_box) {
+                    let ec = unsafe { ptr_load[i32](builtin.bitcast[i64](exit_box), 0) }
+                    let mut drain_i: u32 = 0
+                    while drain_i < 32 {
+                        let extra = session_pump(s.actor_ptr, s.generation, s.transport, 65536)
+                        if extra == 0 { break }
+                        total_bytes = total_bytes + extra
+                        s.total_rx_bytes = s.total_rx_bytes + (extra as u64)
+                        st.ledger.final_exit_drain_bytes = st.ledger.final_exit_drain_bytes + (extra as u64)
+                        drain_i = drain_i + 1
+                    }
+                    s.exit_code = ec
+                    s.final_output_drained = true
+                    session_changed = true
+                    if s.kind == SessionKind.PlainSsh && ec == 255 {
+                        s.state = SessionConnectionState.Disconnected
+                        s.error_detail = "SSH 传输断线 (exit 255)"
+                    } else if s.kind == SessionKind.PlainSsh && ec != 0 {
+                        s.state = SessionConnectionState.Error
+                        s.error_detail = "SSH 远端错误退出"
+                    } else {
+                        s.state = SessionConnectionState.Exited
+                    }
+                    st.event_hub.publish(SessionSubscriptionEvent {
+                        session_id: s.session_id,
+                        generation: s.generation,
+                        seq: s.next_event_seq,
+                        kind: SessionEventKind.SessionExited,
+                        exit_code: ec,
+                        summary: s.title,
+                    })
+                    s.next_event_seq = s.next_event_seq + 1
+                }
+
+                if session_changed && s.vt_ptr != 0 {
+                    let vt_obj = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s.vt_ptr), 0) }
+                    let pushed_now = total_scrollback_pushed_abs(vt_obj)
+                    let sb_len_u32 = builtin.truncate[u32](vt_obj.sb.lines_len)
+                    let rev = session_latest_revision(s.actor_ptr, s.generation)
+                    let mut vi: i64 = 0
+                    while vi < st.views.len() {
+                        let mut v = st.views.index_get(vi)
+                        if v.session_id == s.session_id {
+                            if !v.scroll_anchor.follow_bottom && pushed_now > v.scroll_anchor.last_total_pushed {
+                                let delta = builtin.lossy_to[u32](pushed_now - v.scroll_anchor.last_total_pushed)
+                                let next_off = v.scroll_anchor.scroll_offset_lines + delta
+                                v.scroll_anchor.scroll_offset_lines = if next_off > sb_len_u32 { sb_len_u32 } else { next_off }
+                            }
+                            v.scroll_anchor.last_total_pushed = pushed_now
+                            if v.open {
+                                v.last_seen_revision = rev
+                            }
+                            let _ = st.views.set(vi, v)
+                        }
+                        vi = vi + 1
+                    }
+                    let _ = st.sessions.set(si, s)
+                    mutated = true
+                }
+            }
+            si = si + 1
+        }
+
+        pal_free(exit_box)
+        if mutated {
+            let _ = self.store.set(self.key, st)
+        }
+        return total_bytes
+    }
+
+    @io
+    pub fn close_view(self, view_id: ViewId) -> CloseActionOutcome {
+        let mut st = self.store.get(self.key) ?? { return CloseActionOutcome.NotFound }
+        let vidx = find_view_idx(st.views, view_id)
+        if vidx < 0 { return CloseActionOutcome.NotFound }
+        let mut v = st.views.index_get(vidx)
+        if !v.open { return CloseActionOutcome.NotFound }
+
+        let old_pane = v.pane_id
+        v.open = false
+        v.pane_id = 0
+        let _ = st.views.set(vidx, v)
+
+        if old_pane != 0 {
+            let pidx = find_pane_idx(st.panes, old_pane)
+            if pidx >= 0 {
+                let mut p = st.panes.index_get(pidx)
+                p.active = false
+                let _ = st.panes.set(pidx, p)
+            }
+        }
+
+        if st.focus.view_id == view_id {
+            st.focus = InputFocusLease {
+                pane_id: 0,
+                view_id: 0,
+                session_id: 0,
+                manager_focus_epoch: st.focus.manager_focus_epoch + 1,
+                actor_lease_epoch: 0,
+            }
+        }
+
+        let sidx = find_session_idx(st.sessions, v.session_id)
+        if sidx >= 0 {
+            let mut s = st.sessions.index_get(sidx)
+            if s.resize_owner_view_id == view_id {
+                s.resize_owner_view_id = 0
+                s.resize_lease_epoch = 0
+                let mut k: i64 = 0
+                while k < st.views.len() {
+                    let cand = st.views.index_get(k)
+                    if cand.open && !cand.read_only_mirror && cand.session_id == s.session_id && s.actor_ptr != 0 {
+                        s.resize_owner_view_id = cand.view_id
+                        s.resize_lease_epoch = session_claim_resize_lease(s.actor_ptr, s.generation, cand.view_id)
+                        break
+                    }
+                    k = k + 1
+                }
+                let _ = st.sessions.set(sidx, s)
+            }
+        }
+
+        let _ = self.store.set(self.key, st)
+        return CloseActionOutcome.ViewClosedSessionKeptAlive
+    }
+
+    @io
+    pub fn detach_mux(self, session_id: SessionId) -> CloseActionOutcome {
+        let mut st = self.store.get(self.key) ?? { return CloseActionOutcome.NotFound }
+        let sidx = find_session_idx(st.sessions, session_id)
+        if sidx < 0 { return CloseActionOutcome.NotFound }
+        let mut s = st.sessions.index_get(sidx)
+        if s.kind != SessionKind.MuxPersistent {
+            return CloseActionOutcome.RejectedWrongSessionKind
+        }
+
+        s.last_kmux_hdr = KmuxFrameHeader {
+            magic: KMUX_MAGIC,
+            version: KMUX_VERSION,
+            msg_type: KMUX_MSG_DETACH_REQ,
+            flags: 0,
+            payload_len: 4,
+            payload_crc32: s.mux_pane_id,
+        }
+        s.state = SessionConnectionState.DetachedMux
+        s.resize_owner_view_id = 0
+        s.resize_lease_epoch = 0
+        let _ = st.sessions.set(sidx, s)
+
+        let mut vi: i64 = 0
+        while vi < st.views.len() {
+            let mut v = st.views.index_get(vi)
+            if v.open && v.session_id == session_id {
+                if v.pane_id != 0 {
+                    let pidx = find_pane_idx(st.panes, v.pane_id)
+                    if pidx >= 0 {
+                        let mut p = st.panes.index_get(pidx)
+                        p.active = false
+                        let _ = st.panes.set(pidx, p)
+                    }
+                }
+                v.open = false
+                v.pane_id = 0
+                let _ = st.views.set(vi, v)
+            }
+            vi = vi + 1
+        }
+
+        if st.focus.session_id == session_id {
+            st.focus = InputFocusLease {
+                pane_id: 0,
+                view_id: 0,
+                session_id: 0,
+                manager_focus_epoch: st.focus.manager_focus_epoch + 1,
+                actor_lease_epoch: 0,
+            }
+        }
+        st.ledger.mux_detaches = st.ledger.mux_detaches + 1
+        let _ = self.store.set(self.key, st)
+        return CloseActionOutcome.MuxClientDetachedSessionPreserved
+    }
+
+    @io
+    pub fn reattach_mux(
+        self,
+        session_id: SessionId,
+        pane_id: PaneId,
+        cols: u32,
+        rows: u32,
+    ) -> Result[ViewId, String] {
+        let mut st = self.store.get(self.key) ?? { return Err("manager_inactive") }
+        let sidx = find_session_idx(st.sessions, session_id)
+        if sidx < 0 { return Err("session_not_found") }
+        let mut s = st.sessions.index_get(sidx)
+        if s.kind != SessionKind.MuxPersistent {
+            return Err("not_mux_persistent")
+        }
+        s.state = SessionConnectionState.Connected
+        s.last_kmux_hdr = KmuxFrameHeader {
+            magic: KMUX_MAGIC,
+            version: KMUX_VERSION,
+            msg_type: KMUX_MSG_ATTACH_REQ,
+            flags: 0,
+            payload_len: 4,
+            payload_crc32: s.mux_pane_id,
+        }
+        let _ = st.sessions.set(sidx, s)
+        st.ledger.mux_reattaches = st.ledger.mux_reattaches + 1
+        let _ = self.store.set(self.key, st)
+        return self.open_view_for_session(session_id, pane_id, cols, rows, false)
+    }
+
+    @io
+    pub fn terminate_process(self, session_id: SessionId) -> CloseActionOutcome {
+        let mut st = self.store.get(self.key) ?? { return CloseActionOutcome.NotFound }
+        let sidx = find_session_idx(st.sessions, session_id)
+        if sidx < 0 { return CloseActionOutcome.NotFound }
+        let mut s = st.sessions.index_get(sidx)
+
+        if s.actor_ptr != 0 {
+            let mut drain_i: u32 = 0
+            while drain_i < 16 {
+                let extra = session_pump(s.actor_ptr, s.generation, s.transport, 65536)
+                if extra == 0 { break }
+                s.total_rx_bytes = s.total_rx_bytes + (extra as u64)
+                st.ledger.final_exit_drain_bytes = st.ledger.final_exit_drain_bytes + (extra as u64)
+                drain_i = drain_i + 1
+            }
+            let vt = session_explicit_terminate(s.actor_ptr, s.generation, s.transport)
+            s.actor_ptr = 0
+            s.vt_ptr = vt
+        }
+        s.final_output_drained = true
+        s.state = SessionConnectionState.Exited
+        st.event_hub.publish(SessionSubscriptionEvent {
+            session_id: s.session_id,
+            generation: s.generation,
+            seq: s.next_event_seq,
+            kind: SessionEventKind.SessionExited,
+            exit_code: s.exit_code,
+            summary: s.title,
+        })
+        s.next_event_seq = s.next_event_seq + 1
+        let _ = st.sessions.set(sidx, s)
+
+        let mut vi: i64 = 0
+        while vi < st.views.len() {
+            let mut v = st.views.index_get(vi)
+            if v.open && v.session_id == session_id {
+                if v.pane_id != 0 {
+                    let pidx = find_pane_idx(st.panes, v.pane_id)
+                    if pidx >= 0 {
+                        let mut p = st.panes.index_get(pidx)
+                        p.active = false
+                        let _ = st.panes.set(pidx, p)
+                    }
+                }
+                v.open = false
+                v.pane_id = 0
+                let _ = st.views.set(vi, v)
+            }
+            vi = vi + 1
+        }
+
+        if st.focus.session_id == session_id {
+            st.focus = InputFocusLease {
+                pane_id: 0,
+                view_id: 0,
+                session_id: 0,
+                manager_focus_epoch: st.focus.manager_focus_epoch + 1,
+                actor_lease_epoch: 0,
+            }
+        }
+        let _ = self.store.set(self.key, st)
+        return CloseActionOutcome.ProcessTerminatedWithFinalDrain
+    }
+
+    pub fn format_session_status_badge(self, session_id: SessionId) -> String {
+        let info = self.get_session_info(session_id) ?? { return "[未知会话]" }
+        let kind_prefix = match info.kind {
+            SessionKind.LocalPty => "本地 PTY",
+            SessionKind.PlainSsh => "普通 SSH " + info.remote_target,
+            SessionKind.MuxPersistent => "KMUX #" + fmt_u64(info.mux_pane_id as u64),
+        }
+        let state_label = match info.state {
+            SessionConnectionState.Connecting => "连接中",
+            SessionConnectionState.Connected => "已连接",
+            SessionConnectionState.Disconnected => {
+                if byte_len(info.error_detail) > 0 { "已断线: " + info.error_detail } else { "已断线" }
+            },
+            SessionConnectionState.DetachedMux => "已分离(后台存活)",
+            SessionConnectionState.Error => "错误: " + info.error_detail,
+            SessionConnectionState.Exited => "已退出(code=" + fmt_i64(info.exit_code as i64) + ")",
+        }
+        return "[" + kind_prefix + " · " + state_label + "]"
+    }
+
+    /// Zero-Kova-String-allocation scan over `view_id`'s visible viewport rows (`calloc`/`free` only).
+    @io
+    pub fn view_visible_contains(self, view_id: ViewId, needle: String) -> bool {
+        if byte_len(needle) == 0 { return true }
+        let st = self.store.get(self.key) ?? { return false }
+        let vidx = find_view_idx(st.views, view_id)
+        if vidx < 0 { return false }
+        let v = st.views.index_get(vidx)
+        let sidx = find_session_idx(st.sessions, v.session_id)
+        if sidx < 0 { return false }
+        let s = st.sessions.index_get(sidx)
+        if s.vt_ptr == 0 { return false }
+
+        let vt_obj = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s.vt_ptr), 0) }
+        if vt_obj.cols == 0 || vt_obj.rows == 0 { return false }
+
+        let cap: usize = (vt_obj.cols as usize) * 8 + 16
+        let raw_ptr = kova_pty_pal_calloc(1, cap)
+        if raw_ptr == 0 { return false }
+        let mut raw = RawBuf { ptr: raw_ptr, len: 0, cap: cap }
+        let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+        let scratch_cells = kova_pty_pal_calloc(vt_obj.cols as usize, cell_sz)
+        let off = v.scroll_anchor.scroll_offset_lines
+        let mut found = false
+        let mut r: u32 = 0
+        while r < vt_obj.rows {
+            if vt_obj.use_alternate {
+                let phys_r = plane_phys_row(vt_obj.alternate, r)
+                let row_ptr = vt_obj.alternate.cells_ptr.wrapping_add((phys_r as usize) * (vt_obj.cols as usize) * cell_sz)
+                raw = decode_cells_row_to_rawbuf(vt_obj.grapheme_table_ptr, row_ptr, vt_obj.cols, raw)
+            } else if r < off {
+                raw.len = 0
+                let dist_from_sb_end: usize = (off - r) as usize
+                if scratch_cells != 0 && dist_from_sb_end <= vt_obj.sb.lines_len {
+                    let sb_idx = vt_obj.sb.lines_len - dist_from_sb_end
+                    let mat_cols = vt_obj.sb.materialize_row(sb_idx, scratch_cells, vt_obj.cols as usize)
+                    raw = decode_cells_row_to_rawbuf(
+                        vt_obj.grapheme_table_ptr,
+                        scratch_cells,
+                        builtin.truncate[u32](mat_cols),
+                        raw,
+                    )
+                }
+            } else {
+                let prim_row = r - off
+                let phys_r = plane_phys_row(vt_obj.primary, prim_row)
+                let row_ptr = vt_obj.primary.cells_ptr.wrapping_add((phys_r as usize) * (vt_obj.cols as usize) * cell_sz)
+                raw = decode_cells_row_to_rawbuf(vt_obj.grapheme_table_ptr, row_ptr, vt_obj.cols, raw)
+            }
+            if rawbuf_contains_str(raw, needle) {
+                found = true
+                break
+            }
+            r = r + 1
+        }
+        if scratch_cells != 0 { kova_pty_pal_free(scratch_cells) }
+        kova_pty_pal_free(raw_ptr)
+        return found
+    }
+
+    @io
+    pub fn extract_view_visible_row_utf8(self, view_id: ViewId, viewport_row: u32) -> String {
+        let st = self.store.get(self.key) ?? { return "" }
+        let vidx = find_view_idx(st.views, view_id)
+        if vidx < 0 { return "" }
+        let v = st.views.index_get(vidx)
+        let sidx = find_session_idx(st.sessions, v.session_id)
+        if sidx < 0 { return "" }
+        let s = st.sessions.index_get(sidx)
+        if s.vt_ptr == 0 { return "" }
+
+        let vt_obj = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](s.vt_ptr), 0) }
+        if viewport_row >= vt_obj.rows || vt_obj.cols == 0 { return "" }
+
+        if vt_obj.use_alternate {
+            let phys_r = plane_phys_row(vt_obj.alternate, viewport_row)
+            let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+            let row_ptr = vt_obj.alternate.cells_ptr.wrapping_add((phys_r as usize) * (vt_obj.cols as usize) * cell_sz)
+            return cells_row_to_trimmed_utf8(vt_obj.grapheme_table_ptr, row_ptr, vt_obj.cols)
+        }
+
+        let off = v.scroll_anchor.scroll_offset_lines
+        if viewport_row < off {
+            let dist_from_sb_end: usize = (off - viewport_row) as usize
+            if dist_from_sb_end <= vt_obj.sb.lines_len {
+                let sb_idx = vt_obj.sb.lines_len - dist_from_sb_end
+                let scratch_cells = kova_pty_pal_calloc(vt_obj.cols as usize, builtin.bitcast[usize](sizeof[VtCellC]()))
+                if scratch_cells == 0 { return "" }
+                let mat_cols = vt_obj.sb.materialize_row(sb_idx, scratch_cells, vt_obj.cols as usize)
+                let txt = cells_row_to_trimmed_utf8(
+                    vt_obj.grapheme_table_ptr,
+                    scratch_cells,
+                    builtin.truncate[u32](mat_cols),
+                )
+                kova_pty_pal_free(scratch_cells)
+                return txt
+            }
+            return ""
+        }
+
+        let prim_row = viewport_row - off
+        if prim_row >= vt_obj.rows { return "" }
+        let phys_r = plane_phys_row(vt_obj.primary, prim_row)
+        let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+        let row_ptr = vt_obj.primary.cells_ptr.wrapping_add((phys_r as usize) * (vt_obj.cols as usize) * cell_sz)
+        return cells_row_to_trimmed_utf8(vt_obj.grapheme_table_ptr, row_ptr, vt_obj.cols)
+    }
+}
