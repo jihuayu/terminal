@@ -1,9 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-# Note: jihuayu/terminal contains zero .cpp files; CXX is enabled solely to consume kova-pl/ui's kova_ui link interface.
+# Note: jihuayu/terminal contains zero local C/C++/ObjC application sources;
+# CXX is enabled solely to consume kova-pl/ui's exported static link interface.
 project(kova-terminal LANGUAGES C CXX)
-if(APPLE)
-    enable_language(OBJC)
-endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -11,17 +9,17 @@ endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-# Locate kova-pl/ui public package (consumes only public kova_ui target & C11 ABI headers).
+# Locate kova-pl/ui public package.
 set(KOVA_UI_DIR "" CACHE PATH "Path to a local checkout of kova-pl/ui")
-if(NOT KOVA_UI_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui/include/kova/ffi/kova_app_infra_abi.h")
+if(NOT KOVA_UI_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui/mod.kova")
     set(KOVA_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui")
-elseif(NOT KOVA_UI_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../kova-ui/include/kova/ffi/kova_app_infra_abi.h")
+elseif(NOT KOVA_UI_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../kova-ui/mod.kova")
     set(KOVA_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../kova-ui")
 endif()
 
-if(NOT KOVA_UI_DIR OR NOT EXISTS "${KOVA_UI_DIR}/include/kova/ffi/kova_app_infra_abi.h")
+if(NOT KOVA_UI_DIR OR NOT EXISTS "${KOVA_UI_DIR}/mod.kova")
     message(FATAL_ERROR
-        "Could not locate kova-pl/ui public package (include/kova/ffi/kova_app_infra_abi.h). "
+        "Could not locate kova-pl/ui package (mod.kova). "
         "Clone https://github.com/kova-pl/ui into deps/kova-ui or pass -DKOVA_UI_DIR=/path/to/kova-ui.")
 endif()
 get_filename_component(KOVA_UI_DIR "${KOVA_UI_DIR}" ABSOLUTE)
@@ -68,9 +66,6 @@ function(_kova_terminal_link_dir _target _link)
     endif()
 endfunction()
 _kova_terminal_link_dir("${KOVA_UI_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui")
-_kova_terminal_link_dir("${KOVA_UI_DIR}/x/ui" "${CMAKE_CURRENT_SOURCE_DIR}/x/ui")
-_kova_terminal_link_dir("${KOVA_UI_DIR}/x/infra" "${CMAKE_CURRENT_SOURCE_DIR}/x/infra")
-_kova_terminal_link_dir("${KOVA_UI_DIR}/x/pal" "${CMAKE_CURRENT_SOURCE_DIR}/x/pal")
 
 if(WIN32)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
@@ -80,11 +75,11 @@ set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(KOVA_UI_BUILD_WORKBENCH OFF CACHE BOOL "" FORCE)
 set(KOVA_UI_BUILD_TUI OFF CACHE BOOL "" FORCE)
 set(KOVA_UI_ENABLE_WEBP OFF CACHE BOOL "Terminal does not require WebP; enable zero-third-party-DLL builds" FORCE)
-# UI #213 moved the ABI object producers into mod.kova. Its CMake project
-# imports installed objects at configure time. Do not invoke its desktop stage.
+
+# Stage Kova UI exported ABI objects and official portable desktop-sdk packages via mod.kova.
 file(STRINGS "${KOVA_UI_DIR}/mod.kova" _ui_build_entry REGEX "^pub fn build[(]" LIMIT_COUNT 1)
 if(_ui_build_entry)
-    message(STATUS "Preparing Kova UI exports from ${KOVA_UI_DIR}")
+    message(STATUS "Preparing Kova UI exports and Desktop SDK v1 from ${KOVA_UI_DIR}")
     get_filename_component(_ui_bin_dir "${KOVA_UI_KOVA_BIN}" DIRECTORY)
     set(_ui_path "$ENV{PATH}")
     if(CMAKE_HOST_WIN32)
@@ -97,11 +92,21 @@ if(_ui_build_entry)
         WORKING_DIRECTORY "${KOVA_UI_DIR}"
         RESULT_VARIABLE _ui_build_result
     )
+    execute_process(
+        COMMAND "${KOVA_UI_KOVA_BIN}" build --release -Dnative=false -Dtools=false -Dobjects=false -Ddesktopsdk=true
+        WORKING_DIRECTORY "${KOVA_UI_DIR}"
+        RESULT_VARIABLE _ui_sdk_result
+    )
     set(ENV{PATH} "${_ui_path}")
-    if(NOT _ui_build_result STREQUAL "0")
-        message(FATAL_ERROR "Kova UI export build failed (${_ui_build_result}). Check the Kova SDK version and diagnostics above.")
+    if(NOT _ui_build_result STREQUAL "0" OR NOT _ui_sdk_result STREQUAL "0")
+        message(FATAL_ERROR "Kova UI export / desktopsdk build failed (${_ui_build_result} / ${_ui_sdk_result}).")
     endif()
 endif()
+
+_kova_terminal_link_dir("${KOVA_UI_DIR}/kova-out/desktop-sdk/x/app" "${CMAKE_CURRENT_SOURCE_DIR}/x/app")
+_kova_terminal_link_dir("${KOVA_UI_DIR}/kova-out/desktop-sdk/x/ui" "${CMAKE_CURRENT_SOURCE_DIR}/x/ui")
+_kova_terminal_link_dir("${KOVA_UI_DIR}/x/infra" "${CMAKE_CURRENT_SOURCE_DIR}/x/infra")
+_kova_terminal_link_dir("${KOVA_UI_DIR}/x/pal" "${CMAKE_CURRENT_SOURCE_DIR}/x/pal")
 
 add_subdirectory("${KOVA_UI_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/kova-ui" EXCLUDE_FROM_ALL)
 if(_saved_build_testing)
@@ -114,22 +119,11 @@ endif()
 if(UNIX)
     find_package(Threads REQUIRED)
 endif()
-add_library(kova_ui_sys_pal OBJECT "${KOVA_UI_DIR}/src/pal/sys_pal.c")
-target_include_directories(kova_ui_sys_pal PRIVATE "${KOVA_UI_DIR}/include")
-set_target_properties(kova_ui_sys_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
-if(WIN32)
-    set_target_properties(kova_ui_sys_pal PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
-endif()
-add_library(kova_ui_sys_pal_static STATIC $<TARGET_OBJECTS:kova_ui_sys_pal>)
-if(WIN32)
-    set_target_properties(kova_ui_sys_pal_static PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
-endif()
 
 # 2. Pure-Kova Terminal Engine compiled via `kova build --emit-obj --export-only --release`.
 set(KOVA_TERMINAL_PURE_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_pure${CMAKE_C_OUTPUT_EXTENSION}")
 file(GLOB_RECURSE KOVA_TERMINAL_PURE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/*.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/config.kova"
 )
 add_custom_command(
     OUTPUT "${KOVA_TERMINAL_PURE_OBJ}"
@@ -160,42 +154,8 @@ if(UNIX)
     endif()
 endif()
 
-# 3. Native Desktop Host & CLI binary (`cmd/kova_terminal/main.kova` + `desktop_host_pal.c`).
-set(KOVA_TERMINAL_APP_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_app${CMAKE_C_OUTPUT_EXTENSION}")
-add_custom_command(
-    OUTPUT "${KOVA_TERMINAL_APP_OBJ}"
-    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
-        "${KOVA_TERMINAL_KOVA_BIN}" build
-        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
-        --emit-obj --export-only --release
-        -o "${KOVA_TERMINAL_APP_OBJ}"
-    DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
-        ${KOVA_TERMINAL_PURE_SOURCES}
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    VERBATIM
-)
-set_source_files_properties("${KOVA_TERMINAL_APP_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-
-add_executable(kova_terminal_cli
-    cmd/kova_terminal/desktop_host_pal.c
-    "${KOVA_TERMINAL_APP_OBJ}"
-)
-set_target_properties(kova_terminal_cli PROPERTIES OUTPUT_NAME "kova-terminal")
-target_link_libraries(kova_terminal_cli PRIVATE kova_terminal)
-if(APPLE)
-    target_sources(kova_terminal_cli PRIVATE cmd/kova_terminal/desktop_host_pal_macos.m)
-    set_source_files_properties(cmd/kova_terminal/desktop_host_pal_macos.m
-        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(kova_terminal_cli PRIVATE "-framework Cocoa" "-framework QuartzCore")
-endif()
-if(WIN32)
-    target_link_libraries(kova_terminal_cli PRIVATE user32 gdi32 dwmapi imm32)
-    target_link_options(kova_terminal_cli PRIVATE "/SUBSYSTEM:WINDOWS" "/ENTRY:mainCRTStartup")
-endif()
-
 # Resolve platform system linker flags for Kova-driven (`kova build --system-libs`) executables.
-set(KOVA_MUX_LINK_ARGS "--link-lib=$<TARGET_FILE:kova_ui_sys_pal_static>")
+set(KOVA_MUX_LINK_ARGS "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 if(WIN32)
     list(APPEND KOVA_MUX_LINK_ARGS
         "--link-lib=ws2_32.lib"
@@ -219,7 +179,6 @@ set(KOVA_FULL_ENGINE_LINK_ARGS
     "--link-lib=$<TARGET_FILE:kova_kview_rt>"
 )
 set(KOVA_FULL_ENGINE_DEPS kova_terminal kova_ui kova_kview_rt)
-# Older kova-pl/ui checkouts expose a separate JSON archive.
 if(TARGET kova_yyjson)
     list(APPEND KOVA_FULL_ENGINE_LINK_ARGS "--link-lib=$<TARGET_FILE:kova_yyjson>")
     list(APPEND KOVA_FULL_ENGINE_DEPS kova_yyjson)
@@ -280,6 +239,26 @@ else()
     endif()
 endif()
 
+# 3a. Pure-Kova Desktop Application & CLI Binary (`cmd/kova_terminal/main.kova`, TERMINA-37: zero local C/ObjC).
+set(KOVA_TERMINAL_EXE "${CMAKE_CURRENT_BINARY_DIR}/kova-terminal${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(
+    OUTPUT "${KOVA_TERMINAL_EXE}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-app"
+        "${KOVA_TERMINAL_KOVA_BIN}" build
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
+        --release --system-libs
+        ${KOVA_FULL_ENGINE_LINK_ARGS}
+        -o "${KOVA_TERMINAL_EXE}"
+    DEPENDS
+        ${KOVA_FULL_ENGINE_DEPS}
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/testing/process_args.kova"
+        ${KOVA_TERMINAL_PURE_SOURCES}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    VERBATIM
+)
+add_custom_target(kova_terminal_cli ALL DEPENDS "${KOVA_TERMINAL_EXE}")
+
 # 3b. Pure-Kova Standalone OpenSSH `SSH_ASKPASS` Helper (`kova-ssh-askpass`, TERMINA-36).
 set(KOVA_SSH_ASKPASS_EXE "${CMAKE_CURRENT_BINARY_DIR}/kova-ssh-askpass${CMAKE_EXECUTABLE_SUFFIX}")
 add_custom_command(
@@ -291,7 +270,7 @@ add_custom_command(
         ${KOVA_MUX_LINK_ARGS}
         -o "${KOVA_SSH_ASKPASS_EXE}"
     DEPENDS
-        kova_ui_sys_pal_static
+        kova_pal_sys
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_ssh_askpass/main.kova"
         ${KOVA_TERMINAL_PURE_SOURCES}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -310,7 +289,7 @@ add_custom_command(
         ${KOVA_MUX_LINK_ARGS}
         -o "${KOVA_TERMINAL_MUX_EXE}"
     DEPENDS
-        kova_ui_sys_pal_static
+        kova_pal_sys
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_mux/main.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/testing/process_args.kova"
         ${KOVA_TERMINAL_PURE_SOURCES}
@@ -370,7 +349,6 @@ if(BUILD_TESTING)
     endfunction()
 
     if(WIN32)
-        # Pure-Kova Win32 ConPTY console helper child (`pty_test_child.kova`, 0 C/C++).
         set(KOVA_PTY_TEST_CHILD_EXE "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_pty_test_child${CMAKE_EXECUTABLE_SUFFIX}")
         add_custom_command(
             OUTPUT "${KOVA_PTY_TEST_CHILD_EXE}"
@@ -420,6 +398,12 @@ if(BUILD_TESTING)
     kova_add_pure_kova_test(kova_terminal_input_encoder_tests tests/input_encoder/test_input_encoder_ctest.kova)
     add_test(NAME kova_terminal_input_encoder_tests COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_input_encoder_tests${CMAKE_EXECUTABLE_SUFFIX}")
 
+    kova_add_pure_kova_test(kova_terminal_public_surface_font_tests tests/view/test_public_surface_font.kova)
+    add_test(NAME kova_terminal_public_surface_font_tests COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_public_surface_font_tests${CMAKE_EXECUTABLE_SUFFIX}")
+
+    kova_add_pure_kova_test(kova_terminal_public_desktop_host_tests tests/cli/test_public_desktop_host.kova)
+    add_test(NAME kova_terminal_public_desktop_host_tests COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_public_desktop_host_tests${CMAKE_EXECUTABLE_SUFFIX}")
+
     kova_add_pure_kova_test(kova_terminal_a04_config_ime_tests tests/test_terminal_a04_config_ime.kova)
     add_test(NAME kova_terminal_a04_config_ime_tests COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_a04_config_ime_tests${CMAKE_EXECUTABLE_SUFFIX}")
 
@@ -454,7 +438,6 @@ if(BUILD_TESTING)
     kova_add_pure_kova_test(kova_terminal_inspector_tests tests/inspector/test_terminal_inspector_cabi.kova)
     add_test(NAME kova_terminal_inspector_tests COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_inspector_tests${CMAKE_EXECUTABLE_SUFFIX}")
 
-    # Pure-Kova mock OpenSSH child (`tests/ssh/ssh_askpass_mock_child.kova`, 0 C/C++).
     set(KOVA_SSH_MOCK_CHILD_EXE "${CMAKE_CURRENT_BINARY_DIR}/kova_ssh_mock_child${CMAKE_EXECUTABLE_SUFFIX}")
     add_custom_command(
         OUTPUT "${KOVA_SSH_MOCK_CHILD_EXE}"
@@ -465,7 +448,7 @@ if(BUILD_TESTING)
             ${KOVA_MUX_LINK_ARGS}
             -o "${KOVA_SSH_MOCK_CHILD_EXE}"
         DEPENDS
-            kova_ui_sys_pal_static
+            kova_pal_sys
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/ssh/ssh_askpass_mock_child.kova"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         VERBATIM
@@ -562,20 +545,13 @@ if(BUILD_TESTING)
     kova_add_pure_kova_test(kova_terminal_warp_bench benchmarks/bench_terminal_warp.kova)
     add_test(NAME kova_terminal_warp_bench COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_warp_bench${CMAKE_EXECUTABLE_SUFFIX}")
 
-    add_test(NAME kova_terminal_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --version)
-    add_test(NAME kova_terminal_cli_headless_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --smoke)
+    add_test(NAME kova_terminal_cli_smoke COMMAND "${KOVA_TERMINAL_EXE}" --version)
+    add_test(NAME kova_terminal_cli_headless_smoke COMMAND "${KOVA_TERMINAL_EXE}" --smoke)
     add_test(
         NAME kova_terminal_visual_report_tests
         COMMAND "${KOVA_TERMINAL_VISUAL_REPORT_EXE}"
             --out-dir "${CMAKE_CURRENT_BINARY_DIR}/visual-report-test-out"
     )
-
-    if(APPLE)
-        add_executable(kova_terminal_macos_host_tests tests/cli/test_macos_host.m)
-        target_compile_options(kova_terminal_macos_host_tests PRIVATE -fobjc-arc)
-        target_link_libraries(kova_terminal_macos_host_tests PRIVATE kova_terminal "-framework Cocoa" "-framework QuartzCore")
-        add_test(NAME kova_terminal_macos_host_tests COMMAND kova_terminal_macos_host_tests)
-    endif()
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND AND NOT WIN32)

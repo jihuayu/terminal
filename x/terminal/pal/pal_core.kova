@@ -5,9 +5,12 @@ package x.terminal.pal.pal_core
 
 import std.task.{monotonic_now_ns}
 import std.text.{byte_at, byte_len}
+import std.collections.{Vec}
 import x.pal.sys.{
     kova_pal_calloc, kova_pal_dynlib_open, kova_pal_dynlib_symbol,
-    kova_pal_free, kova_pal_sleep_ms,
+    kova_pal_encode_png_rgba, kova_pal_file_mtime_ns, kova_pal_free,
+    kova_pal_fs_exists, kova_pal_fs_write_file, kova_pal_sleep_ms,
+    ptr_to_string_len,
 }
 
 pub extern "C" fn realloc(ptr: usize, size: usize) -> usize
@@ -550,4 +553,276 @@ pub fn pal_plugin_dynlib_symbol(handle: usize, symbol_name: String) -> usize {
     let sym = unsafe { kova_pal_dynlib_symbol(handle, c) }
     pal_free(c)
     return sym
+}
+
+// ============================================================================
+// TERMINA-37: Narrow Non-UI OS Environment, Executable & File Helpers
+// ============================================================================
+
+@io
+pub fn pal_bytes_to_string_len(ptr: usize, len: usize) -> String {
+    if ptr == 0 || len == 0 { return "" }
+    let mut prefix: usize = 0
+    while prefix < len &&
+        (unsafe { ptr_load[u8](builtin.bitcast[i64](ptr), builtin.bitcast[i64](prefix)) }) != 0 {
+        prefix = prefix + 1
+    }
+    return ptr_to_string_len(ptr, prefix)
+}
+
+@io
+pub fn pal_getenv_str(name: String) -> String {
+    if byte_len(name) == 0 { return "" }
+    let nc = pal_alloc_cstr(name)
+    if nc == 0 { return "" }
+    let v = pal_getenv_alloc(nc)
+    pal_free(nc)
+    if v == 0 { return "" }
+    let n = pal_strlen(v)
+    let out = ptr_to_string_len(v, n)
+    pal_free(v)
+    return out
+}
+
+@io
+pub fn pal_setenv_str(name: String, value: String) -> bool {
+    if byte_len(name) == 0 { return false }
+    let nc = pal_alloc_cstr(name)
+    let vc = pal_alloc_cstr(value)
+    let mut ok = false
+    if nc != 0 && vc != 0 {
+        ok = pal_setenv_cstr(nc, vc)
+    }
+    if nc != 0 { pal_free(nc) }
+    if vc != 0 { pal_free(vc) }
+    return ok
+}
+
+@io
+pub fn pal_chdir_str(dir_path: String) -> bool {
+    if byte_len(dir_path) == 0 { return false }
+    let dc = pal_alloc_cstr(dir_path)
+    if dc == 0 { return false }
+    let mut ok = false
+    if pal_os_kind() == OS_WIN32 {
+        let addr = pal_sym("kernel32.dll", "SetCurrentDirectoryA")
+        if addr != 0 {
+            let fn_scd = pal_dyn_fn[extern "C" fn(usize) -> i32](addr)
+            ok = (unsafe { fn_scd(dc) }) != 0
+        }
+    } else {
+        let addr = pal_sym("", "chdir")
+        if addr != 0 {
+            let fn_cd = pal_dyn_fn[extern "C" fn(usize) -> i32](addr)
+            ok = (unsafe { fn_cd(dc) }) == 0
+        }
+    }
+    pal_free(dc)
+    return ok
+}
+
+@io
+pub fn pal_path_is_executable(path: String) -> bool {
+    if byte_len(path) == 0 { return false }
+    let pc = pal_alloc_cstr(path)
+    if pc == 0 { return false }
+    let mut ok = false
+    if pal_os_kind() == OS_WIN32 {
+        let gfa = pal_sym("kernel32.dll", "GetFileAttributesA")
+        if gfa != 0 {
+            let fn_gfa = pal_dyn_fn[extern "C" fn(usize) -> u32](gfa)
+            let attrs = unsafe { fn_gfa(pc) }
+            if attrs != 0xFFFFFFFF && (attrs & 0x10) == 0 {
+                ok = true
+            }
+        }
+        if !ok {
+            let spa = pal_sym("kernel32.dll", "SearchPathA")
+            if spa != 0 {
+                let fn_spa = pal_dyn_fn[extern "C" fn(usize, usize, usize, u32, usize, usize) -> u32](spa)
+                let fbuf = pal_calloc(512, 1)
+                if fbuf != 0 {
+                    let n = unsafe { fn_spa(0, pc, 0, 512, fbuf, 0) }
+                    ok = n > 0 && n < 512
+                    pal_free(fbuf)
+                }
+            }
+        }
+    } else {
+        let acc = pal_sym("", "access")
+        if acc != 0 {
+            let fn_acc = pal_dyn_fn[extern "C" fn(usize, i32) -> i32](acc)
+            ok = (unsafe { fn_acc(pc, 1) }) == 0
+        }
+    }
+    pal_free(pc)
+    return ok
+}
+
+@io
+pub fn pal_current_exe_dir() -> String {
+    let tmp = pal_calloc(512, 1)
+    if tmp == 0 { return "" }
+    let os = pal_os_kind()
+    let mut path_len: usize = 0
+    if os == OS_WIN32 {
+        let gm = pal_sym("kernel32.dll", "GetModuleFileNameA")
+        if gm != 0 {
+            let fn_gm = pal_dyn_fn[extern "C" fn(usize, usize, u32) -> u32](gm)
+            let n = unsafe { fn_gm(0, tmp, 511) }
+            if n > 0 && n < 511 {
+                path_len = n as usize
+            }
+        }
+    } else if os == OS_MACOS {
+        let ns = pal_sym("", "_NSGetExecutablePath")
+        if ns != 0 {
+            let fn_ns = pal_dyn_fn[extern "C" fn(usize, usize) -> i32](ns)
+            let sz_box = pal_calloc(1, 4)
+            if sz_box != 0 {
+                unsafe { ptr_store[u32](builtin.bitcast[i64](sz_box), 0, 511) }
+                if (unsafe { fn_ns(tmp, sz_box) }) == 0 {
+                    path_len = pal_strlen(tmp)
+                }
+                pal_free(sz_box)
+            }
+        }
+    } else {
+        let rl = pal_sym("", "readlink")
+        if rl != 0 {
+            let fn_rl = pal_dyn_fn[extern "C" fn(usize, usize, usize) -> i64](rl)
+            let proc_c = pal_alloc_cstr("/proc/self/exe")
+            if proc_c != 0 {
+                let n = unsafe { fn_rl(proc_c, tmp, 511) }
+                if n > 0 && n < 511 {
+                    path_len = builtin.lossy_to[usize](n)
+                }
+                pal_free(proc_c)
+            }
+        }
+    }
+    let mut last_sep: i64 = -1
+    let mut i: usize = 0
+    while i < path_len {
+        let ch = unsafe { ptr_load[u8](builtin.bitcast[i64](tmp), builtin.bitcast[i64](i)) }
+        if ch == 47 || ch == 92 {
+            last_sep = builtin.bitcast[i64](i)
+        }
+        i = i + 1
+    }
+    let out = if last_sep > 0 {
+        ptr_to_string_len(tmp, builtin.lossy_to[usize](last_sep))
+    } else {
+        ""
+    }
+    pal_free(tmp)
+    return out
+}
+
+@io
+pub fn pal_is_directory(path: String) -> bool {
+    if byte_len(path) == 0 { return false }
+    let pc = pal_alloc_cstr(path)
+    if pc == 0 { return false }
+    let kind = unsafe { kova_pal_fs_exists(pc) }
+    pal_free(pc)
+    return kind == 2
+}
+
+@io
+pub fn pal_file_mtime_ns_u64(path: String) -> u64 {
+    if byte_len(path) == 0 { return 0 }
+    let pc = pal_alloc_cstr(path)
+    if pc == 0 { return 0 }
+    let m = unsafe { kova_pal_file_mtime_ns(pc) }
+    pal_free(pc)
+    return if m > 0 { builtin.bitcast[u64](m) } else { 0 }
+}
+
+@io
+pub fn pal_read_text_file(path: String, max_bytes: usize) -> String {
+    if byte_len(path) == 0 || max_bytes == 0 { return "" }
+    let pc = pal_alloc_cstr(path)
+    let mode = pal_alloc_cstr("rb")
+    if pc == 0 || mode == 0 {
+        if pc != 0 { pal_free(pc) }
+        if mode != 0 { pal_free(mode) }
+        return ""
+    }
+    let fp = unsafe { fopen(pc, mode) }
+    pal_free(pc)
+    pal_free(mode)
+    if fp == 0 { return "" }
+    let _ = unsafe { fseek(fp, 0, 2) }
+    let sz_i = unsafe { ftell(fp) }
+    unsafe { rewind(fp) }
+    if sz_i <= 0 {
+        let _ = unsafe { fclose(fp) }
+        return ""
+    }
+    let raw_sz = builtin.lossy_to[usize](sz_i)
+    let take = if raw_sz <= max_bytes { raw_sz } else { max_bytes }
+    let buf = pal_calloc(take + 1, 1)
+    if buf == 0 {
+        let _ = unsafe { fclose(fp) }
+        return ""
+    }
+    let got = unsafe { fread(buf, 1, take, fp) }
+    let _ = unsafe { fclose(fp) }
+    let out = if got > 0 { pal_bytes_to_string_len(buf, got) } else { "" }
+    pal_free(buf)
+    return out
+}
+
+@io
+pub fn pal_write_rgba8_png_file(
+    path: String,
+    rgba_pixels: Vec[u32],
+    width: u32,
+    height: u32,
+) -> bool {
+    if byte_len(path) == 0 || width == 0 || height == 0 { return false }
+    let px_count = (width as usize) * (height as usize)
+    if builtin.lossy_to[usize](rgba_pixels.len()) < px_count { return false }
+    let raw_bytes = pal_calloc(px_count * 4, 1)
+    if raw_bytes == 0 { return false }
+    let mut i: usize = 0
+    while i < px_count {
+        let px = rgba_pixels.index_get(builtin.lossy_to[i64](i))
+        // `BoundedSurfacePresenter.explicit_readback_rgba8()` packs 0xRRGGBBAA -> PNG expects R, G, B, A bytes
+        let base = builtin.bitcast[i64](raw_bytes.wrapping_add(i * 4))
+        unsafe {
+            ptr_store[u8](base, 0, builtin.truncate[u8]((px >> 24) & 0xFF))
+            ptr_store[u8](base, 1, builtin.truncate[u8]((px >> 16) & 0xFF))
+            ptr_store[u8](base, 2, builtin.truncate[u8]((px >> 8) & 0xFF))
+            ptr_store[u8](base, 3, builtin.truncate[u8](px & 0xFF))
+        }
+        i = i + 1
+    }
+    let len_box = pal_calloc(1, 8)
+    let png_ptr = if len_box != 0 {
+        unsafe { kova_pal_encode_png_rgba(raw_bytes, width, height, len_box) }
+    } else {
+        0
+    }
+    let png_len = if len_box != 0 {
+        unsafe { ptr_load[usize](builtin.bitcast[i64](len_box), 0) }
+    } else {
+        0
+    }
+    if len_box != 0 { pal_free(len_box) }
+    pal_free(raw_bytes)
+    if png_ptr == 0 || png_len == 0 {
+        if png_ptr != 0 { pal_free(png_ptr) }
+        return false
+    }
+    let pc = pal_alloc_cstr(path)
+    let ok = if pc != 0 {
+        unsafe { kova_pal_fs_write_file(pc, png_ptr, png_len, false) }
+    } else {
+        false
+    }
+    if pc != 0 { pal_free(pc) }
+    pal_free(png_ptr)
+    return ok
 }

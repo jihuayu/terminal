@@ -1,0 +1,349 @@
+//! TERMINA-37 Public Desktop Host Integration & Live PTY Verification Suite.
+
+package tests.cli.test_public_desktop_host
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_at, byte_len}
+import x.terminal.core.pty_actor.{
+    PTY_BACKEND_LINUX_OPENPTY, PTY_BACKEND_MACOS_OPENPTY, PTY_BACKEND_WINDOWS_CONPTY,
+}
+import x.terminal.pal.pal_core.{
+    OS_LINUX, OS_MACOS, OS_WIN32, pal_alloc_cstr, pal_bytes_to_string_len, pal_calloc,
+    pal_free, pal_sleep_ms,
+}
+import x.terminal.pal.pty_pal.{
+    pal_pty_backend_kind, pal_pty_destroy, pal_pty_poll_exit, pal_pty_read, pal_pty_resize,
+    pal_pty_spawn, pal_pty_write,
+}
+import x.terminal.view.public_surface.{SurfaceRowInput}
+import x.terminal.workbench.config.{default_terminal_config}
+import x.terminal.workbench.desktop_host_app.{
+    MENU_ACTION_CLOSE_WINDOW, MENU_ACTION_COPY, MENU_ACTION_PASTE, TerminalDesktopComposition,
+    probe_and_negotiate_desktop_host, resolve_local_host_config_path,
+}
+import x.terminal.workbench.desktop_host_logic.{
+    PublicTerminalProtocolModes,
+}
+import x.terminal.workbench.shortcut_router.{TerminalShortcutContext}
+import x.ui.{
+    CompositionEvent, CompositionPhase, KeyAction, KeyEvent, MOD_META, MOD_SHIFT,
+    PrimitiveKind, ReactiveGraph, WriteCtx,
+}
+import x.ui.desktop.{
+    AppKitCoord, AppKitCoordSpace, Backend, DesktopHostPlatform, LinuxDisplayBackend,
+    MenuShortcutOutcome, NotificationOutcome, NotificationRequest, ServiceSupportLevel,
+    WindowError, WindowEvent, WindowEventKind, appkit_to_backing_once, compute_win32_client_metrics,
+}
+import x.ui.hybrid.{Extent, FramePresentStatus}
+import x.ui.workbench.dock_model.{DockAxis, DockRect, PublicDockWorkspace}
+
+@io
+fn test_platform_negotiation_no_fake_native_and_local_config() -> void {
+    // 1. Linux without DISPLAY / WAYLAND_DISPLAY MUST refuse Native (no fake native success!)
+    let no_disp = probe_and_negotiate_desktop_host(
+        Backend.Native, OS_LINUX, "", "", true, false, true,
+    )
+    match no_disp {
+        Err(e) => { assert(e == WindowError.Unavailable) },
+        Ok(_) => { assert(false) },
+    }
+
+    // 2. Explicit Headless succeeds without DISPLAY / WAYLAND_DISPLAY and reports unavailable desktop services
+    let headless_env = probe_and_negotiate_desktop_host(
+        Backend.Headless, OS_LINUX, "", "", false, false, false,
+    ) catch { assert(false); return }
+    assert(headless_env.platform == DesktopHostPlatform.Headless)
+    assert(headless_env.service_matrix.clipboard == ServiceSupportLevel.Unavailable)
+    assert(headless_env.service_matrix.menu == ServiceSupportLevel.Unavailable)
+    assert(headless_env.service_matrix.notification == ServiceSupportLevel.Unavailable)
+
+    // 3. Linux differentiates Wayland vs X11 and degrades notifications honestly when daemon is absent
+    let wl_env = probe_and_negotiate_desktop_host(
+        Backend.Native, OS_LINUX, ":0", "wayland-0", true, false, true,
+    ) catch { assert(false); return }
+    assert(wl_env.platform == DesktopHostPlatform.Gtk4Wayland)
+    assert(wl_env.linux_backend == LinuxDisplayBackend.Wayland)
+    assert(wl_env.service_matrix.notification == ServiceSupportLevel.Degraded)
+
+    let x11_env = probe_and_negotiate_desktop_host(
+        Backend.Native, OS_LINUX, ":0", "", true, true, true,
+    ) catch { assert(false); return }
+    assert(x11_env.platform == DesktopHostPlatform.Gtk4X11)
+    assert(x11_env.linux_backend == LinuxDisplayBackend.X11)
+    assert(x11_env.service_matrix.notification == ServiceSupportLevel.Supported)
+
+    // 4. Win32 DPI metrics & AppKit single backing-scale conversion
+    let w32 = compute_win32_client_metrics(1920, 1200, 144) catch { assert(false); return }
+    assert(w32.scale == 1.5 && w32.logical_size.width == 1280 && w32.logical_size.height == 800)
+
+    let ak_backing = appkit_to_backing_once(AppKitCoord {
+        space: AppKitCoordSpace.LogicalPoints, width: 800.0, height: 500.0, backing_scale: 2.0,
+    }) catch { assert(false); return }
+    assert(ak_backing.width == 1600.0 && ak_backing.height == 1000.0 && ak_backing.converted)
+    match appkit_to_backing_once(ak_backing) {
+        Err(e) => { assert(e == WindowError.InvalidReport) },
+        Ok(_) => { assert(false) },
+    }
+
+    // 5. Local config path depends strictly on LOCAL OS, never on remote/PTY backend kind!
+    let linux_cfg_with_win_remote = resolve_local_host_config_path(
+        OS_LINUX, PTY_BACKEND_WINDOWS_CONPTY, "/home/alice", "", "C:\\Users\\remote\\AppData\\Roaming",
+    )
+    assert(linux_cfg_with_win_remote == "/home/alice/.config/kova-terminal/config.toml")
+
+    let mac_cfg_with_linux_remote = resolve_local_host_config_path(
+        OS_MACOS, PTY_BACKEND_LINUX_OPENPTY, "/Users/alice", "/tmp/xdg", "",
+    )
+    assert(mac_cfg_with_linux_remote == "/Users/alice/Library/Application Support/kova-terminal/config.toml")
+
+    let win_cfg_with_mac_remote = resolve_local_host_config_path(
+        OS_WIN32, PTY_BACKEND_MACOS_OPENPTY, "C:\\Users\\alice", "/tmp/xdg", "C:\\Users\\alice\\AppData\\Roaming",
+    )
+    assert(win_cfg_with_mac_remote == "C:\\Users\\alice\\AppData\\Roaming\\kova-terminal\\config.toml")
+}
+
+@io
+fn test_composition_root_single_host_menus_ime_font_split_and_close(write: WriteCtx) -> void {
+    let mac_env = probe_and_negotiate_desktop_host(
+        Backend.Native, OS_MACOS, "", "", true, false, true,
+    ) catch { assert(false); return }
+    let cfg = default_terminal_config()
+    let comp = TerminalDesktopComposition.assemble(
+        write, 42, mac_env, cfg, 960, 600, 2.0, true,
+    ) catch { assert(false); return }
+
+    println("  2.1 single host"); // 1. Single host per window invariant: second host on window 42 is rejected!
+    match comp.try_claim_duplicate_host_on_window(42) {
+        Err(e) => { assert(e == WindowError.InvalidReport) },
+        Ok(_) => { assert(false) },
+    }
+    let root_view = comp.mount_root_view(1)
+    assert(root_view.kind == PrimitiveKind.Canvas)
+
+    println("  2.2 menus"); // 2. macOS Cmd+Q reserved for OS; disabled Copy without selection; Cmd+V triggers Paste
+    let sys_q = comp.dispatch_menu_shortcut(false, 113, MOD_META) catch { assert(false); return }
+    assert(sys_q.outcome == MenuShortcutOutcome.SystemReserved)
+    let copy_dis = comp.dispatch_menu_shortcut(false, 99, MOD_META) catch { assert(false); return }
+    assert(copy_dis.outcome == MenuShortcutOutcome.Disabled && copy_dis.action_id == MENU_ACTION_COPY)
+    let paste_trig = comp.dispatch_menu_shortcut(true, 118, MOD_META) catch { assert(false); return }
+    assert(paste_trig.outcome == MenuShortcutOutcome.Triggered && paste_trig.action_id == MENU_ACTION_PASTE)
+
+    println("  2.3 notify"); // 3. Explicit notification degradation when daemon is absent
+    let nrec = comp.post_notification(NotificationRequest {
+        notification_id: 9, action_id: 1, action_enabled: true, title: "构建完成", body: "命令退出码 0",
+    })
+    assert(nrec.outcome == NotificationOutcome.DegradedInApp)
+
+    println("  2.4 ime+paste"); // 4. Chinese IME preedit -> commit -> unified input & bounded clipboard paste
+    let pre = comp.dispatch_ime_composition(CompositionEvent {
+        phase: CompositionPhase.Update, text: "zhong'wen", cursor_utf8_offset: 9,
+    })
+    match pre {
+        .ImePreeditUpdated(t) => { assert(t == "zhong'wen") },
+        _ => { assert(false) },
+    }
+    let com = comp.dispatch_ime_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "中文桌面宿主", cursor_utf8_offset: 18,
+    })
+    match com {
+        .WritePtyBytes(sid, txt) => { assert(sid == 1 && txt == "中文桌面宿主") },
+        _ => { assert(false) },
+    }
+
+    assert(comp.seed_test_clipboard("echo public-clipboard-ok"))
+    let pchunks = comp.paste_from_clipboard_bounded(1, 1, true, 16, true) catch { assert(false); return }
+    let mut joined = ""
+    let mut pi: i64 = 0
+    while pi < pchunks.len() {
+        joined = joined + pchunks.index_get(pi)
+        pi = pi + 1
+    }
+    pchunks.destroy()
+    assert(joined == "\x1b[200~echo public-clipboard-ok\x1b[201~")
+
+    println("  2.5 font+split"); // 5. Same-size font hot-reload + split-pane resize recompute (cols, rows) & present with 0 readbacks
+    let (cols0, rows0) = comp.grid_dimensions()
+    let notif = comp.hot_reload_font("Iosevka", "Noto Sans CJK SC", cfg.font_size, cfg.line_height, false) catch { assert(false); return }
+    assert(notif.cache_key_changed && notif.new_cols > cols0 && notif.new_rows == rows0)
+
+    let dock = PublicDockWorkspace.create(DockAxis.Horizontal, 0.5)
+    defer dock.destroy()
+    assert(dock.register_content(1, "Pane-Left") && dock.register_content(2, "Pane-Right"))
+    assert(dock.mount_in_slot(1, 1) && dock.mount_in_slot(2, 2))
+    dock.begin_sash_drag(480.0)
+    let _ = dock.update_sash_drag(600.0, 960.0)
+    dock.end_sash_drag()
+    let dgeom = dock.compute_geometry(DockRect { x: 0.0, y: 0.0, w: 960.0, h: 600.0 })
+    let (split_cols, split_rows) = comp.apply_window_resize(
+        builtin.lossy_to[u32](dgeom.first.w),
+        builtin.lossy_to[u32](dgeom.first.h),
+        2.0,
+    ) catch { assert(false); return }
+    assert(split_cols > 0 && split_cols < notif.new_cols && split_rows > 0)
+
+    let rows_vec = Vec[SurfaceRowInput].with_capacity(split_rows as i64)
+    let mut r: u32 = 0
+    while r < split_rows {
+        rows_vec.push(SurfaceRowInput {
+            row_index: r,
+            row_generation: 500 + (r as u64),
+            utf8_text: "row-" + fmt_u64(r as u64) + " 中文终端",
+        })
+        r = r + 1
+    }
+    let pres = comp.present_visible_rows(
+        1, 0, true, 2, 0, 0x58a6ff, false, 0, 0, 0x264f78, rows_vec, 10000, 11000,
+    ) catch { assert(false); return }
+    rows_vec.destroy()
+    let receipt = pres.receipt ?? { assert(false); return }
+    assert(receipt.status == FramePresentStatus.Presented)
+    assert(comp.surface_readback_count() == 0 && comp.surface_full_swizzle_count() == 0)
+    pres.destroy()
+
+    println("  2.6 events+close"); // 6. Coalesced window resize + CloseRequested event lifecycle
+    assert(comp.post_window_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 700, height: 500 },
+        physical_width: 1400, physical_height: 1000, scale: 2.0,
+    }).is_ok())
+    assert(comp.post_window_event(WindowEvent {
+        kind: WindowEventKind.MenuAction,
+        action_id: MENU_ACTION_CLOSE_WINDOW,
+    }).is_ok())
+    let drained = comp.drain_window_events()
+    assert(drained == 3 && comp.is_close_requested())
+
+    comp.close_and_destroy()
+}
+
+@io
+fn test_live_posix_pty_echo_through_public_composition(write: WriteCtx) -> void {
+    if pal_pty_backend_kind() == PTY_BACKEND_WINDOWS_CONPTY {
+        return
+    }
+    let env = probe_and_negotiate_desktop_host(
+        Backend.Headless, OS_LINUX, "", "", false, false, false,
+    ) catch { assert(false); return }
+    let comp = TerminalDesktopComposition.assemble(
+        write, 77, env, default_terminal_config(), 800, 480, 1.0, true,
+    ) catch { assert(false); return }
+    let (cols, rows) = comp.grid_dimensions()
+
+    let sh_c = pal_alloc_cstr("/bin/sh")
+    let flag_c = pal_alloc_cstr("-c")
+    let script_c = pal_alloc_cstr("IFS= read -r line; printf 'ECHO:%s\\n' \"$line\"")
+    let argv = pal_calloc(4, 8)
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](argv), 0, sh_c)
+        ptr_store[usize](builtin.bitcast[i64](argv), 1, flag_c)
+        ptr_store[usize](builtin.bitcast[i64](argv), 2, script_c)
+        ptr_store[usize](builtin.bitcast[i64](argv), 3, 0)
+    }
+    let pty = pal_pty_spawn(sh_c, argv, builtin.truncate[u16](cols), builtin.truncate[u16](rows))
+    pal_free(argv)
+    pal_free(script_c)
+    pal_free(flag_c)
+    pal_free(sh_c)
+    assert(pty != 0)
+
+    let ctx = TerminalShortcutContext {}
+    let proto = PublicTerminalProtocolModes {}
+    let k_a = comp.dispatch_key_input(
+        KeyEvent {
+            key: 65, code: 4, mods: MOD_SHIFT, repeat: false, timestamp_ms: 1,
+            action: KeyAction.Down, text: "A",
+        },
+        ctx, proto,
+    )
+    let ime_cn = comp.dispatch_ime_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "中文PTY", cursor_utf8_offset: 9,
+    })
+    let k_enter = comp.dispatch_key_input(
+        KeyEvent {
+            key: 0x110000, code: 40, mods: 0, repeat: false, timestamp_ms: 2,
+            action: KeyAction.Down,
+        },
+        ctx, proto,
+    )
+
+    let mut wire = ""
+    match k_a { .WritePtyBytes(_, b) => { wire = wire + b }, _ => { assert(false) } }
+    match ime_cn { .WritePtyBytes(_, b) => { wire = wire + b }, _ => { assert(false) } }
+    match k_enter { .WritePtyBytes(_, b) => { wire = wire + b }, _ => { assert(false) } }
+
+    let wlen = byte_len(wire)
+    let wbuf = pal_calloc(builtin.lossy_to[usize](wlen + 1), 1)
+    let mut wi: i64 = 0
+    while wi < wlen {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](wbuf), wi, builtin.truncate[u8](byte_at(wire, wi))) }
+        wi = wi + 1
+    }
+    let written = pal_pty_write(pty, wbuf, builtin.lossy_to[usize](wlen))
+    pal_free(wbuf)
+    assert(written == wlen)
+
+    assert(pal_pty_resize(pty, 100, 30))
+    let rbuf = pal_calloc(512, 1)
+    let ec_box = pal_calloc(4, 1)
+    let mut collected = ""
+    let mut tries: u32 = 0
+    while tries < 100 {
+        let got = pal_pty_read(pty, rbuf, 511)
+        if got > 0 {
+            collected = collected + pal_bytes_to_string_len(rbuf, builtin.lossy_to[usize](got))
+        }
+        if pal_pty_poll_exit(pty, ec_box) {
+            let extra = pal_pty_read(pty, rbuf, 511)
+            if extra > 0 {
+                collected = collected + pal_bytes_to_string_len(rbuf, builtin.lossy_to[usize](extra))
+            }
+            break
+        }
+        pal_sleep_ms(10)
+        tries = tries + 1
+    }
+    pal_free(ec_box)
+    pal_free(rbuf)
+    pal_pty_destroy(pty)
+
+    let needle = "ECHO:A中文PTY"
+    let nlen = byte_len(needle)
+    let clen = byte_len(collected)
+    let mut matched = false
+    let mut pos: i64 = 0
+    while pos + nlen <= clen {
+        let mut eq = true
+        let mut k: i64 = 0
+        while k < nlen {
+            if byte_at(collected, pos + k) != byte_at(needle, k) {
+                eq = false
+                break
+            }
+            k = k + 1
+        }
+        if eq {
+            matched = true
+            break
+        }
+        pos = pos + 1
+    }
+    assert(matched)
+
+    comp.close_and_destroy()
+}
+
+@io
+fn main() {
+    println("[1/3] test_platform_negotiation_no_fake_native_and_local_config")
+    test_platform_negotiation_no_fake_native_and_local_config()
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| {
+        println("[2/3] test_composition_root_single_host_menus_ime_font_split_and_close")
+        test_composition_root_single_host_menus_ime_font_split_and_close(write)
+        println("[3/3] test_live_posix_pty_echo_through_public_composition")
+        test_live_posix_pty_echo_through_public_composition(write)
+    })
+    graph.destroy()
+    println("test_public_desktop_host (TERMINA-37): ALL PASS")
+}
