@@ -1,0 +1,791 @@
+//! TERMINA-42 (Terrim H05) Verification & H01 30-PTY 10 MiB/s Stalled-Plugin Benchmark:
+//!   1. High/low watermark PTY read pause/resume with zero lost TTY bytes & 64-bit FNV-1a checksum.
+//!   2. Latest-revision visual snapshot coalescing, cross-revision resync, and 0 draws on hidden views.
+//!   3. Bounded per-subscriber queues with intentionally stalled plugin consumer, gap resync, and
+//!      zero-loss catch-up cursors for `PendingAction` & `SessionExited`.
+//!   4. Close cleanup & `session_generation` late-work rejection.
+//!   5. Live H01 30-OS-PTY `10 MiB/s` background storm + foreground interactive OS PTY + stalled plugin
+//!      subscriber + coupled-vs-decoupled foreground frame-loop comparison.
+
+package tests.perf.test_bg_pty_backpressure
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free, memcpy}
+import x.terminal.core.vt_engine.{
+    CoreExtensionConfigC, vt_session_configure_extensions_obj,
+    vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast,
+}
+import x.terminal.pal.pal_core.{
+    fclose, fopen, fread, pal_alloc_cstr, pal_free, pal_monotonic_now_ns, pal_sleep_ms,
+}
+import x.terminal.session.event_bus.{SessionEventKind}
+import x.terminal.session.pty_scheduler.{BackgroundPtyScheduler, PtyRoundRobinBudget}
+import x.terminal.session.session.{
+    FNV1A64_OFFSET_BASIS, PtyActorObj, Transport, fnv1a64_hash_bytes, session_attach,
+    session_detach, session_publish_snapshot,
+}
+import x.terminal.telemetry.perf_baseline.{compute_quantiles_us}
+import x.terminal.transport.pty.{
+    kova_pal_pty_destroy, kova_pal_pty_poll_exit, kova_pal_pty_read,
+    kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
+}
+
+// ============================================================================
+// OS PTY & Deterministic Pipe Transport Helpers
+// ============================================================================
+
+@io
+fn real_pty_read(h: usize, dst: usize, cap: usize) -> i64 { return kova_pal_pty_read(h, dst, cap) }
+@io
+fn real_pty_write(h: usize, src: usize, len: usize) -> i64 { return kova_pal_pty_write(h, src, len) }
+@io
+fn real_pty_resize(h: usize, c: u16, r: u16) -> bool { return kova_pal_pty_resize(h, c, r) }
+@io
+fn real_pty_poll(h: usize, out: usize) -> bool { return kova_pal_pty_poll_exit(h, out) }
+@io
+fn real_pty_close(h: usize) -> void { kova_pal_pty_destroy(h) }
+
+fn make_real_pty_transport() -> Transport {
+    return Transport {
+        read_bytes: real_pty_read,
+        write_bytes: real_pty_write,
+        resize: real_pty_resize,
+        poll_exit: real_pty_poll,
+        close: real_pty_close,
+    }
+}
+
+@io
+fn spawn_sh_pty(script: String, cols: u16, rows: u16) -> usize {
+    let prog = pal_alloc_cstr("/bin/sh")
+    let a0 = pal_alloc_cstr("/bin/sh")
+    let a1 = pal_alloc_cstr("-c")
+    let a2 = pal_alloc_cstr(script)
+    let argv = kova_pty_pal_calloc(4, builtin.bitcast[usize](sizeof[usize]()))
+    if prog == 0 || a0 == 0 || a1 == 0 || a2 == 0 || argv == 0 {
+        pal_free(prog); pal_free(a0); pal_free(a1); pal_free(a2); kova_pty_pal_free(argv)
+        return 0
+    }
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](argv), 0, a0)
+        ptr_store[usize](builtin.bitcast[i64](argv), 1, a1)
+        ptr_store[usize](builtin.bitcast[i64](argv), 2, a2)
+        ptr_store[usize](builtin.bitcast[i64](argv), 3, 0)
+    }
+    let h = kova_pal_pty_spawn(prog, argv, cols, rows)
+    kova_pty_pal_free(argv)
+    pal_free(a2); pal_free(a1); pal_free(a0); pal_free(prog)
+    return h
+}
+
+@io
+fn sample_rss_kib() -> u64 {
+    let p = pal_alloc_cstr("/proc/self/statm")
+    let m = pal_alloc_cstr("rb")
+    if p == 0 || m == 0 { pal_free(p); pal_free(m); return 0 }
+    let fp = unsafe { fopen(p, m) }
+    pal_free(p); pal_free(m)
+    if fp == 0 { return 0 }
+    let buf = kova_pty_pal_calloc(128, 1)
+    if buf == 0 { let _ = unsafe { fclose(fp) }; return 0 }
+    let got = unsafe { fread(buf, 1, 127, fp) }
+    let _ = unsafe { fclose(fp) }
+    let mut i: usize = 0
+    while i < got && unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i)) } <= 32 { i = i + 1 }
+    while i < got && unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i)) } > 32 { i = i + 1 }
+    while i < got && unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i)) } <= 32 { i = i + 1 }
+    let mut pages: u64 = 0
+    while i < got {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i)) }
+        if b < 48 || b > 57 { break }
+        pages = pages * 10 + ((b - 48) as u64)
+        i = i + 1
+    }
+    kova_pty_pal_free(buf)
+    return pages * 4
+}
+
+// In-memory kernel-buffer double to verify exact watermark pause/resume read-call suppression
+@repr(c)
+struct KernelPtyBufferDoubleC {
+    data_ptr: usize,
+    total_len: usize,
+    read_pos: usize,
+    read_calls: u64,
+    exited: bool,
+}
+
+@io
+fn kbuf_read_cb(h: usize, dst: usize, cap: usize) -> i64 {
+    if h == 0 || dst == 0 || cap == 0 { return 0 }
+    let mut st = unsafe { ptr_load[KernelPtyBufferDoubleC](builtin.bitcast[i64](h), 0) }
+    st.read_calls = st.read_calls + 1
+    if st.read_pos >= st.total_len {
+        unsafe { ptr_store[KernelPtyBufferDoubleC](builtin.bitcast[i64](h), 0, st) }
+        return if st.exited { -1 } else { 0 }
+    }
+    let avail = st.total_len - st.read_pos
+    let mut take = if cap < avail { cap } else { avail }
+    if take > 8192 { take = 8192 }
+    unsafe {
+        let _ = memcpy(dst, st.data_ptr.wrapping_add(st.read_pos), take)
+        st.read_pos = st.read_pos + take
+        ptr_store[KernelPtyBufferDoubleC](builtin.bitcast[i64](h), 0, st)
+    }
+    return builtin.lossy_to[i64](take)
+}
+
+@io
+fn kbuf_write_cb(_h: usize, _src: usize, len: usize) -> i64 { return builtin.lossy_to[i64](len) }
+@io
+fn kbuf_resize_cb(_h: usize, _c: u16, _r: u16) -> bool { return true }
+@io
+fn kbuf_poll_cb(h: usize, out: usize) -> bool {
+    if h == 0 { return false }
+    let st = unsafe { ptr_load[KernelPtyBufferDoubleC](builtin.bitcast[i64](h), 0) }
+    if st.exited && st.read_pos >= st.total_len {
+        if out != 0 { unsafe { ptr_store[i32](builtin.bitcast[i64](out), 0, 0) } }
+        return true
+    }
+    return false
+}
+@io
+fn kbuf_close_cb(_h: usize) -> void {}
+
+fn make_kbuf_transport() -> Transport {
+    return Transport {
+        read_bytes: kbuf_read_cb,
+        write_bytes: kbuf_write_cb,
+        resize: kbuf_resize_cb,
+        poll_exit: kbuf_poll_cb,
+        close: kbuf_close_cb,
+    }
+}
+
+// ============================================================================
+// [1/5] High/Low Watermark Backpressure & Zero Lost TTY Bytes
+// ============================================================================
+
+@io
+fn test_high_low_watermark_backpressure_zero_loss() -> void {
+    let total_n: usize = 262144
+    let src_buf = kova_pty_pal_calloc(total_n, 1)
+    assert(src_buf != 0)
+    let mut i: usize = 0
+    while i < total_n {
+        let ch: u8 = if (i % 64) == 63 { 10 } else { builtin.truncate[u8](65 + (i % 26)) }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](src_buf), builtin.bitcast[i64](i), ch) }
+        i = i + 1
+    }
+    let expected_hash = fnv1a64_hash_bytes(FNV1A64_OFFSET_BASIS, src_buf, total_n)
+
+    let kbuf_ptr = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[KernelPtyBufferDoubleC]()))
+    unsafe {
+        ptr_store[KernelPtyBufferDoubleC](builtin.bitcast[i64](kbuf_ptr), 0, KernelPtyBufferDoubleC {
+            data_ptr: src_buf,
+            total_len: total_n,
+            read_pos: 0,
+            read_calls: 0,
+            exited: true,
+        })
+    }
+
+    let vt = vt_session_create_obj(80, 24)
+    let actor = session_attach(kbuf_ptr, vt, 32768, 101)
+    assert(actor != 0)
+    let sched = BackgroundPtyScheduler.create(128)
+    // High watermark = 24 KiB, Low watermark = 8 KiB
+    assert(sched.register_session(1, 101, actor, vt, make_kbuf_transport(), false, true, 24576, 8192))
+
+    // Stage faster than VT consumes (read=24576, consume=2048): hits high watermark & pauses reads!
+    assert(sched.pump_single_session_fenced(1, 101, 24576, 2048).is_ok())
+    let st_paused = sched.get_session_stats(1) ?? { assert(false); sched.destroy(); return }
+    assert(st_paused.rx_paused_high_watermark && st_paused.watermark_pauses == 1)
+    let calls_at_pause = unsafe { ptr_load[KernelPtyBufferDoubleC](builtin.bitcast[i64](kbuf_ptr), 0) }.read_calls
+
+    // While buffered bytes (22,528) > low watermark (8,192), transport.read_bytes MUST NOT be called!
+    assert(sched.pump_single_session_fenced(1, 101, 16384, 4096).is_ok())
+    let calls_still_paused = unsafe { ptr_load[KernelPtyBufferDoubleC](builtin.bitcast[i64](kbuf_ptr), 0) }.read_calls
+    assert(calls_still_paused == calls_at_pause)
+
+    // Drain below low watermark (8,192) -> automatically resumes reading!
+    assert(sched.pump_single_session_fenced(1, 101, 16384, 16384).is_ok())
+    let st_resumed = sched.get_session_stats(1) ?? { assert(false); sched.destroy(); return }
+    assert(!st_resumed.rx_paused_high_watermark && st_resumed.watermark_resumes == 1)
+
+    // Finish draining all 262,144 bytes via fair round-robin budget
+    let mut safety: u32 = 0
+    while safety < 200 {
+        let _ = sched.tick_background_round_robin(PtyRoundRobinBudget {
+            per_session_read_bytes: 16384,
+            per_session_consume_bytes: 16384,
+            max_round_bytes: 65536,
+            max_round_time_ns: 10000000,
+        })
+        let cur = sched.get_session_stats(1) ?? { break }
+        if cur.exited { break }
+        safety = safety + 1
+    }
+
+    let st_done = sched.get_session_stats(1) ?? { assert(false); sched.destroy(); return }
+    assert(st_done.exited && st_done.total_fed_bytes == (total_n as u64))
+    assert(st_done.dropped_bytes == 0)
+    assert(st_done.rx_fnv1a64 == expected_hash)
+    assert(st_done.hidden_draws == 0)
+
+    sched.destroy()
+    kova_pty_pal_free(kbuf_ptr)
+    kova_pty_pal_free(src_buf)
+}
+
+// ============================================================================
+// [2/5] Latest-Revision Visual Coalescing, Cross-Revision Resync & Hidden 0-Draw
+// ============================================================================
+
+@io
+fn test_latest_revision_coalescing_and_hidden_zero_draws() -> void {
+    let chunk_n: usize = 81920
+    let src_buf = kova_pty_pal_calloc(chunk_n, 1)
+    let mut i: usize = 0
+    while i < chunk_n {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](src_buf), builtin.bitcast[i64](i), 88) }
+        i = i + 1
+    }
+
+    let sched = BackgroundPtyScheduler.create(128)
+    let kbufs = Vec[usize].new()
+    let mut s_idx: u64 = 1
+    while s_idx <= 5 {
+        let kb = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[KernelPtyBufferDoubleC]()))
+        unsafe {
+            ptr_store[KernelPtyBufferDoubleC](builtin.bitcast[i64](kb), 0, KernelPtyBufferDoubleC {
+                data_ptr: src_buf,
+                total_len: chunk_n,
+                read_pos: 0,
+                read_calls: 0,
+                exited: false,
+            })
+        }
+        kbufs.push(kb)
+        let vt = vt_session_create_obj(80, 24)
+        let actor = session_attach(kb, vt, 65536, 200 + s_idx)
+        let is_vis = s_idx == 1 // Only Session 1 is visible; Sessions 2..5 are hidden!
+        assert(sched.register_session(s_idx, 200 + s_idx, actor, vt, make_kbuf_transport(), is_vis, true, 49152, 16384))
+        s_idx = s_idx + 1
+    }
+
+    // Run 25 background slices BEFORE a single UI frame draw tick!
+    let mut tick: u32 = 0
+    while tick < 25 {
+        let _ = sched.tick_background_round_robin(PtyRoundRobinBudget {
+            per_session_read_bytes: 2048,
+            per_session_consume_bytes: 2048,
+            max_round_bytes: 32768,
+            max_round_time_ns: 10000000,
+        })
+        tick = tick + 1
+    }
+
+    // UI harvests coalesced frame requests: MUST contain ONLY Session 1 (1 request, coalesced >= 20 slices)!
+    let reqs = sched.drain_coalesced_ui_frame_requests()
+    assert(reqs.len() == 1)
+    let r0 = reqs.index_get(0)
+    assert(r0.session_id == 1 && r0.coalesced_updates >= 20 && r0.cross_revision_resync)
+    reqs.destroy()
+
+    let mut h_id: u64 = 2
+    while h_id <= 5 {
+        let hs = sched.get_session_stats(h_id) ?? { assert(false); break }
+        assert(hs.total_fed_bytes > 0 && hs.hidden_draws == 0 && hs.visible_draws == 0 && hs.hidden_skipped_updates >= 20)
+        h_id = h_id + 1
+    }
+
+    // Now switch hidden Session 2 to visible -> triggers immediate cross-revision resync to latest revision!
+    assert(sched.set_session_visibility(2, 202, true))
+    let reqs2 = sched.drain_coalesced_ui_frame_requests()
+    assert(reqs2.len() == 1)
+    let r2 = reqs2.index_get(0)
+    assert(r2.session_id == 2 && r2.cross_revision_resync)
+    reqs2.destroy()
+    let hs2 = sched.get_session_stats(2) ?? { assert(false); sched.destroy(); return }
+    assert(hs2.cross_revision_resyncs >= 1 && hs2.visible_draws == 1 && hs2.hidden_draws == 0)
+
+    sched.destroy()
+    let mut ki: i64 = 0
+    while ki < kbufs.len() {
+        kova_pty_pal_free(kbufs.index_get(ki))
+        ki = ki + 1
+    }
+    kbufs.destroy()
+    kova_pty_pal_free(src_buf)
+}
+
+// ============================================================================
+// [3/5] Stalled Plugin Subscriber, Hard Queue Bound, Gap Resync & Critical Cursor
+// ============================================================================
+
+@io
+fn test_stalled_plugin_bounded_queue_and_critical_catchup() -> void {
+    let kb = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[KernelPtyBufferDoubleC]()))
+    let vt = vt_session_create_obj(80, 24)
+    let actor = session_attach(kb, vt, 65536, 301)
+    let sched = BackgroundPtyScheduler.create(128)
+    assert(sched.register_session(10, 301, actor, vt, make_kbuf_transport(), true, true, 49152, 16384))
+
+    // Healthy UI subscriber (cap=16) vs Intentionally Stalled Plugin subscriber (cap=8)
+    let ui_sub = sched.subscribe_session_events(10, 301, 0, 16)
+    let stalled_plugin_sub = sched.subscribe_session_events(10, 301, 0, 8)
+    assert(ui_sub != 0 && stalled_plugin_sub != 0)
+
+    // Flood 400 status/command events + 10 critical PendingAction events + 1 SessionExited event
+    // while `stalled_plugin_sub` NEVER polls (exceeding even `cap=8` with critical events!).
+    let mut step: u32 = 0
+    let mut ui_crit_seen: u32 = 0
+    while step < 400 {
+        let _ = sched.publish_event_fenced(10, 301, SessionEventKind.StatusUpdate, step, 0, 0, "st")
+        let _ = sched.publish_event_fenced(10, 301, SessionEventKind.CommandBlockFact, step, 0, 0, "cmd")
+        if (step % 40) == 20 {
+            let aid: u64 = 9000 + ((step / 40) as u64)
+            let _ = sched.publish_event_fenced(10, 301, SessionEventKind.PendingAction, 0, aid, 0, "approval")
+        }
+        // Hard invariant: stalled plugin queue MUST NEVER exceed its capacity (8)!
+        assert(sched.subscriber_queue_len(stalled_plugin_sub) <= 8)
+
+        // Healthy UI subscriber drains smoothly every step without waiting on stalled plugin
+        let ui_res = sched.poll_subscriber(ui_sub, 32)
+        let mut ui_i: i64 = 0
+        while ui_i < ui_res.events.len() {
+            if ui_res.events.index_get(ui_i).kind == SessionEventKind.PendingAction {
+                ui_crit_seen = ui_crit_seen + 1
+            }
+            ui_i = ui_i + 1
+        }
+        ui_res.events.destroy()
+        step = step + 1
+    }
+    let _ = sched.publish_event_fenced(10, 301, SessionEventKind.SessionExited, 0, 0, 42, "done")
+    assert(sched.subscriber_queue_len(stalled_plugin_sub) <= 8)
+    assert(sched.subscriber_peak_queue_len(stalled_plugin_sub) == 8)
+    assert(ui_crit_seen == 10)
+
+    // Now wake up the stalled plugin consumer: must report gap (`has_gap`, `gap_count > 0`) AND
+    // recover ALL 10 `PendingAction` + 1 `SessionExited` (11 critical events total) via catch-up cursor!
+    let mut recovered_pending: u32 = 0
+    let mut recovered_exit: u32 = 0
+    let mut exit_code_got: i32 = -1
+    let mut saw_gap = false
+    let mut total_gap_cnt: u64 = 0
+    let mut last_seq: u64 = 0
+    let mut rounds: u32 = 0
+    while rounds < 16 {
+        let pres = sched.poll_subscriber(stalled_plugin_sub, 8)
+        if pres.has_gap {
+            saw_gap = true
+            total_gap_cnt = total_gap_cnt + pres.gap_count
+        }
+        if pres.events.len() == 0 && !pres.critical_catchup_pending {
+            pres.events.destroy()
+            break
+        }
+        let mut ei: i64 = 0
+        while ei < pres.events.len() {
+            let ev = pres.events.index_get(ei)
+            assert(ev.seq > last_seq)
+            last_seq = ev.seq
+            if ev.kind == SessionEventKind.PendingAction {
+                recovered_pending = recovered_pending + 1
+            } else if ev.kind == SessionEventKind.SessionExited {
+                recovered_exit = recovered_exit + 1
+                exit_code_got = ev.exit_code
+            }
+            ei = ei + 1
+        }
+        pres.events.destroy()
+        rounds = rounds + 1
+    }
+
+    assert(saw_gap && total_gap_cnt > 300)
+    assert(recovered_pending == 10 && recovered_exit == 1 && exit_code_got == 42)
+
+    sched.destroy()
+    kova_pty_pal_free(kb)
+}
+
+// ============================================================================
+// [4/5] Close Cleanup & `session_generation` Late-Work Rejection
+// ============================================================================
+
+@io
+fn test_close_cleanup_and_generation_fenced_late_rejection() -> void {
+    let kb1 = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[KernelPtyBufferDoubleC]()))
+    let vt1 = vt_session_create_obj(80, 24)
+    let actor1 = session_attach(kb1, vt1, 65536, 401)
+    let sched = BackgroundPtyScheduler.create(64)
+    assert(sched.register_session(77, 401, actor1, vt1, make_kbuf_transport(), true, true, 49152, 16384))
+    let sub1 = sched.subscribe_session_events(77, 401, 0, 8)
+    assert(sub1 != 0 && sched.active_session_count() == 1)
+
+    // Close generation 401 -> resources freed & subscriber closed
+    assert(sched.close_session_fenced(77, 401))
+    assert(sched.active_session_count() == 0 && sched.total_buffered_rx_bytes() == 0)
+    let closed_poll = sched.poll_subscriber(sub1, 4)
+    assert(closed_poll.closed)
+    closed_poll.events.destroy()
+
+    // Re-register SAME session_id=77 under NEW generation=402
+    let kb2 = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[KernelPtyBufferDoubleC]()))
+    let vt2 = vt_session_create_obj(80, 24)
+    let actor2 = session_attach(kb2, vt2, 65536, 402)
+    assert(sched.register_session(77, 402, actor2, vt2, make_kbuf_transport(), true, true, 49152, 16384))
+
+    // Late background pump, late UI frame ack, and late event publish carrying stale generation=401 MUST all be rejected!
+    assert(sched.pump_single_session_fenced(77, 401, 4096, 4096).is_err())
+    assert(!sched.acknowledge_ui_frame_fenced(77, 401, 99))
+    assert(!sched.publish_event_fenced(77, 401, SessionEventKind.StatusUpdate, 1, 0, 0, "stale"))
+    assert(sched.stale_generation_rejected_count() == 3)
+
+    assert(sched.close_session_fenced(77, 402))
+    assert(sched.active_session_count() == 0)
+    sched.destroy()
+    kova_pty_pal_free(kb1)
+    kova_pty_pal_free(kb2)
+}
+
+// ============================================================================
+// [5/5] H01 30-OS-PTY `10 MiB/s` Workload + Stalled Plugin + Before/After Delta
+// ============================================================================
+
+@io
+fn compute_expected_h01_stream_fnv1a64(chunks_per_pty: u64) -> u64 {
+    let line = "TERRIM_H01_BG_STREAM_0123456789abcdef_0123456789abcdef_0123456\r\n"
+    let blk = kova_pty_pal_calloc(4096, 1)
+    assert(blk != 0)
+    let mut r: usize = 0
+    while r < 64 {
+        let mut c: usize = 0
+        while c < 64 {
+            let b = builtin.truncate[u8](byte_at(line, builtin.lossy_to[i64](c)))
+            unsafe { ptr_store[u8](builtin.bitcast[i64](blk), builtin.bitcast[i64](r * 64 + c), b) }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    let mut h = FNV1A64_OFFSET_BASIS
+    let mut k: u64 = 0
+    while k < chunks_per_pty {
+        h = fnv1a64_hash_bytes(h, blk, 4096)
+        k = k + 1
+    }
+    kova_pty_pal_free(blk)
+    return h
+}
+
+@io
+fn test_h01_30_pty_10mib_stalled_plugin_and_perf_delta() -> void {
+    // Part A: Coupled vs Decoupled Foreground Frame-Loop Overhead Comparison (30 hidden + 1 visible)
+    let sample_blk = kova_pty_pal_calloc(4096, 1)
+    let mut bi: usize = 0
+    while bi < 4096 {
+        let ch: u8 = if (bi % 64) == 63 { 10 } else { 65 }
+        unsafe { ptr_store[u8](builtin.bitcast[i64](sample_blk), builtin.bitcast[i64](bi), ch) }
+        bi = bi + 1
+    }
+
+    // Baseline (Coupled): Every slice feeds VT AND publishes visual snapshot on all 31 sessions (no hidden skip)
+    let coupled_vts = Vec[usize].new()
+    let coupled_pools = Vec[usize].new()
+    let mut ci: u32 = 0
+    while ci < 31 {
+        let cvt = vt_session_create_obj(80, 24)
+        let ka = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[KernelPtyBufferDoubleC]()))
+        let cact = session_attach(ka, cvt, 65536, 8000 + (ci as u64))
+        coupled_vts.push(cvt)
+        coupled_pools.push(cact)
+        kova_pty_pal_free(ka)
+        ci = ci + 1
+    }
+    let t_coupled_0 = pal_monotonic_now_ns()
+    let mut cr: u32 = 0
+    while cr < 40 {
+        let mut s: i64 = 0
+        while s < 31 {
+            let cvt = coupled_vts.index_get(s)
+            let cact = coupled_pools.index_get(s)
+            let _ = vt_session_feed_fast(cvt, sample_blk, 4096)
+            // Coupled baseline eagerly snapshots/draws even the 30 invisible sessions
+            let a_obj = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](cact), 0) }
+            let _ = session_publish_snapshot(a_obj.snapshot_pool_ptr, cvt)
+            s = s + 1
+        }
+        cr = cr + 1
+    }
+    let coupled_us = (pal_monotonic_now_ns() - t_coupled_0) / 1000
+    let mut cd: i64 = 0
+    while cd < 31 {
+        let cact = coupled_pools.index_get(cd)
+        let cvt = session_detach(cact, 8000 + builtin.lossy_to[u64](cd), make_kbuf_transport())
+        if cvt != 0 { vt_session_destroy_obj(cvt) }
+        kova_pty_pal_free(cact)
+        cd = cd + 1
+    }
+    coupled_vts.destroy()
+    coupled_pools.destroy()
+
+    // Decoupled (TERMINA-42): 30 hidden sessions skip snapshots/draws (`hidden_draws == 0`), 1 visible coalesces once per 4 rounds
+    let dec_sched = BackgroundPtyScheduler.create(128)
+    let dec_kbs = Vec[usize].new()
+    let mut di: u32 = 0
+    while di < 31 {
+        let kb = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[KernelPtyBufferDoubleC]()))
+        unsafe {
+            ptr_store[KernelPtyBufferDoubleC](builtin.bitcast[i64](kb), 0, KernelPtyBufferDoubleC {
+                data_ptr: sample_blk,
+                total_len: 4096 * 40,
+                read_pos: 0,
+                read_calls: 0,
+                exited: false,
+            })
+        }
+        dec_kbs.push(kb)
+        let dvt = vt_session_create_obj(80, 24)
+        let dact = session_attach(kb, dvt, 65536, 9000 + (di as u64))
+        assert(dec_sched.register_session((di + 1) as u64, 9000 + (di as u64), dact, dvt, make_kbuf_transport(), di == 0, true, 49152, 16384))
+        di = di + 1
+    }
+    let t_dec_0 = pal_monotonic_now_ns()
+    let mut dr: u32 = 0
+    while dr < 40 {
+        let _ = dec_sched.tick_background_round_robin(PtyRoundRobinBudget {
+            per_session_read_bytes: 4096,
+            per_session_consume_bytes: 4096,
+            max_round_bytes: 262144,
+            max_round_time_ns: 20000000,
+        })
+        if (dr % 4) == 3 {
+            let fr = dec_sched.drain_coalesced_ui_frame_requests()
+            fr.destroy()
+        }
+        dr = dr + 1
+    }
+    let decoupled_us = (pal_monotonic_now_ns() - t_dec_0) / 1000
+    dec_sched.destroy()
+    let mut dk: i64 = 0
+    while dk < dec_kbs.len() {
+        kova_pty_pal_free(dec_kbs.index_get(dk))
+        dk = dk + 1
+    }
+    dec_kbs.destroy()
+    kova_pty_pal_free(sample_blk)
+
+    // Part B: Live H01 30-OS-PTY `10 MiB/s` Workload + 1 Foreground Interactive OS PTY + Intentionally Stalled Plugin
+    let eff_ptys: u32 = 30
+    let target_mib_per_sec: u64 = 10
+    let eff_dur: u64 = 1
+    let total_target_bytes: u64 = target_mib_per_sec * 1048576 * eff_dur
+    let chunks_per_pty: u64 = (total_target_bytes / (eff_ptys as u64)) / 4096 // 85 chunks = 348,160 bytes/PTY
+    let exact_bytes_per_pty: u64 = chunks_per_pty * 4096
+    let expected_fnv = compute_expected_h01_stream_fnv1a64(chunks_per_pty)
+
+    let py_cmd = "python3 -c \"" +
+        "import os,sys,time,termios; " +
+        "attrs=termios.tcgetattr(1); attrs[1]&=~termios.OPOST; termios.tcsetattr(1,termios.TCSANOW,attrs); " +
+        "chunks=" + fmt_u64(chunks_per_pty) + "; dur=1.0; " +
+        "blk=(b'TERRIM_H01_BG_STREAM_0123456789abcdef_0123456789abcdef_0123456\\r\\n'*64); " +
+        "t0=time.monotonic(); sent=0\n" +
+        "for i in range(chunks):\n" +
+        "  os.write(1, blk); sent+=4096\n" +
+        "  want=(i+1)*dur/chunks; now=time.monotonic()-t0\n" +
+        "  if want>now+0.002: time.sleep(want-now)\n" +
+        "sys.exit(0 if sent==" + fmt_u64(exact_bytes_per_pty) + " else 4)\""
+
+    let rss_before = sample_rss_kib()
+    let mut rss_peak = rss_before
+    let real_tr = make_real_pty_transport()
+    let sched = BackgroundPtyScheduler.create(128)
+
+    // Session 1000: Visible Foreground Interactive Echo OS PTY (120x36)
+    let fg_pty = spawn_sh_pty("stty raw -echo 2>/dev/null || true; dd bs=1 count=24 2>/dev/null; exit 0", 120, 36)
+    assert(fg_pty != 0)
+    let fg_vt = vt_session_create_obj(120, 36)
+    let fg_actor = session_attach(fg_pty, fg_vt, 65536, 9999)
+    assert(fg_actor != 0)
+    assert(sched.register_session(1000, 9999, fg_actor, fg_vt, real_tr, true, true, 49152, 16384))
+
+    // Stalled plugin subscriber on Session 1 (cap=16, NEVER polled during the 10 MiB/s storm!)
+    let mut stalled_sub: u64 = 0
+    let mut healthy_sub: u64 = 0
+
+    let mut idx: u32 = 0
+    while idx < eff_ptys {
+        let sid: u64 = (idx + 1) as u64
+        let gen_id: u64 = 5000 + sid
+        let pty = spawn_sh_pty(py_cmd, 80, 24)
+        assert(pty != 0)
+        let vt = vt_session_create_obj(80, 24)
+        let _ = vt_session_configure_extensions_obj(vt, CoreExtensionConfigC {
+            allow_extended_osc_replies: false, record_builtin_blocks: false, record_builtin_notifs: false,
+        })
+        let actor = session_attach(pty, vt, 524288, gen_id)
+        assert(actor != 0)
+        // Register all 30 background PTYs as HIDDEN (`visible = false`)
+        assert(sched.register_session(sid, gen_id, actor, vt, real_tr, false, true, 393216, 131072))
+        if sid == 1 {
+            stalled_sub = sched.subscribe_session_events(1, gen_id, 0, 16)
+            healthy_sub = sched.subscribe_session_events(1, gen_id, 0, 16)
+        }
+        idx = idx + 1
+    }
+    assert(stalled_sub != 0 && healthy_sub != 0)
+
+    // Inject 3 critical PendingAction approvals + bursty status updates onto Session 1 while stalled_sub refuses to read
+    let _ = sched.publish_event_fenced(1, 5001, SessionEventKind.PendingAction, 0, 701, 0, "approve-1")
+    let _ = sched.publish_event_fenced(1, 5001, SessionEventKind.PendingAction, 0, 702, 0, "approve-2")
+    let _ = sched.publish_event_fenced(1, 5001, SessionEventKind.PendingAction, 0, 703, 0, "approve-3")
+
+    let fg_key_buf = kova_pty_pal_calloc(4, 1)
+    let fg_lat_us = Vec[u64].new()
+    let mut fg_sent: u32 = 0
+    let mut bg_exited_total: u32 = 0
+    let mut loop_no: u64 = 0
+    let deadline_ns = pal_monotonic_now_ns() + 30000000000
+
+    while bg_exited_total < eff_ptys && pal_monotonic_now_ns() < deadline_ns {
+        // Emit bursty non-critical status events against the stalled plugin consumer
+        if loop_no < 120 {
+            let _ = sched.publish_event_fenced(1, 5001, SessionEventKind.StatusUpdate, builtin.truncate[u32](loop_no), 0, 0, "bg")
+            let _ = sched.publish_event_fenced(1, 5001, SessionEventKind.CommandBlockFact, builtin.truncate[u32](loop_no), 0, 0, "blk")
+            assert(sched.subscriber_queue_len(stalled_sub) <= 16)
+            let h_poll = sched.poll_subscriber(healthy_sub, 16)
+            h_poll.events.destroy()
+        }
+
+        // Fair byte & time budgeted round-robin background drain (3 ms slice budget)
+        let tick_sum = sched.tick_background_round_robin(PtyRoundRobinBudget {
+            per_session_read_bytes: 32768,
+            per_session_consume_bytes: 32768,
+            max_round_bytes: 524288,
+            max_round_time_ns: 3000000,
+        })
+
+        // Count completed background sessions
+        let mut done_now: u32 = 0
+        let mut chk: u64 = 1
+        while chk <= (eff_ptys as u64) {
+            if let Some(st) = sched.get_session_stats(chk) {
+                if st.exited { done_now = done_now + 1 }
+            }
+            chk = chk + 1
+        }
+        bg_exited_total = done_now
+
+        // Measure non-blocking foreground input write + coalesced UI frame harvest latency under active 30-PTY load!
+        if bg_exited_total < eff_ptys && fg_sent < 20 && (loop_no % 3) == 1 {
+            unsafe { ptr_store[u8](builtin.bitcast[i64](fg_key_buf), 0, builtin.truncate[u8](97 + (fg_sent % 26))) }
+            let kt0 = pal_monotonic_now_ns()
+            assert(sched.submit_foreground_input_nonblocking(1000, 9999, fg_key_buf, 1))
+            assert(sched.pump_single_session_fenced(1000, 9999, 64, 64).is_ok())
+            let ui_reqs = sched.drain_coalesced_ui_frame_requests()
+            ui_reqs.destroy()
+            let dt_us = (pal_monotonic_now_ns() - kt0) / 1000
+            fg_lat_us.push(dt_us)
+            fg_sent = fg_sent + 1
+        }
+
+        if (loop_no % 8) == 0 {
+            let r_now = sample_rss_kib()
+            if r_now > rss_peak { rss_peak = r_now }
+        }
+        if tick_sum.total_bytes_consumed == 0 {
+            pal_sleep_ms(1)
+        }
+        loop_no = loop_no + 1
+    }
+    kova_pty_pal_free(fg_key_buf)
+
+    assert(bg_exited_total == eff_ptys)
+    assert(sched.subscriber_peak_queue_len(stalled_sub) <= 16)
+
+    // Verify ALL 30 background OS PTYs: exact byte count, 0 dropped bytes, exact 64-bit FNV-1a checksum, 0 hidden draws!
+    let mut verified_checksums: u32 = 0
+    let mut total_bg_bytes: u64 = 0
+    let mut s_id: u64 = 1
+    while s_id <= (eff_ptys as u64) {
+        let st = sched.get_session_stats(s_id) ?? { assert(false); break }
+        assert(st.exited && st.exit_code == 0)
+        assert(st.total_fed_bytes == exact_bytes_per_pty)
+        assert(st.dropped_bytes == 0)
+        assert(st.rx_fnv1a64 == expected_fnv)
+        assert(st.hidden_draws == 0 && st.visible_draws == 0)
+        verified_checksums = verified_checksums + 1
+        total_bg_bytes = total_bg_bytes + st.total_fed_bytes
+        s_id = s_id + 1
+    }
+    assert(verified_checksums == 30)
+
+    // Wake up stalled plugin subscriber and verify gap report + zero-loss PendingAction & SessionExited catch-up!
+    let mut plugin_pending_got: u32 = 0
+    let mut plugin_exit_got: u32 = 0
+    let mut plugin_saw_gap = false
+    let mut p_round: u32 = 0
+    while p_round < 8 {
+        let pr = sched.poll_subscriber(stalled_sub, 16)
+        if pr.has_gap { plugin_saw_gap = true }
+        if pr.events.len() == 0 && !pr.critical_catchup_pending {
+            pr.events.destroy()
+            break
+        }
+        let mut k: i64 = 0
+        while k < pr.events.len() {
+            let ev = pr.events.index_get(k)
+            if ev.kind == SessionEventKind.PendingAction { plugin_pending_got = plugin_pending_got + 1 }
+            if ev.kind == SessionEventKind.SessionExited { plugin_exit_got = plugin_exit_got + 1 }
+            k = k + 1
+        }
+        pr.events.destroy()
+        p_round = p_round + 1
+    }
+    assert(plugin_saw_gap && plugin_pending_got == 3 && plugin_exit_got == 1)
+
+    // Close all 31 sessions via generation-fenced cleanup and verify resource drop to 0
+    let _ = sched.close_session_fenced(1000, 9999)
+    let mut cs: u64 = 1
+    while cs <= (eff_ptys as u64) {
+        assert(sched.close_session_fenced(cs, 5000 + cs))
+        cs = cs + 1
+    }
+    assert(sched.active_session_count() == 0 && sched.total_buffered_rx_bytes() == 0)
+    let rss_after = sample_rss_kib()
+
+    let q = compute_quantiles_us(fg_lat_us)
+    fg_lat_us.destroy()
+    println(
+        "  h05_30pty_summary: total_bg_bytes=" + fmt_u64(total_bg_bytes) +
+        " checksums_ok=" + fmt_u64(verified_checksums as u64) +
+        " fg_submit_p50_us=" + fmt_u64(q.p50_us) +
+        " fg_submit_p95_us=" + fmt_u64(q.p95_us) +
+        " fg_submit_p99_us=" + fmt_u64(q.p99_us) +
+        " coupled_31sess_us=" + fmt_u64(coupled_us) +
+        " decoupled_31sess_us=" + fmt_u64(decoupled_us) +
+        " rss_before_kib=" + fmt_u64(rss_before) +
+        " rss_peak_kib=" + fmt_u64(rss_peak) +
+        " rss_after_kib=" + fmt_u64(rss_after)
+    )
+    assert(decoupled_us < coupled_us)
+    sched.destroy()
+}
+
+fn main() {
+    println("[1/5] test_high_low_watermark_backpressure_zero_loss")
+    test_high_low_watermark_backpressure_zero_loss()
+    println("[2/5] test_latest_revision_coalescing_and_hidden_zero_draws")
+    test_latest_revision_coalescing_and_hidden_zero_draws()
+    println("[3/5] test_stalled_plugin_bounded_queue_and_critical_catchup")
+    test_stalled_plugin_bounded_queue_and_critical_catchup()
+    println("[4/5] test_close_cleanup_and_generation_fenced_late_rejection")
+    test_close_cleanup_and_generation_fenced_late_rejection()
+    println("[5/5] test_h01_30_pty_10mib_stalled_plugin_and_perf_delta")
+    test_h01_30_pty_10mib_stalled_plugin_and_perf_delta()
+    println("test_bg_pty_backpressure (TERMINA-42): ALL PASS")
+}

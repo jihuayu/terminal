@@ -81,6 +81,29 @@ pub struct PtyActorObj {
     pub resize_lease_owner: u64,
     pub resize_lease_epoch: u64,
     pub terminated_explicitly: bool,
+    pub rx_paused_high_watermark: bool,
+    pub high_watermark_bytes: usize,
+    pub low_watermark_bytes: usize,
+    pub watermark_pause_transitions: u64,
+    pub watermark_resume_transitions: u64,
+    pub rx_fnv1a64: u64,
+}
+
+pub const FNV1A64_OFFSET_BASIS: u64 = 0xcbf29ce484222325
+pub const FNV1A64_PRIME: u64 = 0x100000001b3
+
+@no_alloc
+@no_suspend
+pub fn fnv1a64_hash_bytes(mut hash: u64, ptr: usize, len: usize) -> u64 {
+    if ptr == 0 || len == 0 { return hash }
+    let base = builtin.bitcast[i64](ptr)
+    let mut i: usize = 0
+    while i < len {
+        let b = unsafe { ptr_load[u8](base, builtin.bitcast[i64](i)) } as u64
+        hash = (hash ^ b).wrapping_mul(FNV1A64_PRIME)
+        i = i + 1
+    }
+    return hash
 }
 
 @io
@@ -537,6 +560,12 @@ pub fn session_attach(pal: usize, vt: usize, ring_capacity_bytes: usize, generat
     a.vt = vt
     a.generation = generation
     a.snapshot_pool_ptr = pool_ptr
+    a.rx_paused_high_watermark = false
+    a.high_watermark_bytes = (ring_capacity_bytes * 3) / 4
+    a.low_watermark_bytes = ring_capacity_bytes / 4
+    a.watermark_pause_transitions = 0
+    a.watermark_resume_transitions = 0
+    a.rx_fnv1a64 = FNV1A64_OFFSET_BASIS
     state.session_generation = generation
     state.session_bound = true
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](vt), 0, state) }
@@ -690,6 +719,7 @@ pub fn session_pump(actor: usize, generation: u64, transport: Transport, max_bat
         if n < 0 { a.eof = true }
         if n > 0 {
             let got = builtin.bitcast[usize](n)
+            a.rx_fnv1a64 = fnv1a64_hash_bytes(a.rx_fnv1a64, a.io_scratch_ptr, got)
             let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
             a.total_fed = a.total_fed + (got as u64)
             feed_n = got
@@ -718,6 +748,7 @@ pub fn session_pump(actor: usize, generation: u64, transport: Transport, max_bat
             let mut rr = a.rx_ring
             let got = rr.drain(a.io_scratch_ptr, take)
             a.rx_ring = rr
+            a.rx_fnv1a64 = fnv1a64_hash_bytes(a.rx_fnv1a64, a.io_scratch_ptr, got)
             let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
             a.total_fed = a.total_fed + (got as u64)
             feed_n = got
@@ -798,4 +829,203 @@ pub fn drain_effects(session: usize, out_bytes: usize, buf_cap: usize) -> usize 
         }
     }
     return n
+}
+
+// =============================================================================
+// TERMINA-42: High/Low Watermark Backpressure & Budgeted Decoupled PTY Drain
+// =============================================================================
+
+pub fn session_configure_watermarks(
+    actor: usize,
+    generation: u64,
+    high_bytes: usize,
+    low_bytes: usize,
+) -> bool {
+    if actor == 0 || generation == 0 || low_bytes == 0 || high_bytes <= low_bytes {
+        return false
+    }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation || high_bytes > a.ring_capacity {
+        return false
+    }
+    a.high_watermark_bytes = high_bytes
+    a.low_watermark_bytes = low_bytes
+    if a.rx_ring.len >= high_bytes && !a.rx_paused_high_watermark {
+        a.rx_paused_high_watermark = true
+        a.watermark_pause_transitions = a.watermark_pause_transitions + 1
+    } else if a.rx_ring.len <= low_bytes && a.rx_paused_high_watermark {
+        a.rx_paused_high_watermark = false
+        a.watermark_resume_transitions = a.watermark_resume_transitions + 1
+    }
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+    return true
+}
+
+pub fn session_rx_fnv1a64(actor: usize, generation: u64) -> u64 {
+    if actor == 0 || generation == 0 { return 0 }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation { return 0 }
+    return a.rx_fnv1a64
+}
+
+pub fn session_is_rx_paused(actor: usize, generation: u64) -> bool {
+    if actor == 0 || generation == 0 { return false }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation { return false }
+    return a.rx_paused_high_watermark
+}
+
+pub fn session_rx_buffered_bytes(actor: usize, generation: u64) -> usize {
+    if actor == 0 || generation == 0 { return 0 }
+    let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation { return 0 }
+    return a.rx_ring.len
+}
+
+/// Stages unread transport bytes into `a.rx_ring` while strictly honoring high/low watermarks:
+/// - When `rx_paused_high_watermark == true` and `rx_ring.len > low_watermark_bytes`, does NOT call
+///   `transport.read_bytes`, leaving bytes safely inside the OS PTY / kernel buffer with 0 byte loss!
+/// - Transitions `rx_paused_high_watermark = true` upon reaching `high_watermark_bytes`.
+@io
+pub fn session_stage_transport_to_rx_ring(
+    actor: usize,
+    generation: u64,
+    transport: Transport,
+    max_read_bytes: usize,
+) -> usize {
+    if actor == 0 || generation == 0 || max_read_bytes == 0 { return 0 }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation || a.pal_pty == 0 { return 0 }
+
+    if a.rx_paused_high_watermark {
+        if a.rx_ring.len <= a.low_watermark_bytes {
+            a.rx_paused_high_watermark = false
+            a.watermark_resume_transitions = a.watermark_resume_transitions + 1
+        } else {
+            unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+            return 0
+        }
+    }
+
+    let mut staged: usize = 0
+    while staged < max_read_bytes && a.rx_ring.len < a.ring_capacity && !a.rx_paused_high_watermark {
+        let free_space = a.ring_capacity - a.rx_ring.len
+        let rem_budget = max_read_bytes - staged
+        let mut want = if rem_budget < free_space { rem_budget } else { free_space }
+        if want > a.io_scratch_cap { want = a.io_scratch_cap }
+        if want == 0 { break }
+        let n = unsafe { transport.read_bytes(a.pal_pty, a.io_scratch_ptr, want) }
+        if n < 0 {
+            a.eof = true
+            break
+        }
+        if n == 0 {
+            break
+        }
+        let got = builtin.bitcast[usize](n)
+        let mut rr = a.rx_ring
+        let _ = rr.push_bytes(a.io_scratch_ptr, got)
+        a.rx_ring = rr
+        staged = staged + got
+        if a.rx_ring.len >= a.high_watermark_bytes {
+            a.rx_paused_high_watermark = true
+            a.watermark_pause_transitions = a.watermark_pause_transitions + 1
+            break
+        }
+    }
+
+    a = pty_actor_reap(a, transport)
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+    return staged
+}
+
+/// Consumes up to `max_consume_bytes` serially into `a.vt` (draining `rx_ring` first, then zero-copy
+/// reading when not paused by high watermark). Only publishes an immutable visual `FrameSnapshot`
+/// when `publish_visual_snapshot == true`, so hidden background terminals incur ZERO snapshot/draw cost!
+@io
+pub fn session_consume_budgeted(
+    actor: usize,
+    generation: u64,
+    transport: Transport,
+    max_read_bytes: usize,
+    max_consume_bytes: usize,
+    publish_visual_snapshot: bool,
+) -> usize {
+    if actor == 0 || generation == 0 { return 0 }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation || a.vt == 0 { return 0 }
+    a = pty_actor_flush_tx(a, transport)
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+
+    // Fast zero-copy path when `rx_ring` is empty and not paused and read==consume budget fits scratch
+    if a.rx_ring.len == 0 && !a.rx_paused_high_watermark && max_read_bytes > 0 && max_consume_bytes >= max_read_bytes {
+        let mut want = if max_read_bytes < a.ring_capacity { max_read_bytes } else { a.ring_capacity }
+        if want > a.io_scratch_cap { want = a.io_scratch_cap }
+        let n = if a.pal_pty != 0 { unsafe { transport.read_bytes(a.pal_pty, a.io_scratch_ptr, want) } } else { 0 }
+        if n < 0 { a.eof = true }
+        let mut fed: usize = 0
+        if n > 0 {
+            let got = builtin.bitcast[usize](n)
+            a.rx_fnv1a64 = fnv1a64_hash_bytes(a.rx_fnv1a64, a.io_scratch_ptr, got)
+            let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
+            a.total_fed = a.total_fed + (got as u64)
+            fed = got
+            if publish_visual_snapshot && a.snapshot_pool_ptr != 0 {
+                let rev = session_publish_snapshot(a.snapshot_pool_ptr, a.vt)
+                if rev != 0 { a.latest_revision = rev }
+            }
+        }
+        a = pty_actor_reap(a, transport)
+        unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+        let _ = session_flush_vt_replies(actor, generation, transport)
+        return fed
+    }
+
+    if max_read_bytes > 0 {
+        let _ = session_stage_transport_to_rx_ring(actor, generation, transport, max_read_bytes)
+    }
+    a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+
+    let mut consumed: usize = 0
+    while consumed < max_consume_bytes && a.rx_ring.len > 0 {
+        let rem = max_consume_bytes - consumed
+        let mut take = if rem < a.rx_ring.len { rem } else { a.rx_ring.len }
+        if take > a.io_scratch_cap { take = a.io_scratch_cap }
+        if take == 0 { break }
+        let mut rr = a.rx_ring
+        let got = rr.drain(a.io_scratch_ptr, take)
+        a.rx_ring = rr
+        a.rx_fnv1a64 = fnv1a64_hash_bytes(a.rx_fnv1a64, a.io_scratch_ptr, got)
+        let _ = vt_session_feed_fast(a.vt, a.io_scratch_ptr, got)
+        a.total_fed = a.total_fed + (got as u64)
+        consumed = consumed + got
+    }
+
+    if a.rx_paused_high_watermark && a.rx_ring.len <= a.low_watermark_bytes {
+        a.rx_paused_high_watermark = false
+        a.watermark_resume_transitions = a.watermark_resume_transitions + 1
+    }
+
+    if consumed > 0 && publish_visual_snapshot && a.snapshot_pool_ptr != 0 {
+        let rev = session_publish_snapshot(a.snapshot_pool_ptr, a.vt)
+        if rev != 0 { a.latest_revision = rev }
+    }
+
+    a = pty_actor_reap(a, transport)
+    unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+    let _ = session_flush_vt_replies(actor, generation, transport)
+    return consumed
+}
+
+@io
+pub fn session_publish_latest_snapshot_now(actor: usize, generation: u64) -> u64 {
+    if actor == 0 || generation == 0 { return 0 }
+    let mut a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](actor), 0) }
+    if a.generation != generation || a.vt == 0 || a.snapshot_pool_ptr == 0 { return 0 }
+    let rev = session_publish_snapshot(a.snapshot_pool_ptr, a.vt)
+    if rev != 0 {
+        a.latest_revision = rev
+        unsafe { ptr_store[PtyActorObj](builtin.bitcast[i64](actor), 0, a) }
+    }
+    return a.latest_revision
 }

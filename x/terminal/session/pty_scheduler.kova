@@ -1,0 +1,809 @@
+//! Decoupled Background PTY Consumption Scheduler, Latest-Revision Visual Coalescer &
+//! Per-Subscriber Bounded Event Dispatcher (`TERMINA-42` / Terrim H05).
+//!
+//! Strictly isolated inside `x.terminal.session` (zero `x.ui`, `x.app`, `view`, `workbench`,
+//! `agent`, `ffi`, `x.pal`, or `x.infra` dependencies):
+//!   1. Separates background PTY consumption tasks, UI frame draw requests, and per-subscriber
+//!      bounded event queues (`SessionEventHub`).
+//!   2. Enforces single-session serial execution and multi-session fair round-robin scheduling
+//!      bounded by both per-session/round byte budgets and monotonic nanosecond time budgets.
+//!   3. Applies high/low watermark PTY read pause/resume with zero lost TTY bytes and rolling
+//!      64-bit FNV-1a byte checksum accounting.
+//!   4. Coalesces visual updates to ONLY the latest `revision` with cross-revision resync, and
+//!      strictly skips snapshot publication & UI draws for invisible terminals (`hidden_draws == 0`).
+//!   5. Rejects late background slices, late UI draw completions, and late events by `session_generation`
+//!      immediately upon session close cleanup.
+
+package x.terminal.session.pty_scheduler
+
+import std.collections.{SlotKey, SlotMap, Vec}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.vt_engine.{vt_session_destroy_obj}
+import x.terminal.pal.pal_core.{pal_monotonic_now_ns}
+import x.terminal.session.event_bus.{
+    SessionEventHub, SessionEventKind, SessionSubscriptionEvent, SubscriberPollResult,
+}
+import x.terminal.session.session.{
+    PtyActorObj, SessionFrameSnapshotC, Transport,
+    session_acquire_latest_snapshot, session_configure_watermarks,
+    session_consume_budgeted, session_detach, session_has_exited,
+    session_is_rx_paused, session_latest_revision,
+    session_publish_latest_snapshot_now, session_release_snapshot,
+    session_rx_buffered_bytes, session_rx_fnv1a64, session_snapshot_pool,
+    session_write,
+}
+
+pub struct PtyRoundRobinBudget {
+    pub per_session_read_bytes: usize = 32768,
+    pub per_session_consume_bytes: usize = 32768,
+    pub max_round_bytes: usize = 262144,
+    pub max_round_time_ns: u64 = 4000000, // 4 ms default background slice budget (< 16.6 ms 60 Hz frame)
+}
+
+pub struct UiFrameDrawRequest {
+    pub session_id: u64 = 0,
+    pub generation: u64 = 0,
+    pub latest_revision: u64 = 0,
+    pub cross_revision_resync: bool = false,
+    pub coalesced_updates: u64 = 0,
+}
+
+pub struct ScheduledSessionStats {
+    pub session_id: u64 = 0,
+    pub generation: u64 = 0,
+    pub active: bool = false,
+    pub visible: bool = false,
+    pub exited: bool = false,
+    pub exit_code: i32 = 0,
+    pub rx_paused_high_watermark: bool = false,
+    pub rx_buffered_bytes: usize = 0,
+    pub total_fed_bytes: u64 = 0,
+    pub dropped_bytes: u64 = 0,
+    pub rx_fnv1a64: u64 = 0,
+    pub watermark_pauses: u64 = 0,
+    pub watermark_resumes: u64 = 0,
+    pub latest_revision: u64 = 0,
+    pub last_drawn_revision: u64 = 0,
+    pub visible_draws: u64 = 0,
+    pub hidden_draws: u64 = 0,
+    pub hidden_skipped_updates: u64 = 0,
+    pub coalesced_revisions: u64 = 0,
+    pub cross_revision_resyncs: u64 = 0,
+}
+
+pub struct SchedulerTickSummary {
+    pub sessions_visited: u32 = 0,
+    pub total_bytes_consumed: usize = 0,
+    pub elapsed_ns: u64 = 0,
+    pub budget_exhausted_by_bytes: bool = false,
+    pub budget_exhausted_by_time: bool = false,
+    pub pending_ui_frames: u32 = 0,
+    pub newly_exited: u32 = 0,
+}
+
+struct ScheduledSessionSlot {
+    session_id: u64 = 0,
+    generation: u64 = 0,
+    active: bool = false,
+    visible: bool = false,
+    in_progress_serial_lock: bool = false,
+    exited: bool = false,
+    exit_event_emitted: bool = false,
+    exit_code: i32 = 0,
+    actor_ptr: usize = 0,
+    vt_ptr: usize = 0,
+    owns_actor_and_vt: bool = false,
+    transport: Transport,
+    next_event_seq: u64 = 1,
+    dirty_while_hidden: bool = false,
+    pending_ui_frame: bool = false,
+    pending_coalesced_updates: u64 = 0,
+    pending_cross_resync: bool = false,
+    virtual_revision_counter: u64 = 1,
+    last_drawn_revision: u64 = 0,
+    visible_draws: u64 = 0,
+    hidden_draws: u64 = 0,
+    hidden_skipped_updates: u64 = 0,
+    coalesced_revisions: u64 = 0,
+    cross_revision_resyncs: u64 = 0,
+}
+
+struct SchedulerState {
+    slots: Vec[ScheduledSessionSlot],
+    rr_cursor: usize = 0,
+    event_hub: SessionEventHub,
+    stale_generation_rejected: u64 = 0,
+    total_bg_bytes_consumed: u64 = 0,
+    total_visible_draws: u64 = 0,
+    total_hidden_draws: u64 = 0,
+    total_coalesced_revisions: u64 = 0,
+}
+
+pub struct BackgroundPtyScheduler {
+    store: SlotMap[SchedulerState],
+    key: SlotKey,
+}
+
+fn find_sched_slot_idx(slots: Vec[ScheduledSessionSlot], session_id: u64) -> i64 {
+    let mut i: i64 = 0
+    while i < slots.len() {
+        let s = slots.index_get(i)
+        if s.active && s.session_id == session_id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+impl BackgroundPtyScheduler {
+    @io
+    pub fn create(event_history_cap: usize) -> BackgroundPtyScheduler {
+        let store = SlotMap[SchedulerState].with_capacity(1)
+        let key = store.insert(SchedulerState {
+            slots: Vec[ScheduledSessionSlot].new(),
+            rr_cursor: 0,
+            event_hub: SessionEventHub.create(event_history_cap),
+        })
+        return BackgroundPtyScheduler { store: store, key: key }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let BackgroundPtyScheduler { store, key } = self
+        if let Some(st) = store.remove(key) {
+            let SchedulerState { slots, event_hub, .. } = st
+            let mut eh = event_hub
+            let mut i: i64 = 0
+            while i < slots.len() {
+                let sl = slots.index_get(i)
+                if sl.active && sl.owns_actor_and_vt && sl.actor_ptr != 0 {
+                    let vt = session_detach(sl.actor_ptr, sl.generation, sl.transport)
+                    if vt != 0 { vt_session_destroy_obj(vt) }
+                    kova_pty_pal_free(sl.actor_ptr)
+                }
+                i = i + 1
+            }
+            slots.destroy()
+            eh.destroy()
+        }
+        store.destroy()
+    }
+
+    @io
+    pub fn register_session(
+        self,
+        session_id: u64,
+        generation: u64,
+        actor_ptr: usize,
+        vt_ptr: usize,
+        transport: Transport,
+        visible: bool,
+        owns_actor_and_vt: bool,
+        high_watermark_bytes: usize,
+        low_watermark_bytes: usize,
+    ) -> bool {
+        if session_id == 0 || generation == 0 || actor_ptr == 0 || vt_ptr == 0 {
+            return false
+        }
+        let mut st = self.store.get(self.key) ?? { return false }
+        if find_sched_slot_idx(st.slots, session_id) >= 0 {
+            return false
+        }
+        if high_watermark_bytes > low_watermark_bytes && low_watermark_bytes > 0 {
+            let _ = session_configure_watermarks(actor_ptr, generation, high_watermark_bytes, low_watermark_bytes)
+        }
+        let init_rev = session_latest_revision(actor_ptr, generation)
+        let slot = ScheduledSessionSlot {
+            session_id: session_id,
+            generation: generation,
+            active: true,
+            visible: visible,
+            actor_ptr: actor_ptr,
+            vt_ptr: vt_ptr,
+            owns_actor_and_vt: owns_actor_and_vt,
+            transport: transport,
+            virtual_revision_counter: if init_rev > 0 { init_rev } else { 1 },
+            last_drawn_revision: init_rev,
+        }
+        let mut placed = false
+        let mut i: i64 = 0
+        while i < st.slots.len() {
+            if !st.slots.index_get(i).active {
+                let _ = st.slots.set(i, slot)
+                placed = true
+                break
+            }
+            i = i + 1
+        }
+        if !placed {
+            st.slots.push(slot)
+        }
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    pub fn active_session_count(self) -> u32 {
+        let st = self.store.get(self.key) ?? { return 0 }
+        let mut cnt: u32 = 0
+        let mut i: i64 = 0
+        while i < st.slots.len() {
+            if st.slots.index_get(i).active {
+                cnt = cnt + 1
+            }
+            i = i + 1
+        }
+        return cnt
+    }
+
+    pub fn total_buffered_rx_bytes(self) -> usize {
+        let st = self.store.get(self.key) ?? { return 0 }
+        let mut sum: usize = 0
+        let mut i: i64 = 0
+        while i < st.slots.len() {
+            let sl = st.slots.index_get(i)
+            if sl.active && sl.actor_ptr != 0 {
+                sum = sum + session_rx_buffered_bytes(sl.actor_ptr, sl.generation)
+            }
+            i = i + 1
+        }
+        return sum
+    }
+
+    pub fn stale_generation_rejected_count(self) -> u64 {
+        let st = self.store.get(self.key) ?? { return 0 }
+        return st.stale_generation_rejected + st.event_hub.stale_generation_rejected
+    }
+
+    /// Toggles visibility of `session_id`:
+    /// - Hidden sessions (`visible == false`) cancel any pending UI draw request so `hidden_draws == 0`.
+    /// - Becoming visible (`visible == true`) after hidden updates publishes ONE latest-revision snapshot
+    ///   and flags `cross_revision_resync` when revisions were skipped while hidden!
+    @io
+    pub fn set_session_visibility(self, session_id: u64, generation: u64, visible: bool) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_sched_slot_idx(st.slots, session_id)
+        if idx < 0 {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        let mut sl = st.slots.index_get(idx)
+        if sl.generation != generation {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        sl.visible = visible
+        if !visible {
+            sl.pending_ui_frame = false
+            sl.pending_coalesced_updates = 0
+        } else if sl.dirty_while_hidden && sl.actor_ptr != 0 {
+            let rev = session_publish_latest_snapshot_now(sl.actor_ptr, sl.generation)
+            sl.dirty_while_hidden = false
+            sl.pending_ui_frame = true
+            if sl.hidden_skipped_updates > 1 || rev > sl.last_drawn_revision + 1 {
+                sl.pending_cross_resync = true
+                sl.cross_revision_resyncs = sl.cross_revision_resyncs + 1
+            }
+        }
+        let _ = st.slots.set(idx, sl)
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    /// Non-blocking foreground input submission directly to `(session_id, generation)` without
+    /// waiting on background PTY draining or any slow/stalled event subscriber.
+    @io
+    pub fn submit_foreground_input_nonblocking(
+        self,
+        session_id: u64,
+        generation: u64,
+        bytes_ptr: usize,
+        len: usize,
+    ) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_sched_slot_idx(st.slots, session_id)
+        if idx < 0 {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        let sl = st.slots.index_get(idx)
+        if sl.generation != generation || sl.actor_ptr == 0 {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        return session_write(sl.actor_ptr, sl.generation, sl.transport, bytes_ptr, len)
+    }
+
+    /// Executes a single-session background slice guarded by `(session_id, generation)` and
+    /// per-session serial lock (`in_progress_serial_lock`). Rejects retired generations cleanly.
+    @io
+    pub fn pump_single_session_fenced(
+        self,
+        session_id: u64,
+        generation: u64,
+        read_budget_bytes: usize,
+        consume_budget_bytes: usize,
+    ) -> Result[usize, String] {
+        let mut st = self.store.get(self.key) ?? { return Err("scheduler_inactive") }
+        let idx = find_sched_slot_idx(st.slots, session_id)
+        if idx < 0 {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return Err("stale_or_closed_session")
+        }
+        let mut sl = st.slots.index_get(idx)
+        if sl.generation != generation {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return Err("stale_session_generation")
+        }
+        if sl.in_progress_serial_lock {
+            return Err("serial_session_busy")
+        }
+        sl.in_progress_serial_lock = true
+        let _ = st.slots.set(idx, sl)
+        let _ = self.store.set(self.key, st)
+
+        // Never publish intermediate visual snapshots for invisible sessions!
+        let fed = session_consume_budgeted(
+            sl.actor_ptr,
+            sl.generation,
+            sl.transport,
+            read_budget_bytes,
+            consume_budget_bytes,
+            sl.visible,
+        )
+
+        let mut st2 = self.store.get(self.key) ?? { return Ok(fed) }
+        let idx2 = find_sched_slot_idx(st2.slots, session_id)
+        if idx2 < 0 { return Ok(fed) }
+        let mut sl2 = st2.slots.index_get(idx2)
+        sl2.in_progress_serial_lock = false
+
+        if fed > 0 {
+            st2.total_bg_bytes_consumed = st2.total_bg_bytes_consumed + (fed as u64)
+            sl2.virtual_revision_counter = sl2.virtual_revision_counter + 1
+            if sl2.visible {
+                if sl2.pending_ui_frame {
+                    sl2.coalesced_revisions = sl2.coalesced_revisions + 1
+                    st2.total_coalesced_revisions = st2.total_coalesced_revisions + 1
+                }
+                sl2.pending_ui_frame = true
+                sl2.pending_coalesced_updates = sl2.pending_coalesced_updates + 1
+            } else {
+                sl2.dirty_while_hidden = true
+                sl2.hidden_skipped_updates = sl2.hidden_skipped_updates + 1
+            }
+        }
+
+        let code_box = kova_pty_pal_calloc(1, 4)
+        if code_box != 0 && !sl2.exited && session_has_exited(sl2.actor_ptr, sl2.generation, sl2.transport, code_box) {
+            let ec = unsafe { ptr_load[i32](builtin.bitcast[i64](code_box), 0) }
+            // Final bounded drain so zero trailing TTY bytes are lost on exit!
+            let mut di: u32 = 0
+            while di < 32 {
+                let extra = session_consume_budgeted(
+                    sl2.actor_ptr, sl2.generation, sl2.transport, 65536, 65536, sl2.visible,
+                )
+                if extra == 0 { break }
+                st2.total_bg_bytes_consumed = st2.total_bg_bytes_consumed + (extra as u64)
+                if !sl2.visible { sl2.dirty_while_hidden = true }
+                di = di + 1
+            }
+            sl2.exited = true
+            sl2.exit_code = ec
+            if !sl2.exit_event_emitted {
+                sl2.exit_event_emitted = true
+                let seq = sl2.next_event_seq
+                sl2.next_event_seq = seq + 1
+                st2.event_hub.publish(SessionSubscriptionEvent {
+                    session_id: sl2.session_id,
+                    generation: sl2.generation,
+                    seq: seq,
+                    kind: SessionEventKind.SessionExited,
+                    exit_code: ec,
+                })
+            }
+        }
+        if code_box != 0 { kova_pty_pal_free(code_box) }
+
+        let _ = st2.slots.set(idx2, sl2)
+        let _ = self.store.set(self.key, st2)
+        return Ok(fed)
+    }
+
+    /// Multi-session fair round-robin background PTY consumption bounded by BOTH byte budget
+    /// (`max_round_bytes`) and monotonic time budget (`max_round_time_ns`).
+    /// Continues from `rr_cursor` on the next tick so high-output sessions cannot starve peers!
+    @io
+    pub fn tick_background_round_robin(self, budget: PtyRoundRobinBudget) -> SchedulerTickSummary {
+        let mut summary = SchedulerTickSummary {}
+        let st0 = self.store.get(self.key) ?? { return summary }
+        let n_slots = st0.slots.len()
+        if n_slots == 0 { return summary }
+
+        let t0 = pal_monotonic_now_ns()
+        let start_cursor = st0.rr_cursor % builtin.bitcast[usize](n_slots)
+        let mut offset: usize = 0
+        let count_usize = builtin.bitcast[usize](n_slots)
+        let code_box = kova_pty_pal_calloc(1, 4)
+
+        let mut st = st0
+        let mut mutated = false
+
+        while offset < count_usize {
+            let slot_idx_usize = (start_cursor + offset) % count_usize
+            let slot_idx = builtin.bitcast[i64](slot_idx_usize)
+            let mut sl = st.slots.index_get(slot_idx)
+            offset = offset + 1
+
+            if sl.active && !sl.exited && !sl.in_progress_serial_lock && sl.actor_ptr != 0 {
+                summary.sessions_visited = summary.sessions_visited + 1
+                let rem_round = if budget.max_round_bytes > summary.total_bytes_consumed {
+                    budget.max_round_bytes - summary.total_bytes_consumed
+                } else {
+                    0
+                }
+                if rem_round == 0 {
+                    summary.budget_exhausted_by_bytes = true
+                    st.rr_cursor = (slot_idx_usize + 1) % count_usize
+                    mutated = true
+                    break
+                }
+                let eff_consume = if budget.per_session_consume_bytes < rem_round {
+                    budget.per_session_consume_bytes
+                } else {
+                    rem_round
+                }
+                let eff_read = if budget.per_session_read_bytes < eff_consume {
+                    budget.per_session_read_bytes
+                } else {
+                    eff_consume
+                }
+
+                let fed = session_consume_budgeted(
+                    sl.actor_ptr,
+                    sl.generation,
+                    sl.transport,
+                    eff_read,
+                    eff_consume,
+                    sl.visible,
+                )
+                if fed > 0 {
+                    summary.total_bytes_consumed = summary.total_bytes_consumed + fed
+                    st.total_bg_bytes_consumed = st.total_bg_bytes_consumed + (fed as u64)
+                    sl.virtual_revision_counter = sl.virtual_revision_counter + 1
+                    if sl.visible {
+                        if sl.pending_ui_frame {
+                            sl.coalesced_revisions = sl.coalesced_revisions + 1
+                            st.total_coalesced_revisions = st.total_coalesced_revisions + 1
+                        }
+                        sl.pending_ui_frame = true
+                        sl.pending_coalesced_updates = sl.pending_coalesced_updates + 1
+                    } else {
+                        sl.dirty_while_hidden = true
+                        sl.hidden_skipped_updates = sl.hidden_skipped_updates + 1
+                    }
+                    mutated = true
+                }
+
+                if code_box != 0 && session_has_exited(sl.actor_ptr, sl.generation, sl.transport, code_box) {
+                    let ec = unsafe { ptr_load[i32](builtin.bitcast[i64](code_box), 0) }
+                    let mut di: u32 = 0
+                    while di < 32 {
+                        let extra = session_consume_budgeted(
+                            sl.actor_ptr, sl.generation, sl.transport, 65536, 65536, sl.visible,
+                        )
+                        if extra == 0 { break }
+                        summary.total_bytes_consumed = summary.total_bytes_consumed + extra
+                        st.total_bg_bytes_consumed = st.total_bg_bytes_consumed + (extra as u64)
+                        if !sl.visible { sl.dirty_while_hidden = true }
+                        di = di + 1
+                    }
+                    sl.exited = true
+                    sl.exit_code = ec
+                    summary.newly_exited = summary.newly_exited + 1
+                    if !sl.exit_event_emitted {
+                        sl.exit_event_emitted = true
+                        let seq = sl.next_event_seq
+                        sl.next_event_seq = seq + 1
+                        st.event_hub.publish(SessionSubscriptionEvent {
+                            session_id: sl.session_id,
+                            generation: sl.generation,
+                            seq: seq,
+                            kind: SessionEventKind.SessionExited,
+                            exit_code: ec,
+                        })
+                    }
+                    mutated = true
+                }
+
+                if mutated {
+                    let _ = st.slots.set(slot_idx, sl)
+                }
+
+                let now_ns = pal_monotonic_now_ns()
+                if summary.total_bytes_consumed >= budget.max_round_bytes {
+                    summary.budget_exhausted_by_bytes = true
+                    st.rr_cursor = (slot_idx_usize + 1) % count_usize
+                    mutated = true
+                    break
+                }
+                if budget.max_round_time_ns > 0 && (now_ns - t0) >= budget.max_round_time_ns {
+                    summary.budget_exhausted_by_time = true
+                    st.rr_cursor = (slot_idx_usize + 1) % count_usize
+                    mutated = true
+                    break
+                }
+            }
+        }
+
+        if code_box != 0 { kova_pty_pal_free(code_box) }
+        if !summary.budget_exhausted_by_bytes && !summary.budget_exhausted_by_time && count_usize > 0 {
+            let next_c = (start_cursor + 1) % count_usize
+            if next_c != st.rr_cursor {
+                st.rr_cursor = next_c
+                mutated = true
+            }
+        }
+
+        let mut pend_ui: u32 = 0
+        let mut pi: i64 = 0
+        while pi < st.slots.len() {
+            let psl = st.slots.index_get(pi)
+            if psl.active && psl.visible && psl.pending_ui_frame {
+                pend_ui = pend_ui + 1
+            }
+            pi = pi + 1
+        }
+        summary.pending_ui_frames = pend_ui
+        summary.elapsed_ns = pal_monotonic_now_ns() - t0
+        if mutated {
+            let _ = self.store.set(self.key, st)
+        }
+        return summary
+    }
+
+    /// Harvests coalesced UI frame draw requests for VISIBLE sessions only (at most 1 latest-revision
+    /// request per visible dirty session; 0 requests for invisible background sessions!).
+    @io
+    pub fn drain_coalesced_ui_frame_requests(self) -> Vec[UiFrameDrawRequest] {
+        let out = Vec[UiFrameDrawRequest].new()
+        let mut st = self.store.get(self.key) ?? { return out }
+        let mut mutated = false
+        let mut i: i64 = 0
+        while i < st.slots.len() {
+            let mut sl = st.slots.index_get(i)
+            if sl.active && sl.visible && sl.pending_ui_frame && sl.actor_ptr != 0 {
+                let pool_ptr = session_snapshot_pool(sl.actor_ptr, sl.generation)
+                let resync_box = kova_pty_pal_calloc(1, 4)
+                let snap_ptr = session_acquire_latest_snapshot(pool_ptr, sl.last_drawn_revision, resync_box)
+                let mut pool_resync = false
+                if resync_box != 0 {
+                    pool_resync = unsafe { ptr_load[bool](builtin.bitcast[i64](resync_box), 0) }
+                    kova_pty_pal_free(resync_box)
+                }
+                let mut latest_rev = session_latest_revision(sl.actor_ptr, sl.generation)
+                if snap_ptr != 0 {
+                    let snap = unsafe { ptr_load[SessionFrameSnapshotC](builtin.bitcast[i64](snap_ptr), 0) }
+                    latest_rev = snap.revision
+                    let _ = session_release_snapshot(pool_ptr, snap.slot_index)
+                }
+                let did_cross = sl.pending_cross_resync || pool_resync ||
+                    (sl.last_drawn_revision > 0 && latest_rev > sl.last_drawn_revision + 1)
+                if pool_resync && !sl.pending_cross_resync {
+                    sl.cross_revision_resyncs = sl.cross_revision_resyncs + 1
+                }
+                out.push(UiFrameDrawRequest {
+                    session_id: sl.session_id,
+                    generation: sl.generation,
+                    latest_revision: latest_rev,
+                    cross_revision_resync: did_cross,
+                    coalesced_updates: sl.pending_coalesced_updates,
+                })
+                sl.last_drawn_revision = latest_rev
+                sl.visible_draws = sl.visible_draws + 1
+                st.total_visible_draws = st.total_visible_draws + 1
+                sl.pending_ui_frame = false
+                sl.pending_coalesced_updates = 0
+                sl.pending_cross_resync = false
+                let _ = st.slots.set(i, sl)
+                mutated = true
+            }
+            i = i + 1
+        }
+        if mutated {
+            let _ = self.store.set(self.key, st)
+        }
+        return out
+    }
+
+    /// Commits a delayed UI draw acknowledgement guarded by `(session_id, generation)`.
+    @io
+    pub fn acknowledge_ui_frame_fenced(self, session_id: u64, generation: u64, drawn_revision: u64) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_sched_slot_idx(st.slots, session_id)
+        if idx < 0 {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        let mut sl = st.slots.index_get(idx)
+        if sl.generation != generation {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        if drawn_revision > sl.last_drawn_revision {
+            sl.last_drawn_revision = drawn_revision
+            let _ = st.slots.set(idx, sl)
+            let _ = self.store.set(self.key, st)
+        }
+        return true
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-Subscriber Bounded Event Queue & Catch-Up Resync Delegation
+    // -------------------------------------------------------------------------
+
+    @io
+    pub fn subscribe_session_events(
+        self,
+        session_id: u64,
+        generation: u64,
+        after_seq: u64,
+        max_queue_cap: usize,
+    ) -> u64 {
+        let mut st = self.store.get(self.key) ?? { return 0 }
+        let sub_id = st.event_hub.subscribe(session_id, generation, after_seq, max_queue_cap)
+        let _ = self.store.set(self.key, st)
+        return sub_id
+    }
+
+    @io
+    pub fn publish_event_fenced(
+        self,
+        session_id: u64,
+        generation: u64,
+        kind: SessionEventKind,
+        status_code: u32,
+        action_id: u64,
+        exit_code: i32,
+        summary: String,
+    ) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_sched_slot_idx(st.slots, session_id)
+        if idx < 0 {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        let mut sl = st.slots.index_get(idx)
+        if sl.generation != generation {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        let seq = sl.next_event_seq
+        sl.next_event_seq = seq + 1
+        let _ = st.slots.set(idx, sl)
+        st.event_hub.publish(SessionSubscriptionEvent {
+            session_id: session_id,
+            generation: generation,
+            seq: seq,
+            kind: kind,
+            status_code: status_code,
+            action_id: action_id,
+            exit_code: exit_code,
+            summary: summary,
+        })
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    @io
+    pub fn poll_subscriber(self, sub_id: u64, max_items: usize) -> SubscriberPollResult {
+        let mut st = self.store.get(self.key) ?? {
+            return SubscriberPollResult { events: Vec[SessionSubscriptionEvent].new(), closed: true }
+        }
+        let res = st.event_hub.poll(sub_id, max_items)
+        let _ = self.store.set(self.key, st)
+        return res
+    }
+
+    @io
+    pub fn resync_subscriber_from_cursor(self, sub_id: u64, from_seq: u64) -> u32 {
+        let mut st = self.store.get(self.key) ?? { return 0 }
+        let n = st.event_hub.replay_from(sub_id, from_seq)
+        let _ = self.store.set(self.key, st)
+        return n
+    }
+
+    pub fn subscriber_queue_len(self, sub_id: u64) -> usize {
+        let st = self.store.get(self.key) ?? { return 0 }
+        return st.event_hub.subscriber_queue_len(sub_id)
+    }
+
+    pub fn subscriber_peak_queue_len(self, sub_id: u64) -> usize {
+        let st = self.store.get(self.key) ?? { return 0 }
+        return st.event_hub.subscriber_peak_queue_len(sub_id)
+    }
+
+    pub fn get_session_stats(self, session_id: u64) -> Option[ScheduledSessionStats] {
+        let st = self.store.get(self.key) ?? { return None }
+        let idx = find_sched_slot_idx(st.slots, session_id)
+        if idx < 0 { return None }
+        let sl = st.slots.index_get(idx)
+        let mut total_fed: u64 = 0
+        let mut dropped: u64 = 0
+        let mut pauses: u64 = 0
+        let mut resumes: u64 = 0
+        if sl.actor_ptr != 0 {
+            let a = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](sl.actor_ptr), 0) }
+            total_fed = a.total_fed
+            dropped = a.dropped_bytes
+            pauses = a.watermark_pause_transitions
+            resumes = a.watermark_resume_transitions
+        }
+        return Some(ScheduledSessionStats {
+            session_id: sl.session_id,
+            generation: sl.generation,
+            active: sl.active,
+            visible: sl.visible,
+            exited: sl.exited,
+            exit_code: sl.exit_code,
+            rx_paused_high_watermark: session_is_rx_paused(sl.actor_ptr, sl.generation),
+            rx_buffered_bytes: session_rx_buffered_bytes(sl.actor_ptr, sl.generation),
+            total_fed_bytes: total_fed,
+            dropped_bytes: dropped,
+            rx_fnv1a64: session_rx_fnv1a64(sl.actor_ptr, sl.generation),
+            watermark_pauses: pauses,
+            watermark_resumes: resumes,
+            latest_revision: session_latest_revision(sl.actor_ptr, sl.generation),
+            last_drawn_revision: sl.last_drawn_revision,
+            visible_draws: sl.visible_draws,
+            hidden_draws: sl.hidden_draws,
+            hidden_skipped_updates: sl.hidden_skipped_updates,
+            coalesced_revisions: sl.coalesced_revisions,
+            cross_revision_resyncs: sl.cross_revision_resyncs,
+        })
+    }
+
+    /// Generation-fenced close cleanup: disconnects subscribers for `(session_id, generation)`,
+    /// releases snapshot pool & ring buffers when owned, clears pending UI frame requests, and
+    /// causes any late task carrying `generation` to be rejected immediately.
+    @io
+    pub fn close_session_fenced(self, session_id: u64, generation: u64) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let idx = find_sched_slot_idx(st.slots, session_id)
+        if idx < 0 {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        let mut sl = st.slots.index_get(idx)
+        if sl.generation != generation {
+            st.stale_generation_rejected = st.stale_generation_rejected + 1
+            let _ = self.store.set(self.key, st)
+            return false
+        }
+        let _ = st.event_hub.close_session(session_id, generation)
+        if sl.owns_actor_and_vt && sl.actor_ptr != 0 {
+            let vt = session_detach(sl.actor_ptr, sl.generation, sl.transport)
+            if vt != 0 { vt_session_destroy_obj(vt) }
+            kova_pty_pal_free(sl.actor_ptr)
+        }
+        sl.active = false
+        sl.visible = false
+        sl.pending_ui_frame = false
+        sl.actor_ptr = 0
+        sl.vt_ptr = 0
+        let _ = st.slots.set(idx, sl)
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+}
