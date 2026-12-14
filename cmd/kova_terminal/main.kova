@@ -24,7 +24,8 @@ import x.terminal.pal.pal_core.{
     OS_WIN32, pal_alloc_cstr, pal_bytes_to_string_len, pal_calloc, pal_chdir_str,
     pal_current_exe_dir, pal_file_mtime_ns_u64, pal_free, pal_getenv_str, pal_is_directory,
     pal_monotonic_ms, pal_monotonic_now_ns, pal_os_kind, pal_path_is_executable,
-    pal_read_text_file, pal_setenv_str, pal_sleep_ms, pal_write_rgba8_png_file,
+    pal_read_text_file, pal_setenv_str, pal_sleep_ms, pal_write_raw_rgba8_png_file,
+    pal_write_rgba8_png_file,
 }
 import x.terminal.testing.process_args.{acquire_process_argv, finish_process_argv}
 import x.terminal.view.public_surface.{SurfaceRowInput, project_visible_semantics_to_a11y}
@@ -43,7 +44,10 @@ import x.terminal.workbench.desktop_host_logic.{
 import x.terminal.workbench.split_tabs_workbench.{DockSessionWorkbench, lookup_builtin_theme}
 import x.ui.workbench.dock_model.{DockAxis, DockRect}
 import x.ui.{PrimitiveKind, ReactiveGraph, WriteCtx}
-import x.ui.desktop.{Backend, WindowError}
+import x.ui.desktop.{Backend, WindowError, WindowEventKind}
+import x.ui.desktop_native.{
+    NATIVE_PTR_LEFT_DOWN, NATIVE_PTR_LEFT_UP, NATIVE_PTR_MOVE, NativeDesktopHost,
+}
 import x.ui.hybrid.{PresentClockSource}
 
 @repr(c)
@@ -74,6 +78,21 @@ extern "C" fn kova_vt_session_scrollback_total_pushed(session: usize) -> u64
 extern "C" fn kova_vt_session_scrollback_len(session: usize) -> u32
 extern "C" fn kova_vt_session_set_scroll_offset(session: usize, offset_lines: u32) -> u32
 extern "C" fn kova_vt_session_set_shell_integration(session: usize, opt_in_enabled: bool) -> void
+extern "C" fn kova_vt_session_read_row(session: usize, row: u32, out_cells: usize, max_cells: usize) -> bool
+extern "C" fn kova_vt_session_read_scrollback_row(
+    session: usize,
+    index_from_oldest: u32,
+    out_cells: usize,
+    max_cells: usize,
+) -> bool
+extern "C" fn kova_vt_session_window_title(session: usize, out_buf: usize, buf_cap: usize) -> usize
+extern "C" fn kova_vt_session_encode_paste(
+    session: usize,
+    utf8_text: usize,
+    utf8_len: usize,
+    out_bytes: usize,
+    buf_cap: usize,
+) -> usize
 extern "C" fn kova_vt_session_extract_abs_selection_utf8(
     session: usize,
     start_abs_row: i64,
@@ -165,6 +184,262 @@ fn locate_shell_integration_dir() -> String {
     }
     cands.destroy()
     return found
+}
+
+@io
+fn send_raw_str_to_workbench(wb: usize, text: String) -> bool {
+    if wb == 0 { return false }
+    let n = byte_len(text)
+    if n <= 0 { return false }
+    let buf = pal_calloc(builtin.lossy_to[usize](n + 1), 1)
+    if buf == 0 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf), i, builtin.truncate[u8](byte_at(text, i))) }
+        i = i + 1
+    }
+    let ok = unsafe {
+        kova_terminal_workbench_v3_send_input_to_owner(wb, buf, builtin.lossy_to[usize](n))
+    }
+    pal_free(buf)
+    return ok
+}
+
+fn csi_mod_param(mods: u8) -> String {
+    let shift: u32 = if (mods & 1) != 0 { 1 } else { 0 }
+    let alt: u32 = if (mods & 4) != 0 { 2 } else { 0 }
+    let ctrl: u32 = if (mods & 2) != 0 { 4 } else { 0 }
+    let m = 1 + shift + alt + ctrl
+    if m <= 1 { return "" }
+    return fmt_u64(m as u64)
+}
+
+fn encode_win32_vk_to_vt(vk: u32, mods: u8, app_cursor: bool) -> String {
+    let shift = (mods & 1) != 0
+    let ctrl = (mods & 2) != 0
+    let alt = (mods & 4) != 0
+    let mp = csi_mod_param(mods)
+    // Enter, Backspace, Tab, Escape
+    if vk == 0x0D { return "\r" }
+    if vk == 0x08 {
+        if ctrl { return "\x08" }
+        if alt { return "\x1b\x7f" }
+        return "\x7f"
+    }
+    if vk == 0x09 {
+        if shift { return "\x1b[Z" }
+        return "\t"
+    }
+    if vk == 0x1B { return "\x1b" }
+    // Arrow keys
+    if vk == 0x26 {
+        if byte_len(mp) > 0 { return "\x1b[1;" + mp + "A" }
+        return if app_cursor { "\x1bOA" } else { "\x1b[A" }
+    }
+    if vk == 0x28 {
+        if byte_len(mp) > 0 { return "\x1b[1;" + mp + "B" }
+        return if app_cursor { "\x1bOB" } else { "\x1b[B" }
+    }
+    if vk == 0x27 {
+        if byte_len(mp) > 0 { return "\x1b[1;" + mp + "C" }
+        return if app_cursor { "\x1bOC" } else { "\x1b[C" }
+    }
+    if vk == 0x25 {
+        if byte_len(mp) > 0 { return "\x1b[1;" + mp + "D" }
+        return if app_cursor { "\x1bOD" } else { "\x1b[D" }
+    }
+    // Navigation keys
+    if vk == 0x24 {
+        if byte_len(mp) > 0 { return "\x1b[1;" + mp + "H" }
+        return if app_cursor { "\x1bOH" } else { "\x1b[H" }
+    }
+    if vk == 0x23 {
+        if byte_len(mp) > 0 { return "\x1b[1;" + mp + "F" }
+        return if app_cursor { "\x1bOF" } else { "\x1b[F" }
+    }
+    if vk == 0x2D { return if byte_len(mp) > 0 { "\x1b[2;" + mp + "~" } else { "\x1b[2~" } }
+    if vk == 0x2E { return if byte_len(mp) > 0 { "\x1b[3;" + mp + "~" } else { "\x1b[3~" } }
+    if vk == 0x21 { return if byte_len(mp) > 0 { "\x1b[5;" + mp + "~" } else { "\x1b[5~" } }
+    if vk == 0x22 { return if byte_len(mp) > 0 { "\x1b[6;" + mp + "~" } else { "\x1b[6~" } }
+    // Function keys F1-F12
+    if vk == 0x70 { return if byte_len(mp) > 0 { "\x1b[1;" + mp + "P" } else { "\x1bOP" } }
+    if vk == 0x71 { return if byte_len(mp) > 0 { "\x1b[1;" + mp + "Q" } else { "\x1bOQ" } }
+    if vk == 0x72 { return if byte_len(mp) > 0 { "\x1b[1;" + mp + "R" } else { "\x1bOR" } }
+    if vk == 0x73 { return if byte_len(mp) > 0 { "\x1b[1;" + mp + "S" } else { "\x1bOS" } }
+    if vk == 0x74 { return if byte_len(mp) > 0 { "\x1b[15;" + mp + "~" } else { "\x1b[15~" } }
+    if vk == 0x75 { return if byte_len(mp) > 0 { "\x1b[17;" + mp + "~" } else { "\x1b[17~" } }
+    if vk == 0x76 { return if byte_len(mp) > 0 { "\x1b[18;" + mp + "~" } else { "\x1b[18~" } }
+    if vk == 0x77 { return if byte_len(mp) > 0 { "\x1b[19;" + mp + "~" } else { "\x1b[19~" } }
+    if vk == 0x78 { return if byte_len(mp) > 0 { "\x1b[20;" + mp + "~" } else { "\x1b[20~" } }
+    if vk == 0x79 { return if byte_len(mp) > 0 { "\x1b[21;" + mp + "~" } else { "\x1b[21~" } }
+    if vk == 0x7A { return if byte_len(mp) > 0 { "\x1b[23;" + mp + "~" } else { "\x1b[23~" } }
+    if vk == 0x7B { return if byte_len(mp) > 0 { "\x1b[24;" + mp + "~" } else { "\x1b[24~" } }
+    // Ctrl+A..Z
+    if ctrl && !alt && vk >= 0x41 && vk <= 0x5A {
+        let ctrl_bytes: [26]String = [
+            "\x01", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07", "\x08", "\x09",
+            "\x0a", "\x0b", "\x0c", "\x0d", "\x0e", "\x0f", "\x10", "\x11", "\x12",
+            "\x13", "\x14", "\x15", "\x16", "\x17", "\x18", "\x19", "\x1a",
+        ]
+        return ctrl_bytes[builtin.to[i64](vk - 0x41)]
+    }
+    if ctrl && !alt {
+        if vk == 0xDB { return "\x1b" } // Ctrl+[
+        if vk == 0xDC { return "\x1c" } // Ctrl+\
+        if vk == 0xDD { return "\x1d" } // Ctrl+]
+        if vk == 0x20 { return "\x00" } // Ctrl+Space
+    }
+    // Alt+A..Z / Alt+0..9
+    if alt && !ctrl && vk >= 0x41 && vk <= 0x5A {
+        let lower_letters: [26]String = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+            "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+        ]
+        return "\x1b" + lower_letters[builtin.to[i64](vk - 0x41)]
+    }
+    if alt && !ctrl && vk >= 0x30 && vk <= 0x39 {
+        let digits: [10]String = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+        return "\x1b" + digits[builtin.to[i64](vk - 0x30)]
+    }
+    return ""
+}
+
+fn pointer_to_cell(
+    px: i32,
+    py: i32,
+    padding_px: f32,
+    cell_w: f32,
+    cell_h: f32,
+    cols: u32,
+    rows: u32,
+) -> (u32, u32) {
+    let cw = if cell_w >= 2.0 { cell_w } else { 8.0 }
+    let ch = if cell_h >= 4.0 { cell_h } else { 16.0 }
+    let pad = if padding_px >= 0.0 { padding_px } else { 0.0 }
+    let fx = builtin.lossy_to[f32](px) - pad
+    let fy = builtin.lossy_to[f32](py) - pad
+    let mut c: i32 = if fx > 0.0 { builtin.lossy_to[i32](fx / cw) } else { 0 }
+    let mut r: i32 = if fy > 0.0 { builtin.lossy_to[i32](fy / ch) } else { 0 }
+    let max_c: i32 = if cols > 0 { builtin.lossy_to[i32](cols - 1) } else { 0 }
+    let max_r: i32 = if rows > 0 { builtin.lossy_to[i32](rows - 1) } else { 0 }
+    if c < 0 { c = 0 }
+    if c > max_c { c = max_c }
+    if r < 0 { r = 0 }
+    if r > max_r { r = max_r }
+    return (builtin.lossy_to[u32](c), builtin.lossy_to[u32](r))
+}
+
+@io
+fn fill_vt_viewport_cells(
+    vt: usize,
+    cols: u32,
+    rows: u32,
+    scroll_off: u32,
+    sb_len: u32,
+    use_alt: bool,
+    dst_ptr: usize,
+) -> void {
+    if vt == 0 || dst_ptr == 0 || cols == 0 || rows == 0 { return }
+    let eff_off: u32 = if use_alt { 0 } else if scroll_off > sb_len { sb_len } else { scroll_off }
+    let row_bytes: usize = (cols as usize) * 16
+    let mut r: u32 = 0
+    while r < rows {
+        let row_dst = dst_ptr.wrapping_add((r as usize) * row_bytes)
+        if eff_off > 0 && r < eff_off {
+            let sb_idx = (sb_len - eff_off) + r
+            let ok = unsafe { kova_vt_session_read_scrollback_row(vt, sb_idx, row_dst, cols as usize) }
+            if !ok {
+                // Zero-fill blank row
+                let mut bi: usize = 0
+                let base = builtin.bitcast[i64](row_dst)
+                while bi < row_bytes {
+                    unsafe { ptr_store[u8](base, builtin.bitcast[i64](bi), 0) }
+                    bi = bi + 1
+                }
+            }
+        } else {
+            let live_r = r - eff_off
+            let ok = unsafe { kova_vt_session_read_row(vt, live_r, row_dst, cols as usize) }
+            if !ok {
+                let mut bi: usize = 0
+                let base = builtin.bitcast[i64](row_dst)
+                while bi < row_bytes {
+                    unsafe { ptr_store[u8](base, builtin.bitcast[i64](bi), 0) }
+                    bi = bi + 1
+                }
+            }
+        }
+        r = r + 1
+    }
+}
+
+@io
+fn save_native_screenshot(nh: NativeDesktopHost, path: String, w_px: u32, h_px: u32) -> bool {
+    if !nh.is_open() || byte_len(path) == 0 || w_px == 0 || h_px == 0 { return false }
+    let need: usize = (w_px as usize) * (h_px as usize) * 4
+    let buf = pal_calloc(need, 1)
+    if buf == 0 { return false }
+    let got = nh.copy_last_frame_rgba8(buf, need)
+    let ok = if got == need {
+        pal_write_raw_rgba8_png_file(path, buf, w_px, h_px)
+    } else {
+        false
+    }
+    pal_free(buf)
+    return ok
+}
+
+@io
+fn copy_selection_to_native_clipboard(vt: usize, sel: DesktopSelectionState, nh: NativeDesktopHost) -> bool {
+    if vt == 0 || !nh.is_open() { return false }
+    let norm = sel.normalized()
+    if !norm.has_selection { return false }
+    let cap: usize = 65536
+    let buf = pal_calloc(cap, 1)
+    if buf == 0 { return false }
+    let got = unsafe {
+        kova_vt_session_extract_abs_selection_utf8(
+            vt,
+            norm.abs_start_row,
+            norm.start_col,
+            norm.abs_end_row,
+            norm.end_col,
+            buf,
+            cap,
+        )
+    }
+    let ok = if got > 0 {
+        let take = if got < cap { got } else { cap - 1 }
+        nh.write_clipboard_utf8(pal_bytes_to_string_len(buf, take))
+    } else {
+        false
+    }
+    pal_free(buf)
+    return ok
+}
+
+@io
+fn paste_from_native_clipboard(vt: usize, wb: usize, nh: NativeDesktopHost) -> bool {
+    if vt == 0 || wb == 0 || !nh.is_open() { return false }
+    let clip = nh.read_clipboard_utf8()
+    let n = byte_len(clip)
+    if n <= 0 { return false }
+    let src = pal_alloc_cstr(clip)
+    if src == 0 { return false }
+    let out_cap: usize = builtin.lossy_to[usize](n + 64)
+    let out_buf = pal_calloc(out_cap, 1)
+    let mut ok = false
+    if out_buf != 0 {
+        let enc_len = unsafe {
+            kova_vt_session_encode_paste(vt, src, builtin.lossy_to[usize](n), out_buf, out_cap)
+        }
+        if enc_len > 0 {
+            ok = unsafe { kova_terminal_workbench_v3_send_input_to_owner(wb, out_buf, enc_len) }
+        }
+        pal_free(out_buf)
+    }
+    pal_free(src)
+    return ok
 }
 
 @io
@@ -360,6 +635,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
     let mut shell_override = ""
     let mut cmd_override = ""
     let mut cwd_override = ""
+    let mut win_title = "Kova Terminal"
     let mut send_input_line = ""
     let mut screenshot_path = ""
     let mut config_override = ""
@@ -394,6 +670,8 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
             cwd_override = cstr_to_owned_string(host_arg_cstr(argv, argi))
         } else if arg_matches(a, "--title") && (argi + 1) < argc {
             argi = argi + 1
+            let t = cstr_to_owned_string(host_arg_cstr(argv, argi))
+            if byte_len(t) > 0 { win_title = t }
         } else if arg_matches(a, "--send-input") && (argi + 1) < argc {
             argi = argi + 1
             send_input_line = cstr_to_owned_string(host_arg_cstr(argv, argi))
@@ -592,6 +870,7 @@ pub fn kova_terminal_app_main(argc: i32, argv: usize) -> i32 {
                 backend_kind,
                 shell_override,
                 cmd_override,
+                win_title,
                 send_input_line,
                 screenshot_path,
                 auto_exit_ms,
@@ -620,6 +899,7 @@ fn run_app_session_with_write(
     backend_kind: u32,
     shell_override: String,
     cmd_override: String,
+    win_title: String,
     send_input_line: String,
     screenshot_path: String,
     auto_exit_ms: u32,
@@ -643,6 +923,31 @@ fn run_app_session_with_write(
         return 1
     }
     let _ = comp.mount_root_view(1)
+
+    // Open real OS native desktop window (Win32 Direct2D + DirectWrite on Windows) when not headless
+    let mut native_host = NativeDesktopHost.closed()
+    let mut cur_cell_w: f32 = 9.0
+    let mut cur_cell_h: f32 = 18.0
+    if !headless {
+        if let Some(nh) = NativeDesktopHost.open(win_title, width_px, height_px) {
+            native_host = nh
+            let mut cw_px = width_px
+            let mut ch_px = height_px
+            let mut cscale: f32 = 1.0
+            if let Some(m) = native_host.client_metrics() {
+                cw_px = m.width_px
+                ch_px = m.height_px
+                cscale = m.scale
+            }
+            if let Some(fm) = native_host.measure_mono_font(
+                active_cfg.font_family, active_cfg.font_size, active_cfg.line_height,
+            ) {
+                cur_cell_w = fm.cell_w_px
+                cur_cell_h = fm.cell_h_px
+            }
+            let _ = comp.apply_measured_native_grid(cw_px, ch_px, cscale, cur_cell_w, cur_cell_h)
+        }
+    }
     let (init_cols_u32, init_rows_u32) = comp.grid_dimensions()
 
     // Resolve shell executable via narrow non-UI PAL
@@ -730,6 +1035,7 @@ fn run_app_session_with_write(
 
     if actor == 0 {
         println("kova-terminal: failed to spawn shell PTY")
+        native_host.close()
         comp.close_and_destroy()
         return 2
     }
@@ -744,6 +1050,11 @@ fn run_app_session_with_write(
     let vt_snap_box = pal_calloc(1, builtin.bitcast[usize](sizeof[AppVtStateSnapshotC]()))
     let row_scratch_cap: usize = 2048
     let row_scratch = pal_calloc(row_scratch_cap, 1)
+    let title_scratch_cap: usize = 512
+    let title_scratch = pal_calloc(title_scratch_cap, 1)
+    let mut vt_grid_cap: usize = (init_cols_u32 as usize) * (init_rows_u32 as usize) * 16
+    if vt_grid_cap < 65536 { vt_grid_cap = 65536 }
+    let mut vt_grid_buf = pal_calloc(vt_grid_cap, 1)
 
     let start_ms = pal_monotonic_ms()
     let mut last_cfg_poll_ms: u64 = 0
@@ -752,17 +1063,229 @@ fn run_app_session_with_write(
     let mut sent_initial_input = byte_len(send_input_line) == 0
     let mut saved_screenshot = false
     let mut child_exit_code: i32 = 0
+    let mut last_title = win_title
+    let mut sel = DesktopSelectionState {}
+    let mut force_present = true
     let mut running = true
 
     while running {
-        let _ = comp.drain_window_events()
-        if comp.is_close_requested() {
+        let now_ms = pal_monotonic_ms()
+        if native_host.is_open() {
+            if let Some(dwin) = comp.desktop_window() {
+                let _ = native_host.pump_into(dwin)
+            }
+        }
+
+        // Snapshot latest VT state before dispatching events so keys/selection see current modes
+        let mut pre_snap = AppVtStateSnapshotC {
+            cols: init_cols_u32,
+            rows: init_rows_u32,
+            cursor_col: 0,
+            cursor_row: 0,
+            cursor_visible: true,
+            alternate_screen: false,
+            app_cursor_keys: false,
+            bracketed_paste: false,
+            focus_reporting: false,
+            mouse_sgr_1006: false,
+            sync_output_2026: false,
+            frame_generation: 1,
+        }
+        if vt_snap_box != 0 && unsafe { kova_vt_session_snapshot_state(vt, vt_snap_box) } {
+            pre_snap = unsafe { ptr_load[AppVtStateSnapshotC](builtin.bitcast[i64](vt_snap_box), 0) }
+        }
+
+        while let Some(ev) = comp.next_window_event() {
+            match ev.kind {
+                .Focus => {
+                    if pre_snap.focus_reporting {
+                        let _ = send_raw_str_to_workbench(wb, "\x1b[I")
+                    }
+                    force_present = true
+                },
+                .Blur => {
+                    if pre_snap.focus_reporting {
+                        let _ = send_raw_str_to_workbench(wb, "\x1b[O")
+                    }
+                },
+                .CloseRequested => {
+                    running = false
+                    break
+                },
+                .Resize | .ScaleChanged => {
+                    let pw = if ev.physical_width >= 64 { ev.physical_width } else { width_px }
+                    let ph = if ev.physical_height >= 64 { ev.physical_height } else { height_px }
+                    let sc = if ev.scale >= 0.5 && ev.scale <= 4.0 { ev.scale } else { 1.0 }
+                    if native_host.is_open() {
+                        if let Some(fm) = native_host.measure_mono_font(
+                            active_cfg.font_family, active_cfg.font_size, active_cfg.line_height,
+                        ) {
+                            cur_cell_w = fm.cell_w_px
+                            cur_cell_h = fm.cell_h_px
+                        }
+                        let (nc, nr) = comp.apply_measured_native_grid(pw, ph, sc, cur_cell_w, cur_cell_h)
+                        let _ = unsafe {
+                            kova_pty_actor_resize(
+                                actor,
+                                builtin.truncate[u16](nc),
+                                builtin.truncate[u16](nr),
+                            )
+                        }
+                    } else {
+                        if let Ok((nc, nr)) = comp.apply_window_resize(pw, ph, sc) {
+                            let _ = unsafe {
+                                kova_pty_actor_resize(
+                                    actor,
+                                    builtin.truncate[u16](nc),
+                                    builtin.truncate[u16](nr),
+                                )
+                            }
+                        }
+                    }
+                    force_present = true
+                },
+                .TextInput => {
+                    if byte_len(ev.text) > 0 {
+                        let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 0) }
+                        sel.clear()
+                        let _ = send_raw_str_to_workbench(wb, ev.text)
+                        force_present = true
+                    }
+                },
+                .Key => {
+                    let vk = ev.key.key
+                    let mods = ev.key.mods
+                    let shift = (mods & 1) != 0
+                    let ctrl = (mods & 2) != 0
+                    let alt = (mods & 4) != 0
+                    if ctrl && shift && !alt && vk == 0x43 {
+                        // Ctrl+Shift+C: Copy selection
+                        let _ = copy_selection_to_native_clipboard(vt, sel, native_host)
+                    } else if ctrl && shift && !alt && vk == 0x56 {
+                        // Ctrl+Shift+V: Paste from clipboard
+                        let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 0) }
+                        sel.clear()
+                        let _ = paste_from_native_clipboard(vt, wb, native_host)
+                        force_present = true
+                    } else if ctrl && !shift && !alt && vk == 0x2D {
+                        // Ctrl+Insert: Copy
+                        let _ = copy_selection_to_native_clipboard(vt, sel, native_host)
+                    } else if shift && !ctrl && !alt && vk == 0x2D {
+                        // Shift+Insert: Paste
+                        let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 0) }
+                        sel.clear()
+                        let _ = paste_from_native_clipboard(vt, wb, native_host)
+                        force_present = true
+                    } else if ctrl && shift && !alt && vk == 0x4B {
+                        // Ctrl+Shift+K: Clear screen
+                        let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 0) }
+                        sel.clear()
+                        let _ = send_raw_str_to_workbench(wb, "\x1b[2J\x1b[H")
+                        force_present = true
+                    } else if shift && !ctrl && !alt && (vk == 0x21 || vk == 0x22) && !pre_snap.alternate_screen {
+                        // Shift+PageUp / Shift+PageDown: scrollback navigation
+                        let (_, cur_rows_k) = comp.grid_dimensions()
+                        let step: u32 = if cur_rows_k > 4 { cur_rows_k / 2 } else { 4 }
+                        let cur_off = unsafe { kova_vt_session_viewport_scroll_offset(vt) }
+                        let sb_max = unsafe { kova_vt_session_scrollback_len(vt) }
+                        let next_off: u32 = if vk == 0x21 {
+                            if cur_off + step > sb_max { sb_max } else { cur_off + step }
+                        } else {
+                            if cur_off > step { cur_off - step } else { 0 }
+                        }
+                        let _ = unsafe { kova_vt_session_set_scroll_offset(vt, next_off) }
+                        force_present = true
+                    } else {
+                        let seq = encode_win32_vk_to_vt(vk, mods, pre_snap.app_cursor_keys)
+                        if byte_len(seq) > 0 {
+                            let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 0) }
+                            sel.clear()
+                            let _ = send_raw_str_to_workbench(wb, seq)
+                            force_present = true
+                        }
+                    }
+                },
+                .Wheel => {
+                    if !pre_snap.alternate_screen && ev.wheel_delta != 0 {
+                        let cur_off = unsafe { kova_vt_session_viewport_scroll_offset(vt) }
+                        let sb_max = unsafe { kova_vt_session_scrollback_len(vt) }
+                        let mut lines: i32 = (ev.wheel_delta / 120) * 3
+                        if lines == 0 {
+                            lines = if ev.wheel_delta > 0 { 3 } else { -3 }
+                        }
+                        let next_off: u32 = if lines > 0 {
+                            let add = builtin.lossy_to[u32](lines)
+                            if cur_off + add > sb_max { sb_max } else { cur_off + add }
+                        } else {
+                            let sub = builtin.lossy_to[u32](-lines)
+                            if cur_off > sub { cur_off - sub } else { 0 }
+                        }
+                        let _ = unsafe { kova_vt_session_set_scroll_offset(vt, next_off) }
+                        force_present = true
+                    }
+                },
+                .Pointer => {
+                    let (cur_cols_p, cur_rows_p) = comp.grid_dimensions()
+                    let (pcol, prow) = pointer_to_cell(
+                        ev.pointer_x,
+                        ev.pointer_y,
+                        active_cfg.padding,
+                        cur_cell_w,
+                        cur_cell_h,
+                        cur_cols_p,
+                        cur_rows_p,
+                    )
+                    let total_p: u64 = if pre_snap.alternate_screen { 0 } else { unsafe { kova_vt_session_scrollback_total_pushed(vt) } }
+                    let off_p: u32 = if pre_snap.alternate_screen { 0 } else { unsafe { kova_vt_session_viewport_scroll_offset(vt) } }
+                    let top_abs_p = compute_viewport_top_abs(total_p, off_p, pre_snap.alternate_screen)
+                    if ev.pointer_btn == NATIVE_PTR_LEFT_DOWN {
+                        let _ = sel.begin_drag(pcol, prow, top_abs_p, pre_snap.alternate_screen, now_ms)
+                        force_present = true
+                    } else if ev.pointer_btn == NATIVE_PTR_MOVE {
+                        if sel.update_drag(pcol, prow, top_abs_p) {
+                            force_present = true
+                        }
+                    } else if ev.pointer_btn == NATIVE_PTR_LEFT_UP {
+                        let _ = sel.finish_drag(pcol, prow, top_abs_p)
+                        force_present = true
+                    }
+                },
+                .MenuAction => {
+                    if ev.action_id == 1001 {
+                        let _ = copy_selection_to_native_clipboard(vt, sel, native_host)
+                    } else if ev.action_id == 1002 {
+                        let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 0) }
+                        sel.clear()
+                        let _ = paste_from_native_clipboard(vt, wb, native_host)
+                        force_present = true
+                    } else if ev.action_id == 1003 {
+                        let (cur_cols_a, cur_rows_a) = comp.grid_dimensions()
+                        let total_a: u64 = if pre_snap.alternate_screen { 0 } else { unsafe { kova_vt_session_scrollback_total_pushed(vt) } }
+                        let off_a: u32 = if pre_snap.alternate_screen { 0 } else { unsafe { kova_vt_session_viewport_scroll_offset(vt) } }
+                        let top_a = compute_viewport_top_abs(total_a, off_a, pre_snap.alternate_screen)
+                        let end_r = top_a + (if cur_rows_a > 0 { (cur_rows_a - 1) as i64 } else { 0 })
+                        let end_c = if cur_cols_a > 0 { cur_cols_a - 1 } else { 0 }
+                        sel.set_range_selection(top_a, 0, end_r, end_c, pre_snap.alternate_screen)
+                        force_present = true
+                    } else if ev.action_id == 1004 {
+                        let _ = unsafe { kova_vt_session_set_scroll_offset(vt, 0) }
+                        sel.clear()
+                        let _ = send_raw_str_to_workbench(wb, "\x1b[2J\x1b[H")
+                        force_present = true
+                    } else if ev.action_id == 1009 {
+                        running = false
+                        break
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !running || comp.is_close_requested() {
             running = false
             break
         }
 
         // Live TOML config & font hot-reload (< 100 ms) recomputing (cols, rows) via shared FontInstance
-        let now_ms = pal_monotonic_ms()
         if byte_len(cfg_path) > 0 && now_ms >= last_cfg_poll_ms + 25 {
             last_cfg_poll_ms = now_ms
             let cur_mtime = pal_file_mtime_ns_u64(cfg_path)
@@ -774,7 +1297,23 @@ fn run_app_session_with_write(
                     active_cfg = parsed.config
                     active_palette = config_active_palette(active_cfg)
                     let fb0 = if active_cfg.font_fallback.len() > 0 { active_cfg.font_fallback.index_get(0) } else { "" }
-                    if let Ok(notif) = comp.hot_reload_font(
+                    if native_host.is_open() {
+                        if let Some(fm) = native_host.measure_mono_font(
+                            active_cfg.font_family, active_cfg.font_size, active_cfg.line_height,
+                        ) {
+                            cur_cell_w = fm.cell_w_px
+                            cur_cell_h = fm.cell_h_px
+                        }
+                        let (pw_cfg, ph_cfg, sc_cfg) = comp.pixel_dimensions()
+                        let (nc, nr) = comp.apply_measured_native_grid(pw_cfg, ph_cfg, sc_cfg, cur_cell_w, cur_cell_h)
+                        let _ = unsafe {
+                            kova_pty_actor_resize(
+                                actor,
+                                builtin.truncate[u16](nc),
+                                builtin.truncate[u16](nr),
+                            )
+                        }
+                    } else if let Ok(notif) = comp.hot_reload_font(
                         active_cfg.font_family,
                         fb0,
                         active_cfg.font_size,
@@ -791,6 +1330,7 @@ fn run_app_session_with_write(
                             }
                         }
                     }
+                    force_present = true
                 }
             }
         }
@@ -812,22 +1352,22 @@ fn run_app_session_with_write(
             batch_i = batch_i + 1
         }
 
-        let mut snap = AppVtStateSnapshotC {
-            cols: init_cols_u32,
-            rows: init_rows_u32,
-            cursor_col: 0,
-            cursor_row: 0,
-            cursor_visible: true,
-            alternate_screen: false,
-            app_cursor_keys: false,
-            bracketed_paste: false,
-            focus_reporting: false,
-            mouse_sgr_1006: false,
-            sync_output_2026: false,
-            frame_generation: 1,
-        }
+        let mut snap = pre_snap
         if vt_snap_box != 0 && unsafe { kova_vt_session_snapshot_state(vt, vt_snap_box) } {
             snap = unsafe { ptr_load[AppVtStateSnapshotC](builtin.bitcast[i64](vt_snap_box), 0) }
+        }
+
+        // Sync dynamic OSC window title to OS titlebar
+        if native_host.is_open() && title_scratch != 0 {
+            let tlen = unsafe { kova_vt_session_window_title(vt, title_scratch, title_scratch_cap) }
+            if tlen > 0 {
+                let take = if tlen < title_scratch_cap { tlen } else { title_scratch_cap - 1 }
+                let next_title = pal_bytes_to_string_len(title_scratch, take)
+                if next_title != last_title {
+                    last_title = next_title
+                    native_host.set_title(next_title)
+                }
+            }
         }
 
         let mut held_sync = false
@@ -843,35 +1383,86 @@ fn run_app_session_with_write(
         }
 
         let mut skipped_idle = true
-        if !held_sync && (last_presented_gen == 0 || snap.frame_generation != last_presented_gen) {
+        if !held_sync && (force_present || last_presented_gen == 0 || snap.frame_generation != last_presented_gen) {
             let (cur_cols, cur_rows) = comp.grid_dimensions()
-            let vis_rows = snapshot_vt_visible_rows(
-                vt, cur_cols, cur_rows, snap.frame_generation,
-                active_palette.bg_rgb, active_palette.fg_rgb,
-                row_scratch, row_scratch_cap, snap.alternate_screen,
-            )
-            let submit_ns = pal_monotonic_now_ns()
-            let obs_ns: u64 = if desktop_env.surface_caps.clock_source == PresentClockSource.None {
-                0
+            if native_host.is_open() {
+                let render_cols = if snap.cols > 0 { snap.cols } else { cur_cols }
+                let render_rows = if snap.rows > 0 { snap.rows } else { cur_rows }
+                let need_grid = (render_cols as usize) * (render_rows as usize) * 16
+                if need_grid > vt_grid_cap {
+                    pal_free(vt_grid_buf)
+                    vt_grid_cap = need_grid
+                    vt_grid_buf = pal_calloc(vt_grid_cap, 1)
+                }
+                let scroll_off: u32 = if snap.alternate_screen { 0 } else { unsafe { kova_vt_session_viewport_scroll_offset(vt) } }
+                let sb_len: u32 = if snap.alternate_screen { 0 } else { unsafe { kova_vt_session_scrollback_len(vt) } }
+                let sb_total: u64 = if snap.alternate_screen { 0 } else { unsafe { kova_vt_session_scrollback_total_pushed(vt) } }
+                let oldest_abs = builtin.bitcast[i64](sb_total) - (sb_len as i64)
+                let _ = sel.reconcile_history(oldest_abs, snap.alternate_screen)
+                let top_abs = compute_viewport_top_abs(sb_total, scroll_off, snap.alternate_screen)
+                let proj = sel.project_to_viewport(top_abs, render_rows, render_cols)
+                fill_vt_viewport_cells(vt, render_cols, render_rows, scroll_off, sb_len, snap.alternate_screen, vt_grid_buf)
+                let presented = native_host.present_mono_grid(
+                    active_cfg.font_family,
+                    active_cfg.font_size,
+                    active_cfg.line_height,
+                    active_cfg.padding,
+                    render_cols,
+                    render_rows,
+                    active_palette.bg_rgb,
+                    active_palette.fg_rgb,
+                    snap.cursor_col,
+                    snap.cursor_row,
+                    snap.cursor_visible && scroll_off == 0,
+                    active_palette.cursor_rgb,
+                    vt_grid_buf,
+                    16,
+                    proj.visible,
+                    if proj.start_row > 0 { builtin.lossy_to[u32](proj.start_row) } else { 0 },
+                    if proj.start_col > 0 { builtin.lossy_to[u32](proj.start_col) } else { 0 },
+                    if proj.end_row > 0 { builtin.lossy_to[u32](proj.end_row) } else { 0 },
+                    if proj.end_col > 0 { builtin.lossy_to[u32](proj.end_col) } else { 0 },
+                    active_palette.selection_rgb,
+                )
+                if presented {
+                    skipped_idle = false
+                    last_presented_gen = snap.frame_generation
+                    force_present = false
+                }
+                if byte_len(screenshot_path) > 0 && unsafe { kova_pty_actor_total_bytes_fed(actor) } > 0 {
+                    let (pw_s, ph_s, _) = comp.pixel_dimensions()
+                    saved_screenshot = save_native_screenshot(native_host, screenshot_path, pw_s, ph_s)
+                }
             } else {
-                submit_ns + 1000
-            }
-            if let Ok(pres) = comp.present_visible_rows(
-                1, 0, snap.cursor_visible, snap.cursor_col, snap.cursor_row,
-                active_palette.cursor_rgb, false, 0, 0, active_palette.selection_rgb,
-                vis_rows, submit_ns, obs_ns,
-            ) {
-                skipped_idle = !pres.frame_produced
-                last_presented_gen = snap.frame_generation
-                pres.destroy()
-            }
-            vis_rows.destroy()
+                let vis_rows = snapshot_vt_visible_rows(
+                    vt, cur_cols, cur_rows, snap.frame_generation,
+                    active_palette.bg_rgb, active_palette.fg_rgb,
+                    row_scratch, row_scratch_cap, snap.alternate_screen,
+                )
+                let submit_ns = pal_monotonic_now_ns()
+                let obs_ns: u64 = if desktop_env.surface_caps.clock_source == PresentClockSource.None {
+                    0
+                } else {
+                    submit_ns + 1000
+                }
+                if let Ok(pres) = comp.present_visible_rows(
+                    1, 0, snap.cursor_visible, snap.cursor_col, snap.cursor_row,
+                    active_palette.cursor_rgb, false, 0, 0, active_palette.selection_rgb,
+                    vis_rows, submit_ns, obs_ns,
+                ) {
+                    skipped_idle = !pres.frame_produced
+                    last_presented_gen = snap.frame_generation
+                    force_present = false
+                    pres.destroy()
+                }
+                vis_rows.destroy()
 
-            if byte_len(screenshot_path) > 0 && unsafe { kova_pty_actor_total_bytes_fed(actor) } > 0 {
-                if let Ok(pxs) = comp.readback_surface_for_screenshot() {
-                    let (pw, ph, _) = comp.pixel_dimensions()
-                    saved_screenshot = pal_write_rgba8_png_file(screenshot_path, pxs, pw, ph)
-                    pxs.destroy()
+                if byte_len(screenshot_path) > 0 && unsafe { kova_pty_actor_total_bytes_fed(actor) } > 0 {
+                    if let Ok(pxs) = comp.readback_surface_for_screenshot() {
+                        let (pw, ph, _) = comp.pixel_dimensions()
+                        saved_screenshot = pal_write_rgba8_png_file(screenshot_path, pxs, pw, ph)
+                        pxs.destroy()
+                    }
                 }
             }
         }
@@ -888,30 +1479,65 @@ fn run_app_session_with_write(
                 snap = unsafe { ptr_load[AppVtStateSnapshotC](builtin.bitcast[i64](vt_snap_box), 0) }
             }
             let (cur_cols, cur_rows) = comp.grid_dimensions()
-            let final_rows = snapshot_vt_visible_rows(
-                vt, cur_cols, cur_rows, snap.frame_generation + 1,
-                active_palette.bg_rgb, active_palette.fg_rgb,
-                row_scratch, row_scratch_cap, snap.alternate_screen,
-            )
-            let submit_ns = pal_monotonic_now_ns()
-            let obs_ns: u64 = if desktop_env.surface_caps.clock_source == PresentClockSource.None {
-                0
+            if native_host.is_open() {
+                let render_cols = if snap.cols > 0 { snap.cols } else { cur_cols }
+                let render_rows = if snap.rows > 0 { snap.rows } else { cur_rows }
+                let need_grid = (render_cols as usize) * (render_rows as usize) * 16
+                if need_grid > vt_grid_cap {
+                    pal_free(vt_grid_buf)
+                    vt_grid_cap = need_grid
+                    vt_grid_buf = pal_calloc(vt_grid_cap, 1)
+                }
+                fill_vt_viewport_cells(vt, render_cols, render_rows, 0, 0, snap.alternate_screen, vt_grid_buf)
+                let _ = native_host.present_mono_grid(
+                    active_cfg.font_family,
+                    active_cfg.font_size,
+                    active_cfg.line_height,
+                    active_cfg.padding,
+                    render_cols,
+                    render_rows,
+                    active_palette.bg_rgb,
+                    active_palette.fg_rgb,
+                    snap.cursor_col,
+                    snap.cursor_row,
+                    snap.cursor_visible,
+                    active_palette.cursor_rgb,
+                    vt_grid_buf,
+                    16,
+                    false,
+                    0, 0, 0, 0,
+                    active_palette.selection_rgb,
+                )
+                if byte_len(screenshot_path) > 0 {
+                    let (pw_s, ph_s, _) = comp.pixel_dimensions()
+                    saved_screenshot = save_native_screenshot(native_host, screenshot_path, pw_s, ph_s)
+                }
             } else {
-                submit_ns + 1000
-            }
-            if let Ok(pres) = comp.present_visible_rows(
-                1, 0, snap.cursor_visible, snap.cursor_col, snap.cursor_row,
-                active_palette.cursor_rgb, false, 0, 0, active_palette.selection_rgb,
-                final_rows, submit_ns, obs_ns,
-            ) {
-                pres.destroy()
-            }
-            final_rows.destroy()
-            if byte_len(screenshot_path) > 0 {
-                if let Ok(pxs) = comp.readback_surface_for_screenshot() {
-                    let (pw, ph, _) = comp.pixel_dimensions()
-                    saved_screenshot = pal_write_rgba8_png_file(screenshot_path, pxs, pw, ph)
-                    pxs.destroy()
+                let final_rows = snapshot_vt_visible_rows(
+                    vt, cur_cols, cur_rows, snap.frame_generation + 1,
+                    active_palette.bg_rgb, active_palette.fg_rgb,
+                    row_scratch, row_scratch_cap, snap.alternate_screen,
+                )
+                let submit_ns = pal_monotonic_now_ns()
+                let obs_ns: u64 = if desktop_env.surface_caps.clock_source == PresentClockSource.None {
+                    0
+                } else {
+                    submit_ns + 1000
+                }
+                if let Ok(pres) = comp.present_visible_rows(
+                    1, 0, snap.cursor_visible, snap.cursor_col, snap.cursor_row,
+                    active_palette.cursor_rgb, false, 0, 0, active_palette.selection_rgb,
+                    final_rows, submit_ns, obs_ns,
+                ) {
+                    pres.destroy()
+                }
+                final_rows.destroy()
+                if byte_len(screenshot_path) > 0 {
+                    if let Ok(pxs) = comp.readback_surface_for_screenshot() {
+                        let (pw, ph, _) = comp.pixel_dimensions()
+                        saved_screenshot = pal_write_rgba8_png_file(screenshot_path, pxs, pw, ph)
+                        pxs.destroy()
+                    }
                 }
             }
             running = false
@@ -920,7 +1546,10 @@ fn run_app_session_with_write(
 
         if auto_exit_ms > 0 && now_ms >= start_ms + (auto_exit_ms as u64) {
             if byte_len(screenshot_path) > 0 && !saved_screenshot {
-                if let Ok(pxs) = comp.readback_surface_for_screenshot() {
+                if native_host.is_open() {
+                    let (pw_s, ph_s, _) = comp.pixel_dimensions()
+                    saved_screenshot = save_native_screenshot(native_host, screenshot_path, pw_s, ph_s)
+                } else if let Ok(pxs) = comp.readback_surface_for_screenshot() {
                     let (pw, ph, _) = comp.pixel_dimensions()
                     saved_screenshot = pal_write_rgba8_png_file(screenshot_path, pxs, pw, ph)
                     pxs.destroy()
@@ -934,6 +1563,8 @@ fn run_app_session_with_write(
         pal_sleep_ms(wait_ms)
     }
 
+    pal_free(vt_grid_buf)
+    pal_free(title_scratch)
     pal_free(row_scratch)
     pal_free(vt_snap_box)
     pal_free(exit_code_box)
@@ -941,6 +1572,7 @@ fn run_app_session_with_write(
         kova_terminal_workbench_v3_destroy(wb)
         kova_pty_actor_destroy(actor)
     }
+    native_host.close()
     comp.close_and_destroy()
     return child_exit_code
 }

@@ -194,6 +194,7 @@ if(WIN32)
         "--link-lib=ws2_32.lib"
         "--link-lib=user32.lib"
         "--link-lib=gdi32.lib"
+        "--link-lib=dwmapi.lib"
         "--link-lib=advapi32.lib"
     )
 else()
@@ -241,6 +242,13 @@ endif()
 
 # 3a. Pure-Kova Desktop Application & CLI Binary (`cmd/kova_terminal/main.kova`, TERMINA-37: zero local C/ObjC).
 set(KOVA_TERMINAL_EXE "${CMAKE_CURRENT_BINARY_DIR}/kova-terminal${CMAKE_EXECUTABLE_SUFFIX}")
+set(KOVA_TERMINAL_APP_EXTRA_LINK_ARGS "")
+if(WIN32)
+    list(APPEND KOVA_TERMINAL_APP_EXTRA_LINK_ARGS
+        "--link-lib=/SUBSYSTEM:WINDOWS"
+        "--link-lib=/ENTRY:mainCRTStartup"
+    )
+endif()
 add_custom_command(
     OUTPUT "${KOVA_TERMINAL_EXE}"
     COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-app"
@@ -248,6 +256,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
         --release --system-libs
         ${KOVA_FULL_ENGINE_LINK_ARGS}
+        ${KOVA_TERMINAL_APP_EXTRA_LINK_ARGS}
         -o "${KOVA_TERMINAL_EXE}"
     DEPENDS
         ${KOVA_FULL_ENGINE_DEPS}
