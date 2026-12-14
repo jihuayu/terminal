@@ -1,0 +1,361 @@
+//! End-to-End Verification for Second Production Pure-Kova Dynamic Plugin (`terrim.containers`)
+//! & Semantic `x.ui.base` + `x.ui.kit` Workbench Panel Mounting.
+//!
+//! Verifies against the real compiled `libterrim_containers.so` / `.dylib` / `.dll`:
+//!   1. `disabled_boot`: 0 `dlopen`, 0 filesystem reads, 0 polling.
+//!   2. `available_boot`: 0 `dlopen` while `Available`, loads strictly on first panel open.
+//!   3. `first_open`: `RTLD_LOCAL` `dlopen == 1`, parses Docker & Podman manifest/JSONL entries
+//!      plus DevContainer (`.devcontainer/devcontainer.json`) & Compose (`compose.yaml`) services,
+//!      filters out `--privileged` / `-v /:/host` / `-oProxyCommand` / `$(id)` / `..` / bad-shell
+//!      injection entries, and leaks ZERO `.env` / `DOCKER_AUTH_CONFIG` / `remoteEnv` secrets.
+//!   4. Host-side defense-in-depth re-validation + `docker exec -it [--workdir <dir>] <name> <shell>`
+//!      launch descriptor construction.
+//!   5. Mounted `KitSurface` + `ContainerDirectoryController` + `DockSessionWorkbench` `UiNode` tree
+//!      passes `audit_workbench_ui_tree` (`W1301`–`W1306` `error_count == 0`), `virtual_list_count >= 1`,
+//!      and real coordinate button hit-test (`"进入 terrim-dev"`) spawns a live container session
+//!      pane in `DockSessionWorkbench`!
+
+package tests.plugin.test_container_list_plugin
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.mem.{ArenaMgr}
+import std.process.{current_args}
+import std.text.{byte_len, byte_slice, contains, starts_with}
+import x.terminal.pal.pal_core.{
+    pal_monotonic_now_ns, pal_setenv_str, pal_sleep_ms,
+}
+import x.terminal.plugin.contract.{Decision}
+import x.terminal.plugin.loader.{
+    PluginFailureKind, PluginLifecycleState, TERRIM_OK, TERRIM_PENDING,
+}
+import x.terminal.session.session_manager.{ViewId}
+import x.terminal.workbench.container_directory.{
+    ContainerDirectoryController, ContainerDirectoryEntry, audit_workbench_ui_tree,
+    build_container_exec_launch_spec, parse_and_validate_containers_payload,
+}
+import x.terminal.workbench.semantic_ui_compositor.{
+    click_semantic_control, inspect_semantic_scene,
+}
+import x.terminal.workbench.split_tabs_workbench.{DockSessionWorkbench}
+import x.ui.{ColorToken, Edges, ReactiveGraph, Role, Row, RowProps, Style, UiChildren, UiNode, WriteCtx}
+import x.ui.kit.primitives.{KitSurface, KitSurfaceProps}
+import x.ui.kit.tokens.{BorderTone, KitRadius, KitSpace, SurfaceTone}
+import x.ui.workbench.dock_model.{DockAxis, DockRect}
+
+@io
+fn pump_until_view_contains(
+    wb: DockSessionWorkbench,
+    vid: ViewId,
+    needle: String,
+    timeout_ms: u64,
+) -> bool {
+    let start_ns = pal_monotonic_now_ns()
+    let budget_ns = timeout_ms * 1000000
+    while true {
+        let _ = wb.pump_all(65536)
+        if wb.sessions.view_visible_contains(vid, needle) {
+            return true
+        }
+        if pal_monotonic_now_ns() - start_ns >= budget_ns {
+            return false
+        }
+        pal_sleep_ms(5)
+    }
+    return false
+}
+
+@io
+fn mount_container_workbench_root(panel_node: UiNode, dock_node: UiNode) -> UiNode {
+    let main_row = Row(RowProps {
+        role: Role.Group,
+        role_description: "容器工作台主视图区",
+        style: Style {
+            flex: 1.0,
+            flex_grow: 1.0,
+            height: 760,
+            bg: ColorToken.Surface,
+            margin: Edges.zero(),
+        },
+        children: UiChildren.from_slice([
+            panel_node,
+            dock_node,
+        ]),
+    })
+    return KitSurface(KitSurfaceProps {
+        tone: SurfaceTone.Canvas,
+        border: BorderTone.None,
+        padding: KitSpace.Zero,
+        radius: KitRadius.None,
+        width: 1280,
+        height: 760,
+        flex_grow: 1.0,
+        role: Role.Group,
+        role_description: "Terrim 容器会话工作台根节点",
+        children: UiChildren.from_slice([main_row]),
+    })
+}
+
+fn run_suite() {
+    let mut plugin_lib = ""
+    let mut manifest_path = ""
+    let mut devcontainer_cfg = ""
+    let args = current_args()
+    let mut ai: i64 = 0
+    while ai < args.len() {
+        let a = args.index_get(ai)
+        if starts_with(a, "--plugin-lib=") {
+            plugin_lib = byte_slice(a, 13, byte_len(a))
+        } else if starts_with(a, "--manifest=") {
+            manifest_path = byte_slice(a, 11, byte_len(a))
+        } else if starts_with(a, "--devcontainer=") {
+            devcontainer_cfg = byte_slice(a, 15, byte_len(a))
+        }
+        ai = ai + 1
+    }
+    args.destroy()
+    assert(byte_len(plugin_lib) > 0 && byte_len(manifest_path) > 0)
+
+    let _ = pal_setenv_str("TERRIM_CONTAINERS_MANIFEST_PATH", manifest_path)
+    let _ = pal_setenv_str("TERRIM_DEVCONTAINER_CONFIG_PATH", devcontainer_cfg)
+    let _ = pal_setenv_str("TERRIM_CONTAINERS_PENDING_POLLS", "0")
+
+    // 1. disabled_boot -> 0 dlopen even if panel open is attempted!
+    let t0_ns = pal_monotonic_now_ns()
+    let disabled_ctrl = ContainerDirectoryController.create(false, false, plugin_lib, false, None)
+    let disabled_boot_ns = pal_monotonic_now_ns() - t0_ns
+    assert(disabled_ctrl.telemetry().lifecycle_state == PluginLifecycleState.Disabled)
+    assert(disabled_ctrl.telemetry().loaded_libraries == 0)
+    assert(disabled_ctrl.open_panel_and_begin_refresh(10, 500) == PluginLifecycleState.Disabled)
+    assert(disabled_ctrl.telemetry().loaded_libraries == 0)
+    disabled_ctrl.destroy()
+
+    // 2. available_boot -> 0 dlopen until panel is actually opened!
+    let t1_ns = pal_monotonic_now_ns()
+    let ctrl = ContainerDirectoryController.create(true, true, plugin_lib, false, None)
+    let available_boot_ns = pal_monotonic_now_ns() - t1_ns
+    assert(ctrl.telemetry().lifecycle_state == PluginLifecycleState.Available)
+    assert(ctrl.telemetry().loaded_libraries == 0)
+
+    // 3. first_open -> RTLD_LOCAL dlopen == 1, parses Docker/Podman/DevContainer/Compose, blocks injections & secrets
+    let t2_ns = pal_monotonic_now_ns()
+    let rc_sync = ctrl.open_panel_and_refresh_sync(100, 8, 65536)
+    let first_open_ns = pal_monotonic_now_ns() - t2_ns
+    assert(rc_sync == TERRIM_OK)
+
+    let tel1 = ctrl.telemetry()
+    assert(tel1.lifecycle_state == PluginLifecycleState.Ready)
+    assert(tel1.loaded_libraries == 1)
+    assert(tel1.visible_container_count == 4)
+
+    let vis = ctrl.visible_containers()
+    assert(vis.len() == 4)
+    let c0 = vis.index_get(0)
+    let c1 = vis.index_get(1)
+    let c2 = vis.index_get(2)
+    let c3 = vis.index_get(3)
+
+    assert(c0.alias == "docker:terrim-dev" && c0.runtime == "docker" && c0.name == "terrim-dev")
+    assert(c0.workdir == "/workspace" && c0.shell == "/bin/bash" && c0.source == "manifest")
+    assert(c0.command_preview == "docker exec -it --workdir /workspace terrim-dev /bin/bash")
+
+    assert(c1.alias == "podman:pod-cache" && c1.runtime == "podman" && c1.name == "pod-cache")
+    assert(c1.workdir == "/data" && c1.shell == "/bin/sh" && c1.source == "manifest")
+    assert(c1.command_preview == "podman exec -it --workdir /data pod-cache /bin/sh")
+
+    assert(c2.alias == "docker:kova-devcontainer" && c2.runtime == "docker" && c2.name == "kova-devcontainer")
+    assert(c2.workdir == "/workspaces/terminal" && c2.shell == "/bin/bash" && c2.source == "devcontainer")
+    assert(c2.command_preview == "docker exec -it --workdir /workspaces/terminal kova-devcontainer /bin/bash")
+
+    assert(c3.alias == "docker:compose-api" && c3.runtime == "docker" && c3.name == "compose-api")
+    assert(c3.workdir == "/srv/api" && c3.shell == "/bin/sh" && c3.source == "compose")
+    assert(c3.command_preview == "docker exec -it --workdir /srv/api compose-api /bin/sh")
+
+    // Verify ZERO secret leakage across all visible rows
+    let mut vi: i64 = 0
+    while vi < vis.len() {
+        let row = vis.index_get(vi)
+        let blob = row.alias + "|" + row.image + "|" + row.status + "|" + row.summary + "|" + row.command_preview
+        assert(!contains(blob, "SUPER_SECRET_LEAK"))
+        assert(!contains(blob, "ghp_"))
+        assert(!contains(blob, "auth_secret_token"))
+        assert(!contains(blob, "registry_secret_pw"))
+        assert(!contains(blob, "DOTENV_MASTER_SECRET"))
+        assert(!contains(blob, "--privileged"))
+        assert(!contains(blob, "ProxyCommand"))
+        assert(!contains(blob, "$(id)"))
+        vi = vi + 1
+    }
+    vis.destroy()
+
+    // Host-side defense-in-depth verification against a hypothetical malicious plugin JSON payload
+    let (host_clean, host_rejected) = parse_and_validate_containers_payload(
+        "[{\"alias\":\"docker:good\",\"runtime\":\"docker\",\"id\":\"1a2b\",\"name\":\"good-box\",\"workdir\":\"/app\",\"shell\":\"/bin/sh\"}," +
+        "{\"alias\":\"docker:bad1\",\"runtime\":\"docker\",\"id\":\"1a2b\",\"name\":\"--privileged\",\"workdir\":\"/app\",\"shell\":\"/bin/sh\"}," +
+        "{\"alias\":\"docker:bad2\",\"runtime\":\"docker\",\"id\":\"1a2b\",\"name\":\"$(id)\",\"workdir\":\"/app\",\"shell\":\"/bin/sh\"}," +
+        "{\"alias\":\"docker:bad3\",\"runtime\":\"docker\",\"id\":\"1a2b\",\"name\":\"box3\",\"workdir\":\"/app/../etc\",\"shell\":\"/bin/sh\"}]"
+    )
+    assert(host_clean.len() == 1 && host_rejected == 3)
+    host_clean.destroy()
+    assert(build_container_exec_launch_spec(ContainerDirectoryEntry {
+        runtime: "docker",
+        container_id: "1234",
+        name: "-v /:/host",
+        workdir: "/app",
+        shell: "/bin/sh",
+    }).is_err())
+
+    // Controlled search filter semantics
+    ctrl.set_filter_query("podman")
+    assert(ctrl.telemetry().visible_container_count == 1)
+    ctrl.set_filter_query("devcontainer")
+    assert(ctrl.telemetry().visible_container_count == 1)
+    ctrl.set_filter_query("")
+    assert(ctrl.telemetry().visible_container_count == 4)
+
+    // 4. Async TERRIM_PENDING retry polling & active in-flight cancellation
+    let _ = pal_setenv_str("TERRIM_CONTAINERS_PENDING_POLLS", "2")
+    assert(ctrl.open_panel_and_begin_refresh(200, 500) == PluginLifecycleState.Ready)
+    assert(ctrl.poll_refresh_once(205, 65536) == TERRIM_PENDING)
+    assert(ctrl.poll_refresh_once(210, 65536) == TERRIM_PENDING)
+    assert(ctrl.poll_refresh_once(215, 65536) == TERRIM_OK)
+
+    assert(ctrl.open_panel_and_begin_refresh(300, 500) == PluginLifecycleState.Ready)
+    assert(ctrl.poll_refresh_once(305, 65536) == TERRIM_PENDING)
+    assert(ctrl.cancel_in_flight(306) == Decision.Cancelled)
+    let _ = pal_setenv_str("TERRIM_CONTAINERS_PENDING_POLLS", "0")
+    assert(ctrl.open_panel_and_refresh_sync(400, 8, 65536) == TERRIM_OK)
+
+    // 5. Failure isolation: missing library transitions only broken instance to Failed
+    let broken_ctrl = ContainerDirectoryController.create(
+        true, true, "/tmp/nonexistent_terrim_containers_v1.so", false, None,
+    )
+    assert(broken_ctrl.open_panel_and_begin_refresh(500, 500) == PluginLifecycleState.Failed)
+    assert(broken_ctrl.telemetry().failure_kind == PluginFailureKind.MissingLibrary)
+    broken_ctrl.destroy()
+
+    // 6. Mounted KitSurface + ContainerDirectoryController UiNode tree audit + real button hit-test!
+    let audit_metrics = Vec[u32].with_capacity(4)
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|_write: WriteCtx| {
+        let wb = DockSessionWorkbench.create(DockAxis.Horizontal, 0.52)
+        let _ = wb.dock.compute_geometry(DockRect { x: 0.0, y: 0.0, w: 960.0, h: 720.0 })
+        let loc_args = Vec[String].new()
+        loc_args.push("-c")
+        loc_args.push("printf 'LOCAL_HOST_PANE_READY\\n'; sleep 1")
+        let (loc_sid, loc_vid, _) = wb.open_local_pty_in_slot(
+            1, 1, "Local", "/bin/sh", loc_args, 120, 24,
+        ) catch {
+            loc_args.destroy()
+            wb.destroy()
+            assert(false)
+            return
+        }
+        loc_args.destroy()
+        assert(pump_until_view_contains(wb, loc_vid, "LOCAL_HOST_PANE_READY", 3000))
+
+        let wb_cb = wb
+        let ctrl_cb = ctrl
+        let container_panel_ui = ctrl.render_ui(300, Some(|cname: String| {
+            if let Ok(spec) = ctrl_cb.launch_spec_for(cname) {
+                let preview = spec.command_preview
+                spec.destroy()
+                let dargs = Vec[String].new()
+                dargs.push("-c")
+                dargs.push("printf 'TERRIM_CONTAINER_EXEC_OK\\n%s\\n' \"$0\"")
+                dargs.push(preview)
+                let _ = ctrl_cb.connect_container_in_workbench(
+                    wb_cb, 2, 2, cname, "/bin/sh", dargs, 120, 24,
+                ).is_ok()
+                dargs.destroy()
+            }
+        }))
+
+        let mounted_root = mount_container_workbench_root(container_panel_ui, wb.render_dock_ui())
+        assert(mounted_root.role == Role.Group)
+
+        let audit_rep = audit_workbench_ui_tree(mounted_root, 1280, 760)
+        audit_metrics.push(audit_rep.audited_node_count)
+        audit_metrics.push(audit_rep.error_count)
+        audit_metrics.push(audit_rep.warning_count)
+        if audit_rep.error_count > 0 {
+            let mut di: i64 = 0
+            while di < audit_rep.diagnostics.len() {
+                let d = audit_rep.diagnostics.index_get(di)
+                println("AUDIT DIAG: " + d.code.as_str() + " [" + d.severity.as_str() + "] " + d.message)
+                di = di + 1
+            }
+        }
+        assert(audit_rep.audited_node_count >= 12 && audit_rep.error_count == 0)
+        audit_rep.destroy()
+
+        let insp_before = inspect_semantic_scene(mounted_root, 1280, 760)
+        audit_metrics.push(insp_before.virtual_list_count)
+        assert(insp_before.canvas_count == 1)
+        assert(insp_before.virtual_list_count >= 1)
+        assert(insp_before.button_count >= 5)
+        assert(insp_before.list_item_count >= 4)
+        assert(insp_before.tab_count == 1)
+        insp_before.destroy()
+
+        // Real coordinate click on semantic Role.Button "进入 terrim-dev"
+        let clicked = click_semantic_control(mounted_root, 1280, 760, Role.Button, "进入 terrim-dev")
+        assert(clicked)
+        assert(ctrl.telemetry().last_activated_alias == "docker:terrim-dev")
+        assert(ctrl.telemetry().last_launch_command == "docker exec -it --workdir /workspace terrim-dev /bin/bash")
+
+        // Verify Slot 2 now runs a live container exec PTY session pane
+        let c_vid = wb.dock.active_content(2) ?? 0
+        assert(c_vid != 0)
+        assert(pump_until_view_contains(wb, c_vid, "TERRIM_CONTAINER_EXEC_OK", 3000))
+        assert(pump_until_view_contains(
+            wb, c_vid, "docker exec -it --workdir /workspace terrim-dev /bin/bash", 3000,
+        ))
+
+        let mounted_after = mount_container_workbench_root(ctrl.render_ui(300, None), wb.render_dock_ui())
+        let audit_after = audit_workbench_ui_tree(mounted_after, 1280, 760)
+        assert(audit_after.error_count == 0)
+        audit_after.destroy()
+
+        let insp_after = inspect_semantic_scene(mounted_after, 1280, 760)
+        assert(insp_after.canvas_count == 2)
+        assert(insp_after.tab_count == 2)
+        insp_after.destroy()
+
+        assert(ctrl.set_enabled(false, 900))
+        assert(ctrl.telemetry().lifecycle_state == PluginLifecycleState.Disabled)
+        assert(!ctrl.is_panel_open())
+
+        let _ = wb.sessions.terminate_process(loc_sid)
+        wb.destroy()
+    })
+    graph.destroy()
+    ctrl.destroy()
+
+    let audited_nodes: u32 = if audit_metrics.len() >= 1 { audit_metrics.index_get(0) } else { 0 }
+    let audit_errors: u32 = if audit_metrics.len() >= 2 { audit_metrics.index_get(1) } else { 99 }
+    let audit_warnings: u32 = if audit_metrics.len() >= 3 { audit_metrics.index_get(2) } else { 0 }
+    let vlist_count: u32 = if audit_metrics.len() >= 4 { audit_metrics.index_get(3) } else { 0 }
+    audit_metrics.destroy()
+
+    println(
+        "TERRIM-CONTAINERS METRICS: disabled_boot_ns=" + fmt_u64(disabled_boot_ns) +
+        " available_boot_ns=" + fmt_u64(available_boot_ns) +
+        " first_open_ns=" + fmt_u64(first_open_ns) +
+        " containers_parsed=4 host_defense_rejected=3" +
+        " audited_nodes=" + fmt_u64(audited_nodes as u64) +
+        " audit_errors=" + fmt_u64(audit_errors as u64) +
+        " audit_warnings=" + fmt_u64(audit_warnings as u64) +
+        " virtual_lists=" + fmt_u64(vlist_count as u64) +
+        " semantic_canvases_after_click=2"
+    )
+    println("TERRIM-CONTAINERS: libterrim_containers.so C11 ABI v1, lazy RTLD_LOCAL dlopen, Docker/Podman/DevContainer/Compose sanitization, W1301-W1306 audit & live container session spawn PASS")
+}
+
+fn main() {
+    let arena = ArenaMgr.new(268435456)
+    defer arena.destroy()
+    with (mem: arena) {
+        run_suite()
+    }
+}

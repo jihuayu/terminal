@@ -360,6 +360,38 @@ if(EXISTS "${_KOVA_SDK_ROOT}/lib/libkeel_rt.a")
     endif()
 endif()
 
+# 3f. Second Production Dynamic Shared-Library Plugin (`terrim.containers` — Container & DevContainer Directory).
+# Built as a standalone shared library exporting frozen C11 ABI v1 `terrim_plugin_query` with zero link
+# dependency on `kova_terminal` or `kova_ui`.
+set(TERRIM_CONTAINERS_OBJ "${CMAKE_CURRENT_BINARY_DIR}/terrim_containers_plugin${CMAKE_C_OUTPUT_EXTENSION}")
+add_custom_command(
+    OUTPUT "${TERRIM_CONTAINERS_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-plugin-containers"
+        "${KOVA_TERMINAL_KOVA_BIN}" build
+        "${CMAKE_CURRENT_SOURCE_DIR}/plugins/terrim_containers/main.kova"
+        --emit-obj --export-only --release
+        -o "${TERRIM_CONTAINERS_OBJ}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/plugins/terrim_containers/main.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/terrim/plugin_v1.h"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    VERBATIM
+)
+set_source_files_properties("${TERRIM_CONTAINERS_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+add_library(terrim_containers SHARED "${TERRIM_CONTAINERS_OBJ}")
+set_target_properties(terrim_containers PROPERTIES LINKER_LANGUAGE C POSITION_INDEPENDENT_CODE ON)
+if(EXISTS "${_KOVA_SDK_ROOT}/lib/libkeel_rt.a")
+    target_link_libraries(terrim_containers PRIVATE
+        "${_KOVA_SDK_ROOT}/lib/libkova_rt_core.a"
+        "${_KOVA_SDK_ROOT}/lib/libkeel_rt.a"
+        "${_KOVA_SDK_ROOT}/lib/libkeel_rt_obs_stub.a"
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_options(terrim_containers PRIVATE "-Wl,--gc-sections" "-Wl,--exclude-libs,ALL")
+        target_link_libraries(terrim_containers PRIVATE Threads::Threads dl m)
+    endif()
+endif()
+
 
 option(
     KOVA_TERMINAL_ENABLE_DOCKER_TUI_TESTS
@@ -592,6 +624,8 @@ if(BUILD_TESTING)
     add_test(NAME kova_terminal_cli_headless_smoke COMMAND "${KOVA_TERMINAL_EXE}" --smoke)
     kova_add_pure_kova_test(kova_terminal_ssh_host_list_plugin_tests tests/plugin/test_ssh_host_list_plugin.kova)
     add_dependencies(kova_terminal_ssh_host_list_plugin_tests_bin terrim_ssh_hosts)
+    kova_add_pure_kova_test(kova_terminal_container_list_plugin_tests tests/plugin/test_container_list_plugin.kova)
+    add_dependencies(kova_terminal_container_list_plugin_tests_bin terrim_containers)
     add_test(
         NAME kova_terminal_visual_report_tests
         COMMAND "${KOVA_TERMINAL_VISUAL_REPORT_EXE}"

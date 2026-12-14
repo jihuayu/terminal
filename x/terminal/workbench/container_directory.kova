@@ -1,0 +1,1014 @@
+//! Container & DevContainer Dynamic Plugin Integration & Semantic Kova UI Panel (`terrim.containers`).
+//!
+//! Connects the frozen C11 ABI v1 dynamic plugin loader (`x.terminal.plugin.loader.PluginLoaderRegistry`,
+//! capability `CAP_HOST_DIRECTORY`, operation `"list_containers"` over `TERRIM_OP_LIST_HOSTS`) to
+//! Terrim's workbench and `DockSessionWorkbench` session service using 100% public `x.ui.base` and
+//! `x.ui.kit` components (zero `ui-private` imports).
+//!
+//! Key Invariants:
+//!   1. Disabled by default: 0 `dlopen`, 0 filesystem reads, 0 worker threads, 0 polling ticks.
+//!   2. Explicit enablement + lazy first-use open: `libterrim_containers.so` is loaded via `RTLD_LOCAL`
+//!      ONLY on the first user action that opens the Container Directory UI panel.
+//!   3. Host-side defense-in-depth: every container descriptor returned by `terrim.containers` is
+//!      re-validated on the host (`runtime`, `container_id`, `name`, `workdir`, `shell`), blocking
+//!      option injection (`--privileged`, `-v /:/host`), shell metacharacters, and path traversal,
+//!      then converted into an `execve`-safe `docker exec -it [--workdir <dir>] <name> <shell>`
+//!      (or `podman exec -it ...`) launch descriptor.
+//!   4. Zero secret exposure: `.env`, `DOCKER_AUTH_CONFIG`, `~/.docker/config.json`, `remoteEnv`, and
+//!      `containerEnv` values never cross the plugin boundary.
+
+package x.terminal.workbench.container_directory
+
+import std.collections.{SlotKey, SlotMap, Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, trim_ascii}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.plugin.contract.{CAP_HOST_DIRECTORY, Decision}
+import x.terminal.plugin.loader.{
+    PluginFailureKind, PluginHostSettings, PluginLifecycleState, PluginLoaderRegistry,
+    PluginRestartPersistence, TERRIM_OK, TERRIM_OP_LIST_HOSTS, TERRIM_PENDING,
+    lifecycle_state_name, parse_plugin_manifest_json,
+}
+import x.terminal.session.session_manager.{InputFocusLease, PaneId, SessionId, ViewId}
+import x.terminal.workbench.split_tabs_workbench.{DockSessionWorkbench}
+import x.ui.{
+    Align, ColorToken, Container, ContainerProps, Edges, InputProps, Justify, ListItems, Role, Row,
+    RowProps, Rx, Style, ThemePalette, UiChildren, UiNode, VirtualList, VirtualListProps,
+}
+import x.ui.base.{Button, ButtonProps, Field, FieldProps}
+import x.ui.controller.{ChangeMeta, Controller}
+import x.ui.kit.composites.{
+    AsyncBoundary, AsyncBoundaryProps, AsyncEmptyInfo, AsyncFailureInfo, AsyncState,
+    KitActionButton, KitActionButtonProps, Prominence, ProminenceScope,
+}
+import x.ui.kit.diagnostics.{AestheticAuditReport, audit_ui_node_tree}
+import x.ui.kit.primitives.{
+    KitCluster, KitClusterProps, KitNestedSurface, KitNestedSurfaceProps, KitStack, KitStackProps,
+    KitSurface, KitSurfaceProps, KitText, KitTextProps,
+}
+import x.ui.kit.tokens.{
+    BorderTone, DesignArchetype, KitRadius, KitSpace, SurfaceTone, TextTone, TypeRole,
+    resolve_kit_theme,
+}
+import x.ui.workbench.dock_model.{DockSlotId}
+
+pub const TERRIM_CONTAINERS_PLUGIN_ID: String = "terrim.containers"
+pub const TERRIM_CONTAINERS_OP_LIST: String = "list_containers"
+pub const DEFAULT_CONTAINERS_MANIFEST_JSON: String = "{\"id\":\"terrim.containers\",\"abi\":1,\"mode\":\"in-process\",\"required\":[\"host-directory\"],\"entry\":\"terrim_plugin_query\"}"
+
+/// Runs `x.ui.kit.diagnostics.audit_ui_node_tree` (`W1301`–`W1306`) over a mounted workbench `UiNode` tree.
+@io
+pub fn audit_workbench_ui_tree(root: UiNode, viewport_w: i32, viewport_h: i32) -> AestheticAuditReport {
+    let theme = resolve_kit_theme(DesignArchetype.WorkbenchDense, ThemePalette.Dark)
+    return audit_ui_node_tree(root, viewport_w, viewport_h, theme)
+}
+
+pub struct ContainerDirectoryEntry {
+    pub alias: String = "",
+    pub runtime: String = "",
+    pub container_id: String = "",
+    pub name: String = "",
+    pub image: String = "",
+    pub status: String = "",
+    pub workdir: String = "",
+    pub shell: String = "/bin/sh",
+    pub source: String = "manifest",
+    pub label: String = "",
+}
+
+pub struct ContainerExecLaunchSpec {
+    pub program: String = "",
+    pub args: Vec[String],
+    pub command_preview: String = "",
+}
+
+impl ContainerExecLaunchSpec {
+    pub fn destroy(self) -> void {
+        let ContainerExecLaunchSpec { args, .. } = self
+        args.destroy()
+    }
+}
+
+pub struct ContainerRowView {
+    pub row_id: i64 = 0,
+    pub alias: String = "",
+    pub runtime: String = "",
+    pub container_id: String = "",
+    pub name: String = "",
+    pub image: String = "",
+    pub status: String = "",
+    pub workdir: String = "",
+    pub shell: String = "",
+    pub source: String = "",
+    pub summary: String = "",
+    pub command_preview: String = "",
+    pub selected: bool = false,
+}
+
+pub struct ContainerDirectoryTelemetry {
+    pub enabled: bool = false,
+    pub panel_open: bool = false,
+    pub lifecycle_state: PluginLifecycleState = PluginLifecycleState.Disabled,
+    pub failure_kind: PluginFailureKind = PluginFailureKind.NoneFailure,
+    pub loaded_libraries: u32 = 0,
+    pub total_requests_submitted: u64 = 0,
+    pub total_polls: u64 = 0,
+    pub rejected_unsafe_entries: u32 = 0,
+    pub visible_container_count: i64 = 0,
+    pub last_activated_alias: String = "",
+    pub last_launch_command: String = "",
+    pub last_status_code: i32 = 0,
+}
+
+struct ContainerDirectoryState {
+    registry: PluginLoaderRegistry,
+    enabled: bool = false,
+    panel_open: bool = false,
+    in_flight_req_id: u64 = 0,
+    in_flight_gen: u64 = 0,
+    filter_query: String = "",
+    containers: Vec[ContainerDirectoryEntry],
+    selected_idx: i64 = 0,
+    last_activated_alias: String = "",
+    last_launch_command: String = "",
+    status_note: String = "未启用 (0 动态库加载)",
+    last_status_code: i32 = 0,
+    total_requests: u64 = 0,
+    total_polls: u64 = 0,
+    rejected_unsafe: u32 = 0,
+}
+
+pub struct ContainerDirectoryController {
+    store: SlotMap[ContainerDirectoryState],
+    key: SlotKey,
+}
+
+// ============================================================================
+// Host-Side Defense-in-Depth Whitelist Validators & Safe `exec` Spec Builder
+// ============================================================================
+
+fn is_ascii_alnum(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+pub fn validate_container_runtime_safe(runtime: String) -> bool {
+    return runtime == "docker" || runtime == "podman"
+}
+
+pub fn validate_container_token_safe(token: String) -> bool {
+    let n = byte_len(token)
+    if n <= 0 || n >= 120 { return false }
+    if !is_ascii_alnum(byte_at(token, 0)) {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(token, i)
+        let ok = is_ascii_alnum(b) || b == 95 || b == 46 || b == 45
+        if !ok { return false }
+        if i > 0 && b == 46 && byte_at(token, i - 1) == 46 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn validate_container_workdir_safe(workdir: String) -> bool {
+    let n = byte_len(workdir)
+    if n == 0 { return true }
+    if n >= 256 || byte_at(workdir, 0) != 47 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(workdir, i)
+        let ok = is_ascii_alnum(b) || b == 95 || b == 46 || b == 47 || b == 45
+        if !ok { return false }
+        if i > 0 && b == 46 && byte_at(workdir, i - 1) == 46 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn validate_container_shell_safe(shell: String) -> bool {
+    return shell == "/bin/bash" || shell == "/bin/sh" || shell == "/bin/zsh" ||
+        shell == "sh" || shell == "bash" || shell == "zsh"
+}
+
+pub fn validate_container_entry_safe(entry: ContainerDirectoryEntry) -> bool {
+    return validate_container_runtime_safe(entry.runtime) &&
+        validate_container_token_safe(entry.container_id) &&
+        validate_container_token_safe(entry.name) &&
+        validate_container_workdir_safe(entry.workdir) &&
+        validate_container_shell_safe(entry.shell)
+}
+
+pub fn format_container_exec_preview(entry: ContainerDirectoryEntry) -> String {
+    if byte_len(entry.workdir) > 0 {
+        return entry.runtime + " exec -it --workdir " + entry.workdir + " " + entry.name + " " + entry.shell
+    }
+    return entry.runtime + " exec -it " + entry.name + " " + entry.shell
+}
+
+/// Builds an `execve`-safe `(program, args)` launch descriptor for `docker exec` / `podman exec`
+/// after re-validating every token on the host side (zero shell command-string interpolation).
+pub fn build_container_exec_launch_spec(
+    entry: ContainerDirectoryEntry,
+) -> Result[ContainerExecLaunchSpec, String] {
+    if !validate_container_entry_safe(entry) {
+        return Err("unsafe_container_entry_rejected")
+    }
+    let args = Vec[String].new()
+    args.push("exec")
+    args.push("-it")
+    if byte_len(entry.workdir) > 0 {
+        args.push("--workdir")
+        args.push(entry.workdir)
+    }
+    args.push(entry.name)
+    args.push(entry.shell)
+    return Ok(ContainerExecLaunchSpec {
+        program: entry.runtime,
+        args: args,
+        command_preview: format_container_exec_preview(entry),
+    })
+}
+
+// ============================================================================
+// Structured JSON Payload Extraction & Host Defense-in-Depth Filtering
+// ============================================================================
+
+fn extract_obj_string_field(obj_json: String, key: String) -> (String, bool) {
+    let needle = "\"" + key + "\""
+    let pos_opt = find_byte_offset(obj_json, needle, 0)
+    if pos_opt == None { return ("", false) }
+    let n = byte_len(obj_json)
+    let mut i = (pos_opt ?? 0) + byte_len(needle)
+    while i < n && byte_at(obj_json, i) <= 32 { i = i + 1 }
+    if i >= n || byte_at(obj_json, i) != 58 { return ("", false) }
+    i = i + 1
+    while i < n && byte_at(obj_json, i) <= 32 { i = i + 1 }
+    if i >= n || byte_at(obj_json, i) != 34 { return ("", false) }
+    i = i + 1
+    let start = i
+    while i < n {
+        let b = byte_at(obj_json, i)
+        if b == 92 || b < 32 || b >= 127 { return ("", false) }
+        if b == 34 {
+            return (byte_slice(obj_json, start, i), true)
+        }
+        i = i + 1
+    }
+    return ("", false)
+}
+
+/// Parses the JSON array payload returned by `terrim.containers` and enforces host-side
+/// defense-in-depth validation on every entry, returning `(valid_entries, rejected_count)`.
+pub fn parse_and_validate_containers_payload(payload: String) -> (Vec[ContainerDirectoryEntry], u32) {
+    let clean = Vec[ContainerDirectoryEntry].new()
+    let mut rejected: u32 = 0
+    let trimmed = trim_ascii(payload)
+    let n = byte_len(trimmed)
+    if n < 2 || byte_at(trimmed, 0) != 91 || byte_at(trimmed, n - 1) != 93 {
+        return (clean, rejected)
+    }
+
+    let mut i: i64 = 1
+    while i < n - 1 {
+        while i < n - 1 && (byte_at(trimmed, i) <= 32 || byte_at(trimmed, i) == 44) {
+            i = i + 1
+        }
+        if i >= n - 1 { break }
+        if byte_at(trimmed, i) != 123 { break }
+        let obj_start = i
+        let mut in_str = false
+        while i < n - 1 {
+            let b = byte_at(trimmed, i)
+            if b == 34 { in_str = !in_str }
+            if !in_str && b == 125 { break }
+            i = i + 1
+        }
+        if i >= n - 1 || byte_at(trimmed, i) != 125 { break }
+        let obj_str = byte_slice(trimmed, obj_start, i + 1)
+
+        let (alias_v, ok_alias) = extract_obj_string_field(obj_str, "alias")
+        let (rt_v, ok_rt) = extract_obj_string_field(obj_str, "runtime")
+        let (id_v, ok_id) = extract_obj_string_field(obj_str, "id")
+        let (name_v, ok_name) = extract_obj_string_field(obj_str, "name")
+        let (img_v, _) = extract_obj_string_field(obj_str, "image")
+        let (st_v, _) = extract_obj_string_field(obj_str, "status")
+        let (wd_v, _) = extract_obj_string_field(obj_str, "workdir")
+        let (sh_v, ok_sh) = extract_obj_string_field(obj_str, "shell")
+        let (src_v, ok_src) = extract_obj_string_field(obj_str, "source")
+        let (lbl_v, _) = extract_obj_string_field(obj_str, "label")
+
+        let entry = ContainerDirectoryEntry {
+            alias: if ok_alias && byte_len(alias_v) > 0 { alias_v } else { rt_v + ":" + name_v },
+            runtime: if ok_rt { rt_v } else { "" },
+            container_id: if ok_id { id_v } else { "" },
+            name: if ok_name { name_v } else { "" },
+            image: img_v,
+            status: st_v,
+            workdir: wd_v,
+            shell: if ok_sh && byte_len(sh_v) > 0 { sh_v } else { "/bin/sh" },
+            source: if ok_src && byte_len(src_v) > 0 { src_v } else { "manifest" },
+            label: lbl_v,
+        }
+
+        if validate_container_entry_safe(entry) {
+            clean.push(entry)
+        } else {
+            rejected = rejected + 1
+        }
+        i = i + 1
+    }
+    return (clean, rejected)
+}
+
+fn matches_container_filter(entry: ContainerDirectoryEntry, q: String) -> bool {
+    if byte_len(q) == 0 { return true }
+    return contains(entry.name, q) ||
+        contains(entry.runtime, q) ||
+        contains(entry.image, q) ||
+        contains(entry.status, q) ||
+        contains(entry.source, q) ||
+        contains(entry.workdir, q)
+}
+
+@io
+fn alloc_list_containers_req_payload() -> (usize, u32) {
+    // `{"op":"list_containers"}` (24 bytes)
+    let raw: [u8; 24] = [
+        123, 34, 111, 112, 34, 58, 34, 108, 105, 115, 116, 95,
+        99, 111, 110, 116, 97, 105, 110, 101, 114, 115, 34, 125,
+    ]
+    let buf = kova_pty_pal_calloc(25, 1)
+    if buf == 0 { return (0, 0) }
+    let mut i: i64 = 0
+    while i < 24 {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf), i, raw[i]) }
+        i = i + 1
+    }
+    return (buf, 24)
+}
+
+// ============================================================================
+// ContainerDirectoryController Lifecycle & `x.ui.base` + `x.ui.kit` Workbench Panel
+// ============================================================================
+
+impl ContainerDirectoryController {
+    @io
+    pub fn create(
+        enabled: bool,
+        trusted: bool,
+        library_path: String,
+        safe_mode: bool,
+        restart_opt: Option[PluginRestartPersistence],
+    ) -> ContainerDirectoryController {
+        let mut reg = PluginLoaderRegistry.create(safe_mode)
+        let (manifest, ok) = parse_plugin_manifest_json(DEFAULT_CONTAINERS_MANIFEST_JSON)
+        if ok {
+            let _ = reg.register_manifest(
+                manifest,
+                PluginHostSettings {
+                    enabled: enabled,
+                    trusted: trusted,
+                    library_path: library_path,
+                    allowed_capabilities: if enabled && trusted { CAP_HOST_DIRECTORY } else { 0 },
+                    restart_disabled: false,
+                },
+                restart_opt,
+            )
+        }
+        let st_init = reg.get_plugin_state(TERRIM_CONTAINERS_PLUGIN_ID) ?? PluginLifecycleState.Disabled
+        let note = if st_init == PluginLifecycleState.Available {
+            "可用 (待首次打开按需加载)"
+        } else {
+            "未启用 (0 动态库加载)"
+        }
+        let store = SlotMap[ContainerDirectoryState].with_capacity(2)
+        let key = store.insert(ContainerDirectoryState {
+            registry: reg,
+            enabled: enabled && !safe_mode && trusted,
+            panel_open: false,
+            containers: Vec[ContainerDirectoryEntry].new(),
+            status_note: note,
+        })
+        return ContainerDirectoryController { store: store, key: key }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if let Some(st) = self.store.remove(self.key) {
+            let ContainerDirectoryState { registry, containers, .. } = st
+            let mut reg = registry
+            containers.destroy()
+            reg.destroy()
+        }
+        self.store.destroy()
+    }
+
+    @io
+    pub fn set_enabled(self, enabled: bool, now_ms: u64) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        if !enabled {
+            let _ = now_ms
+            let (_, _) = st.registry.stop_plugin_scope(TERRIM_CONTAINERS_PLUGIN_ID, true, None)
+            let _ = st.registry.set_plugin_enabled(TERRIM_CONTAINERS_PLUGIN_ID, false)
+            st.enabled = false
+            st.panel_open = false
+            st.in_flight_req_id = 0
+            st.status_note = "已停用 (作用域已关闭)"
+            let _ = self.store.set(self.key, st)
+            return true
+        }
+        let ok = st.registry.set_plugin_enabled(TERRIM_CONTAINERS_PLUGIN_ID, true)
+        st.enabled = ok
+        if ok {
+            st.status_note = "可用 (待首次打开按需加载)"
+        }
+        let _ = self.store.set(self.key, st)
+        return ok
+    }
+
+    pub fn is_panel_open(self) -> bool {
+        let st = self.store.get(self.key) ?? { return false }
+        return st.panel_open
+    }
+
+    pub fn close_panel(self) -> void {
+        if let Some(mut st) = self.store.get(self.key) {
+            st.panel_open = false
+            let _ = self.store.set(self.key, st)
+        }
+    }
+
+    /// Opens the Container Directory UI panel; triggers lazy `RTLD_LOCAL` `dlopen` ONLY here!
+    @io
+    pub fn open_panel_and_begin_refresh(self, now_ms: u64, timeout_ms: u32) -> PluginLifecycleState {
+        let mut st = self.store.get(self.key) ?? { return PluginLifecycleState.Disabled }
+        st.panel_open = true
+        let cur = st.registry.get_plugin_state(TERRIM_CONTAINERS_PLUGIN_ID) ?? PluginLifecycleState.Disabled
+        if cur == PluginLifecycleState.Disabled {
+            st.status_note = "插件未启用 (设置中显式开启后按需加载)"
+            let _ = self.store.set(self.key, st)
+            return PluginLifecycleState.Disabled
+        }
+
+        let opened = st.registry.open_on_first_use(TERRIM_CONTAINERS_PLUGIN_ID)
+        if opened != PluginLifecycleState.Ready {
+            st.status_note = "加载失败 (" + lifecycle_state_name(opened) + ")"
+            let _ = self.store.set(self.key, st)
+            return opened
+        }
+
+        let eff_to: u32 = if timeout_ms == 0 { 500 } else { timeout_ms }
+        let (req_buf, req_len) = alloc_list_containers_req_payload()
+        let (req_id, rc, dec) = st.registry.submit_request(
+            TERRIM_CONTAINERS_PLUGIN_ID,
+            TERRIM_OP_LIST_HOSTS,
+            req_buf,
+            req_len,
+            now_ms,
+            eff_to,
+        )
+        if req_buf != 0 {
+            kova_pty_pal_free(req_buf)
+        }
+        st.last_status_code = rc
+        if dec == Decision.Accepted && req_id != 0 {
+            st.total_requests = st.total_requests + 1
+            st.in_flight_req_id = req_id
+            if let Some(sl) = st.registry.get_slot_copy(TERRIM_CONTAINERS_PLUGIN_ID) {
+                st.in_flight_gen = sl.scope_generation
+            }
+            st.status_note = "读取容器目录中..."
+        } else {
+            st.status_note = "请求繁忙或被拒 (" + fmt_u64(builtin.bitcast[u64](rc as i64)) + ")"
+        }
+        let _ = self.store.set(self.key, st)
+        return opened
+    }
+
+    /// Polls an active `list_containers` request once (no-op when idle or disabled).
+    @io
+    pub fn poll_refresh_once(self, now_ms: u64, capacity: u32) -> i32 {
+        let mut st = self.store.get(self.key) ?? { return -1 }
+        if st.in_flight_req_id == 0 {
+            return st.last_status_code
+        }
+        st.total_polls = st.total_polls + 1
+        let out = st.registry.poll_active_request(TERRIM_CONTAINERS_PLUGIN_ID, now_ms, capacity)
+        let out_status = out.status
+        let out_dec = out.decision
+        let payload_json = out.payload_utf8
+        out.hosts.destroy()
+
+        st.last_status_code = out_status
+        if out_status == TERRIM_PENDING {
+            st.status_note = "异步发现容器中 (PENDING)..."
+            let _ = self.store.set(self.key, st)
+            return TERRIM_PENDING
+        }
+
+        st.in_flight_req_id = 0
+        if out_status == TERRIM_OK && out_dec == Decision.Accepted {
+            let (clean, rejected) = parse_and_validate_containers_payload(payload_json)
+            let old = st.containers
+            old.destroy()
+            st.containers = clean
+            st.rejected_unsafe = st.rejected_unsafe + rejected
+            if st.selected_idx >= st.containers.len() {
+                st.selected_idx = 0
+            }
+            st.status_note = "就绪 · " + fmt_u64(builtin.lossy_to[u64](st.containers.len())) + " 个容器"
+        } else {
+            st.status_note = if out_dec == Decision.Timeout {
+                "查询超时 (已自动取消)"
+            } else if out_dec == Decision.Cancelled {
+                "已取消加载"
+            } else {
+                "容器目录校验失败"
+            }
+        }
+        let _ = self.store.set(self.key, st)
+        return st.last_status_code
+    }
+
+    @io
+    pub fn open_panel_and_refresh_sync(self, now_ms: u64, max_polls: u32, capacity: u32) -> i32 {
+        let st = self.open_panel_and_begin_refresh(now_ms, 500)
+        if st != PluginLifecycleState.Ready {
+            return -4
+        }
+        let mut step: u32 = 0
+        let lim: u32 = if max_polls == 0 { 16 } else { max_polls }
+        while step < lim {
+            let rc = self.poll_refresh_once(now_ms + (step as u64) * 5, capacity)
+            if rc != TERRIM_PENDING {
+                return rc
+            }
+            step = step + 1
+        }
+        return TERRIM_PENDING
+    }
+
+    @io
+    pub fn cancel_in_flight(self, now_ms: u64) -> Decision {
+        let mut st = self.store.get(self.key) ?? { return Decision.Stale }
+        if st.in_flight_req_id == 0 {
+            return Decision.Stale
+        }
+        let req_id = st.in_flight_req_id
+        let scope_gen = st.in_flight_gen
+        let (_, dec) = st.registry.cancel_active_request(TERRIM_CONTAINERS_PLUGIN_ID, scope_gen, req_id, now_ms)
+        st.in_flight_req_id = 0
+        st.status_note = "已取消查询"
+        let _ = self.store.set(self.key, st)
+        return dec
+    }
+
+    pub fn set_filter_query(self, query: String) -> void {
+        if let Some(mut st) = self.store.get(self.key) {
+            st.filter_query = query
+            st.selected_idx = 0
+            let _ = self.store.set(self.key, st)
+        }
+    }
+
+    pub fn select_container(self, alias_or_name: String) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let mut i: i64 = 0
+        while i < st.containers.len() {
+            let item = st.containers.index_get(i)
+            if item.alias == alias_or_name || item.name == alias_or_name {
+                st.selected_idx = i
+                st.last_activated_alias = item.alias
+                st.last_launch_command = format_container_exec_preview(item)
+                let _ = self.store.set(self.key, st)
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn launch_spec_for(self, alias_or_name: String) -> Result[ContainerExecLaunchSpec, String] {
+        let st = self.store.get(self.key) ?? { return Err("container_directory_inactive") }
+        let mut i: i64 = 0
+        while i < st.containers.len() {
+            let item = st.containers.index_get(i)
+            if item.alias == alias_or_name || item.name == alias_or_name {
+                return build_container_exec_launch_spec(item)
+            }
+            i = i + 1
+        }
+        return Err("container_not_in_directory")
+    }
+
+    pub fn visible_containers(self) -> Vec[ContainerRowView] {
+        let out = Vec[ContainerRowView].new()
+        let st = self.store.get(self.key) ?? { return out }
+        let mut i: i64 = 0
+        while i < st.containers.len() {
+            let entry = st.containers.index_get(i)
+            if matches_container_filter(entry, st.filter_query) {
+                let summary = if byte_len(entry.workdir) > 0 {
+                    entry.workdir + " · " + entry.shell
+                } else {
+                    entry.image + " · " + entry.shell
+                }
+                out.push(ContainerRowView {
+                    row_id: i + 1,
+                    alias: entry.alias,
+                    runtime: entry.runtime,
+                    container_id: entry.container_id,
+                    name: entry.name,
+                    image: entry.image,
+                    status: entry.status,
+                    workdir: entry.workdir,
+                    shell: entry.shell,
+                    source: entry.source,
+                    summary: summary,
+                    command_preview: format_container_exec_preview(entry),
+                    selected: i == st.selected_idx,
+                })
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /// Spawns a validated `docker exec -it [--workdir <dir>] <name> <shell>` (or `podman exec -it ...`)
+    /// session pane in `DockSessionWorkbench` (or uses `controlled_double_prog` when provided in headless tests).
+    @io
+    pub fn connect_container_in_workbench(
+        self,
+        wb: DockSessionWorkbench,
+        slot_id: DockSlotId,
+        pane_id: PaneId,
+        alias_or_name: String,
+        controlled_double_prog: String,
+        controlled_double_args: Vec[String],
+        cols: u32,
+        rows: u32,
+    ) -> Result[(SessionId, ViewId, InputFocusLease), String] {
+        if !self.select_container(alias_or_name) {
+            return Err("container_not_in_directory")
+        }
+        let st = self.store.get(self.key) ?? { return Err("container_directory_inactive") }
+        let entry = st.containers.index_get(st.selected_idx)
+        let spec = build_container_exec_launch_spec(entry)?
+        let title = entry.runtime + ":" + entry.name
+        let res = if byte_len(controlled_double_prog) > 0 {
+            wb.open_local_pty_in_slot(
+                slot_id,
+                pane_id,
+                title,
+                controlled_double_prog,
+                controlled_double_args,
+                cols,
+                rows,
+            )
+        } else {
+            wb.open_local_pty_in_slot(
+                slot_id,
+                pane_id,
+                title,
+                spec.program,
+                spec.args,
+                cols,
+                rows,
+            )
+        }
+        spec.destroy()
+        return res
+    }
+
+    pub fn telemetry(self) -> ContainerDirectoryTelemetry {
+        let st = self.store.get(self.key) ?? { return ContainerDirectoryTelemetry {} }
+        let pstate = st.registry.get_plugin_state(TERRIM_CONTAINERS_PLUGIN_ID) ?? PluginLifecycleState.Disabled
+        let pfail = st.registry.get_plugin_failure(TERRIM_CONTAINERS_PLUGIN_ID) ?? PluginFailureKind.NoneFailure
+        let mut vis: i64 = 0
+        let mut i: i64 = 0
+        while i < st.containers.len() {
+            if matches_container_filter(st.containers.index_get(i), st.filter_query) {
+                vis = vis + 1
+            }
+            i = i + 1
+        }
+        return ContainerDirectoryTelemetry {
+            enabled: st.enabled,
+            panel_open: st.panel_open,
+            lifecycle_state: pstate,
+            failure_kind: pfail,
+            loaded_libraries: st.registry.loaded_library_count(),
+            total_requests_submitted: st.total_requests,
+            total_polls: st.total_polls,
+            rejected_unsafe_entries: st.rejected_unsafe,
+            visible_container_count: vis,
+            last_activated_alias: st.last_activated_alias,
+            last_launch_command: st.last_launch_command,
+            last_status_code: st.last_status_code,
+        }
+    }
+
+    /// Builds the semantic `x.ui.UiNode` panel for Container & DevContainer sessions using canonical
+    /// `x.ui.base` and `x.ui.kit` components (`KitSurface`, `KitCluster`, `KitStack`, `KitText`,
+    /// `KitActionButton` + `ProminenceScope`, `Field` + `InputProps.controlled`, 4-state `AsyncBoundary`,
+    /// `VirtualList`, `KitNestedSurface`, and `Button`).
+    @io
+    pub fn render_ui(self, width_px: i32, on_enter_container: Option[fn(String) -> void]) -> UiNode {
+        let st = self.store.get(self.key) ?? {
+            return Container(ContainerProps { children: UiChildren.from_slice([]) })
+        }
+        let pstate = st.registry.get_plugin_state(TERRIM_CONTAINERS_PLUGIN_ID) ?? PluginLifecycleState.Disabled
+        let badge_txt = match pstate {
+            .Ready => "● terrim.containers 就绪",
+            .Loading => "⟳ 加载中",
+            .Available => "○ 待按需加载",
+            .Failed => "⚠ 插件异常",
+            .Stopped => "■ 已停止",
+            .Disabled => "○ 未启用",
+        }
+
+        let scope = ProminenceScope.standard()
+        let _ = scope.claim(Prominence.Secondary).is_ok()
+        assert(!scope.has_violation())
+        scope.destroy()
+
+        let rows = self.visible_containers()
+        let n_rows = rows.len()
+        let items = ListItems[ContainerRowView] {
+            len: n_rows,
+            at: |idx: i64| rows.index_get(idx),
+        }
+        let ctrl = self
+        let active_alias = st.last_activated_alias
+
+        let refresh_btn = KitActionButton(KitActionButtonProps {
+            label: Rx.const("刷新"),
+            prominence: Prominence.Secondary,
+            archetype: DesignArchetype.WorkbenchDense,
+            on_click: Some(|| {
+                let _ = ctrl.open_panel_and_refresh_sync(100, 16, 65536)
+            }),
+        })
+
+        let header_title_cluster = KitCluster(KitClusterProps {
+            gap: KitSpace.Xs,
+            wrap: false,
+            align: Align.Center,
+            children: UiChildren.from_slice([
+                KitText(KitTextProps {
+                    text: Rx.const("容器目录"),
+                    role: TypeRole.SectionHeading,
+                    tone: TextTone.Primary,
+                }),
+            ]),
+        })
+
+        let header = Row(RowProps {
+            style: Style {
+                height: 32,
+                align: Align.Center,
+                justify: Justify.SpaceBetween,
+                gap: KitSpace.Sm.px(),
+                margin: Edges.zero(),
+            },
+            children: UiChildren.from_slice([
+                header_title_cluster,
+                refresh_btn,
+            ]),
+        })
+
+        let filter_ctrl = Controller[String].create(
+            st.filter_query,
+            None,
+            Some(|next_q: String, _meta: ChangeMeta| {
+                ctrl.set_filter_query(next_q)
+            }),
+        )
+        let controlled_input = InputProps {
+            role: Role.TextBox,
+            role_description: "筛选容器会话",
+            value: Rx.const(st.filter_query),
+            placeholder: "搜索 Docker / Podman / DevContainer...",
+            style: Style {
+                height: 30,
+                padding: Edges.symmetric(KitSpace.Xs.px(), KitSpace.Sm.px()),
+                margin: Edges.zero(),
+                radius: KitRadius.Sm.px(),
+                bg: ColorToken.Surface,
+                border_width: 1,
+                border_color: ColorToken.BorderSubtle,
+            },
+        }.controlled(filter_ctrl)
+
+        let search_field = Field(FieldProps {
+            label: badge_txt + " · " + st.status_note,
+            input: controlled_input,
+            description: Some(Rx.const("C11 ABI v1 (.so) · 零 .env 与凭据读取")),
+            style: Style {
+                gap: KitSpace.Xs.px(),
+                margin: Edges.zero(),
+            },
+        })
+
+        let async_state: AsyncState[ListItems[ContainerRowView], String] = if st.in_flight_req_id != 0 || pstate == PluginLifecycleState.Loading {
+            AsyncState[ListItems[ContainerRowView], String].Loading("异步读取容器与 DevContainer 配置中...")
+        } else if pstate == PluginLifecycleState.Failed {
+            AsyncState[ListItems[ContainerRowView], String].Failed(AsyncFailureInfo[String] {
+                reason: "terrim.containers 插件加载失败",
+                retryable: true,
+                detail: st.status_note,
+            })
+        } else if pstate != PluginLifecycleState.Ready {
+            AsyncState[ListItems[ContainerRowView], String].Empty(AsyncEmptyInfo {
+                title: "插件未激活 (0 dlopen)",
+                hint: "点击刷新或首次打开面板时按需加载动态库。",
+            })
+        } else if n_rows <= 0 {
+            AsyncState[ListItems[ContainerRowView], String].Empty(AsyncEmptyInfo {
+                title: "无匹配容器会话",
+                hint: "危险参数 (--privileged / 元字符) 与凭据字段已自动拦截。",
+            })
+        } else {
+            AsyncState[ListItems[ContainerRowView], String].Ready(items)
+        }
+
+        let boundary = AsyncBoundary[ListItems[ContainerRowView], String](AsyncBoundaryProps[ListItems[ContainerRowView], String] {
+            state_val: async_state,
+            archetype: DesignArchetype.WorkbenchDense,
+            on_retry: Some(|| {
+                let _ = ctrl.open_panel_and_refresh_sync(100, 16, 65536)
+            }),
+            render_ready: |ready_items: ListItems[ContainerRowView]| {
+                VirtualList(VirtualListProps[ContainerRowView, i64] {
+                    items: Rx.const(ready_items),
+                    row_height: 58,
+                    overscan: 2,
+                    key: |item: ContainerRowView| item.row_id,
+                    role: Role.List,
+                    role_description: "容器会话列表",
+                    style: Style {
+                        flex: 1.0,
+                        flex_grow: 1.0,
+                        gap: KitSpace.Sm.px(),
+                        margin: Edges.zero(),
+                    },
+                    render_row: |item: ContainerRowView| {
+                        let alias_copy = item.alias
+                        let name_copy = item.name
+                        let is_conn = byte_len(active_alias) > 0 && active_alias == item.alias
+                        let enter_btn = Button(ButtonProps {
+                            label: if is_conn { "已进入 " + item.name } else { "进入 " + item.name },
+                            disabled: Rx.const(false),
+                            role: Role.Button,
+                            role_description: "进入 " + item.name,
+                            style: Style {
+                                width: 140,
+                                min_width: 128,
+                                height: 28,
+                                min_height: 28,
+                                padding: Edges.symmetric(KitSpace.Xs.px(), KitSpace.Sm.px()),
+                                margin: Edges.zero(),
+                                radius: KitRadius.Sm.px(),
+                                align: Align.Center,
+                                justify: Justify.Center,
+                                bg: if is_conn { ColorToken.CodeSurface } else { ColorToken.Accent },
+                                border_width: if is_conn { 1 } else { 0 },
+                                border_color: if is_conn { ColorToken.Success } else { ColorToken.Transparent },
+                            },
+                            on_click: Some(|| {
+                                let _ = ctrl.select_container(alias_copy)
+                                if let Some(cb) = on_enter_container {
+                                    cb(name_copy)
+                                }
+                            }),
+                        })
+
+                        let title_cluster = KitCluster(KitClusterProps {
+                            gap: KitSpace.Xs,
+                            wrap: false,
+                            align: Align.Center,
+                            children: UiChildren.from_slice([
+                                KitText(KitTextProps {
+                                    text: Rx.const(item.name),
+                                    role: TypeRole.MonoCode,
+                                    tone: TextTone.Primary,
+                                }),
+                                KitText(KitTextProps {
+                                    text: Rx.const(item.runtime),
+                                    role: TypeRole.Caption,
+                                    tone: TextTone.Accent,
+                                }),
+                            ]),
+                        })
+
+                        let card_row = Row(RowProps {
+                            style: Style {
+                                height: 42,
+                                align: Align.Center,
+                                justify: Justify.SpaceBetween,
+                                gap: KitSpace.Sm.px(),
+                                margin: Edges.zero(),
+                            },
+                            children: UiChildren.from_slice([
+                                KitStack(KitStackProps {
+                                    gap: KitSpace.Xxs,
+                                    flex_grow: 1.0,
+                                    children: UiChildren.from_slice([
+                                        title_cluster,
+                                        KitText(KitTextProps {
+                                            text: Rx.const(item.summary),
+                                            role: TypeRole.Caption,
+                                            tone: TextTone.Secondary,
+                                        }),
+                                    ]),
+                                }),
+                                enter_btn,
+                            ]),
+                        })
+
+                        return KitSurface(KitSurfaceProps {
+                            tone: if item.selected || is_conn { SurfaceTone.AccentSubtle } else { SurfaceTone.Sunken },
+                            border: if item.selected || is_conn { BorderTone.FocusRing } else { BorderTone.Subtle },
+                            padding: KitSpace.Sm,
+                            radius: KitRadius.Md,
+                            height: 56,
+                            role: Role.ListItem,
+                            role_description: "连接容器 " + item.name,
+                            on_click: Some(|| {
+                                let _ = ctrl.select_container(alias_copy)
+                            }),
+                            children: UiChildren.from_slice([card_row]),
+                        })
+                    },
+                })
+            },
+        })
+
+        let security_card = KitNestedSurface(KitNestedSurfaceProps {
+            outer_radius: KitRadius.None,
+            outer_padding: KitSpace.Sm,
+            tone: SurfaceTone.Sunken,
+            border: BorderTone.Subtle,
+            inner_padding: KitSpace.Sm,
+            role: Role.Status,
+            children: UiChildren.from_slice([
+                KitStack(KitStackProps {
+                    gap: KitSpace.Xs,
+                    children: UiChildren.from_slice([
+                        KitText(KitTextProps {
+                            text: Rx.const("容器插件隔离边界 (x.ui.kit)"),
+                            role: TypeRole.BodyStrong,
+                            tone: TextTone.Primary,
+                        }),
+                        KitText(KitTextProps {
+                            text: Rx.const("• 未打开面板: 0 dlopen / 0 文件读取"),
+                            role: TypeRole.Caption,
+                            tone: TextTone.Success,
+                        }),
+                        KitText(KitTextProps {
+                            text: Rx.const("• 已拦截: --privileged / 元字符 / .."),
+                            role: TypeRole.Caption,
+                            tone: TextTone.Warning,
+                        }),
+                        KitText(KitTextProps {
+                            text: Rx.const("• 零 .env / DOCKER_AUTH_CONFIG 暴露"),
+                            role: TypeRole.Caption,
+                            tone: TextTone.Accent,
+                        }),
+                    ]),
+                }),
+            ]),
+        })
+
+        let body_stack = KitStack(KitStackProps {
+            gap: KitSpace.Sm,
+            flex_grow: 1.0,
+            children: UiChildren.from_slice([
+                header,
+                search_field,
+                UiNode {
+                    style: Style { flex: 1.0, flex_grow: 1.0, ..boundary.style },
+                    ..boundary
+                },
+                security_card,
+            ]),
+        })
+
+        return KitSurface(KitSurfaceProps {
+            tone: SurfaceTone.Raised,
+            border: BorderTone.Subtle,
+            padding: KitSpace.Sm,
+            radius: KitRadius.None,
+            width: width_px,
+            role: Role.Group,
+            role_description: "容器会话管理面板",
+            children: UiChildren.from_slice([body_stack]),
+        })
+    }
+}

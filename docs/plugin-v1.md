@@ -1,10 +1,17 @@
 # Terrim plugin contract v1
 
-[TERMINA-38](https://linear.app/jihuayu/issue/TERMINA-38) freezes the [C interface](../include/terrim/plugin_v1.h) and the [host admission rules](../x/terminal/plugin/contract.kova). [TERMINA-41](https://linear.app/jihuayu/issue/TERMINA-41) owns discovery and loading. No production entry point loads an extension in this change.
+[TERMINA-38](https://linear.app/jihuayu/issue/TERMINA-38) freezes the [C interface](../include/terrim/plugin_v1.h) and the [host admission rules](../x/terminal/plugin/contract.kova). [TERMINA-41](https://linear.app/jihuayu/issue/TERMINA-41) implements explicit-enable, lazy first-use `RTLD_LOCAL` discovery and loading in [`x/terminal/plugin/loader.kova`](../x/terminal/plugin/loader.kova).
+
+## Production Pure-Kova implementations
+
+Two zero-global-state, 100% Pure-Kova dynamic shared-library plugins (`--emit-obj --export-only`, exporting only `terrim_plugin_query`) ship in production and load strictly on first workbench panel open (`0 dlopen` when disabled or idle):
+
+1. **`terrim.hosts`** ([`plugins/terrim_ssh_hosts/main.kova`](../plugins/terrim_ssh_hosts/main.kova) -> `libterrim_ssh_hosts.so` / `.dylib` / `.dll`, host controller [`x/terminal/workbench/ssh_host_directory.kova`](../x/terminal/workbench/ssh_host_directory.kova), verified by [`tests/plugin/test_ssh_host_list.py`](../tests/plugin/test_ssh_host_list.py)): OpenSSH `config` host discovery with wildcard/`Match`/`-o...` option-injection filtering and zero `IdentityFile` or `ProxyCommand` exposure ([`docs/termina-44.md`](termina-44.md)).
+2. **`terrim.containers`** ([`plugins/terrim_containers/main.kova`](../plugins/terrim_containers/main.kova) -> `libterrim_containers.so` / `.dylib` / `.dll`, host controller [`x/terminal/workbench/container_directory.kova`](../x/terminal/workbench/container_directory.kova), verified by [`tests/plugin/test_container_list.py`](../tests/plugin/test_container_list.py)): Docker, Podman, DevContainer (`.devcontainer/devcontainer.json`), and Compose (`compose.yaml`) container session discovery (`op = "list_containers"`) with strict token/runtime/workdir/shell whitelists and zero `.env`, `DOCKER_AUTH_CONFIG`, `~/.docker/config.json`, or `remoteEnv`/`containerEnv` exposure ([`docs/plugin-containers.md`](plugin-containers.md)).
 
 ## Manifest and negotiation
 
-The host registers an explicitly supplied descriptor. Example for the future directory provider:
+The host registers an explicitly supplied descriptor. Example for a directory provider:
 
 ```json
 {
@@ -19,7 +26,7 @@ The host registers an explicitly supplied descriptor. Example for the future dir
 - ID is a stable ASCII identifier, 1–128 characters from letters, digits, period, underscore and dash. Reject duplicates, missing fields, incompatible ABI, unknown required capabilities and unrecognized modes. Ignore descriptive extension fields. Host settings own enablement, library location, trust and grants. A manifest cannot grant itself anything.
 - Disabled means no runtime instance, discovery, thread, submission, polling or input hook. In-process v1 is for trusted code only. A native failure can terminate the process. Reserve the separate-process mode for a future adapter which serializes operation, generation, request ID, timeout, status and bytes, never pointers or function tables.
 - Use the target's normal 64-bit C calling convention, natural alignment and exact-width types. Resolve the C symbol with the provider's export settings. Query with 1 on the plugin worker. Null means unsupported. Check the first size word before reading the known 56-byte prefix. Require ABI 1, every function present, and manifest requirements contained in both offered and allowed masks. Ignore unknown trailing bytes and unused offered bits. Pass only the required granted mask to open. Incompatible representation needs another ABI number. Never mutate, free or retain the provider table beyond provider lifetime.
-- Host-directory is bit 0. LIST_HOSTS (1) accepts an empty input. A successful result is a UTF-8 JSON array of objects with a string alias and optional string label. Aliases are opaque display and selection data. The application resolves a user selection through its own connection service. Reject malformed, duplicate or oversized results. No credentials, UI nodes, window handles, mutable session state or Kova objects cross this interface.
+- Host-directory is bit 0. LIST_HOSTS (1) accepts an empty input (or an operation descriptor such as `{"op":"list_containers"}` for `terrim.containers`). A successful result is a UTF-8 JSON array of objects with a string alias and optional string label (plus validated metadata fields). Aliases are opaque display and selection data. The application resolves a user selection through its own connection service. Reject malformed, duplicate or oversized results. No credentials, UI nodes, window handles, mutable session state or Kova objects cross this interface.
 
 ## Lifetime and worker contract
 
@@ -32,7 +39,7 @@ The host registers an explicitly supplied descriptor. Example for the future dir
 
 ## Executable C11 example
 
-Run `python3 tests/plugin/test_abi.py` to compile this in-memory provider and consumer in one executable. Run `kova test` for host-side timeout, generation, cancellation and admission checks. The pending provider simulates delayed completion. It does not measure end-to-end latency. Compare the enabled and disabled desktop paths in TERMINA-45 once loading exists.
+Run `python3 tests/plugin/test_abi.py` to compile this in-memory provider and consumer in one executable. Run `kova test` for host-side timeout, generation, cancellation and admission checks. The pending provider simulates delayed completion. Compare the enabled and disabled desktop paths in `tests/plugin/test_ssh_host_list.py` and `tests/plugin/test_container_list.py`.
 
 ```c
 #include "terrim/plugin_v1.h"
