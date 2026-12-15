@@ -1,0 +1,140 @@
+//! Serialize maintenance, writes and export through one history worker per host.
+
+package x.terminal.ssh.history_maintenance
+
+import std.bytes.{Bytes}
+import x.terminal.history.contract.{
+    HistoryEncryptionHooks, HistoryError, HistoryMetadataPage, HistoryPrivacyTier, HistoryRecordId,
+    HistoryStorageHooks, HostHistoryPolicy, HostId,
+}
+import x.terminal.ssh.history_policy.{PendingHistoryRecord}
+import x.terminal.ssh.ssh_history_storage.{SshHistoryWorker}
+
+fn expiry_cutoff(policy: HostHistoryPolicy, now_ms: u64) -> u64 {
+    let age = policy.retention_ms ?? { return 0 }
+    if age >= now_ms { return 0 }
+    return now_ms - age
+}
+
+// Open and service on the history worker path. Producers can prepare records
+// independently using a policy snapshot. The handoff owner must discard any
+// in-transit records across policy changes or deletion, as for SshHistoryWorker.
+@unique
+pub struct SshHistoryMaintenance {
+    host: HostId,
+    storage: HistoryStorageHooks,
+    worker: SshHistoryWorker,
+}
+
+impl SshHistoryMaintenance {
+    @io
+    pub fn open(host: HostId, storage: HistoryStorageHooks, encryption: Option[HistoryEncryptionHooks], now_ms: u64)
+        -> Result[SshHistoryMaintenance, HistoryError] {
+        let worker = SshHistoryWorker.open(host, storage, encryption, now_ms)?
+        return Ok(SshHistoryMaintenance { host: host, storage: storage, worker: move worker })
+    }
+
+    @io
+    pub fn close(move self) {
+        let SshHistoryMaintenance { worker: move worker, .. } = move self
+        worker.close()
+    }
+
+    pub fn snapshot(self) -> HostHistoryPolicy { return self.worker.snapshot() }
+
+    pub fn accept_pending(mut self, record: PendingHistoryRecord) -> bool {
+        return self.worker.accept_pending(record)
+    }
+
+    @io
+    pub fn reserve_generation(self) -> Result[u64, HistoryError] {
+        return self.worker.reserve_generation()
+    }
+
+    @io
+    pub fn drain_one(mut self, now_ms: u64) -> Result[bool, HistoryError] {
+        return self.worker.drain_one(now_ms)
+    }
+
+    @io
+    pub fn set_policy(mut self, policy: HostHistoryPolicy, now_ms: u64) -> Result[void, HistoryError] {
+        let snapshot = self.worker.snapshot()
+        // A failed save resets the worker snapshot. Read the durable policy
+        // before replacing a cutoff that may still be in effect.
+        let previous = if snapshot.tier == HistoryPrivacyTier.Unselected {
+            self.storage.load_policy(self.storage.context, self.host)?
+        } else {
+            snapshot
+        }
+        return self.apply_policy(previous, policy, now_ms)
+    }
+
+    @io
+    pub fn set_retention(mut self, retention_ms: Option[u64], now_ms: u64) -> Result[void, HistoryError] {
+        let previous = self.storage.load_policy(self.storage.context, self.host)?
+        let mut policy = previous
+        // A failed policy save can leave the worker Unselected while the old
+        // tier is still on disk. Preserve the tier and carry the pause forward.
+        if self.worker.snapshot().tier == HistoryPrivacyTier.Unselected && policy.tier != HistoryPrivacyTier.Unselected {
+            policy.paused = true
+        }
+        policy.retention_ms = retention_ms
+        return self.apply_policy(previous, policy, now_ms)
+    }
+
+    @io
+    fn apply_policy(mut self, previous: HostHistoryPolicy, policy: HostHistoryPolicy, now_ms: u64)
+        -> Result[void, HistoryError] {
+        let old_cutoff = expiry_cutoff(previous, now_ms)
+        // A weaker policy can take effect only after the old cutoff has been
+        // applied to every persisted copy.
+        if old_cutoff > expiry_cutoff(policy, now_ms) {
+            self.storage.purge_before(self.storage.context, self.host, old_cutoff)?
+        }
+        return self.worker.set_policy(policy, now_ms)
+    }
+
+    @io
+    pub fn expire(self, now_ms: u64) -> Result[void, HistoryError] {
+        return self.worker.expire(now_ms)
+    }
+
+    // Invalidate queued writes before touching disk, even when disk cleanup
+    // fails. The delete hook removes persisted copies and preserves host state.
+    @io
+    pub fn delete_history(mut self) -> Result[void, HistoryError] {
+        return self.worker.delete_history()
+    }
+
+    // Expire first so a missing index cannot bring expired records back into
+    // the listing. If expiry fails, report it before attempting index repair.
+    @io
+    pub fn rebuild_index(self, now_ms: u64) -> Result[void, HistoryError] {
+        self.expire(now_ms)?
+        return self.storage.rebuild_index(self.storage.context, self.host)
+    }
+
+    // Pass the current Unix time in milliseconds for each read. A failed
+    // expiry stops the read because storage can still contain expired records.
+    @io
+    pub fn list_metadata(self, after: Option[HistoryRecordId], limit: u32, now_ms: u64)
+        -> Result[HistoryMetadataPage, HistoryError] {
+        self.expire(now_ms)?
+        return self.storage.list_metadata(self.storage.context, self.host, after, limit)
+    }
+
+    // Sweep at export start via list_metadata, or call expire once when the
+    // record IDs are already known. Check the current cutoff for every payload
+    // and use the worker to open encrypted bodies.
+    @io
+    pub fn read_payload(self, id: HistoryRecordId, now_ms: u64) -> Result[Option[Bytes], HistoryError] {
+        if id.host_id != self.host { return Err(HistoryError.InvalidRecord) }
+        let policy = self.storage.load_policy(self.storage.context, self.host)?
+        let cutoff = expiry_cutoff(policy, now_ms)
+        if cutoff != 0 {
+            let metadata = self.storage.read_metadata(self.storage.context, id)? ?? { return Ok(None) }
+            if metadata.timestamp_ms < cutoff { return Ok(None) }
+        }
+        return self.worker.read_payload(id)
+    }
+}
