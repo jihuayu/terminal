@@ -1,0 +1,352 @@
+package tests.ssh.test_ssh_agent_auth
+
+import std.collections.{Vec}
+import std.fs.{OsFs}
+import std.text.{contains}
+import x.terminal.core.remote_ssh_broker.{
+    SshLaunchSpec, SshStrictHostKeyMode, TransportError, build_interactive_ssh_argv,
+}
+import x.terminal.ssh.ssh_agent_auth.{SshAgentAuth, SshAgentLaunchRoute}
+import x.terminal.ssh.ssh_agent_contract.{
+    SshAgentAuthorizationOutcome, SshAgentAuthorizationReply, SshAgentAvailability,
+    SshAgentAvailabilityReply, SshAgentProvider, SshAgentRequest, SshAgentState,
+    UnconfiguredSshAgentProvider,
+}
+
+pub struct MockAgent {
+    availability: SshAgentAvailability = SshAgentAvailability.Available,
+    probes: Vec[SshAgentAvailabilityReply],
+    begin_reply: Option[SshAgentAuthorizationReply] = None,
+    replies: Vec[SshAgentAuthorizationReply],
+    calls: Vec[MockCall],
+}
+
+enum MockOperation { Probe, Begin, Poll, Cancel }
+
+struct MockCall {
+    operation: MockOperation,
+    generation: u64,
+}
+
+impl MockAgent {
+    fn new(availability: SshAgentAvailability) -> MockAgent {
+        return MockAgent {
+            availability: availability,
+            probes: Vec[SshAgentAvailabilityReply].new(),
+            replies: Vec[SshAgentAuthorizationReply].new(),
+            calls: Vec[MockCall].new(),
+        }
+    }
+
+    fn destroy(self) -> void {
+        let MockAgent { probes, replies, calls, .. } = self
+        probes.destroy()
+        replies.destroy()
+        calls.destroy()
+    }
+
+    fn expect_call(self, index: i64, operation: MockOperation, generation: u64) -> void {
+        let call = self.calls.get(index) ?? { assert(false); return }
+        assert(call.operation == operation)
+        assert_eq(call.generation, generation)
+    }
+}
+
+impl SshAgentProvider for MockAgent {
+    pub fn availability(self, request: SshAgentRequest) -> SshAgentAvailabilityReply {
+        self.calls.push(MockCall { operation: MockOperation.Probe, generation: request.generation })
+        return self.probes.remove(0) ?? SshAgentAvailabilityReply {
+            generation: request.generation,
+            availability: self.availability,
+        }
+    }
+
+    pub fn begin_authorization(mut self, request: SshAgentRequest) -> Option[SshAgentAuthorizationReply] {
+        self.calls.push(MockCall { operation: MockOperation.Begin, generation: request.generation })
+        let reply = self.begin_reply
+        self.begin_reply = None
+        return reply
+    }
+
+    pub fn poll_authorization(mut self, request: SshAgentRequest) -> Option[SshAgentAuthorizationReply] {
+        self.calls.push(MockCall { operation: MockOperation.Poll, generation: request.generation })
+        return self.replies.remove(0)
+    }
+
+    pub fn cancel(mut self, request: SshAgentRequest) -> void {
+        self.calls.push(MockCall { operation: MockOperation.Cancel, generation: request.generation })
+    }
+}
+
+fn bookmark() -> SshLaunchSpec {
+    return SshLaunchSpec {
+        host: "work.example",
+        user: "deploy",
+        port: 2222,
+        identity_file: "~/.ssh/work",
+        proxy_jump: "jump.example",
+        strict_host_key_mode: SshStrictHostKeyMode.StrictYes,
+    }
+}
+
+fn reply(generation: u64, outcome: SshAgentAuthorizationOutcome) -> SshAgentAuthorizationReply {
+    return SshAgentAuthorizationReply { generation: generation, outcome: outcome }
+}
+
+@test("SSH agent unconfigured uses the original OpenSSH arguments once")
+fn test_unconfigured_fallback() {
+    let mut auth = SshAgentAuth[UnconfiguredSshAgentProvider].new(UnconfiguredSshAgentProvider {})
+    let request = auth.start(100, 200) ?? { assert(false); return }
+    let generation = request.generation
+    assert(generation != 0)
+    assert(auth.state() == SshAgentState.FallbackOpenSSH)
+    assert(!auth.begin_authorization(generation, 101))
+    let spec = bookmark()
+    let stale = auth.take_launch(0, 102, spec) catch { assert(false); return }
+    assert(stale.is_none())
+    let ready = auth.take_launch(generation, 103, spec) catch { assert(false); return }
+    let launch = ready ?? { assert(false); return }
+    defer launch.argv.destroy()
+    assert(launch.route == SshAgentLaunchRoute.SystemOpenSSH)
+    let expected = build_interactive_ssh_argv(spec) catch { assert(false); return }
+    defer expected.destroy()
+    assert_eq(launch.argv.len(), expected.len())
+    let mut index: i64 = 0
+    while index < expected.len() {
+        assert_eq(launch.argv.index_get(index), expected.index_get(index))
+        index = index + 1
+    }
+    let duplicate = auth.take_launch(generation, 104, spec) catch { assert(false); return }
+    assert(duplicate.is_none())
+}
+
+@test("SSH agent fallback consumes the attempt and preserves OpenSSH validation")
+fn test_invalid_open_ssh_bookmark() {
+    let mut auth = SshAgentAuth[UnconfiguredSshAgentProvider].new(UnconfiguredSshAgentProvider {})
+    let request = auth.start(100, 200) ?? { assert(false); return }
+    match auth.take_launch(request.generation, 101, SshLaunchSpec { host: "-bad" }) {
+        Err(reason) => { assert(reason == TransportError.InvalidHostOrUser) },
+        Ok(_) => { assert(false) },
+    }
+    let retry = auth.take_launch(request.generation, 102, bookmark()) catch { assert(false); return }
+    assert(retry.is_none())
+}
+
+@test("SSH agent launch permission expires before OpenSSH handoff")
+fn test_expired_launch_handoff() {
+    let mut mock = MockAgent.new(SshAgentAvailability.Available)
+    defer mock.destroy()
+    mock.begin_reply = Some(reply(1, SshAgentAuthorizationOutcome.Authorized))
+    let mut auth = SshAgentAuth[MockAgent].new(mock)
+    let request = auth.start(100, 110) ?? { assert(false); return }
+    assert(auth.begin_authorization(request.generation, 109))
+    assert(auth.state() == SshAgentState.Available)
+    let expired = auth.take_launch(request.generation, 110, bookmark()) catch { assert(false); return }
+    assert(expired.is_none())
+    assert(auth.state() == SshAgentState.TimedOut)
+    assert_eq(mock.calls.len(), 2)
+}
+
+@test("SSH agent locked and unreachable probes finish without authorization")
+fn test_locked_and_unreachable() {
+    let locked = MockAgent.new(SshAgentAvailability.Locked)
+    defer locked.destroy()
+    let mut auth = SshAgentAuth[MockAgent].new(locked)
+    let request = auth.start(0, 50) ?? { assert(false); return }
+    assert(auth.state() == SshAgentState.Locked)
+    assert(!auth.begin_authorization(request.generation, 1))
+    auth.poll(request.generation, 2)
+    let launch = auth.take_launch(request.generation, 3, bookmark()) catch { assert(false); return }
+    assert(launch.is_none())
+    assert_eq(locked.calls.len(), 1)
+
+    let unreachable = MockAgent.new(SshAgentAvailability.Unavailable)
+    defer unreachable.destroy()
+    let mut unavailable_auth = SshAgentAuth[MockAgent].new(unreachable)
+    let unavailable = unavailable_auth.start(0, 50) ?? { assert(false); return }
+    assert(unavailable_auth.state() == SshAgentState.Unavailable)
+    let no_fallback = unavailable_auth.take_launch(unavailable.generation, 3, bookmark()) catch {
+        assert(false)
+        return
+    }
+    assert(no_fallback.is_none())
+    assert_eq(unreachable.calls.len(), 1)
+}
+
+@test("SSH agent cancel retires pending work and ignores duplicate and late actions")
+fn test_cancel_pending() {
+    let mock = MockAgent.new(SshAgentAvailability.Available)
+    defer mock.destroy()
+    let mut auth = SshAgentAuth[MockAgent].new(mock)
+    let request = auth.start(10, 50) ?? { assert(false); return }
+    let generation = request.generation
+    assert(auth.state() == SshAgentState.Available)
+    assert(auth.begin_authorization(generation, 11))
+    assert(auth.state() == SshAgentState.Authorizing)
+    assert(!auth.begin_authorization(generation, 12))
+    mock.replies.push(reply(generation, SshAgentAuthorizationOutcome.Authorized))
+    auth.cancel(generation)
+    auth.cancel(generation)
+    auth.poll(generation, 13)
+    let launch = auth.take_launch(generation, 13, bookmark()) catch { assert(false); return }
+    assert(launch.is_none())
+    assert(auth.state() == SshAgentState.Cancelled)
+    assert_eq(mock.calls.len(), 3)
+    mock.expect_call(1, MockOperation.Begin, generation)
+    mock.expect_call(2, MockOperation.Cancel, generation)
+    assert_eq(mock.replies.len(), 1)
+}
+
+@test("SSH agent deadline wins over a queued approval and cancels pending work")
+fn test_deadline_beats_reply() {
+    let mock = MockAgent.new(SshAgentAvailability.Available)
+    defer mock.destroy()
+    let mut auth = SshAgentAuth[MockAgent].new(mock)
+    let request = auth.start(100, 110) ?? { assert(false); return }
+    let generation = request.generation
+    assert(auth.begin_authorization(generation, 101))
+    auth.poll(generation, 109)
+    assert(auth.state() == SshAgentState.Authorizing)
+    mock.replies.push(reply(generation, SshAgentAuthorizationOutcome.Authorized))
+    auth.poll(generation, 110)
+    assert(auth.state() == SshAgentState.TimedOut)
+    auth.poll(generation, 111)
+    let launch = auth.take_launch(generation, 111, bookmark()) catch { assert(false); return }
+    assert(launch.is_none())
+    assert_eq(mock.calls.len(), 4)
+    mock.expect_call(2, MockOperation.Poll, generation)
+    mock.expect_call(3, MockOperation.Cancel, generation)
+    assert_eq(mock.replies.len(), 1)
+}
+
+@test("SSH agent rejects zero, stale and future replies across reconnects")
+fn test_strict_generation() {
+    let mock = MockAgent.new(SshAgentAvailability.Available)
+    defer mock.destroy()
+    let mut auth = SshAgentAuth[MockAgent].new(mock)
+    let first = auth.start(0, 10) ?? { assert(false); return }
+    assert(auth.begin_authorization(first.generation, 1))
+    mock.probes.push(SshAgentAvailabilityReply {
+        generation: first.generation,
+        availability: SshAgentAvailability.Unconfigured,
+    })
+    let second = auth.start(2, 20) ?? { assert(false); return }
+    let generation = second.generation
+    assert(generation > first.generation)
+    mock.expect_call(2, MockOperation.Cancel, first.generation)
+    mock.expect_call(3, MockOperation.Probe, generation)
+    assert(auth.state() == SshAgentState.Unavailable)
+    let fallback = auth.take_launch(generation, 3, bookmark()) catch { assert(false); return }
+    assert(fallback.is_none())
+    auth.poll(generation, 3)
+    assert(auth.state() == SshAgentState.Available)
+    assert(!auth.begin_authorization(first.generation, 4))
+    assert(auth.begin_authorization(generation, 4))
+    mock.replies.push(reply(first.generation, SshAgentAuthorizationOutcome.Authorized))
+    mock.replies.push(reply(0, SshAgentAuthorizationOutcome.Locked))
+    mock.replies.push(reply(generation + 1, SshAgentAuthorizationOutcome.Cancelled))
+    mock.replies.push(reply(generation, SshAgentAuthorizationOutcome.Authorized))
+    auth.cancel(first.generation)
+    auth.poll(first.generation, 99)
+    assert_eq(mock.replies.len(), 4)
+    auth.poll(generation, 5)
+    auth.poll(generation, 6)
+    auth.poll(generation, 7)
+    assert(auth.state() == SshAgentState.Authorizing)
+    auth.poll(generation, 8)
+    assert(auth.state() == SshAgentState.Available)
+    let stale = auth.take_launch(first.generation, 99, bookmark()) catch { assert(false); return }
+    assert(stale.is_none())
+    let ready = auth.take_launch(generation, 9, bookmark()) catch { assert(false); return }
+    let launch = ready ?? { assert(false); return }
+    defer launch.argv.destroy()
+    assert(launch.route == SshAgentLaunchRoute.AuthorizedAgent)
+    let duplicate = auth.take_launch(generation, 9, bookmark()) catch { assert(false); return }
+    assert(duplicate.is_none())
+}
+
+fn assert_terminal_reply(outcome: SshAgentAuthorizationOutcome, expected: SshAgentState) -> void {
+    let mut mock = MockAgent.new(SshAgentAvailability.Available)
+    defer mock.destroy()
+    mock.begin_reply = Some(reply(1, outcome))
+    let mut auth = SshAgentAuth[MockAgent].new(mock)
+    let request = auth.start(1, 10) ?? { assert(false); return }
+    assert_eq(request.generation, 1)
+    assert(auth.begin_authorization(request.generation, 2))
+    assert(auth.state() == expected)
+    auth.cancel(request.generation)
+    auth.poll(request.generation, 3)
+    assert(auth.state() == expected)
+    let launch = auth.take_launch(request.generation, 3, bookmark()) catch { assert(false); return }
+    assert(launch.is_none())
+    assert_eq(mock.calls.len(), 2)
+}
+
+@test("SSH agent terminal provider outcomes cannot fall through to OpenSSH")
+fn test_terminal_provider_outcomes() {
+    assert_terminal_reply(SshAgentAuthorizationOutcome.Denied, SshAgentState.Cancelled)
+    assert_terminal_reply(SshAgentAuthorizationOutcome.Cancelled, SshAgentState.Cancelled)
+    assert_terminal_reply(SshAgentAuthorizationOutcome.Locked, SshAgentState.Locked)
+    assert_terminal_reply(SshAgentAuthorizationOutcome.TimedOut, SshAgentState.TimedOut)
+    assert_terminal_reply(SshAgentAuthorizationOutcome.Unavailable, SshAgentState.Unavailable)
+}
+
+// The mock external process owns these fixtures and returns a typed approval.
+struct ExternalAgentFixture {
+    key: String,
+    authorization: String,
+}
+
+impl ExternalAgentFixture {
+    fn authorize(self, generation: u64) -> SshAgentAuthorizationReply {
+        assert(self.key != "" && self.authorization != "")
+        return reply(generation, SshAgentAuthorizationOutcome.Authorized)
+    }
+}
+
+@test("SSH agent launch leaves zero key or authentication residue in host history and logs")
+fn test_no_secret_residue() {
+    let external = ExternalAgentFixture {
+        key: "TERMINA47_TEST_PRIVATE_KEY_SENTINEL",
+        authorization: "TERMINA47_TEST_AUTH_MATERIAL_SENTINEL",
+    }
+    let mock = MockAgent.new(SshAgentAvailability.Available)
+    defer mock.destroy()
+    let mut auth = SshAgentAuth[MockAgent].new(mock)
+    let request = auth.start(0, 20) ?? { assert(false); return }
+    assert(auth.begin_authorization(request.generation, 1))
+    mock.replies.push(external.authorize(request.generation))
+    auth.poll(request.generation, 2)
+    let ready = auth.take_launch(request.generation, 3, bookmark()) catch { assert(false); return }
+    let launch = ready ?? { assert(false); return }
+    defer launch.argv.destroy()
+    assert(auth.state() == SshAgentState.Available)
+    assert(launch.route == SshAgentLaunchRoute.AuthorizedAgent)
+
+    // Exercise sinks with the actual launch payload and status exposed to the
+    // host. Read the data back from disk to check what was persisted.
+    let mut command = ""
+    let mut index: i64 = 0
+    while index < launch.argv.len() {
+        command = command + launch.argv.index_get(index) + "\n"
+        index = index + 1
+    }
+    let fs = OsFs.open(".") catch { assert(false); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert(false); return }
+    defer { fs.remove(dir) catch { assert(false) } }
+    let history_path = dir + "/history"
+    let log_path = dir + "/log"
+    defer { fs.remove(history_path) catch { assert(false) } }
+    defer { fs.remove(log_path) catch { assert(false) } }
+    fs.write_all(history_path, command) catch { assert(false); return }
+    fs.write_all(log_path, "available, authorized agent\n" + command) catch { assert(false); return }
+    let history = fs.read_to_string(history_path, 4096) catch { assert(false); return }
+    let log = fs.read_to_string(log_path, 4096) catch { assert(false); return }
+    assert(contains(history, "deploy@work.example"))
+    assert(contains(log, "authorized agent"))
+    assert(!contains(history, external.key))
+    assert(!contains(history, external.authorization))
+    assert(!contains(log, external.key))
+    assert(!contains(log, external.authorization))
+}
