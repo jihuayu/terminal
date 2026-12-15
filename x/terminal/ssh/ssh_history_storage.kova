@@ -1,0 +1,603 @@
+//! Worker-side filesystem history. Use a private local directory and one
+//! serialized writer per host, including for generation reservation and repair.
+
+package x.terminal.ssh.ssh_history_storage
+
+import std.alloc.{Allocator, Layout, SystemAllocator}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.fs.{FsErr, OsFs}
+import std.fs.capability.{FileKind, OpenOptions, ReadDir}
+import std.text.{byte_at, byte_len, split, starts_with}
+import x.terminal.history.contract.{
+    EncryptedHistoryBody, HistoryCapture, HistoryEncryptionHooks, HistoryError,
+    HistoryMetadata, HistoryMetadataPage, HistoryPrivacyTier, HistoryRecordId,
+    HistoryRecordKind, HistoryStorageHooks, HostHistoryPolicy, HostId, StoredHistoryBody,
+}
+import x.terminal.ssh.history_policy.{HistoryEventOrigin, PendingHistoryRecord, SshHistoryPolicy}
+
+const MAX_BODY_BYTES: i64 = 4194304
+const MAX_PENDING: i64 = 64
+const MAX_U64: u64 = 18446744073709551615
+
+struct HostState {
+    generation: u64 = 0,
+    policy: HostHistoryPolicy = HostHistoryPolicy {},
+}
+
+// The directory layout and the binary fields are versioned together. Each
+// host has state (policy + generation watermark), and m-/b-/i- files keyed
+// by generation-session-sequence. Index files contain no payload or secrets.
+fn host_path(host: HostId) -> String { return "v1-" + fmt_u64(host) }
+
+fn record_path(id: HistoryRecordId, prefix: String) -> String {
+    return host_path(id.host_id) + "/" + prefix + "-" +
+        fmt_u64(id.generation) + "-" + fmt_u64(id.session_id) + "-" + fmt_u64(id.seq)
+}
+
+fn decimal(text: String) -> Option[u64] {
+    if byte_len(text) == 0 || byte_len(text) > 20 { return None }
+    if byte_len(text) > 1 && byte_at(text, 0) == 48 { return None }
+    let mut value: u64 = 0
+    for i in 0..byte_len(text) {
+        let byte = byte_at(text, i)
+        if byte < 48 || byte > 57 { return None }
+        let digit = builtin.lossy_to[u64](byte - 48)
+        if value > (MAX_U64 - digit) / 10 { return None }
+        value = value * 10 + digit
+    }
+    return Some(value)
+}
+
+fn entry_id(host: HostId, name: String) -> Option[HistoryRecordId] {
+    let mut parts = split(name, "-")
+    let mut prefix = parts.next() ?? { return None }
+    if prefix.value != "m" && prefix.value != "i" && prefix.value != "b" { return None }
+    let mut generation = prefix.rest.next() ?? { return None }
+    let mut session = generation.rest.next() ?? { return None }
+    let mut seq = session.rest.next() ?? { return None }
+    if seq.rest.next().is_some() { return None }
+    return Some(HistoryRecordId {
+        host_id: host, generation: decimal(generation.value) ?? { return None },
+        session_id: decimal(session.value) ?? { return None }, seq: decimal(seq.value) ?? { return None },
+    })
+}
+
+fn id_less(a: HistoryRecordId, b: HistoryRecordId) -> bool {
+    if a.generation != b.generation { return a.generation < b.generation }
+    if a.session_id != b.session_id { return a.session_id < b.session_id }
+    return a.seq < b.seq
+}
+
+fn put_u64(bytes: Bytes, value: u64) -> Result[void, HistoryError] {
+    for i in 0..8 {
+        bytes.push_byte(builtin.lossy_to[u8](value >> builtin.lossy_to[u64](i * 8))) catch { return Err(HistoryError.StorageUnavailable) }
+    }
+    return Ok(void)
+}
+
+// Call only after checking the complete field fits in the buffer.
+fn get_u64(bytes: Bytes, offset: i64) -> u64 {
+    let mut value: u64 = 0
+    for i in 0..8 {
+        value = value | (builtin.to[u64](bytes.at(offset + i) ?? 0) << builtin.lossy_to[u64](i * 8))
+    }
+    return value
+}
+
+fn put_byte(bytes: Bytes, value: u8) -> Result[void, HistoryError] {
+    bytes.push_byte(value) catch { return Err(HistoryError.StorageUnavailable) }
+    return Ok(void)
+}
+
+fn tier_tag(tier: HistoryPrivacyTier) -> u8 {
+    return match tier {
+        HistoryPrivacyTier.Unselected => 0,
+        HistoryPrivacyTier.Disabled => 1,
+        HistoryPrivacyTier.MetadataOnly => 2,
+        HistoryPrivacyTier.CommandsOnly => 3,
+        HistoryPrivacyTier.FullOutput => 4,
+        HistoryPrivacyTier.Replay => 5,
+    }
+}
+
+fn kind_tag(kind: HistoryRecordKind) -> u8 {
+    return match kind {
+        HistoryRecordKind.Command => 0,
+        HistoryRecordKind.Output => 1,
+        HistoryRecordKind.ReplayFrame => 2,
+        HistoryRecordKind.DisconnectGap => 3,
+    }
+}
+
+fn read_file(fs: OsFs, path: String, limit: i64) -> Result[Option[Bytes], HistoryError] {
+    let bytes = fs.read_bytes(path, limit) catch e {
+        if e == FsErr.NotFound { return Ok(None) }
+        if e == FsErr.LimitExceeded { return Err(HistoryError.InvalidRecord) }
+        return Err(HistoryError.StorageUnavailable)
+    }
+    return Ok(Some(bytes))
+}
+
+fn remove_file(fs: OsFs, path: String) -> Result[void, HistoryError] {
+    fs.remove(path) catch e {
+        if e != FsErr.NotFound { return Err(HistoryError.StorageUnavailable) }
+    }
+    return Ok(void)
+}
+
+fn load_state(fs: OsFs, host: HostId) -> Result[HostState, HistoryError] {
+    let bytes = read_file(fs, host_path(host) + "/state", 19)? ?? { return Ok(HostState {}) }
+    defer bytes.destroy()
+    if bytes.len() != 19 { return Err(HistoryError.InvalidRecord) }
+    let tier = match bytes.at(8) ?? 255 {
+        0 => HistoryPrivacyTier.Unselected,
+        1 => HistoryPrivacyTier.Disabled,
+        2 => HistoryPrivacyTier.MetadataOnly,
+        3 => HistoryPrivacyTier.CommandsOnly,
+        4 => HistoryPrivacyTier.FullOutput,
+        5 => HistoryPrivacyTier.Replay,
+        _ => { return Err(HistoryError.InvalidRecord) },
+    }
+    let paused = bytes.at(9) ?? 255
+    let retention = bytes.at(10) ?? 255
+    if paused > 1 || retention > 1 { return Err(HistoryError.InvalidRecord) }
+    let age: Option[u64] = if retention == 1 { Some(get_u64(bytes, 11)) } else { None }
+    return Ok(HostState {
+        generation: get_u64(bytes, 0),
+        policy: HostHistoryPolicy { tier: tier, paused: paused == 1, retention_ms: age },
+    })
+}
+
+fn save_state(fs: OsFs, host: HostId, state: HostState) -> Result[void, HistoryError] {
+    let dir = host_path(host)
+    fs.mkdir_all(dir) catch { return Err(HistoryError.StorageUnavailable) }
+    let bytes = Bytes.with_capacity(19) catch { return Err(HistoryError.StorageUnavailable) }
+    defer bytes.destroy()
+    put_u64(bytes, state.generation)?
+    put_byte(bytes, tier_tag(state.policy.tier))?
+    put_byte(bytes, if state.policy.paused { 1 } else { 0 })?
+    put_byte(bytes, if state.policy.retention_ms.is_some() { 1 } else { 0 })?
+    put_u64(bytes, state.policy.retention_ms ?? 0)?
+    fs.write_bytes_atomic(dir + "/state", bytes) catch { return Err(HistoryError.StorageUnavailable) }
+    return Ok(void)
+}
+
+fn encode_body(bytes: Bytes, body: StoredHistoryBody) -> Result[void, HistoryError] {
+    match body {
+        StoredHistoryBody.Plain(payload) => {
+            if payload.len() > MAX_BODY_BYTES { return Err(HistoryError.InvalidRecord) }
+            put_byte(bytes, 0)?
+            bytes.append_bytes(payload) catch { return Err(HistoryError.StorageUnavailable) }
+        },
+        StoredHistoryBody.Encrypted(sealed) => {
+            let algorithm_len = byte_len(sealed.algorithm)
+            let key_len = byte_len(sealed.key_id)
+            if algorithm_len == 0 || algorithm_len > 1024 || key_len == 0 || key_len > 1024 ||
+                sealed.envelope.len() > MAX_BODY_BYTES {
+                return Err(HistoryError.InvalidRecord)
+            }
+            put_byte(bytes, 1)?
+            put_u64(bytes, builtin.lossy_to[u64](algorithm_len))?
+            put_u64(bytes, builtin.lossy_to[u64](key_len))?
+            bytes.append_str(sealed.algorithm) catch { return Err(HistoryError.StorageUnavailable) }
+            bytes.append_str(sealed.key_id) catch { return Err(HistoryError.StorageUnavailable) }
+            bytes.append_bytes(sealed.envelope) catch { return Err(HistoryError.StorageUnavailable) }
+        },
+    }
+    return Ok(void)
+}
+
+fn decode_body(bytes: Bytes) -> Result[StoredHistoryBody, HistoryError] {
+    let tag = bytes.at(0) ?? 255
+    if tag == 0 && bytes.len() <= MAX_BODY_BYTES + 1 {
+        let plain = bytes.slice_owned(1, bytes.len()) catch { return Err(HistoryError.StorageUnavailable) }
+        return Ok(StoredHistoryBody.Plain(plain))
+    }
+    if tag != 1 || bytes.len() < 17 { return Err(HistoryError.InvalidRecord) }
+    let algorithm_len = get_u64(bytes, 1)
+    let key_len = get_u64(bytes, 9)
+    if algorithm_len == 0 || algorithm_len > 1024 || key_len == 0 || key_len > 1024 {
+        return Err(HistoryError.InvalidRecord)
+    }
+    let key_at = 17 + builtin.lossy_to[i64](algorithm_len)
+    let payload_at = key_at + builtin.lossy_to[i64](key_len)
+    if payload_at > bytes.len() || bytes.len() - payload_at > MAX_BODY_BYTES {
+        return Err(HistoryError.InvalidRecord)
+    }
+    let algorithm_bytes = bytes.slice(17, key_at) catch { return Err(HistoryError.StorageUnavailable) }
+    defer algorithm_bytes.destroy()
+    let key_bytes = bytes.slice(key_at, payload_at) catch { return Err(HistoryError.StorageUnavailable) }
+    defer key_bytes.destroy()
+    let algorithm = algorithm_bytes.to_str() catch { return Err(HistoryError.InvalidRecord) }
+    let key_id = key_bytes.to_str() catch { return Err(HistoryError.InvalidRecord) }
+    let envelope = bytes.slice_owned(payload_at, bytes.len()) catch { return Err(HistoryError.StorageUnavailable) }
+    return Ok(StoredHistoryBody.Encrypted(EncryptedHistoryBody {
+        algorithm: algorithm, key_id: key_id, envelope: envelope,
+    }))
+}
+
+fn filesystem_layout() -> Layout { return Layout.new(sizeof[OsFs](), alignof[OsFs]()) }
+
+@unique
+pub struct SshHistoryStorage {
+    address: i64,
+    allocator: SystemAllocator,
+}
+
+impl SshHistoryStorage {
+    @io
+    pub fn open(root: String) -> Result[SshHistoryStorage, HistoryError] {
+        let fs = OsFs.open(root) catch { return Err(HistoryError.StorageUnavailable) }
+        let mut allocator = SystemAllocator.new()
+        let address = allocator.alloc(filesystem_layout()) catch {
+            fs.destroy()
+            return Err(HistoryError.StorageUnavailable)
+        }
+        unsafe { ptr_store[OsFs](address, 0, fs) }
+        return Ok(SshHistoryStorage { address: address, allocator: allocator })
+    }
+
+    @io
+    pub fn close(move self) {
+        let SshHistoryStorage { address: address, allocator: allocator } = move self
+        filesystem(builtin.lossy_to[usize](address)).destroy()
+        let mut memory = allocator
+        memory.free(address, filesystem_layout())
+    }
+
+    // Borrow the backend. All hook users must stop before closing storage.
+    pub fn hooks(self) -> HistoryStorageHooks {
+        return HistoryStorageHooks {
+            context: builtin.lossy_to[usize](self.address),
+            load_policy: load_policy, save_policy: save_policy, reserve_generation: reserve_generation,
+            append: append, read_metadata: read_metadata, list_metadata: list_metadata, read_body: read_body,
+            purge_before: purge_before, delete_host: delete_host, rebuild_index: rebuild_index,
+        }
+    }
+}
+
+fn filesystem(ctx: usize) -> OsFs {
+    return unsafe { ptr_load[OsFs](builtin.lossy_to[i64](ctx), 0) }
+}
+
+fn load_policy(ctx: usize, host: HostId) -> Result[HostHistoryPolicy, HistoryError] {
+    let state = load_state(filesystem(ctx), host)?
+    return Ok(state.policy)
+}
+
+fn save_policy(ctx: usize, host: HostId, policy: HostHistoryPolicy) -> Result[void, HistoryError] {
+    let fs = filesystem(ctx)
+    let mut state = load_state(fs, host)?
+    state.policy = policy
+    return save_state(fs, host, state)
+}
+
+fn reserve_generation(ctx: usize, host: HostId) -> Result[u64, HistoryError] {
+    let fs = filesystem(ctx)
+    let mut state = load_state(fs, host)?
+    if state.generation == MAX_U64 { return Err(HistoryError.InvalidRecord) }
+    state.generation += 1
+    save_state(fs, host, state)?
+    return Ok(state.generation)
+}
+
+fn read_metadata(ctx: usize, id: HistoryRecordId) -> Result[Option[HistoryMetadata], HistoryError] {
+    let bytes = read_file(filesystem(ctx), record_path(id, "m"), 9)? ?? { return Ok(None) }
+    defer bytes.destroy()
+    if bytes.len() != 9 { return Err(HistoryError.InvalidRecord) }
+    let kind = match bytes.at(0) ?? 255 {
+        0 => HistoryRecordKind.Command,
+        1 => HistoryRecordKind.Output,
+        2 => HistoryRecordKind.ReplayFrame,
+        3 => HistoryRecordKind.DisconnectGap,
+        _ => { return Err(HistoryError.InvalidRecord) },
+    }
+    return Ok(Some(HistoryMetadata { id: id, kind: kind, timestamp_ms: get_u64(bytes, 1) }))
+}
+
+fn append(ctx: usize, metadata: HistoryMetadata, body: Option[StoredHistoryBody]) -> Result[void, HistoryError] {
+    let fs = filesystem(ctx)
+    let id = metadata.id
+    let state = load_state(fs, id.host_id)?
+    let capture = state.policy.capture_for(metadata.kind)
+    if capture == HistoryCapture.Skip { return Ok(void) }
+    if id.generation == 0 || id.generation > state.generation { return Err(HistoryError.InvalidRecord) }
+    let existing = read_metadata(ctx, id)?
+    if existing.is_some() { return Ok(void) }
+
+    let metadata_bytes = Bytes.with_capacity(9) catch { return Err(HistoryError.StorageUnavailable) }
+    defer metadata_bytes.destroy()
+    put_byte(metadata_bytes, kind_tag(metadata.kind))?
+    put_u64(metadata_bytes, metadata.timestamp_ms)?
+    let body_path = record_path(id, "b")
+    let index_path = record_path(id, "i")
+    // Remove any body from a failed earlier attempt, including after a downgrade.
+    remove_file(fs, body_path)?
+    fs.write_atomic(index_path, "") catch { return Err(HistoryError.StorageUnavailable) }
+    if capture == HistoryCapture.Body {
+        if let Some(payload) = body {
+            let bytes = Bytes.new() catch { return Err(HistoryError.StorageUnavailable) }
+            defer bytes.destroy()
+            encode_body(bytes, payload)?
+            fs.write_bytes_atomic(body_path, bytes) catch { return Err(HistoryError.StorageUnavailable) }
+        }
+    }
+    // Metadata is the commit point. Readers ignore an unpublished body/index.
+    fs.write_bytes_atomic(record_path(id, "m"), metadata_bytes) catch {
+        remove_file(fs, body_path) catch {}
+        remove_file(fs, index_path) catch {}
+        return Err(HistoryError.StorageUnavailable)
+    }
+    return Ok(void)
+}
+
+fn read_body(ctx: usize, id: HistoryRecordId) -> Result[Option[StoredHistoryBody], HistoryError] {
+    let metadata = read_metadata(ctx, id)?
+    if metadata.is_none() { return Ok(None) }
+    let bytes = read_file(filesystem(ctx), record_path(id, "b"), MAX_BODY_BYTES + 2065)? ?? { return Ok(None) }
+    defer bytes.destroy()
+    return Ok(Some(decode_body(bytes)?))
+}
+
+fn entries(fs: OsFs, host: HostId) -> Result[Option[ReadDir], HistoryError] {
+    let dir = fs.open_file(host_path(host), OpenOptions.read_only()) catch e {
+        if e == FsErr.NotFound { return Ok(None) }
+        return Err(HistoryError.StorageUnavailable)
+    }
+    defer dir.destroy()
+    let snapshot = dir.readdir(2147483647) catch { return Err(HistoryError.StorageUnavailable) }
+    return Ok(Some(move snapshot))
+}
+
+fn list_metadata(ctx: usize, host: HostId, after: Option[HistoryRecordId], limit: u32)
+    -> Result[HistoryMetadataPage, HistoryError] {
+    if limit == 0 { return Err(HistoryError.InvalidRecord) }
+    if let Some(cursor) = after {
+        if cursor.host_id != host { return Err(HistoryError.InvalidRecord) }
+    }
+    let records = Vec[HistoryMetadata].new()
+    let snapshot = entries(filesystem(ctx), host) catch e {
+        records.destroy()
+        return Err(e)
+    } ?? { return Ok(HistoryMetadataPage { records: records, next_after: None }) }
+    let mut dir = move snapshot
+    defer dir.destroy()
+    let ids = Vec[HistoryRecordId].new()
+    defer ids.destroy()
+    while true {
+        let next = dir.next() catch { records.destroy(); return Err(HistoryError.StorageUnavailable) }
+        let entry = next ?? { break }
+        if !starts_with(entry.name, "i-") { continue }
+        let id = entry_id(host, entry.name) ?? { continue }
+        if let Some(cursor) = after {
+            if !id_less(cursor, id) { continue }
+        }
+        ids.try_push(id) catch { records.destroy(); return Err(HistoryError.StorageUnavailable) }
+    }
+    ids.sort_by(id_less)
+    let mut next_after: Option[HistoryRecordId] = None
+    for i in 0..ids.len() {
+        let record = read_metadata(ctx, ids.index_get(i)) catch e { records.destroy(); return Err(e) }
+        let metadata = record ?? { continue }
+        if records.len() == builtin.to[i64](limit) {
+            next_after = Some(records.index_get(records.len() - 1).id)
+            break
+        }
+        records.try_push(metadata) catch { records.destroy(); return Err(HistoryError.StorageUnavailable) }
+    }
+    return Ok(HistoryMetadataPage { records: records, next_after: next_after })
+}
+
+// Unpublish first. If cleanup is interrupted, a subsequent maintenance pass
+// recognizes the orphaned body and index even when the timestamp is gone.
+fn remove_record(fs: OsFs, id: HistoryRecordId) -> Result[void, HistoryError] {
+    remove_file(fs, record_path(id, "m"))?
+    remove_file(fs, record_path(id, "b"))?
+    return remove_file(fs, record_path(id, "i"))
+}
+
+fn maintain(ctx: usize, host: HostId, cutoff: Option[u64], deleting: bool) -> Result[void, HistoryError] {
+    let fs = filesystem(ctx)
+    let snapshot = entries(fs, host)? ?? { return Ok(void) }
+    let mut dir = move snapshot
+    defer dir.destroy()
+    while true {
+        let next = dir.next() catch { return Err(HistoryError.StorageUnavailable) }
+        let entry = next ?? { break }
+        let id = entry_id(host, entry.name) ?? {
+            // A killed atomic write may leave a staging file in this private
+            // directory. It has no committed record or retention timestamp.
+            if entry.kind == FileKind.File && entry.name != "state" {
+                remove_file(fs, host_path(host) + "/" + entry.name)?
+            }
+            continue
+        }
+        if deleting {
+            remove_record(fs, id)?
+            continue
+        }
+        let metadata = read_metadata(ctx, id)? ?? {
+            remove_record(fs, id)?
+            continue
+        }
+        if let Some(before) = cutoff {
+            if metadata.timestamp_ms < before { remove_record(fs, id)? }
+        } else if starts_with(entry.name, "m-") {
+            fs.write_atomic(record_path(id, "i"), "") catch { return Err(HistoryError.StorageUnavailable) }
+        }
+    }
+    return Ok(void)
+}
+
+fn purge_before(ctx: usize, host: HostId, cutoff: u64) -> Result[void, HistoryError] {
+    return maintain(ctx, host, Some(cutoff), false)
+}
+
+fn delete_host(ctx: usize, host: HostId) -> Result[void, HistoryError] {
+    return maintain(ctx, host, None, true)
+}
+
+fn rebuild_index(ctx: usize, host: HostId) -> Result[void, HistoryError] {
+    return maintain(ctx, host, None, false)
+}
+
+fn drop_record(record: PendingHistoryRecord) {
+    if let Some(bytes) = record.body { bytes.destroy() }
+}
+
+fn retention_cutoff(policy: HostHistoryPolicy, now_ms: u64) -> u64 {
+    let age = policy.retention_ms ?? { return 0 }
+    if age > now_ms { return 0 }
+    return now_ms - age
+}
+
+// A bounded, single-owner queue and worker. A separate producer can use
+// SshHistoryPolicy.prepare_for_enqueue and transfer the result to accept_pending.
+// The caller serializes handoff, policy changes and deletion, discarding any
+// in-transit records at a policy or deletion boundary.
+@unique
+pub struct SshHistoryWorker {
+    host: HostId,
+    storage: HistoryStorageHooks,
+    encryption: Option[HistoryEncryptionHooks],
+    policy: HostHistoryPolicy,
+    pending: Vec[PendingHistoryRecord],
+    pending_bytes: i64 = 0,
+}
+
+impl SshHistoryWorker {
+    @io
+    pub fn open(host: HostId, storage: HistoryStorageHooks, encryption: Option[HistoryEncryptionHooks], now_ms: u64)
+        -> Result[SshHistoryWorker, HistoryError] {
+        let policy = storage.load_policy(storage.context, host)?
+        let cutoff = retention_cutoff(policy, now_ms)
+        if cutoff != 0 { storage.purge_before(storage.context, host, cutoff)? }
+        let pending = Vec[PendingHistoryRecord].try_owned_with_capacity(MAX_PENDING) ??
+            { return Err(HistoryError.StorageUnavailable) }
+        return Ok(SshHistoryWorker {
+            host: host, storage: storage, encryption: encryption, policy: policy, pending: pending,
+        })
+    }
+
+    @io
+    pub fn close(move self) {
+        let SshHistoryWorker { pending: pending,..} = move self
+        pending.release_with(drop_record)
+    }
+    pub fn snapshot(self) -> HostHistoryPolicy { return self.policy }
+
+    @io
+    pub fn reserve_generation(self) -> Result[u64, HistoryError] {
+        return self.storage.reserve_generation(self.storage.context, self.host)
+    }
+
+    pub fn enqueue(mut self, metadata: HistoryMetadata, origin: HistoryEventOrigin, payload: Option[Bytes]) -> bool {
+        let capture = self.policy.capture_for(metadata.kind)
+        if capture == HistoryCapture.Skip || self.pending.len() == MAX_PENDING { return false }
+        let admitted: Option[Bytes] = if capture == HistoryCapture.Body { payload } else { None }
+        let size = if let Some(bytes) = admitted { bytes.len() } else { 0 }
+        if size > MAX_BODY_BYTES - self.pending_bytes { return false }
+        let policy = SshHistoryPolicy.new(self.host, self.policy)
+        let prepared = policy.prepare_for_enqueue(metadata, origin, admitted) catch { return false }
+        let record = prepared ?? { return false }
+        return self.accept_pending(record)
+    }
+
+    // Consumes the prepared body on both acceptance and rejection.
+    pub fn accept_pending(mut self, mut record: PendingHistoryRecord) -> bool {
+        let capture = self.policy.capture_for(record.metadata.kind)
+        if record.metadata.id.host_id != self.host || capture == HistoryCapture.Skip || self.pending.len() == MAX_PENDING {
+            drop_record(record)
+            return false
+        }
+        if capture == HistoryCapture.Metadata {
+            drop_record(record)
+            record.body = None
+        }
+        let size = if let Some(bytes) = record.body { bytes.len() } else { 0 }
+        if size > MAX_BODY_BYTES - self.pending_bytes {
+            drop_record(record)
+            return false
+        }
+        self.pending.push_reserved(record) catch { drop_record(record); return false }
+        self.pending_bytes += size
+        return true
+    }
+
+    @io
+    pub fn drain_one(mut self, now_ms: u64) -> Result[bool, HistoryError] {
+        let record = self.pending.remove(0) ?? { return Ok(false) }
+        defer drop_record(record)
+        if let Some(bytes) = record.body { self.pending_bytes -= bytes.len() }
+        let store = self.storage
+        let policy = store.load_policy(store.context, self.host)?
+        let metadata = record.metadata
+        let capture = policy.capture_for(metadata.kind)
+        if capture == HistoryCapture.Skip || metadata.timestamp_ms < retention_cutoff(policy, now_ms) {
+            return Ok(true)
+        }
+        if capture == HistoryCapture.Body {
+            if let Some(bytes) = record.body {
+                if let Some(hooks) = self.encryption {
+                    let sealed = hooks.seal(hooks.context, metadata.id, bytes) catch {
+                        store.append(store.context, metadata, None)?
+                        return Err(HistoryError.EncryptionFailed)
+                    }
+                    defer sealed.envelope.destroy()
+                    store.append(store.context, metadata, Some(StoredHistoryBody.Encrypted(sealed)))?
+                } else {
+                    store.append(store.context, metadata, Some(StoredHistoryBody.Plain(bytes)))?
+                }
+                return Ok(true)
+            }
+        }
+        store.append(store.context, metadata, None)?
+        return Ok(true)
+    }
+
+    @io
+    pub fn set_policy(mut self, policy: HostHistoryPolicy, now_ms: u64) -> Result[void, HistoryError] {
+        // A stale producer snapshot cannot carry previously queued bodies across
+        // a policy change, even if it is immediately switched back.
+        if policy.paused || policy.tier != self.policy.tier || policy.retention_ms != self.policy.retention_ms {
+            self.pending.clear_with(drop_record)
+            self.pending_bytes = 0
+        }
+        self.policy = HostHistoryPolicy {}
+        self.storage.save_policy(self.storage.context, self.host, policy)?
+        self.policy = policy
+        return self.expire(now_ms)
+    }
+
+    @io
+    pub fn expire(self, now_ms: u64) -> Result[void, HistoryError] {
+        let cutoff = retention_cutoff(self.policy, now_ms)
+        if cutoff == 0 { return Ok(void) }
+        return self.storage.purge_before(self.storage.context, self.host, cutoff)
+    }
+
+    @io
+    pub fn delete_history(mut self) -> Result[void, HistoryError] {
+        self.pending.clear_with(drop_record)
+        self.pending_bytes = 0
+        return self.storage.delete_host(self.storage.context, self.host)
+    }
+
+    // Returns caller-owned bytes. Encrypted exports require the configured open hook.
+    @io
+    pub fn read_payload(self, id: HistoryRecordId) -> Result[Option[Bytes], HistoryError] {
+        if id.host_id != self.host { return Err(HistoryError.InvalidRecord) }
+        let body = self.storage.read_body(self.storage.context, id)? ?? { return Ok(None) }
+        return match body {
+            StoredHistoryBody.Plain(bytes) => Ok(Some(bytes)),
+            StoredHistoryBody.Encrypted(sealed) => {
+                defer sealed.envelope.destroy()
+                let hooks = self.encryption ?? { return Err(HistoryError.EncryptionFailed) }
+                let plain = hooks.open(hooks.context, id, sealed) catch { return Err(HistoryError.EncryptionFailed) }
+                Ok(Some(plain))
+            },
+        }
+    }
+}
