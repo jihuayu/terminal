@@ -1,12 +1,14 @@
-//! Herdr's newline-delimited Socket API over an authenticated SSH forward.
+//! Herdr's newline-delimited Socket API over a private SSH channel.
 //! Call on one session owner and keep the transport alive until destroy().
 
 package x.terminal.remote.herdr_adapter
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
+import std.fs.{OsFs}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
-import std.net.{TcpStream, tcp_connect_loopback, tcp_recv_line, tcp_send_line}
+import std.net.{TcpStream, tcp_recv_line, tcp_send_line}
 import x.terminal.hosts.host_catalog.{HostId}
 import x.terminal.remote.provider_protocol.{
     CAP_ATTACH, CAP_DETACH, CAP_LIST, CAP_OBSERVE, EventPosition, EventsResult,
@@ -20,6 +22,7 @@ const MAX_LINE_BYTES: i64 = 1024 * 1024
 const MAX_PENDING: i64 = 256
 const SNAPSHOT: String = "{\"id\":\"snapshot\",\"method\":\"session.snapshot\",\"params\":{}}"
 
+// Supply a client-owned SSH channel or a private Unix socket forward.
 // Requests are single-line exchanges. An events exchange keeps its channel
 // open for read_event. cancel_events closes only that generation's channel.
 pub struct HerdrSshTransport {
@@ -33,19 +36,32 @@ struct ForwardedStream {
     socket: TcpStream,
 }
 
-// OpenSSH owns authentication and forwards a loopback port to the remote
-// Herdr Unix socket. The caller owns the forward and the cancellable I/O task
-// that runs the adapter. Cancel and join that task before destroying the
-// adapter or forward. Only the per-subscription socket is retained.
+// POSIX OpenSSH stream-local forwarding. The caller starts SSH with
+// -L <socket_path()>:<remote Herdr socket> and owns the SSH process. Cancel
+// and join the adapter's I/O task and stop SSH before destroying the forward.
+// Only the per-subscription socket is retained.
 pub struct HerdrSshForward {
-    port: i64,
+    fs: OsFs,
+    root: String,
+    directory: String,
     events: Vec[ForwardedStream],
 }
 
 impl HerdrSshForward {
-    pub fn create(port: i64) -> HerdrSshForward {
-        return HerdrSshForward { port: port, events: Vec[ForwardedStream].new() }
+    @io
+    pub fn create() -> Option[HerdrSshForward] {
+        let root = forward_root()
+        if root == "" { return None }
+        let fs = OsFs.open(root) catch { return None }
+        // OsFs creates an owner-only directory atomically under the system
+        // temporary root. Give OpenSSH the socket path inside this directory.
+        let directory = fs.temp_dir() catch { fs.destroy(); return None }
+        return Some(HerdrSshForward { fs: fs, root: root, directory: directory, events: Vec[ForwardedStream].new() })
     }
+
+    pub fn socket_path(self) -> String { return self.root + "/" + self.relative_socket() }
+
+    fn relative_socket(self) -> String { return self.directory + "/herdr.sock" }
 
     @io
     pub fn destroy(self) -> void {
@@ -55,12 +71,18 @@ impl HerdrSshForward {
             socket.close()
         }
         events.destroy()
+        let fs = self.fs
+        // OsFs.remove only accepts regular files and directories.
+        let _ = unsafe { remove(self.socket_path()) }
+        fs.remove(self.directory) catch {}
+        fs.destroy()
     }
 
     @io
     fn exchange(self, generation: u64, request: String, subscribe: bool) -> Option[String] {
         if subscribe && self.events.len() != 0 { return None }
-        let mut socket = tcp_connect_loopback(self.port) catch { return None }
+        let Some(opened) = connect_forward_socket(self.socket_path()) else { return None }
+        let mut socket = opened
         let mut retained = false
         defer { if !retained { socket.close() } }
         tcp_send_line(socket, request, MAX_LINE_BYTES) catch { return None }
@@ -92,6 +114,79 @@ impl HerdrSshForward {
             },
         }
     }
+}
+
+extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32
+extern "C" fn connect(fd: i32, addr: *mut u8, len: u32) -> i32
+extern "C" fn remove(path: String) -> i32
+
+@cfg(target_os: "linux")
+fn forward_root() -> String { return "/tmp" }
+@cfg(target_os: "macos")
+fn forward_root() -> String { return "/private/tmp" }
+@cfg(target_os: "windows")
+fn forward_root() -> String { return "" }
+
+@cfg(target_os: "linux")
+@io
+fn connect_forward_socket(path: String) -> Option[TcpStream] {
+    // AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    let fd = unsafe { socket(1, 1 | 0x800 | 0x80000, 0) }
+    return connect_unix(fd, path, false)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+extern "C" fn kova_darwin_fcntl_int(fd: i32, cmd: i32, arg: i32) -> i32
+@cfg(target_os: "macos", target_arch: "x86_64")
+extern "C" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn setsockopt(fd: i32, level: i32, option: i32, value: *mut u8, len: u32) -> i32
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn forward_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 { return unsafe { kova_darwin_fcntl_int(fd, cmd, arg) } }
+@cfg(target_os: "macos", target_arch: "x86_64")
+fn forward_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 { return unsafe { fcntl(fd, cmd, arg) } }
+
+@cfg(target_os: "macos")
+@io
+fn connect_forward_socket(path: String) -> Option[TcpStream] {
+    let enabled = Bytes.with_capacity(4) catch { return None }
+    defer enabled.destroy()
+    unsafe { ptr_store[i32](builtin.bitcast[i64](builtin.addr(enabled.as_mut_ptr())), 0, 1) }
+    let fd = unsafe { socket(1, 1, 0) }
+    if fd < 0 { return None }
+    let flags = forward_fcntl(fd, 3, 0) // F_GETFL
+    if flags < 0 || forward_fcntl(fd, 4, flags | 4) < 0 || // F_SETFL, O_NONBLOCK
+        forward_fcntl(fd, 2, 1) < 0 || // F_SETFD, FD_CLOEXEC
+        unsafe { setsockopt(fd, 0xffff, 0x1022, enabled.as_mut_ptr(), 4) } < 0 { // SOL_SOCKET, SO_NOSIGPIPE
+        let mut stream = TcpStream { fd: fd as i64 }
+        stream.close()
+        return None
+    }
+    return connect_unix(fd, path, true)
+}
+
+@cfg(target_os: "windows")
+fn connect_forward_socket(_path: String) -> Option[TcpStream] { return None }
+
+@io
+fn connect_unix(fd: i32, path: String, darwin: bool) -> Option[TcpStream] {
+    if fd < 0 { return None }
+    // TcpStream's fd-based I/O and line framing also work with AF_UNIX.
+    let mut stream = TcpStream { fd: fd as i64 }
+    let mut connected = false
+    defer { if !connected { stream.close() } }
+    let address = Bytes.new() catch { return None }
+    defer address.destroy()
+    let length = path.len() + 3 // two-byte sockaddr_un header and final NUL
+    if length > 106 { return None }
+    address.push_byte(if darwin { builtin.truncate[u8](length) } else { 1 }) catch { return None }
+    address.push_byte(if darwin { 1 } else { 0 }) catch { return None }
+    address.append_str(path) catch { return None }
+    address.push_byte(0) catch { return None }
+    if unsafe { connect(fd, address.as_mut_ptr(), builtin.truncate[u32](length)) } != 0 { return None }
+    connected = true
+    return Some(stream)
 }
 
 // Keep the fields used by the adapter strict and tolerate upstream extensions.
@@ -131,6 +226,7 @@ fn same_run(a: RemoteIdentity, b: RemoteIdentity) -> bool {
 
 struct Pane {
     session: RemoteSession,
+    pane_id: String,
     state: String,
     attached: bool = false,
 }
@@ -147,8 +243,8 @@ fn pane_from_json(raw: String, host: HostId) -> Result[Pane, JsonDecodeErr] {
         else if status == "blocked" { "Blocked" }
         else if status == "done" { "Completed" }
         else { "Unknown" }
-    // Herdr pane IDs already include the workspace. Its terminal ID
-    // identifies the server-owned terminal across client reconnects.
+    // The initial public pane ID anchors the J01 session. Herdr keeps the
+    // terminal ID when a move changes the public pane ID.
     return Ok(Pane {
         session: RemoteSession {
             identity: RemoteIdentity {
@@ -159,6 +255,7 @@ fn pane_from_json(raw: String, host: HostId) -> Result[Pane, JsonDecodeErr] {
             },
             display_name: if label == "" { pane } else { label },
         },
+        pane_id: pane,
         state: state,
     })
 }
@@ -169,7 +266,7 @@ fn snapshot_panes(snapshot: String, host: HostId, panes: Vec[Pane]) -> Result[vo
     while try cursor.next_array_elem() {
         let pane = try pane_from_json(try cursor.read_raw_value(), host)
         for other in panes {
-            if other.session.identity.session_id.value == pane.session.identity.session_id.value ||
+            if other.pane_id == pane.pane_id ||
                 other.session.identity.run_id.value == pane.session.identity.run_id.value {
                 return Err(JsonDecodeErr.InvalidSyntax)
             }
@@ -195,7 +292,7 @@ fn subscription(panes: Vec[Pane]) -> String {
     for pane in panes {
         json.begin_object()
         json.field_str("type", "pane.agent_status_changed")
-        json.field_str("pane_id", pane.session.identity.session_id.value)
+        json.field_str("pane_id", pane.pane_id)
         json.end_object()
     }
     json.end_array()
@@ -276,11 +373,11 @@ impl HerdrAdapter {
         defer panes.destroy()
         let error = self.fetch_snapshot(generation, panes)
         if error != ProviderError.Ok { return self.lose_stream(generation, error) }
-        return self.subscribe(generation, panes)
+        return self.subscribe(generation, panes, false)
     }
 
     @io
-    fn subscribe(self, generation: u64, known: Vec[Pane]) -> ProviderError {
+    fn subscribe(self, generation: u64, known: Vec[Pane], live: bool) -> ProviderError {
         let Some(ack) = self.ssh.exchange(generation, subscription(known), true) else {
             return self.lose_stream(generation, ProviderError.Disconnected)
         }
@@ -292,10 +389,17 @@ impl HerdrAdapter {
         defer next.destroy()
         let error = self.fetch_snapshot(generation, next)
         if error != ProviderError.Ok { return self.lose_stream(generation, error) }
-        if !same_panes(known, next) {
+        if !same_bindings(known, next) {
             return self.lose_stream(generation, ProviderError.Disconnected)
         }
-        return self.reconcile(generation, next, false)
+        if live {
+            // Both snapshots were verified. Preserve changes seen before the
+            // ack even when a subsequent change is in the post-ack snapshot.
+            self.rebind_pending(generation, next)
+            let error = self.reconcile(generation, known, true)
+            if error != ProviderError.Ok { return error }
+        }
+        return self.reconcile(generation, next, live)
     }
 
     @io
@@ -324,9 +428,10 @@ impl HerdrAdapter {
         while i < next.len() {
             let mut pane = next[i]
             i += 1
-            let index = self.index(pane.session.identity)
+            let index = terminal_index(self.panes, pane.session.identity.run_id)
             if index < 0 { continue }
             let old = self.panes[index]
+            pane.session.identity = old.session.identity
             pane.attached = old.attached
             next.index_set(i - 1, pane)
             if !old.attached || !live || old.state == pane.state { continue }
@@ -371,16 +476,35 @@ impl HerdrAdapter {
         defer next.destroy()
         let refreshed = self.fetch_snapshot(generation, next)
         if refreshed != ProviderError.Ok { return self.lose_stream(generation, refreshed) }
-        if !same_panes(self.panes, next) {
-            // Membership changed. Rebind the per-pane subscriptions and use
-            // their post-ack snapshot as the baseline for the new generation.
-            let _ = self.lose_stream(generation, ProviderError.Disconnected)
-            return self.subscribe(generation + 1, next)
+        if !same_bindings(self.panes, next) {
+            // A move or membership change needs new subscriptions. If the
+            // rebind fails, lose_stream drops the queue and reports the gap.
+            self.ssh.cancel_events(generation)
+            return self.subscribe(generation + 1, next, true)
         }
         return self.reconcile(generation, next, true)
     }
 
-    fn index(self, id: RemoteIdentity) -> i64 { return index_of(self.panes, id) }
+    fn index(self, id: RemoteIdentity) -> i64 {
+        let index = terminal_index(self.panes, id.run_id)
+        if index < 0 || !same_run(self.panes[index].session.identity, id) { return -1 }
+        return index
+    }
+
+    fn rebind_pending(self, generation: u64, next: Vec[Pane]) -> void {
+        let mut pending = self.pending
+        let mut i = 0
+        while i < pending.len() {
+            let mut event = pending[i]
+            if terminal_index(next, event.identity.run_id) < 0 {
+                let _ = pending.remove(i)
+            } else {
+                event.position.generation = generation
+                pending.index_set(i, event)
+                i += 1
+            }
+        }
+    }
 
     fn scope_error(self, host: HostId, provider: ProviderId) -> ProviderError {
         if host.value == 0 || provider.value == "" { return ProviderError.InvalidIdentity }
@@ -453,18 +577,19 @@ impl HerdrAdapter {
     }
 }
 
-fn same_panes(a: Vec[Pane], b: Vec[Pane]) -> bool {
+fn same_bindings(a: Vec[Pane], b: Vec[Pane]) -> bool {
     if a.len() != b.len() { return false }
     for pane in a {
-        if index_of(b, pane.session.identity) < 0 { return false }
+        let index = terminal_index(b, pane.session.identity.run_id)
+        if index < 0 || b[index].pane_id != pane.pane_id { return false }
     }
     return true
 }
 
-fn index_of(panes: Vec[Pane], id: RemoteIdentity) -> i64 {
+fn terminal_index(panes: Vec[Pane], run: RunId) -> i64 {
     let mut i = 0
     while i < panes.len() {
-        if same_run(panes[i].session.identity, id) { return i }
+        if panes[i].session.identity.run_id.value == run.value { return i }
         i += 1
     }
     return -1

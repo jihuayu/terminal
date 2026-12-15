@@ -3,6 +3,7 @@ package tests.remote.test_herdr_adapter
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
+import std.mem.{QuotaArenaMgr}
 import std.text.{find_byte_offset}
 import x.terminal.hosts.host_catalog.{HostId}
 import x.terminal.remote.herdr_adapter.{HerdrAdapter, HerdrSshTransport, HERDR_PROVIDER_ID}
@@ -19,7 +20,11 @@ const LOST: String = "{\"id\":\"events\",\"error\":{\"code\":\"events_lost\",\"m
 const WIRE_VERSION: i64 = 42
 
 fn pane(pane_id: String, terminal_id: String, status: String) -> String {
-    return "{\"workspace_id\":\"w1\",\"pane_id\":\"" + pane_id + "\",\"terminal_id\":\"" + terminal_id +
+    return workspace_pane("w1", pane_id, terminal_id, status)
+}
+
+fn workspace_pane(workspace: String, pane_id: String, terminal_id: String, status: String) -> String {
+    return "{\"workspace_id\":\"" + workspace + "\",\"pane_id\":\"" + pane_id + "\",\"terminal_id\":\"" + terminal_id +
         "\",\"agent_status\":\"" + status + "\",\"label\":\"Build\"}"
 }
 
@@ -305,4 +310,107 @@ fn filters_replaced_panes() -> void {
     replay.refresh(DONE, pane("w1:p1", "term_b", "done"))
     assert(adapter.read_event(generation) == ProviderError.Ok)
     expect_state(api.observe(protocol, replacement), replacement, generation, "Completed")
+}
+
+// Isolate the extra snapshot replays from the test runner's shared arena.
+fn with_replay_memory(run: fn() -> void) -> void {
+    let arena = QuotaArenaMgr.new(256 * 1024)
+    defer { unsafe { arena.destroy() } }
+    with (mem: arena) { run() }
+}
+
+@test("cross-workspace moves keep the attached identity and rebind to the new pane ID")
+fn preserves_identity_on_move() -> void {
+    with_replay_memory(|| {
+        let replay = Replay.create()
+        defer replay.destroy()
+        let adapter = HerdrAdapter.create(HostId { value: 17 }, WIRE_VERSION, replay.transport())
+        defer adapter.destroy()
+        let id = identity("w1:p1", "term_a")
+        replay.bootstrap(pane("w1:p1", "term_a", "working"))
+        assert(adapter.connect() == ProviderError.Ok)
+        let old = adapter.generation()
+        let api = adapter.protocol()
+        let protocol = agreed(adapter)
+        assert(api.attach(protocol, id) == ProviderError.Ok)
+
+        let moved = workspace_pane("w2", "w2:p3", "term_a", "blocked")
+        let replacement = pane("w1:p1", "term_b", "working")
+        replay.refresh("{\"event\":\"pane.moved\"}", moved + "," + replacement)
+        replay.replies.push(Some(snapshot(WIRE_VERSION, moved + "," + replacement)))
+        assert(adapter.read_event(old) == ProviderError.Ok)
+        let rebound = adapter.generation()
+        assert(rebound > old && replay.closed[0] == old)
+        assert(find_byte_offset(replay.subscriptions[1], "\"w2:p3\"", 0) != None)
+        assert(adapter.read_event(old) == ProviderError.InvalidCursor)
+        assert(api.attach(protocol, identity("w2:p3", "term_a")) == ProviderError.NotFound)
+        expect_state(api.observe(protocol, id), id, rebound, "Blocked")
+        let listing = api.list(protocol, id.host_id, id.provider_id)
+        let Some(sessions) = listing.sessions else { assert(false); return }
+        defer sessions.destroy()
+        assert(sessions.len() == 2)
+        assert(sessions[0].identity.session_id.value == id.session_id.value)
+        assert(sessions[0].identity.run_id.value == id.run_id.value)
+        assert(sessions[1].identity.run_id.value == "term_b")
+
+        adapter.cancel(rebound)
+        replay.bootstrap(moved)
+        assert(adapter.connect() == ProviderError.Ok)
+        let recovered = adapter.generation()
+        assert(count(api.observe(protocol, id)) == 0)
+        replay.refresh(UPDATED, workspace_pane("w2", "w2:p3", "term_a", "working"))
+        assert(adapter.read_event(recovered) == ProviderError.Ok)
+        expect_state(api.observe(protocol, id), id, recovered, "Working")
+        assert(api.detach(protocol, id) == ProviderError.Ok)
+    })
+}
+
+@test("pane churn preserves queued observations and state changes across the subscription ack")
+fn preserves_live_changes_on_rebind() -> void {
+    with_replay_memory(|| {
+        let replay = Replay.create()
+        defer replay.destroy()
+        let adapter = HerdrAdapter.create(HostId { value: 17 }, WIRE_VERSION, replay.transport())
+        defer adapter.destroy()
+        let id = identity("w1:p1", "term_a")
+        let working = pane("w1:p1", "term_a", "working")
+        replay.bootstrap(working)
+        assert(adapter.connect() == ProviderError.Ok)
+        let old = adapter.generation()
+        let api = adapter.protocol()
+        let protocol = agreed(adapter)
+        assert(api.attach(protocol, id) == ProviderError.Ok)
+        replay.refresh(UPDATED, pane("w1:p1", "term_a", "blocked"))
+        assert(adapter.read_event(old) == ProviderError.Ok)
+
+        let added = "," + pane("w1:p2", "term_b", "idle")
+        replay.refresh("{\"event\":\"pane.created\"}", pane("w1:p1", "term_a", "done") + added)
+        replay.replies.push(Some(snapshot(WIRE_VERSION, working + added)))
+        assert(adapter.read_event(old) == ProviderError.Ok)
+        let rebound = adapter.generation()
+        assert(rebound > old && replay.closed[0] == old)
+        let observed = api.observe(protocol, id)
+        assert(observed.error == ProviderError.Ok)
+        let Some(events) = observed.events else { assert(false); return }
+        defer events.destroy()
+        assert(events.len() == 3)
+        assert(events[0].payload == "Blocked" && events[1].payload == "Completed" && events[2].payload == "Working")
+        for event in events {
+            assert(event.position.generation == rebound && event.kind == ProviderEventKind.StateChanged)
+            assert(event.identity.session_id.value == id.session_id.value && event.identity.run_id.value == id.run_id.value)
+        }
+        assert(events[0].position.cursor != events[1].position.cursor && events[1].position.cursor != events[2].position.cursor)
+        assert(count(api.observe(protocol, id)) == 0)
+
+        // If rebinding itself loses the stream, the pre-ack completion is discarded.
+        let done = pane("w1:p1", "term_a", "done")
+        replay.refresh("{\"event\":\"pane.closed\"}", done)
+        replay.replies.push(None)
+        assert(adapter.read_event(rebound) == ProviderError.Disconnected)
+        let offline = api.observe(protocol, id)
+        assert(offline.error == ProviderError.Disconnected && offline.events == None)
+        replay.bootstrap(done)
+        assert(adapter.connect() == ProviderError.Ok)
+        assert(count(api.observe(protocol, id)) == 0)
+    })
 }
