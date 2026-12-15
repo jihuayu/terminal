@@ -1,0 +1,293 @@
+package tests.editor.test_git_diff_service
+
+import std.collections.{Vec}
+import x.terminal.editor.git_diff_service.{
+    GitChangeKind, GitDiffError, GitDiffFileStat, GitDiffHunk, GitDiffLine,
+    GitDiffLineKind, GitDiffOperations, GitDiffPageRequest, GitDiffRepository, GitDiffSelection,
+    GitDiffService, GitDiffSide, GitDiffSnapshot, GitDiffVersion, GitFileContentKind,
+    GitHunkId, GitInlineSpan, GitSideBySidePosition, GitUnifiedPosition,
+}
+
+const PATH: String = "src/renamed.txt"
+const BASE: GitDiffVersion = GitDiffVersion { token: "base" }
+const EDITED: GitDiffVersion = GitDiffVersion { token: "edited" }
+const STAGED: GitDiffVersion = GitDiffVersion { token: "staged" }
+
+struct RepositoryState {
+    version: GitDiffVersion = BASE,
+    operations: Option[GitDiffOperations] = None,
+    reads: i64 = 0,
+    stage_checks: i64 = 0,
+    index_writes: i64 = 0,
+    drift_on_stage: bool = false,
+    cancel_on_scan: Option[u64] = None,
+    cancel_on_second: bool = false,
+    fail_on_second: bool = false,
+    active_read: Option[u64] = None,
+    releases: i64 = 0,
+}
+
+fn line(kind: GitDiffLineKind, text: String, old_number: Option[u64], new_number: Option[u64]) -> GitDiffLine {
+    let spans = Vec[GitInlineSpan].new()
+    if text == "café" { spans.push(GitInlineSpan { start: 3, end: 5 }) }
+    return GitDiffLine { kind: kind, text: text, old_line: old_number, new_line: new_number, spans: spans }
+}
+
+fn hunk(version: GitDiffVersion, index: i64) -> GitDiffHunk {
+    let lines = Vec[GitDiffLine].new()
+    if index == 0 {
+        lines.push(line(.Context, "keep", Some(1), Some(1)))
+        lines.push(line(.Deletion, "old", Some(2), None))
+        lines.push(line(.Deletion, "extra", Some(3), None))
+        lines.push(line(.Addition, "café", None, Some(2)))
+        lines.push(line(.Context, "tail", Some(4), Some(3)))
+        lines.push(line(.Addition, "append", None, Some(4)))
+        return GitDiffHunk { id: GitHunkId { value: version.token + ":first" }, old_start: 1, old_count: 4, new_start: 1, new_count: 4, lines: lines }
+    }
+    lines.push(line(.Deletion, "drop", Some(9), None))
+    lines.push(line(.Context, "keep", Some(10), Some(9)))
+    lines.push(line(.Addition, "one", None, Some(10)))
+    lines.push(line(.Addition, "two", None, Some(11)))
+    return GitDiffHunk { id: GitHunkId { value: version.token + ":second" }, old_start: 9, old_count: 2, new_start: 9, new_count: 3, lines: lines }
+}
+
+fn fixture() -> (GitDiffService, GitDiffOperations, Vec[RepositoryState]) {
+    let mut state = Vec[RepositoryState].new()
+    state.push(RepositoryState {})
+    let service = GitDiffService.with_repository(GitDiffRepository {
+        cursor_namespace: "fixture",
+        scan: move || {
+            let current = state[0]
+            if let Some(id) = current.cancel_on_scan {
+                let operations = current.operations ?? { return Err(GitDiffError.IoFailure) }
+                operations.cancel_generation(id)
+            }
+            let files = Vec[GitDiffFileStat].new()
+            files.push(GitDiffFileStat { path: "src" })
+            files.push(GitDiffFileStat { path: PATH, parent: Some(0), change: Some(.Renamed), previous_path: Some("src/old.txt"), byte_length: 64, hunk_count: 2 })
+            files.push(GitDiffFileStat { path: "image.bin", change: Some(.Modified), binary: true, byte_length: 16 })
+            files.push(GitDiffFileStat { path: "new.txt", change: Some(.Untracked), byte_length: 8 })
+            files.push(GitDiffFileStat { path: "huge.txt", change: Some(.Untracked), byte_length: 65 })
+            return Ok(GitDiffSnapshot { version: current.version, files: files })
+        },
+        read_hunk: move |version: GitDiffVersion, path: String, index: i64, generation: Option[u64]| {
+            let mut current = state[0]
+            assert(path == PATH && index >= 0 && index < 2)
+            if current.version != version { return Err(GitDiffError.VersionChanged) }
+            current.reads += 1
+            state.index_set(0, current)
+            if index == 1 && current.fail_on_second { return Err(GitDiffError.IoFailure) }
+            if index == 1 && current.cancel_on_second && generation != None {
+                current.active_read = generation
+                state.index_set(0, current)
+                let operations = current.operations ?? { return Err(GitDiffError.IoFailure) }
+                let id = generation ?? { return Err(GitDiffError.IoFailure) }
+                operations.cancel_generation(id)
+                // Returning late simulates a completion that crossed cancellation.
+                assert(state[0].active_read == None && state[0].releases == 1)
+            }
+            return Ok(hunk(version, index))
+        },
+        compare_and_stage: move |selection: GitDiffSelection| {
+            let mut current = state[0]
+            current.stage_checks += 1
+            if current.drift_on_stage { current.version = EDITED }
+            state.index_set(0, current)
+            if current.version != selection.version { return Err(GitDiffError.VersionChanged) }
+            current.index_writes += 1
+            current.version = STAGED
+            state.index_set(0, current)
+            return Ok(STAGED)
+        },
+        cancel_read: move |generation: u64| {
+            let mut current = state[0]
+            assert(current.active_read == Some(generation))
+            current.active_read = None
+            current.releases += 1
+            state.index_set(0, current)
+        },
+    }, 64)
+    let operations = service.operations()
+    let mut current = state[0]
+    current.operations = Some(operations)
+    state.index_set(0, current)
+    return (service, operations, state)
+}
+
+fn page_request(generation: u64, limit: u32) -> GitDiffPageRequest {
+    return GitDiffPageRequest { path: PATH, version: BASE, generation: generation, max_hunks: limit }
+}
+
+fn expect_error[T](result: Result[T, GitDiffError], expected: GitDiffError) -> void {
+    let Err(error) = result else { assert(false); return }
+    assert(error == expected)
+}
+
+fn selection(version: GitDiffVersion, id: GitHunkId) -> GitDiffSelection {
+    return GitDiffSelection { version: version, path: PATH, hunk_id: id }
+}
+
+@test("unified and side-by-side rows round trip across hunks and blank cells")
+fn line_mapping() -> void {
+    let (service, ops, state) = fixture()
+    defer state.destroy()
+    defer service.destroy()
+    let Ok(page) = ops.load_page(page_request(1, 1)) else { assert(false); return }
+    defer page.destroy()
+    assert(page.hunks.len() == 1 && page.next_cursor != None)
+    let cells: [(Option[u64], Option[u64]); 9] = [
+        (Some(0), Some(0)), (Some(1), Some(3)), (Some(2), None),
+        (Some(4), Some(4)), (None, Some(5)), (Some(6), None),
+        (Some(7), Some(7)), (None, Some(8)), (None, Some(9)),
+    ]
+    let mut row: u64 = 0
+    for pair in cells {
+        let (old_index, new_index) = pair
+        let old_cell = GitSideBySidePosition { row: row, side: .Old }
+        let new_cell = GitSideBySidePosition { row: row, side: .New }
+        if let Some(index) = old_index {
+            let unified = GitUnifiedPosition { row: index }
+            assert(ops.side_to_unified(BASE, PATH, old_cell) == Ok(Some(unified)))
+            assert(ops.unified_to_side(BASE, PATH, unified) == Ok(old_cell))
+        } else { assert(ops.side_to_unified(BASE, PATH, old_cell) == Ok(None)) }
+        if let Some(index) = new_index {
+            let unified = GitUnifiedPosition { row: index }
+            assert(ops.side_to_unified(BASE, PATH, new_cell) == Ok(Some(unified)))
+            let canonical = if old_index == new_index { old_cell } else { new_cell }
+            assert(ops.unified_to_side(BASE, PATH, unified) == Ok(canonical))
+        } else { assert(ops.side_to_unified(BASE, PATH, new_cell) == Ok(None)) }
+        row += 1
+    }
+    expect_error(ops.unified_to_side(BASE, PATH, GitUnifiedPosition { row: 10 }), .InvalidRequest)
+}
+
+@test("staging rechecks the workspace and rejects an obsolete hunk before writing")
+fn stage_reviewed_hunk() -> void {
+    let (service, ops, mut state) = fixture()
+    defer state.destroy()
+    defer service.destroy()
+    let request = page_request(1, 1)
+    let Ok(page) = ops.load_page(request) else { assert(false); return }
+    defer page.destroy()
+    let reviewed = selection(BASE, page.hunks[0].id)
+    let mut current = state[0]
+    current.version = EDITED
+    state.index_set(0, current)
+    expect_error(ops.stage_hunk(reviewed), .VersionChanged)
+    expect_error(ops.stage_hunk(selection(EDITED, reviewed.hunk_id)), .StaleHunk)
+    assert(state[0].index_writes == 0 && state[0].stage_checks == 0)
+
+    let mut fresh_request = request
+    fresh_request.version = EDITED
+    let Ok(fresh) = ops.load_page(fresh_request) else { assert(false); return }
+    defer fresh.destroy()
+    assert(fresh.hunks[0].id != reviewed.hunk_id)
+    current = state[0]
+    current.version = BASE
+    current.drift_on_stage = true
+    state.index_set(0, current)
+    expect_error(ops.stage_hunk(reviewed), .VersionChanged)
+    assert(state[0].stage_checks == 1 && state[0].index_writes == 0)
+    current = state[0]
+    current.drift_on_stage = false
+    state.index_set(0, current)
+    assert(ops.stage_hunk(selection(EDITED, fresh.hunks[0].id)) == Ok(STAGED))
+    expect_error(ops.stage_hunk(selection(EDITED, fresh.hunks[0].id)), .VersionChanged)
+    assert(state[0].index_writes == 1)
+}
+
+@test("tree preserves rename and untracked status with independent content classification")
+fn special_files() -> void {
+    let (service, ops, state) = fixture()
+    defer state.destroy()
+    defer service.destroy()
+    let Ok(tree) = ops.change_tree() else { assert(false); return }
+    defer tree.entries.destroy()
+    assert(tree.version == BASE && tree.entries.len() == 5 && tree.entries[0].file == None)
+    let Some(renamed) = tree.entries[1].file else { assert(false); return }
+    let Some(binary) = tree.entries[2].file else { assert(false); return }
+    let Some(untracked) = tree.entries[3].file else { assert(false); return }
+    let Some(huge) = tree.entries[4].file else { assert(false); return }
+    assert(tree.entries[1].parent == Some(0) && renamed.path == PATH && renamed.previous_path == Some("src/old.txt"))
+    assert(renamed.change == .Renamed && renamed.content == .Text && renamed.byte_length == 64)
+    assert(binary.content == .Binary && untracked.change == .Untracked && untracked.content == .Text)
+    assert(huge.change == .Untracked && huge.content == .Oversized && huge.byte_length == 65)
+    let mut request = page_request(1, 1)
+    request.path = binary.path
+    expect_error(ops.load_page(request), .UnsupportedFile)
+    request.path = huge.path
+    expect_error(ops.load_page(request), .UnsupportedFile)
+    request.path = untracked.path
+    let Ok(empty) = ops.load_page(request) else { assert(false); return }
+    defer empty.destroy()
+    assert(empty.hunks.len() == 0 && empty.next_cursor == None)
+    assert(state[0].reads == 0)
+}
+
+@test("Agent snippets preserve selection and fit byte budgets at UTF-8 boundaries")
+fn agent_excerpt() -> void {
+    let (service, ops, state) = fixture()
+    defer state.destroy()
+    defer service.destroy()
+    let Ok(page) = ops.load_page(page_request(1, 1)) else { assert(false); return }
+    defer page.destroy()
+    let reviewed = selection(BASE, page.hunks[0].id)
+    assert(page.hunks[0].lines[3].spans[0] == GitInlineSpan { start: 3, end: 5 })
+    let Ok(full) = ops.agent_snippet(reviewed, 39) else { assert(false); return }
+    let Ok(short) = ops.agent_snippet(reviewed, 23) else { assert(false); return }
+    let Ok(empty) = ops.agent_snippet(reviewed, 0) else { assert(false); return }
+    assert(full.selection == reviewed && full.text == " keep\n-old\n-extra\n+café\n tail\n+append\n" && !full.truncated)
+    assert(short.selection == reviewed && short.text == " keep\n-old\n-extra\n+caf" && short.truncated)
+    assert(empty.text == "" && empty.truncated)
+    expect_error(ops.agent_snippet(selection(BASE, GitHunkId { value: "missing" }), 32), .StaleHunk)
+    assert(state[0].index_writes == 0)
+}
+
+@test("cancellation releases the pending read and rejects late completion and cursor reuse")
+fn pagination_cancellation() -> void {
+    let (service, ops, mut state) = fixture()
+    defer state.destroy()
+    defer service.destroy()
+    let Ok(first) = ops.load_page(page_request(7, 1)) else { assert(false); return }
+    defer first.destroy()
+    assert(first.generation == 7 && first.version == BASE && first.hunks.len() == 1 && first.next_cursor != None)
+    let mut next = page_request(7, 1)
+    next.cursor = first.next_cursor
+    let Ok(last) = ops.load_page(next) else { assert(false); return }
+    defer last.destroy()
+    assert(last.hunks.len() == 1 && last.hunks[0].id != first.hunks[0].id && last.next_cursor == None)
+    let mut foreign = next
+    foreign.generation = 8
+    expect_error(ops.load_page(foreign), .InvalidCursor)
+    foreign = next
+    foreign.path = "new.txt"
+    expect_error(ops.load_page(foreign), .InvalidCursor)
+    foreign = next
+    foreign.version = EDITED
+    expect_error(ops.load_page(foreign), .InvalidCursor)
+
+    let mut current = state[0]
+    current.cancel_on_scan = Some(9)
+    state.index_set(0, current)
+    let reads_before_scan = current.reads
+    expect_error(ops.load_page(page_request(9, 2)), .Cancelled)
+    assert(state[0].releases == 0 && state[0].reads == reads_before_scan)
+    current = state[0]
+    current.cancel_on_scan = None
+    current.fail_on_second = true
+    state.index_set(0, current)
+    expect_error(ops.load_page(page_request(7, 2)), .IoFailure)
+    current = state[0]
+    current.fail_on_second = false
+    current.cancel_on_second = true
+    state.index_set(0, current)
+    expect_error(ops.load_page(page_request(7, 2)), .Cancelled)
+    assert(state[0].active_read == None && state[0].releases == 1)
+    let reads = state[0].reads
+    ops.cancel_generation(7)
+    expect_error(ops.load_page(next), .StaleGeneration)
+    assert(state[0].reads == reads && state[0].releases == 1)
+    let Ok(restarted) = ops.load_page(page_request(8, 1)) else { assert(false); return }
+    defer restarted.destroy()
+    assert(restarted.hunks[0].id == first.hunks[0].id && restarted.next_cursor != first.next_cursor)
+}
