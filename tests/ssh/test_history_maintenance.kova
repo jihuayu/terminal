@@ -110,7 +110,7 @@ fn export_and_delete(dir: String, source: Bytes) -> Result[void, HistoryError] {
     assert_eq(policy.retention_ms ?? 0, 10)
 
     let expired = event(HOST, 1, 2, 89, HistoryRecordKind.Output)
-    let page = history.list_metadata(Some(expired.id), 1)?
+    let page = history.list_metadata(Some(expired.id), 1, 100)?
     defer page.records.destroy()
     assert_eq(page.records.len(), 1)
     let retained = page.records.index_get(0)
@@ -118,15 +118,15 @@ fn export_and_delete(dir: String, source: Bytes) -> Result[void, HistoryError] {
     assert_eq(retained.timestamp_ms, 90)
     let cursor = page.next_after ?? { return Err(HistoryError.InvalidRecord) }
     assert_eq(cursor.seq, retained.id.seq)
-    let last = history.list_metadata(Some(cursor), 1)?
+    let last = history.list_metadata(Some(cursor), 1, 100)?
     defer last.records.destroy()
     assert_eq(last.records.len(), 1)
     assert(last.records.index_get(0).kind == HistoryRecordKind.DisconnectGap)
     assert(last.next_after.is_none())
 
-    assert((history.read_payload(expired.id)?).is_none())
-    assert((history.read_payload(last.records.index_get(0).id)?).is_none())
-    let exported = history.read_payload(retained.id)? ?? { return Err(HistoryError.InvalidRecord) }
+    assert((history.read_payload(expired.id, 100)?).is_none())
+    assert((history.read_payload(last.records.index_get(0).id, 100)?).is_none())
+    let exported = history.read_payload(retained.id, 100)? ?? { return Err(HistoryError.InvalidRecord) }
     defer exported.destroy()
     assert(exported.eq(source))
     let mut paused = policy
@@ -156,12 +156,12 @@ fn test_maintenance_restart() -> Result[void, HistoryError] {
     let history = SshHistoryMaintenance.open(HOST, hooks, None, 100)?
     defer history.close()
     history.rebuild_index(100)?
-    let empty = history.list_metadata(None, 8)?
+    let empty = history.list_metadata(None, 8, 100)?
     defer empty.records.destroy()
     assert_eq(empty.records.len(), 0)
     assert(empty.next_after.is_none())
     let deleted = event(HOST, 1, 3, 90, HistoryRecordKind.Output)
-    assert((history.read_payload(deleted.id)?).is_none())
+    assert((history.read_payload(deleted.id, 100)?).is_none())
     assert_removed(fs, dir + "/v1-41", "1-2-3")
     assert_removed(fs, dir + "/v1-41", "1-2-4")
     let policy = history.snapshot()
@@ -207,7 +207,7 @@ fn test_maintenance_fault() -> Result[void, HistoryError] {
     assert(result.is_err())
     assert(!history.drain_one(2)?)
     assert_removed(fs, host_dir, "1-2-2")
-    assert((history.read_payload(saved.id)?).is_none())
+    assert((history.read_payload(saved.id, 2)?).is_none())
 
     // Producer preparation and the bounded handoff still work with broken storage.
     let live = event(HOST, generation, 3, 3, HistoryRecordKind.Output)
@@ -219,8 +219,107 @@ fn test_maintenance_fault() -> Result[void, HistoryError] {
     history.rebuild_index(3)?
     assert_removed(fs, host_dir, "1-2-1")
     assert_removed(fs, host_dir, "1-2-3")
-    let empty = history.list_metadata(None, 8)?
+    let empty = history.list_metadata(None, 8, 3)?
     defer empty.records.destroy()
     assert_eq(empty.records.len(), 0)
+    return Ok(void)
+}
+
+@io
+@test("SSH history reads expire records while maintenance stays open")
+fn test_live_read_expiry() -> Result[void, HistoryError] {
+    let fs = OsFs.open(".") catch { return Err(HistoryError.StorageUnavailable) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(HistoryError.StorageUnavailable) }
+    defer cleanup(fs, dir)
+    let store = SshHistoryStorage.open(dir)?
+    defer store.close()
+    let mut history = SshHistoryMaintenance.open(HOST, store.hooks(), None, 91)?
+    defer history.close()
+    history.set_policy(HostHistoryPolicy { tier: HistoryPrivacyTier.FullOutput, retention_ms: Some(10) }, 91)?
+    let body = Bytes.from_str("session output") catch { return Err(HistoryError.StorageUnavailable) }
+    defer body.destroy()
+    let generation = history.reserve_generation()?
+    let producer = SshHistoryPolicy.new(HOST, history.snapshot())
+    let older = event(HOST, generation, 1, 90, HistoryRecordKind.Output)
+    let newer = event(HOST, generation, 2, 91, HistoryRecordKind.Output)
+    assert(history.accept_pending(prepare(producer, older, body)?))
+    assert(history.accept_pending(prepare(producer, newer, body)?))
+    assert(history.drain_one(91)?)
+    assert(history.drain_one(91)?)
+
+    let page = history.list_metadata(None, 8, 101)?
+    defer page.records.destroy()
+    assert_eq(page.records.len(), 1)
+    assert_eq(page.records.index_get(0).id.seq, newer.id.seq)
+    let host_dir = dir + "/v1-41"
+    assert_removed(fs, host_dir, "1-2-1")
+    let retained = history.read_payload(newer.id, 101)? ?? { return Err(HistoryError.InvalidRecord) }
+    defer retained.destroy()
+    assert(retained.eq(body))
+
+    // Export is the first read after the second record expires.
+    assert((history.read_payload(newer.id, 102)?).is_none())
+    assert_removed(fs, host_dir, "1-2-2")
+    return Ok(void)
+}
+
+@io
+@test("SSH history retention edits preserve a failed pause until explicit resume")
+fn test_retention_after_failed_pause() -> Result[void, HistoryError] {
+    let fs = OsFs.open(".") catch { return Err(HistoryError.StorageUnavailable) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(HistoryError.StorageUnavailable) }
+    defer cleanup(fs, dir)
+    let store = SshHistoryStorage.open(dir)?
+    defer store.close()
+    let hooks = store.hooks()
+    let mut history = SshHistoryMaintenance.open(HOST, hooks, None, 1)?
+    defer history.close()
+    let active = HostHistoryPolicy { tier: HistoryPrivacyTier.FullOutput }
+    history.set_policy(active, 1)?
+    let generation = history.reserve_generation()?
+    let body = Bytes.from_str("session output") catch { return Err(HistoryError.StorageUnavailable) }
+    defer body.destroy()
+    let producer = SshHistoryPolicy.new(HOST, history.snapshot())
+    let queued = event(HOST, generation, 1, 1, HistoryRecordKind.Output)
+    assert(history.accept_pending(prepare(producer, queued, body)?))
+
+    // A directory in place of the state file makes the save fail before writing.
+    let host_dir = dir + "/v1-41"
+    let state = host_dir + "/state"
+    let saved = fs.read_bytes(state, 64) catch { return Err(HistoryError.StorageUnavailable) }
+    defer saved.destroy()
+    fs.remove(state) catch { return Err(HistoryError.StorageUnavailable) }
+    fs.mkdir_all(state) catch { return Err(HistoryError.StorageUnavailable) }
+    let mut paused = active
+    paused.paused = true
+    assert(history.set_policy(paused, 2).is_err())
+    fs.remove(state) catch { return Err(HistoryError.StorageUnavailable) }
+    fs.write_bytes_atomic(state, saved) catch { return Err(HistoryError.StorageUnavailable) }
+    assert(!(hooks.load_policy(hooks.context, HOST)?).paused)
+
+    history.set_retention(Some(10), 2)?
+    history.set_retention(Some(20), 2)?
+    let effective = history.snapshot()
+    assert(effective.tier == HistoryPrivacyTier.FullOutput)
+    assert(effective.paused)
+    assert_eq(effective.retention_ms ?? 0, 20)
+    assert((hooks.load_policy(hooks.context, HOST)?).paused)
+    let live = event(HOST, generation, 2, 2, HistoryRecordKind.Output)
+    assert(!history.accept_pending(prepare(producer, live, body)?))
+    assert(!history.drain_one(2)?)
+    assert_removed(fs, host_dir, "1-2-1")
+    assert_removed(fs, host_dir, "1-2-2")
+
+    let mut resumed = effective
+    resumed.paused = false
+    history.set_policy(resumed, 2)?
+    let resumed_producer = SshHistoryPolicy.new(HOST, history.snapshot())
+    assert(history.accept_pending(prepare(resumed_producer, live, body)?))
+    assert(history.drain_one(2)?)
+    let exported = history.read_payload(live.id, 2)? ?? { return Err(HistoryError.InvalidRecord) }
+    defer exported.destroy()
+    assert(exported.eq(body))
     return Ok(void)
 }
