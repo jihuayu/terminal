@@ -1,0 +1,410 @@
+//! Rex adapter for an already configured connection. The transport supplies
+//! decoded Rex replies and owns authentication, framing and connection lifetime.
+package x.terminal.remote.rex_adapter
+
+import std.collections.{HashSet, Vec}
+import x.terminal.hosts.host_catalog.{HostId}
+import x.terminal.remote.provider_protocol.{
+    ProviderId, RemoteIdentity, EventPosition, ProviderError, ListResult, EventsResult,
+    ProviderOperations, ProviderProtocol, ProtocolOffer, NegotiatedProtocol,
+    negotiate, has_capability, CAP_LIST, CAP_ATTACH, CAP_DETACH, CAP_OBSERVE,
+    CAP_CATCHUP, CAP_KNOWN,
+}
+
+pub const REX_CONTROL_V1: u32 = 1
+// Adapter feature bit, outside the J01 mask. Set it only for a negotiated
+// structured data source. Rex control/terminal v1 alone does not provide Chat.
+pub const REX_CAP_STRUCTURED_CHAT: u32 = 32
+
+pub struct RexOffer {
+    // Control subprotocol version, independent of server.version's API revision.
+    pub version: u32 = 0,
+    // The transport derives these bits from the available methods and streams.
+    pub capabilities: u32 = 0,
+}
+
+pub fn rex_version_capabilities(version: u32) -> u32 {
+    if version == REX_CONTROL_V1 { return CAP_KNOWN | REX_CAP_STRUCTURED_CHAT }
+    return 0
+}
+
+pub enum RexView {
+    TerminalView,
+    Chat,
+}
+
+pub struct RexAttachment {
+    pub error: ProviderError = ProviderError.NotImplemented,
+    pub identity: RemoteIdentity = RemoteIdentity {},
+    pub epoch: u64 = 0,
+    pub view: RexView = RexView.TerminalView,
+    // The stream's initial position. Its cursor may be empty until output
+    // arrives, but its generation must describe the attached run.
+    pub position: EventPosition = EventPosition {},
+}
+
+pub enum RexReadKind {
+    Observe,
+    Catchup,
+    Reconnect,
+}
+
+pub struct RexReadRequest {
+    pub kind: RexReadKind = RexReadKind.Observe,
+    pub identity: RemoteIdentity = RemoteIdentity {},
+    // Local cancellation token, independent of the provider's generation.
+    pub epoch: u64 = 0,
+    pub view: RexView = RexView.TerminalView,
+    pub after: EventPosition = EventPosition {},
+}
+
+pub struct RexBatch {
+    pub result: EventsResult = EventsResult {},
+    pub identity: RemoteIdentity = RemoteIdentity {},
+    pub epoch: u64 = 0,
+    pub generation: u64 = 0,
+    pub view: RexView = RexView.TerminalView,
+}
+
+// Operations run serially on the adapter owner's lane. Queue replies with the
+// epoch of the original request. The context must outlive the adapter.
+// list, attach and detach map to Rex session.list, session.attach and
+// session.detach. attach verifies the run and opens the selected data stream.
+// Only an independently validated structured stream may reply with Chat.
+// read returns one bounded, ordered batch strictly after request.after. For
+// reconnect it verifies the negotiated protocol and reopens the same run,
+// resumes the selected stream, and leaves subsequent observes at the returned
+// position. Rex terminal v1 uses its reconnect token and byte position.
+// Catchup leaves the live stream alone. Report HistoryUnavailable when there
+// is no replay instead of manufacturing events from a terminal snapshot.
+// cancel closes epoch-scoped local resources and drops queued replies. When
+// keep_cursor is false it also forgets resume state for the named run.
+pub struct RexTransport {
+    pub context: usize = 0,
+    pub list: Option[fn(usize, HostId, ProviderId) -> ListResult] = None,
+    pub attach: Option[fn(usize, RemoteIdentity, u64, bool) -> RexAttachment] = None,
+    pub detach: Option[fn(usize, RemoteIdentity, u64) -> ProviderError] = None,
+    pub read: Option[fn(usize, RexReadRequest) -> RexBatch] = None,
+    pub cancel: Option[fn(usize, RemoteIdentity, u64, bool) -> void] = None,
+}
+
+enum AttachmentPhase {
+    Idle,
+    Attached,
+    Interrupted,
+}
+
+struct AttachmentState {
+    phase: AttachmentPhase = AttachmentPhase.Idle,
+    epoch: u64 = 0,
+    identity: RemoteIdentity = RemoteIdentity {},
+    view: RexView = RexView.TerminalView,
+    position: EventPosition = EventPosition {},
+}
+
+fn same_identity(left: RemoteIdentity, right: RemoteIdentity) -> bool {
+    return left.host_id.value == right.host_id.value &&
+        left.provider_id.value == right.provider_id.value &&
+        left.session_id.value == right.session_id.value &&
+        left.run_id.value == right.run_id.value
+}
+
+fn discard_events(result: EventsResult, error: ProviderError) -> EventsResult {
+    if let Some(events) = result.events { events.destroy() }
+    return EventsResult { error: error }
+}
+
+fn discard_sessions(result: ListResult, error: ProviderError) -> ListResult {
+    if let Some(sessions) = result.sessions { sessions.destroy() }
+    return ListResult { error: error }
+}
+
+// An adapter owns one attachment on a configured host/provider connection.
+// Create another instance with its own transport context for a parallel
+// attachment. Discard J01 operation tables before destroying the adapter.
+pub struct RexAdapter {
+    host: HostId,
+    provider: ProviderId,
+    transport: RexTransport,
+    service_error: ProviderError,
+    agreed: NegotiatedProtocol,
+    structured_chat: bool,
+    state: Vec[AttachmentState],
+}
+
+impl RexAdapter {
+    // None represents a missing service. Discovery and setup belong to the
+    // caller. Construction performs no transport calls.
+    pub fn create(host: HostId, provider: ProviderId, offer: Option[RexOffer], transport: RexTransport) -> RexAdapter {
+        let mut service_error = ProviderError.Disconnected
+        let mut agreed = NegotiatedProtocol {}
+        let mut structured_chat = false
+        if let Some(remote) = offer {
+            let supported = rex_version_capabilities(remote.version)
+            service_error = ProviderError.ProtocolMismatch
+            if supported != 0 {
+                service_error = ProviderError.Ok
+                let mut available = supported & remote.capabilities
+                if let None = transport.list { available = available & ~CAP_LIST }
+                if let None = transport.attach { available = available & ~CAP_ATTACH }
+                if (available & CAP_ATTACH) == 0 { available = available & CAP_LIST }
+                if let None = transport.detach { available = available & ~CAP_DETACH }
+                if let None = transport.read { available = available & ~(CAP_OBSERVE | CAP_CATCHUP) }
+                agreed = negotiate(ProtocolOffer { capabilities: CAP_KNOWN }, ProtocolOffer { capabilities: available })
+                structured_chat = (available & REX_CAP_STRUCTURED_CHAT) != 0 && has_capability(agreed, CAP_OBSERVE)
+            }
+        }
+        let state = Vec[AttachmentState].new()
+        state.push(AttachmentState {})
+        return RexAdapter {
+            host: host, provider: provider, transport: transport, service_error: service_error,
+            agreed: agreed, structured_chat: structured_chat, state: state,
+        }
+    }
+
+    pub fn status(self) -> ProviderError { return self.service_error }
+
+    pub fn negotiated(self) -> NegotiatedProtocol { return self.agreed }
+
+    pub fn view(self) -> RexView {
+        let current = self.state[0]
+        if current.phase == AttachmentPhase.Attached { return current.view }
+        return RexView.TerminalView
+    }
+
+    pub fn position(self) -> EventPosition { return self.state[0].position }
+
+    fn capability_error(self, capability: u32) -> ProviderError {
+        if self.service_error != ProviderError.Ok { return self.service_error }
+        if !has_capability(self.agreed, capability) { return ProviderError.UnsupportedCapability }
+        return ProviderError.Ok
+    }
+
+    fn valid_scope(self, host: HostId, provider: ProviderId) -> bool {
+        return host.value != 0 && provider.value != "" &&
+            host.value == self.host.value && provider.value == self.provider.value
+    }
+
+    fn valid_identity(self, identity: RemoteIdentity) -> bool {
+        return self.valid_scope(identity.host_id, identity.provider_id) &&
+            identity.session_id.value != "" && identity.run_id.value != ""
+    }
+
+    fn set_state(self, current: AttachmentState) -> void {
+        let mut state = self.state
+        state.index_set(0, current)
+    }
+
+    @io
+    fn release_epoch(self, identity: RemoteIdentity, epoch: u64, keep_cursor: bool) -> void {
+        if let Some(cancel) = self.transport.cancel { cancel(self.transport.context, identity, epoch, keep_cursor) }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        self.cancel()
+        let state = self.state
+        state.destroy()
+    }
+
+    // Keep the last accepted cursor for this run across a connection loss.
+    @io
+    pub fn interrupt(self) -> void {
+        let mut current = self.state[0]
+        if current.phase != AttachmentPhase.Attached { return }
+        let epoch = current.epoch
+        current.epoch += 1
+        current.phase = AttachmentPhase.Interrupted
+        self.set_state(current)
+        self.release_epoch(current.identity, epoch, true)
+    }
+
+    // Cancel the local attachment, including any ability to resume it.
+    @io
+    pub fn cancel(self) -> void {
+        let current = self.state[0]
+        if current.phase == AttachmentPhase.Idle { return }
+        self.set_state(AttachmentState { epoch: current.epoch + 1 })
+        self.release_epoch(current.identity, current.epoch, false)
+    }
+
+    @io
+    pub fn list(self, host: HostId, provider: ProviderId) -> ListResult {
+        let error = self.capability_error(CAP_LIST)
+        if error != ProviderError.Ok { return ListResult { error: error } }
+        if !self.valid_scope(host, provider) { return ListResult { error: ProviderError.InvalidIdentity } }
+        let Some(list) = self.transport.list else { return ListResult {} }
+        let result = list(self.transport.context, host, provider)
+        if result.error != ProviderError.Ok { return discard_sessions(result, result.error) }
+        if let Some(sessions) = result.sessions {
+            for session in sessions {
+                if !self.valid_identity(session.identity) {
+                    return discard_sessions(result, ProviderError.InvalidIdentity)
+                }
+            }
+        }
+        return result
+    }
+
+    @io
+    pub fn attach(self, identity: RemoteIdentity) -> ProviderError {
+        let error = self.capability_error(CAP_ATTACH)
+        if error != ProviderError.Ok { return error }
+        if !self.valid_identity(identity) { return ProviderError.InvalidIdentity }
+        let current = self.state[0]
+        if current.phase != AttachmentPhase.Idle {
+            if !same_identity(current.identity, identity) { return ProviderError.InternalError }
+            if current.phase == AttachmentPhase.Attached { return ProviderError.Ok }
+            return ProviderError.Disconnected
+        }
+        let Some(attach) = self.transport.attach else { return ProviderError.NotImplemented }
+        let epoch = current.epoch + 1
+        let reply = attach(self.transport.context, identity, epoch, self.structured_chat)
+        let mut error = reply.error
+        if error == ProviderError.Ok {
+            if reply.epoch != epoch { error = ProviderError.Disconnected }
+            else if !same_identity(reply.identity, identity) { error = ProviderError.InvalidIdentity }
+            else if reply.view == RexView.Chat && !self.structured_chat { error = ProviderError.ProtocolMismatch }
+        }
+        if error != ProviderError.Ok {
+            // Reserve the epoch even if setup failed partway.
+            self.set_state(AttachmentState { epoch: epoch })
+            self.release_epoch(identity, epoch, false)
+            return error
+        }
+        self.set_state(AttachmentState {
+            phase: AttachmentPhase.Attached, epoch: epoch, identity: identity,
+            view: reply.view, position: reply.position,
+        })
+        return ProviderError.Ok
+    }
+
+    @io
+    pub fn detach(self, identity: RemoteIdentity) -> ProviderError {
+        let error = self.capability_error(CAP_DETACH)
+        if error != ProviderError.Ok { return error }
+        if !self.valid_identity(identity) { return ProviderError.InvalidIdentity }
+        let current = self.state[0]
+        if current.phase == AttachmentPhase.Idle { return ProviderError.Ok }
+        if !same_identity(current.identity, identity) { return ProviderError.NotFound }
+        let Some(detach) = self.transport.detach else { return ProviderError.NotImplemented }
+        if current.phase == AttachmentPhase.Interrupted {
+            self.cancel()
+            return ProviderError.Ok
+        }
+        self.set_state(AttachmentState { epoch: current.epoch + 1 })
+        let result = detach(self.transport.context, identity, current.epoch)
+        self.release_epoch(identity, current.epoch, false)
+        return result
+    }
+
+    @io
+    pub fn observe(self, identity: RemoteIdentity) -> EventsResult {
+        return self.read_events(identity, RexReadKind.Observe, self.position())
+    }
+
+    @io
+    pub fn catchup(self, identity: RemoteIdentity, after: EventPosition) -> EventsResult {
+        return self.read_events(identity, RexReadKind.Catchup, after)
+    }
+
+    @io
+    pub fn reconnect(self, identity: RemoteIdentity) -> EventsResult {
+        return self.read_events(identity, RexReadKind.Reconnect, self.position())
+    }
+
+    @io
+    fn read_events(self, identity: RemoteIdentity, kind: RexReadKind, after: EventPosition) -> EventsResult {
+        let reconnecting = kind == RexReadKind.Reconnect
+        let capability = if kind == RexReadKind.Observe { CAP_OBSERVE } else { CAP_CATCHUP }
+        let error = self.capability_error(capability)
+        if error != ProviderError.Ok { return EventsResult { error: error } }
+        if !self.valid_identity(identity) { return EventsResult { error: ProviderError.InvalidIdentity } }
+        let mut current = self.state[0]
+        if current.phase == AttachmentPhase.Idle { return EventsResult { error: ProviderError.Disconnected } }
+        if !same_identity(current.identity, identity) { return EventsResult { error: ProviderError.NotFound } }
+        if reconnecting && current.phase != AttachmentPhase.Interrupted {
+            return EventsResult { error: ProviderError.InternalError }
+        }
+        if !reconnecting && current.phase != AttachmentPhase.Attached {
+            return EventsResult { error: ProviderError.Disconnected }
+        }
+        if after.generation != current.position.generation {
+            return EventsResult { error: ProviderError.InvalidCursor }
+        }
+        if after.cursor == "" && kind != RexReadKind.Observe {
+            let error = if reconnecting { ProviderError.HistoryUnavailable } else { ProviderError.InvalidCursor }
+            return EventsResult { error: error }
+        }
+        let Some(read) = self.transport.read else { return EventsResult {} }
+        if reconnecting {
+            current.epoch += 1
+            self.set_state(current)
+        }
+        let request = RexReadRequest {
+            kind: kind, identity: identity, epoch: current.epoch, view: current.view, after: after,
+        }
+        let batch = read(self.transport.context, request)
+        let error = batch_error(batch, request)
+        if error != ProviderError.Ok {
+            // A reply from the current epoch can invalidate the run's cursor.
+            // Late replies from a canceled epoch cannot change the attachment.
+            let generation_changed = batch.result.error == ProviderError.Ok &&
+                same_identity(batch.identity, identity) && batch.generation != after.generation
+            let run_lost = batch.epoch == request.epoch &&
+                (generation_changed || batch.result.error == ProviderError.NotFound)
+            if run_lost {
+                self.cancel()
+            } else if reconnecting {
+                self.release_epoch(identity, current.epoch, true)
+            } else if batch.epoch == request.epoch &&
+                (error == ProviderError.Disconnected || error == ProviderError.ProtocolMismatch) {
+                self.interrupt()
+            }
+            return discard_events(batch.result, error)
+        }
+        if kind != RexReadKind.Catchup {
+            if let Some(events) = batch.result.events {
+                if events.len() > 0 { current.position = events[events.len() - 1].position }
+            }
+            current.phase = AttachmentPhase.Attached
+            self.set_state(current)
+        }
+        return batch.result
+    }
+
+    // Use negotiated() for the J01 operation table and view() to select the
+    // consumer of Output payloads. Reconnect is an adapter lifecycle operation.
+    pub fn protocol(self) -> ProviderProtocol {
+        let adapter = self
+        return ProviderProtocol { operations: ProviderOperations {
+            list: Some(move |ctx: usize, p: NegotiatedProtocol, host: HostId, provider: ProviderId| { return adapter.list(host, provider) }),
+            attach: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity| { return adapter.attach(id) }),
+            detach: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity| { return adapter.detach(id) }),
+            observe: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity| { return adapter.observe(id) }),
+            catchup: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity, pos: EventPosition| { return adapter.catchup(id, pos) }),
+        } }
+    }
+}
+
+fn batch_error(batch: RexBatch, request: RexReadRequest) -> ProviderError {
+    if batch.epoch != request.epoch { return ProviderError.Disconnected }
+    if batch.result.error != ProviderError.Ok { return batch.result.error }
+    if !same_identity(batch.identity, request.identity) { return ProviderError.InvalidIdentity }
+    if batch.generation != request.after.generation { return ProviderError.InvalidCursor }
+    if batch.view != request.view { return ProviderError.ProtocolMismatch }
+    if let Some(events) = batch.result.events {
+        if events.len() == 0 { return ProviderError.Ok }
+        let cursors = HashSet[String].new()
+        defer cursors.destroy()
+        for event in events {
+            if !same_identity(event.identity, request.identity) { return ProviderError.InvalidIdentity }
+            let position = event.position
+            if position.generation != request.after.generation || position.cursor == "" ||
+                position.cursor == request.after.cursor || !cursors.insert(position.cursor) {
+                return ProviderError.InvalidCursor
+            }
+        }
+    }
+    return ProviderError.Ok
+}
