@@ -21,6 +21,19 @@ const MAX_BODY_BYTES: i64 = 4194304
 const MAX_PENDING: i64 = 64
 const MAX_U64: u64 = 18446744073709551615
 
+// The pinned runtime exposes directory sync through its C ABI. OsFs exposes
+// file sync only. Keep the state write and both directory flushes on one root.
+extern "C" fn keel_fs_os_open(root: String) -> i64
+extern "C" fn keel_fs_os_destroy(fs: i64)
+extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+extern "C" fn keel_fs_os_cache_sync_parent(fs: i64, path: String) -> i64
+
+struct HistoryFilesystem {
+    fs: OsFs,
+    state_root: i64,
+}
+
 struct HostState {
     generation: u64 = 0,
     policy: HostHistoryPolicy = HostHistoryPolicy {},
@@ -150,9 +163,8 @@ fn load_state(fs: OsFs, host: HostId) -> Result[HostState, HistoryError] {
     })
 }
 
-fn save_state(fs: OsFs, host: HostId, state: HostState) -> Result[void, HistoryError] {
+fn save_state(state_root: i64, host: HostId, state: HostState) -> Result[void, HistoryError] {
     let dir = host_path(host)
-    fs.mkdir_all(dir) catch { return Err(HistoryError.StorageUnavailable) }
     let bytes = Bytes.with_capacity(19) catch { return Err(HistoryError.StorageUnavailable) }
     defer bytes.destroy()
     put_u64(bytes, state.generation)?
@@ -160,7 +172,16 @@ fn save_state(fs: OsFs, host: HostId, state: HostState) -> Result[void, HistoryE
     put_byte(bytes, if state.policy.paused { 1 } else { 0 })?
     put_byte(bytes, if state.policy.retention_ms.is_some() { 1 } else { 0 })?
     put_u64(bytes, state.policy.retention_ms ?? 0)?
-    fs.write_bytes_atomic(dir + "/state", bytes) catch { return Err(HistoryError.StorageUnavailable) }
+    let path = dir + "/state"
+    if unsafe { keel_fs_os_mkdir_all(state_root, dir) } != 0 { return Err(HistoryError.StorageUnavailable) }
+    if unsafe { keel_fs_os_write_bytes_atomic(state_root, path, bytes.runtime_handle()) } != 0 {
+        return Err(HistoryError.StorageUnavailable)
+    }
+    // The durable walk syncs the root entry for the host directory, then
+    // sync_parent flushes the host directory entry for the renamed state file.
+    if unsafe { keel_fs_os_cache_sync_parent(state_root, path) } != 0 {
+        return Err(HistoryError.StorageUnavailable)
+    }
     return Ok(void)
 }
 
@@ -218,7 +239,7 @@ fn decode_body(bytes: Bytes) -> Result[StoredHistoryBody, HistoryError] {
     }))
 }
 
-fn filesystem_layout() -> Layout { return Layout.new(sizeof[OsFs](), alignof[OsFs]()) }
+fn filesystem_layout() -> Layout { return Layout.new(sizeof[HistoryFilesystem](), alignof[HistoryFilesystem]()) }
 
 @unique
 pub struct SshHistoryStorage {
@@ -230,19 +251,27 @@ impl SshHistoryStorage {
     @io
     pub fn open(root: String) -> Result[SshHistoryStorage, HistoryError] {
         let fs = OsFs.open(root) catch { return Err(HistoryError.StorageUnavailable) }
-        let mut allocator = SystemAllocator.new()
-        let address = allocator.alloc(filesystem_layout()) catch {
+        let state_root = unsafe { keel_fs_os_open(root) }
+        if state_root == 0 {
             fs.destroy()
             return Err(HistoryError.StorageUnavailable)
         }
-        unsafe { ptr_store[OsFs](address, 0, fs) }
+        let mut allocator = SystemAllocator.new()
+        let address = allocator.alloc(filesystem_layout()) catch {
+            unsafe { keel_fs_os_destroy(state_root) }
+            fs.destroy()
+            return Err(HistoryError.StorageUnavailable)
+        }
+        unsafe { ptr_store[HistoryFilesystem](address, 0, HistoryFilesystem { fs: fs, state_root: state_root }) }
         return Ok(SshHistoryStorage { address: address, allocator: allocator })
     }
 
     @io
     pub fn close(move self) {
         let SshHistoryStorage { address: address, allocator: allocator } = move self
-        filesystem(builtin.lossy_to[usize](address)).destroy()
+        let backend = history_filesystem(builtin.lossy_to[usize](address))
+        unsafe { keel_fs_os_destroy(backend.state_root) }
+        backend.fs.destroy()
         let mut memory = allocator
         memory.free(address, filesystem_layout())
     }
@@ -258,9 +287,11 @@ impl SshHistoryStorage {
     }
 }
 
-fn filesystem(ctx: usize) -> OsFs {
-    return unsafe { ptr_load[OsFs](builtin.lossy_to[i64](ctx), 0) }
+fn history_filesystem(ctx: usize) -> HistoryFilesystem {
+    return unsafe { ptr_load[HistoryFilesystem](builtin.lossy_to[i64](ctx), 0) }
 }
+
+fn filesystem(ctx: usize) -> OsFs { return history_filesystem(ctx).fs }
 
 fn load_policy(ctx: usize, host: HostId) -> Result[HostHistoryPolicy, HistoryError] {
     let state = load_state(filesystem(ctx), host)?
@@ -268,18 +299,18 @@ fn load_policy(ctx: usize, host: HostId) -> Result[HostHistoryPolicy, HistoryErr
 }
 
 fn save_policy(ctx: usize, host: HostId, policy: HostHistoryPolicy) -> Result[void, HistoryError] {
-    let fs = filesystem(ctx)
-    let mut state = load_state(fs, host)?
+    let backend = history_filesystem(ctx)
+    let mut state = load_state(backend.fs, host)?
     state.policy = policy
-    return save_state(fs, host, state)
+    return save_state(backend.state_root, host, state)
 }
 
 fn reserve_generation(ctx: usize, host: HostId) -> Result[u64, HistoryError] {
-    let fs = filesystem(ctx)
-    let mut state = load_state(fs, host)?
+    let backend = history_filesystem(ctx)
+    let mut state = load_state(backend.fs, host)?
     if state.generation == MAX_U64 { return Err(HistoryError.InvalidRecord) }
     state.generation += 1
-    save_state(fs, host, state)?
+    save_state(backend.state_root, host, state)?
     return Ok(state.generation)
 }
 
@@ -393,9 +424,27 @@ fn list_metadata(ctx: usize, host: HostId, after: Option[HistoryRecordId], limit
 // Unpublish first. If cleanup is interrupted, a subsequent maintenance pass
 // recognizes the orphaned body and index even when the timestamp is gone.
 fn remove_record(fs: OsFs, id: HistoryRecordId) -> Result[void, HistoryError] {
-    remove_file(fs, record_path(id, "m"))?
-    remove_file(fs, record_path(id, "b"))?
-    return remove_file(fs, record_path(id, "i"))
+    let mut failed = false
+    remove_file(fs, record_path(id, "m")) catch { failed = true }
+    remove_file(fs, record_path(id, "b")) catch { failed = true }
+    remove_file(fs, record_path(id, "i")) catch { failed = true }
+    if failed { return Err(HistoryError.StorageUnavailable) }
+    return Ok(void)
+}
+
+fn maintain_record(ctx: usize, fs: OsFs, id: HistoryRecordId, name: String, cutoff: Option[u64], deleting: bool)
+    -> Result[void, HistoryError] {
+    if deleting { return remove_record(fs, id) }
+    let metadata = read_metadata(ctx, id) catch e {
+        if e == HistoryError.InvalidRecord { return remove_record(fs, id) }
+        return Err(e)
+    } ?? { return remove_record(fs, id) }
+    if let Some(before) = cutoff {
+        if metadata.timestamp_ms < before { return remove_record(fs, id) }
+    } else if starts_with(name, "m-") {
+        fs.write_atomic(record_path(id, "i"), "") catch { return Err(HistoryError.StorageUnavailable) }
+    }
+    return Ok(void)
 }
 
 fn maintain(ctx: usize, host: HostId, cutoff: Option[u64], deleting: bool) -> Result[void, HistoryError] {
@@ -403,6 +452,7 @@ fn maintain(ctx: usize, host: HostId, cutoff: Option[u64], deleting: bool) -> Re
     let snapshot = entries(fs, host)? ?? { return Ok(void) }
     let mut dir = move snapshot
     defer dir.destroy()
+    let mut failure: Option[HistoryError] = None
     while true {
         let next = dir.next() catch { return Err(HistoryError.StorageUnavailable) }
         let entry = next ?? { break }
@@ -410,24 +460,13 @@ fn maintain(ctx: usize, host: HostId, cutoff: Option[u64], deleting: bool) -> Re
             // A killed atomic write may leave a staging file in this private
             // directory. It has no committed record or retention timestamp.
             if entry.kind == FileKind.File && entry.name != "state" {
-                remove_file(fs, host_path(host) + "/" + entry.name)?
+                remove_file(fs, host_path(host) + "/" + entry.name) catch e { failure = Some(e) }
             }
             continue
         }
-        if deleting {
-            remove_record(fs, id)?
-            continue
-        }
-        let metadata = read_metadata(ctx, id)? ?? {
-            remove_record(fs, id)?
-            continue
-        }
-        if let Some(before) = cutoff {
-            if metadata.timestamp_ms < before { remove_record(fs, id)? }
-        } else if starts_with(entry.name, "m-") {
-            fs.write_atomic(record_path(id, "i"), "") catch { return Err(HistoryError.StorageUnavailable) }
-        }
+        maintain_record(ctx, fs, id, entry.name, cutoff, deleting) catch e { failure = Some(e) }
     }
+    if let Some(error) = failure { return Err(error) }
     return Ok(void)
 }
 
