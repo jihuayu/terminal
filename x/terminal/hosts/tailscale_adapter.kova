@@ -1,0 +1,296 @@
+//! Optional host discovery via the local Tailscale CLI.
+//! The catalog owner enables the adapter, requests refreshes, and polls for
+//! completions on its own thread. Only discovery runs on the worker.
+
+package x.terminal.hosts.tailscale_adapter
+
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonDecodeErr}
+import std.process.{Cmd}
+import std.sync.{Channel}
+import std.task.{TaskMgr}
+import std.time.{unix_now_ms}
+import x.terminal.hosts.host_catalog.{CatalogResult, HostCandidate, HostCatalog}
+
+pub const TAILSCALE_SOURCE_ID: String = "tailscale"
+const STATUS_TIMEOUT_MS: i64 = 2000
+const STATUS_MAX_BYTES: i64 = 4 * 1024 * 1024
+
+pub struct TailscaleConfig {
+    pub enabled: bool = false,
+    // Trusted executable name or path supplied by the caller.
+    pub executable: String = "tailscale",
+}
+
+pub enum TailscaleStatus {
+    Disabled,
+    Idle,
+    Refreshing,
+    Unavailable,
+    Offline,
+    Ready,
+    CatalogRejected,
+}
+
+pub enum TailscaleProbeResult {
+    Unavailable,
+    Offline,
+    StatusJson(String),
+}
+
+// Probes run on the discovery worker and must finish within a bounded time.
+pub type TailscaleProbe = fn(String) -> TailscaleProbeResult
+
+fn read_status(program: String) -> TailscaleProbeResult {
+    let cmd = Cmd.new(program) catch { return TailscaleProbeResult.Unavailable }
+    // output() consumes the command's argument buffer.
+    let output = cmd.arg("status").arg("--json")
+        .timeout_ms(STATUS_TIMEOUT_MS).max_output_bytes(STATUS_MAX_BYTES).output()
+        catch { return TailscaleProbeResult.Unavailable }
+    defer output.destroy()
+    if !output.success() { return TailscaleProbeResult.Offline }
+    let json = output.stdout_str() catch { return TailscaleProbeResult.Offline }
+    return TailscaleProbeResult.StatusJson(json)
+}
+
+fn read_address(cursor: JsonCursor) -> Result[String, JsonDecodeErr] {
+    if cursor.is_null() {
+        try cursor.read_null()
+        return Ok("")
+    }
+    try cursor.expect_array_start()
+    let mut address = ""
+    while try cursor.next_array_elem() {
+        let ip = try cursor.read_string()
+        if address == "" { address = ip }
+    }
+    return Ok(address)
+}
+
+fn read_peer(cursor: JsonCursor, updated_at_ms: u64) -> Result[Option[HostCandidate], JsonDecodeErr] {
+    let mut id = ""
+    let mut name = ""
+    let mut dns = ""
+    let mut address = ""
+    try cursor.expect_object_start()
+    while true {
+        let Some(field) = try cursor.next_object_field() else { break }
+        if field == "ID" {
+            id = try cursor.read_string()
+        } else if field == "HostName" {
+            name = try cursor.read_string()
+        } else if field == "DNSName" {
+            dns = try cursor.read_string()
+        } else if field == "TailscaleIPs" {
+            address = try read_address(cursor)
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    if id == "" || (dns == "" && address == "") { return Ok(None) }
+    let hostname = if dns == "" { address } else { dns }
+    return Ok(Some(HostCandidate {
+        source_id: TAILSCALE_SOURCE_ID,
+        candidate_id: id,
+        display_name: if name == "" { hostname } else { name },
+        hostname: hostname,
+        address: if address == "" { dns } else { address },
+        updated_at_ms: updated_at_ms,
+    }))
+}
+
+// None means the local backend is offline. A successful empty list means a
+// running backend with no peers. The caller owns and destroys a returned list.
+pub fn decode_tailscale_status(json: String, updated_at_ms: u64) -> Result[Option[Vec[HostCandidate]], JsonDecodeErr] {
+    let cursor = JsonCursor.new(json)
+    let mut backend = ""
+    let mut peers = "null"
+    try cursor.expect_object_start()
+    while true {
+        let Some(field) = try cursor.next_object_field() else { break }
+        if field == "BackendState" {
+            backend = try cursor.read_string()
+        } else if field == "Peer" {
+            peers = try cursor.read_raw_value()
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    try cursor.expect_eof()
+    if backend != "Running" { return Ok(None) }
+
+    let candidates = Vec[HostCandidate].new()
+    let mut success = false
+    defer { if !success { candidates.destroy() } }
+    let peer_cursor = JsonCursor.new(peers)
+    if !peer_cursor.is_null() {
+        try peer_cursor.expect_object_start()
+        while true {
+            let Some(_) = try peer_cursor.next_object_field() else { break }
+            // The map key is a node public key. Use the stable node ID instead.
+            if let Some(candidate) = try read_peer(peer_cursor, updated_at_ms) {
+                candidates.push(candidate)
+            }
+        }
+        try peer_cursor.expect_eof()
+    }
+    success = true
+    return Ok(Some(candidates))
+}
+
+enum Discovery {
+    Unavailable,
+    Offline,
+    Candidates(Vec[HostCandidate]),
+}
+
+impl Discovery {
+    fn destroy(self) -> void {
+        if let Discovery.Candidates(candidates) = self { candidates.destroy() }
+    }
+}
+
+fn discover(probe: TailscaleProbe, program: String) -> Discovery {
+    return match probe(program) {
+        .Unavailable => Discovery.Unavailable,
+        .Offline => Discovery.Offline,
+        .StatusJson(json) => {
+            let timestamp = unix_now_ms().try_to[u64]() ?? 0
+            let peers = decode_tailscale_status(json, timestamp)
+                catch { return Discovery.Offline }
+            let Some(candidates) = peers else { return Discovery.Offline }
+            Discovery.Candidates(candidates)
+        },
+    }
+}
+
+struct DiscoveryWorker {
+    tasks: TaskMgr,
+    replies: Channel[Discovery],
+}
+
+pub struct TailscaleAdapter {
+    enabled: bool = false,
+    program: String = "tailscale",
+    probe: TailscaleProbe,
+    worker: Option[DiscoveryWorker] = None,
+    generation: u64 = 0,
+    running_generation: Option[u64] = None,
+    queued: bool = false,
+    last_status: TailscaleStatus = TailscaleStatus.Idle,
+}
+
+impl TailscaleAdapter {
+    @no_alloc
+    pub fn create(config: TailscaleConfig) -> TailscaleAdapter {
+        return TailscaleAdapter.create_with_probe(config, read_status)
+    }
+
+    @no_alloc
+    pub fn create_with_probe(config: TailscaleConfig, probe: TailscaleProbe) -> TailscaleAdapter {
+        return TailscaleAdapter { enabled: config.enabled, program: config.executable, probe: probe }
+    }
+
+    // Shutdown joins the bounded worker before releasing its mailbox.
+    @io
+    pub fn destroy(self) -> void {
+        let Some(worker) = self.worker else { return }
+        let replies = worker.replies
+        let tasks = worker.tasks
+        let _ = tasks.join(0)
+        if let Some(reply) = replies.try_recv() { reply.destroy() }
+        replies.destroy()
+        tasks.destroy()
+    }
+
+    pub fn set_enabled(mut self, enabled: bool) -> void {
+        if self.enabled == enabled { return }
+        self.enabled = enabled
+        if !enabled {
+            self.cancel()
+            self.last_status = TailscaleStatus.Idle
+        }
+    }
+
+    pub fn status(self) -> TailscaleStatus {
+        if !self.enabled { return TailscaleStatus.Disabled }
+        if self.queued || self.running_generation == Some(self.generation) {
+            return TailscaleStatus.Refreshing
+        }
+        return self.last_status
+    }
+
+    // An in-flight command can finish after cancellation, within its timeout.
+    // Its generation makes the completion ineligible for publication.
+    pub fn cancel(mut self) -> void {
+        if !self.queued && self.running_generation == None { return }
+        self.generation = self.generation.wrapping_add(1)
+        self.queued = false
+    }
+
+    // Coalesce repeated requests while a probe is in flight.
+    @io
+    pub fn request_refresh(mut self) -> bool {
+        if !self.enabled { return false }
+        self.generation = self.generation.wrapping_add(1)
+        self.queued = true
+        return self.start_queued()
+    }
+
+    fn start_queued(mut self) -> bool {
+        if self.running_generation.is_some() { return true }
+        self.queued = false
+        if self.worker == None {
+            self.worker = Some(DiscoveryWorker { tasks: TaskMgr.new(1), replies: Channel[Discovery].new(1) })
+        }
+        let Some(worker) = self.worker else { return false }
+        let replies = worker.replies
+        let probe = self.probe
+        let program = self.program
+        let started = worker.tasks.spawn(move || {
+            let reply = discover(probe, program)
+            if replies.send(reply).is_err() { reply.destroy() }
+        })
+        if started.is_err() {
+            self.last_status = TailscaleStatus.Unavailable
+            return false
+        }
+        self.running_generation = Some(self.generation)
+        return true
+    }
+
+    // Call poll(mut catalog) on the catalog owner thread. Failures preserve
+    // the last known candidates. Only a current, successful refresh updates them.
+    @io
+    pub fn poll(mut self, mut catalog: HostCatalog) -> Option[CatalogResult] {
+        let Some(generation) = self.running_generation else { return None }
+        let Some(worker) = self.worker else { return None }
+        let Some(reply) = worker.replies.try_recv() else { return None }
+        defer reply.destroy()
+        self.running_generation = None
+
+        if !self.enabled || generation != self.generation {
+            if self.queued { let _ = self.start_queued() }
+            return None
+        }
+        return match reply {
+            .Unavailable => {
+                self.last_status = TailscaleStatus.Unavailable
+                None
+            },
+            .Offline => {
+                self.last_status = TailscaleStatus.Offline
+                None
+            },
+            .Candidates(candidates) => {
+                let result = catalog.update_source(TAILSCALE_SOURCE_ID, candidates)
+                self.last_status = if result == CatalogResult.Accepted {
+                    TailscaleStatus.Ready
+                } else {
+                    TailscaleStatus.CatalogRejected
+                }
+                Some(result)
+            },
+        }
+    }
+}

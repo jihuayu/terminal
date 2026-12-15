@@ -1,0 +1,181 @@
+package tests.hosts.test_tailscale_adapter
+
+import std.io.{Reactor}
+import std.sync.{Channel}
+import std.task.{monotonic_now_ns}
+import std.testing.{TestDomain}
+import x.terminal.hosts.host_catalog.{CatalogResult, HostCatalog}
+import x.terminal.hosts.tailscale_adapter.{
+    TAILSCALE_SOURCE_ID, TailscaleAdapter, TailscaleConfig, TailscaleProbeResult,
+    TailscaleStatus, decode_tailscale_status,
+}
+
+fn unexpected_probe(program: String) -> TailscaleProbeResult {
+    assert_msg(false, "discovery ran without an explicit enabled refresh")
+    return TailscaleProbeResult.Unavailable
+}
+
+fn running_probe(program: String) -> TailscaleProbeResult {
+    return TailscaleProbeResult.StatusJson("{\"BackendState\":\"Running\",\"Peer\":null}")
+}
+
+fn offline_probe(program: String) -> TailscaleProbeResult {
+    return TailscaleProbeResult.StatusJson("{\"BackendState\":\"Stopped\",\"Peer\":null}")
+}
+
+fn finish_refresh(mut adapter: TailscaleAdapter, mut catalog: HostCatalog) -> Option[CatalogResult] {
+    let reactor = Reactor.new()
+    defer reactor.destroy()
+    let deadline = monotonic_now_ns() + 5_000_000_000
+    while adapter.status() == TailscaleStatus.Refreshing {
+        let result = adapter.poll(mut catalog)
+        if result.is_some() { return result }
+        assert_msg(monotonic_now_ns() < deadline, "discovery did not complete")
+        assert(reactor.sleep_ns(1_000_000).is_ok())
+    }
+    return None
+}
+
+@test("Tailscale startup performs no probing before an enabled refresh")
+fn test_cold_start() -> void {
+    let mut catalog = HostCatalog.create()
+    defer catalog.destroy()
+    let mut adapter = TailscaleAdapter.create_with_probe(TailscaleConfig {}, unexpected_probe)
+    defer adapter.destroy()
+    assert(adapter.status() == TailscaleStatus.Disabled)
+    assert(adapter.poll(mut catalog) == None)
+    adapter.set_enabled(true)
+    assert(adapter.status() == TailscaleStatus.Idle)
+    assert(adapter.poll(mut catalog) == None)
+    adapter.set_enabled(false)
+    assert(adapter.status() == TailscaleStatus.Disabled)
+}
+
+@test("Disabled Tailscale refresh and poll require no worker or retained allocations")
+fn test_disabled_overhead() -> void {
+    let domain = TestDomain.new(50)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+    let mut catalog = HostCatalog.create()
+    let mut adapter = TailscaleAdapter.create_with_probe(TailscaleConfig {}, unexpected_probe)
+    for i in 0..10000 {
+        assert(!adapter.request_refresh())
+        assert(adapter.poll(mut catalog) == None)
+        adapter.cancel()
+    }
+    assert(adapter.status() == TailscaleStatus.Disabled)
+    assert(domain.audit())
+    adapter.destroy()
+    catalog.destroy()
+}
+
+@test("Missing Tailscale CLI degrades without publishing a catalog update")
+fn test_missing() -> void {
+    let mut catalog = HostCatalog.create()
+    defer catalog.destroy()
+    let mut adapter = TailscaleAdapter.create(TailscaleConfig {
+        executable: "__terminal_test_missing_tailscale_dir__/tailscale",
+    })
+    defer adapter.destroy()
+    assert(adapter.status() == TailscaleStatus.Disabled)
+    adapter.set_enabled(true)
+    assert(adapter.request_refresh())
+    assert(finish_refresh(mut adapter, mut catalog) == None)
+    assert(adapter.status() == TailscaleStatus.Unavailable)
+}
+
+@test("An offline Tailscale daemon does not replace catalog candidates")
+fn test_offline() -> void {
+    let mut catalog = HostCatalog.create()
+    defer catalog.destroy()
+    let mut adapter = TailscaleAdapter.create_with_probe(TailscaleConfig {}, offline_probe)
+    defer adapter.destroy()
+    adapter.set_enabled(true)
+    assert(adapter.request_refresh())
+    assert(finish_refresh(mut adapter, mut catalog) == None)
+    assert(adapter.status() == TailscaleStatus.Offline)
+}
+
+fn check_stale_completion(disable: bool) -> void {
+    let mut catalog = HostCatalog.create()
+    defer catalog.destroy()
+    let calls = Channel[i64].new(2)
+    defer calls.destroy()
+    assert(calls.send(1).is_ok())
+    assert(calls.send(2).is_ok())
+    let probe = move |program: String| {
+        return if calls.try_recv() == Some(1) { running_probe(program) } else { offline_probe(program) }
+    }
+    let mut adapter = TailscaleAdapter.create_with_probe(TailscaleConfig {}, probe)
+    defer adapter.destroy()
+    adapter.set_enabled(true)
+    assert(adapter.request_refresh())
+    // The first reply remains in flight or unread until the second request.
+    if disable {
+        adapter.set_enabled(false)
+        assert(adapter.status() == TailscaleStatus.Disabled)
+        assert(!adapter.request_refresh())
+        adapter.set_enabled(true)
+    } else {
+        adapter.cancel()
+    }
+    assert(adapter.status() == TailscaleStatus.Idle)
+    assert(adapter.request_refresh())
+    assert(finish_refresh(mut adapter, mut catalog) == None)
+    assert(adapter.status() == TailscaleStatus.Offline)
+    assert(calls.try_recv() == None)
+}
+
+@test("Cancel filters a successful completion from an older generation")
+fn test_cancel() -> void {
+    check_stale_completion(false)
+}
+
+@test("Disabling invalidates an in-flight refresh across re-enable")
+fn test_disable_and_reenable() -> void {
+    check_stale_completion(true)
+}
+
+@test("A current refresh reports a rejected catalog update")
+fn test_catalog_rejection() -> void {
+    let mut catalog = HostCatalog.create()
+    defer catalog.destroy()
+    let mut adapter = TailscaleAdapter.create_with_probe(TailscaleConfig { enabled: true }, running_probe)
+    defer adapter.destroy()
+    assert(adapter.status() == TailscaleStatus.Idle)
+    assert(adapter.request_refresh())
+    assert(adapter.status() == TailscaleStatus.Refreshing)
+    // The frozen catalog contract currently returns NotImplemented.
+    assert(finish_refresh(mut adapter, mut catalog) == Some(CatalogResult.NotImplemented))
+    assert(adapter.status() == TailscaleStatus.CatalogRejected)
+    assert(adapter.poll(mut catalog) == None)
+}
+
+@test("Tailscale discovery keeps node identity independent of display name and public key")
+fn test_peer_candidates() -> void {
+    let json = "{\"Peer\":{\"key:one\":{\"ID\":\"node-one\",\"HostName\":\"box\"," +
+        "\"DNSName\":\"box.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.1\",\"fd7a::1\"],\"Online\":true}," +
+        "\"key:two\":{\"ID\":\"node-two\",\"HostName\":\"box\",\"TailscaleIPs\":[\"100.64.0.2\"]}," +
+        "\"key:three\":{\"HostName\":\"no-stable-id\",\"TailscaleIPs\":[\"100.64.0.3\"]}}," +
+        "\"Self\":{\"ID\":\"local-node\"},\"BackendState\":\"Running\"}"
+    let decoded = decode_tailscale_status(json, 42) catch { assert(false); return }
+    let Some(candidates) = decoded else { assert(false); return }
+    defer candidates.destroy()
+    assert(candidates.len() == 2)
+    let first = candidates.index_get(0)
+    let second = candidates.index_get(1)
+    assert(first.source_id == TAILSCALE_SOURCE_ID)
+    assert(first.candidate_id == "node-one" && second.candidate_id == "node-two")
+    assert(first.display_name == "box" && second.display_name == "box")
+    assert(first.hostname == "box.tailnet.ts.net." && second.hostname == "100.64.0.2")
+    assert(first.address == "100.64.0.1" && second.address == "100.64.0.2")
+    assert(first.port == 22 && first.username == "")
+    assert(first.updated_at_ms == 42 && second.updated_at_ms == 42)
+}
+
+@test("Malformed Tailscale status cannot produce a partial catalog update")
+fn test_bad_status() -> void {
+    let json = "{\"BackendState\":\"Running\",\"Peer\":{\"node\":{\"ID\":\"one\",\"TailscaleIPs\":[\"100.64.0.1\"]},\"bad\":42}}"
+    assert(decode_tailscale_status(json, 42).is_err())
+}
