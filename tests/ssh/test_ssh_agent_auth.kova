@@ -1,7 +1,7 @@
 package tests.ssh.test_ssh_agent_auth
 
 import std.collections.{Vec}
-import std.fs.{OsFs}
+import std.process.{Cmd, current_args, env_get, env_or}
 import std.text.{contains}
 import x.terminal.core.remote_ssh_broker.{
     SshLaunchSpec, SshStrictHostKeyMode, TransportError, build_interactive_ssh_argv,
@@ -291,7 +291,12 @@ fn test_terminal_provider_outcomes() {
     assert_terminal_reply(SshAgentAuthorizationOutcome.Unavailable, SshAgentState.Unavailable)
 }
 
-// The mock external process owns these fixtures and returns a typed approval.
+const RESIDUE_KEY = "TERMINA47_TEST_PRIVATE_KEY_SENTINEL"
+const RESIDUE_AUTHORIZATION = "TERMINA47_TEST_AUTH_MATERIAL_SENTINEL"
+const RESIDUE_CHILD = "TERMINA47_RESIDUE_CHILD"
+const RESIDUE_COMPLETE = "TERMINA47_MOCK_AUTHORIZATION_COMPLETE"
+
+// The mock provider keeps its fixtures behind the typed authorization reply.
 struct ExternalAgentFixture {
     key: String,
     authorization: String,
@@ -304,49 +309,69 @@ impl ExternalAgentFixture {
     }
 }
 
-@test("SSH agent launch leaves zero key or authentication residue in host history and logs")
-fn test_no_secret_residue() {
-    let external = ExternalAgentFixture {
-        key: "TERMINA47_TEST_PRIVATE_KEY_SENTINEL",
-        authorization: "TERMINA47_TEST_AUTH_MATERIAL_SENTINEL",
-    }
+fn assert_secret_free(value: String) -> void {
+    assert(!contains(value, RESIDUE_KEY))
+    assert(!contains(value, RESIDUE_AUTHORIZATION))
+}
+
+fn run_mock_authorization() -> bool {
+    let external = ExternalAgentFixture { key: RESIDUE_KEY, authorization: RESIDUE_AUTHORIZATION }
     let mock = MockAgent.new(SshAgentAvailability.Available)
     defer mock.destroy()
     let mut auth = SshAgentAuth[MockAgent].new(mock)
-    let request = auth.start(0, 20) ?? { assert(false); return }
+    let request = auth.start(0, 20) ?? { return false }
     assert(auth.begin_authorization(request.generation, 1))
     mock.replies.push(external.authorize(request.generation))
     auth.poll(request.generation, 2)
-    let ready = auth.take_launch(request.generation, 3, bookmark()) catch { assert(false); return }
-    let launch = ready ?? { assert(false); return }
+    let ready = auth.take_launch(request.generation, 3, bookmark()) catch { return false }
+    let launch = ready ?? { return false }
     defer launch.argv.destroy()
     assert(auth.state() == SshAgentState.Available)
     assert(launch.route == SshAgentLaunchRoute.AuthorizedAgent)
-
-    // Exercise sinks with the actual launch payload and status exposed to the
-    // host. Read the data back from disk to check what was persisted.
-    let mut command = ""
-    let mut index: i64 = 0
-    while index < launch.argv.len() {
-        command = command + launch.argv.index_get(index) + "\n"
-        index = index + 1
+    for index in 0..launch.argv.len() {
+        assert_secret_free(launch.argv.index_get(index))
     }
-    let fs = OsFs.open(".") catch { assert(false); return }
-    defer fs.destroy()
-    let dir = fs.temp_dir() catch { assert(false); return }
-    defer { fs.remove(dir) catch { assert(false) } }
-    let history_path = dir + "/history"
-    let log_path = dir + "/log"
-    defer { fs.remove(history_path) catch { assert(false) } }
-    defer { fs.remove(log_path) catch { assert(false) } }
-    fs.write_all(history_path, command) catch { assert(false); return }
-    fs.write_all(log_path, "available, authorized agent\n" + command) catch { assert(false); return }
-    let history = fs.read_to_string(history_path, 4096) catch { assert(false); return }
-    let log = fs.read_to_string(log_path, 4096) catch { assert(false); return }
-    assert(contains(history, "deploy@work.example"))
-    assert(contains(log, "authorized agent"))
-    assert(!contains(history, external.key))
-    assert(!contains(history, external.authorization))
-    assert(!contains(log, external.key))
-    assert(!contains(log, external.authorization))
+    return true
+}
+
+@test("SSH agent launch leaves zero key or authentication residue in host history and logs")
+fn test_no_secret_residue() {
+    if env_or(RESIDUE_CHILD, "") == "1" {
+        if run_mock_authorization() {
+            println(RESIDUE_COMPLETE)
+        }
+        return
+    }
+
+    let argv = current_args()
+    defer argv.destroy()
+    let executable = argv.get(0) ?? { assert(false); return }
+
+    // Cmd captures both streams. Python supplies the child environment and
+    // working directory, and checks for writes before deleting the temp tree.
+    let isolate = "import os, subprocess, sys, tempfile\n" +
+        "exe, marker = os.path.abspath(sys.argv[1]), sys.argv[2]\n" +
+        "with tempfile.TemporaryDirectory(prefix='termina47-residue-') as root:\n" +
+        "    paths = 'HOME USERPROFILE APPDATA LOCALAPPDATA TMP TEMP TMPDIR XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR'\n" +
+        "    env = dict.fromkeys(paths.split(), root)\n" +
+        "    env[marker] = '1'\n" +
+        "    if os.name == 'nt':\n" +
+        "        env['SystemRoot'] = os.environ['SystemRoot']\n" +
+        "    child = subprocess.run([exe], cwd=root, env=env, timeout=10)\n" +
+        "    if os.listdir(root):\n" +
+        "        sys.exit('SSH agent authorization wrote to isolated storage')\n" +
+        "    sys.exit(child.returncode)\n"
+    let python = if env_get("SystemRoot").is_some() { "python" } else { "python3" }
+    let cmd = Cmd.new(python) catch { assert(false); return }
+    let output_limit = 65536
+    let out = cmd.arg("-I").arg("-S").arg("-c").arg(isolate).arg(executable).arg(RESIDUE_CHILD)
+        .timeout_ms(15000).max_output_bytes(output_limit).output() catch { assert(false); return }
+    defer out.destroy()
+    assert(out.stdout_len() + out.stderr_len() < output_limit)
+    let stdout = out.stdout_str() catch { assert(false); return }
+    let stderr = out.stderr_str() catch { assert(false); return }
+    assert_secret_free(stdout)
+    assert_secret_free(stderr)
+    assert(contains(stdout, RESIDUE_COMPLETE))
+    assert(out.success())
 }
