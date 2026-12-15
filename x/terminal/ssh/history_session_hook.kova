@@ -2,13 +2,12 @@
 
 package x.terminal.ssh.history_session_hook
 
-import std.bytes.{Bytes}
 import x.terminal.history.contract.{
     HistoryCapture, HistoryError, HistoryMetadata, HistoryRecordId, HistoryRecordKind,
     HistoryStorageHooks, HostHistoryPolicy, HostId, SessionId,
 }
 import x.terminal.ssh.history_policy.{
-    HistoryEventOrigin, PendingHistoryRecord, SSH_HISTORY_CONTENT_WARNING, SshHistoryPolicy,
+    HistoryEventOrigin, SSH_HISTORY_CONTENT_WARNING,
 }
 
 // UI projection of the saved policy. The caller applies changes through
@@ -38,6 +37,7 @@ impl SshHistorySettings {
 pub struct SshHistorySessionHook {
     last_id: HistoryRecordId,
     disconnected: bool = false,
+    pending_gap: Option[HistoryMetadata] = None,
 }
 
 impl SshHistorySessionHook {
@@ -60,27 +60,44 @@ impl SshHistorySessionHook {
         let SshHistorySessionHook { .. } = move self
     }
 
-    // Borrow the payload and use the current policy for this hook's host.
-    // Transfer returned records through the bounded handoff to the worker's
-    // accept_pending. The handoff owner discards in-transit bodies on policy
-    // changes or deletion. No storage callbacks run here.
+    // Use the current policy for this hook's host. Pass the returned metadata
+    // and borrowed payload to SshHistoryWorker.enqueue, which checks the queue
+    // budget before copying. No storage callbacks run here.
     pub fn on_event(
-        mut self, policy: SshHistoryPolicy, kind: HistoryRecordKind, origin: HistoryEventOrigin,
-        timestamp_ms: u64, payload: Option[Bytes],
-    ) -> Option[PendingHistoryRecord] {
-        if self.disconnected || origin != HistoryEventOrigin.Session { return None }
-        if kind == HistoryRecordKind.DisconnectGap { self.disconnected = true }
+        mut self, policy: HostHistoryPolicy, kind: HistoryRecordKind, origin: HistoryEventOrigin,
+        timestamp_ms: u64,
+    ) -> Option[HistoryMetadata] {
+        if origin != HistoryEventOrigin.Session { return None }
+        if kind == HistoryRecordKind.DisconnectGap { return self.on_disconnect(policy, timestamp_ms) }
+        if self.disconnected || policy.capture_for(kind) == HistoryCapture.Skip { return None }
         if self.last_id.seq == 18446744073709551615 { return None }
 
-        let mut id = self.last_id
-        id.seq += 1
-        let metadata = HistoryMetadata { id: id, kind: kind, timestamp_ms: timestamp_ms }
-        let record = policy.prepare_for_enqueue(metadata, origin, payload) catch { return None }
-        if record.is_some() { self.last_id = id }
-        return record
+        self.last_id.seq += 1
+        return Some(HistoryMetadata { id: self.last_id, kind: kind, timestamp_ms: timestamp_ms })
     }
 
-    pub fn on_disconnect(mut self, policy: SshHistoryPolicy, timestamp_ms: u64) -> Option[PendingHistoryRecord] {
-        return self.on_event(policy, HistoryRecordKind.DisconnectGap, HistoryEventOrigin.Session, timestamp_ms, None)
+    // Enqueue with no payload and acknowledge after acceptance. Retry when
+    // space opens, before handing off a later incarnation's events. Detach
+    // disconnected hooks with pending gaps when pausing or deleting history.
+    pub fn on_disconnect(mut self, policy: HostHistoryPolicy, timestamp_ms: u64) -> Option[HistoryMetadata] {
+        let kind = HistoryRecordKind.DisconnectGap
+        if policy.capture_for(kind) == HistoryCapture.Skip {
+            self.disconnected = true
+            self.pending_gap = None
+            return None
+        }
+        if !self.disconnected {
+            self.disconnected = true
+            if self.last_id.seq == 18446744073709551615 { return None }
+            self.last_id.seq += 1
+            self.pending_gap = Some(HistoryMetadata { id: self.last_id, kind: kind, timestamp_ms: timestamp_ms })
+        }
+        return self.pending_gap
+    }
+
+    pub fn acknowledge_disconnect(mut self, id: HistoryRecordId) {
+        if let Some(gap) = self.pending_gap {
+            if gap.id == id { self.pending_gap = None }
+        }
     }
 }

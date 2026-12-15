@@ -6,7 +6,7 @@ import x.terminal.history.contract.{
     HistoryError, HistoryMetadata, HistoryPrivacyTier, HistoryRecordKind,
     HistoryStorageHooks, HostHistoryPolicy, HostId, StoredHistoryBody,
 }
-import x.terminal.ssh.history_policy.{HistoryEventOrigin, SSH_HISTORY_CONTENT_WARNING, SshHistoryPolicy}
+import x.terminal.ssh.history_policy.{HistoryEventOrigin, SSH_HISTORY_CONTENT_WARNING}
 import x.terminal.ssh.history_session_hook.{SshHistorySessionHook, SshHistorySettings}
 import x.terminal.ssh.ssh_history_storage.{SshHistoryStorage, SshHistoryWorker}
 
@@ -63,49 +63,35 @@ fn test_session_events() -> Result[void, HistoryError] {
     defer store.close()
     let storage = store.hooks()
     let policy = HostHistoryPolicy { tier: HistoryPrivacyTier.Replay }
-    let producer = SshHistoryPolicy.new(HOST, policy)
     storage.save_policy(storage.context, HOST, policy)?
     let mut worker = SshHistoryWorker.open(HOST, storage, None, 10)?
     defer worker.close()
     let mut hook = SshHistorySessionHook.attach(HOST, SESSION, policy, storage)? ??
         { return Err(HistoryError.InvalidRecord) }
     defer hook.detach()
-    let credential = Bytes.from_str("authentication fixture") catch { return Err(HistoryError.StorageUnavailable) }
-    defer credential.destroy()
     for kind in [HistoryRecordKind.Command, HistoryRecordKind.Output, HistoryRecordKind.ReplayFrame] {
-        assert(hook.on_event(producer, kind, HistoryEventOrigin.Authentication, 11, Some(credential)).is_none())
-        assert(hook.on_event(producer, kind, HistoryEventOrigin.Unclassified, 11, Some(credential)).is_none())
+        assert(hook.on_event(policy, kind, HistoryEventOrigin.Authentication, 11).is_none())
+        assert(hook.on_event(policy, kind, HistoryEventOrigin.Unclassified, 11).is_none())
     }
 
     let body = Bytes.from_str("remote output") catch { return Err(HistoryError.StorageUnavailable) }
     defer body.destroy()
-    let other_host = SshHistoryPolicy.new(42, policy)
-    assert(hook.on_event(other_host, HistoryRecordKind.Output, HistoryEventOrigin.Session, 12, Some(body)).is_none())
-    let output = hook.on_event(producer, HistoryRecordKind.Output, HistoryEventOrigin.Session, 12, Some(body)) ??
+    let origin = HistoryEventOrigin.Session
+    let output = hook.on_event(policy, HistoryRecordKind.Output, origin, 12) ??
         { return Err(HistoryError.InvalidRecord) }
-    let output_id = output.metadata.id
-    assert_eq(output_id.seq, 1)
-    assert(worker.accept_pending(output))
-
-    let gap = hook.on_disconnect(producer, 13) ?? { return Err(HistoryError.InvalidRecord) }
-    let gap_id = gap.metadata.id
-    assert_eq(gap_id.generation, output_id.generation)
-    assert_eq(gap_id.seq, 2)
-    assert(gap.body.is_none())
-    assert(worker.accept_pending(gap))
-    assert(hook.on_disconnect(producer, 14).is_none())
-    assert(hook.on_event(producer, HistoryRecordKind.Output, HistoryEventOrigin.Session, 14, Some(body)).is_none())
+    assert(worker.enqueue(output, origin, Some(body)))
+    let gap = hook.on_disconnect(policy, 13) ?? { return Err(HistoryError.InvalidRecord) }
+    assert(worker.enqueue(gap, origin, None))
+    hook.acknowledge_disconnect(gap.id)
+    assert(hook.on_disconnect(policy, 14).is_none())
+    assert(hook.on_event(policy, HistoryRecordKind.Output, origin, 14).is_none())
 
     let mut reconnected = SshHistorySessionHook.attach(HOST, SESSION, policy, storage)? ??
         { return Err(HistoryError.InvalidRecord) }
     defer reconnected.detach()
-    let frame = reconnected.on_event(producer, HistoryRecordKind.ReplayFrame, HistoryEventOrigin.Session, 15, Some(body)) ??
+    let replay = reconnected.on_event(policy, HistoryRecordKind.ReplayFrame, origin, 15) ??
         { return Err(HistoryError.InvalidRecord) }
-    let frame_id = frame.metadata.id
-    assert(frame_id.generation > gap_id.generation)
-    assert_eq(frame_id.session_id, SESSION)
-    assert_eq(frame_id.seq, 1)
-    assert(worker.accept_pending(frame))
+    assert(worker.enqueue(replay, origin, Some(body)))
 
     for _ in 0..3 { assert(worker.drain_one(15)?) }
     assert(!worker.drain_one(15)?)
@@ -113,11 +99,21 @@ fn test_session_events() -> Result[void, HistoryError] {
     defer page.records.destroy()
     assert_eq(page.records.len(), 3)
     assert(page.records.index_get(0).kind == HistoryRecordKind.Output)
+    let output_id = output.id
+    assert_eq(output_id.seq, 1)
     let stored_gap = page.records.index_get(1)
+    let gap_id = stored_gap.id
     assert(stored_gap.kind == HistoryRecordKind.DisconnectGap)
+    assert_eq(gap_id.generation, output_id.generation)
+    assert_eq(gap_id.seq, 2)
     assert_eq(stored_gap.timestamp_ms, 13)
     assert((worker.read_payload(gap_id)?).is_none())
-    assert(page.records.index_get(2).kind == HistoryRecordKind.ReplayFrame)
+    let frame = page.records.index_get(2)
+    assert(frame.kind == HistoryRecordKind.ReplayFrame)
+    let frame_id = frame.id
+    assert(frame_id.generation > gap_id.generation)
+    assert_eq(frame_id.session_id, SESSION)
+    assert_eq(frame_id.seq, 1)
     let saved_output = worker.read_payload(output_id)? ?? { return Err(HistoryError.InvalidRecord) }
     defer saved_output.destroy()
     assert(saved_output.eq(body))
@@ -179,7 +175,6 @@ fn test_storage_fault_isolation() -> Result[void, HistoryError] {
     let store = SshHistoryStorage.open(dir)?
     defer store.close()
     let policy = HostHistoryPolicy { tier: HistoryPrivacyTier.FullOutput }
-    let producer = SshHistoryPolicy.new(HOST, policy)
     let mut broken = store.hooks()
     broken.reserve_generation = unavailable_reservation
     let attach = SshHistorySessionHook.attach(HOST, SESSION, policy, broken)
@@ -193,14 +188,80 @@ fn test_storage_fault_isolation() -> Result[void, HistoryError] {
     let mut hook = SshHistorySessionHook.attach(HOST, SESSION, policy, storage)? ??
         { return Err(HistoryError.InvalidRecord) }
     defer hook.detach()
-    let output = hook.on_event(producer, HistoryRecordKind.Output, HistoryEventOrigin.Session, 11, None) ??
+    let origin = HistoryEventOrigin.Session
+    let output = hook.on_event(policy, HistoryRecordKind.Output, origin, 11) ??
         { return Err(HistoryError.InvalidRecord) }
-    assert(worker.accept_pending(output))
+    assert(worker.enqueue(output, origin, None))
     let drain = worker.drain_one(11)
     assert(drain.is_err())
-    let gap = hook.on_disconnect(producer, 12) ?? { return Err(HistoryError.InvalidRecord) }
-    assert(worker.accept_pending(gap))
+    let gap = hook.on_disconnect(policy, 12) ?? { return Err(HistoryError.InvalidRecord) }
+    assert(worker.enqueue(gap, origin, None))
+    hook.acknowledge_disconnect(gap.id)
     assert(worker.drain_one(12)?)
     assert(!worker.drain_one(12)?)
+    return Ok(void)
+}
+
+@io
+@test("SSH history enforces the byte budget and retries a gap after queue saturation")
+fn test_handoff_limits() -> Result[void, HistoryError] {
+    let fs = OsFs.open(".") catch { return Err(HistoryError.StorageUnavailable) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(HistoryError.StorageUnavailable) }
+    defer cleanup(fs, dir)
+    let store = SshHistoryStorage.open(dir)?
+    defer store.close()
+    let storage = store.hooks()
+    let policy = HostHistoryPolicy { tier: HistoryPrivacyTier.FullOutput }
+    storage.save_policy(storage.context, HOST, policy)?
+    let mut worker = SshHistoryWorker.open(HOST, storage, None, 10)?
+    defer worker.close()
+    let mut hook = SshHistorySessionHook.attach(HOST, SESSION, policy, storage)? ??
+        { return Err(HistoryError.InvalidRecord) }
+    defer hook.detach()
+
+    let cap: i64 = 4194304
+    let body = Bytes.with_capacity(cap + 1) catch { return Err(HistoryError.StorageUnavailable) }
+    defer body.destroy()
+    let kind = HistoryRecordKind.Output
+    let origin = HistoryEventOrigin.Session
+    body.set_len(cap + 1)
+    let oversized = hook.on_event(policy, kind, origin, 11) ?? { return Err(HistoryError.InvalidRecord) }
+    assert(!worker.enqueue(oversized, origin, Some(body)))
+    body.set_len(cap)
+    let fits = hook.on_event(policy, kind, origin, 12) ?? { return Err(HistoryError.InvalidRecord) }
+    assert(worker.enqueue(fits, origin, Some(body)))
+    body.set_len(1)
+    let over_budget = hook.on_event(policy, kind, origin, 13) ?? { return Err(HistoryError.InvalidRecord) }
+    assert(!worker.enqueue(over_budget, origin, Some(body)))
+    for _ in 0..63 {
+        let output = hook.on_event(policy, kind, origin, 14) ?? { return Err(HistoryError.InvalidRecord) }
+        assert(worker.enqueue(output, origin, None))
+    }
+
+    let gap = hook.on_disconnect(policy, 15) ?? { return Err(HistoryError.InvalidRecord) }
+    assert(!worker.enqueue(gap, origin, None))
+    let still_full = hook.on_disconnect(policy, 16) ?? { return Err(HistoryError.InvalidRecord) }
+    assert(!worker.enqueue(still_full, origin, None))
+    assert(worker.drain_one(17)?)
+    assert(hook.on_event(policy, kind, origin, 17).is_none())
+    let retry = hook.on_disconnect(policy, 17) ?? { return Err(HistoryError.InvalidRecord) }
+    assert(retry.id == gap.id)
+    assert_eq(retry.timestamp_ms, 15)
+    assert(worker.enqueue(retry, origin, None))
+    hook.acknowledge_disconnect(retry.id)
+    for _ in 0..64 { assert(worker.drain_one(17)?) }
+    assert(hook.on_disconnect(policy, 18).is_none())
+    assert(!worker.drain_one(18)?)
+
+    let page = storage.list_metadata(storage.context, HOST, None, 100)?
+    defer page.records.destroy()
+    assert_eq(page.records.len(), 65)
+    assert(page.records.index_get(0).id == fits.id)
+    let stored_gap = page.records.index_get(64)
+    assert(stored_gap.kind == HistoryRecordKind.DisconnectGap)
+    assert(stored_gap.id == gap.id)
+    assert_eq(stored_gap.timestamp_ms, 15)
+    assert((worker.read_payload(stored_gap.id)?).is_none())
     return Ok(void)
 }
