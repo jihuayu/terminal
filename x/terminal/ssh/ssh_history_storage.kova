@@ -22,7 +22,7 @@ const MAX_PENDING: i64 = 64
 const MAX_U64: u64 = 18446744073709551615
 
 // The pinned runtime exposes directory sync through its C ABI. OsFs exposes
-// file sync only. Keep the state write and both directory flushes on one root.
+// file sync only.
 extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_destroy(fs: i64)
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
@@ -140,6 +140,14 @@ fn remove_file(fs: OsFs, path: String) -> Result[void, HistoryError] {
     return Ok(void)
 }
 
+fn sync_parent(state_root: i64, path: String) -> Result[void, HistoryError] {
+    // The durable path walk flushes the root before syncing the host directory.
+    if unsafe { keel_fs_os_cache_sync_parent(state_root, path) } != 0 {
+        return Err(HistoryError.StorageUnavailable)
+    }
+    return Ok(void)
+}
+
 fn load_state(fs: OsFs, host: HostId) -> Result[HostState, HistoryError] {
     let bytes = read_file(fs, host_path(host) + "/state", 19)? ?? { return Ok(HostState {}) }
     defer bytes.destroy()
@@ -177,12 +185,7 @@ fn save_state(state_root: i64, host: HostId, state: HostState) -> Result[void, H
     if unsafe { keel_fs_os_write_bytes_atomic(state_root, path, bytes.runtime_handle()) } != 0 {
         return Err(HistoryError.StorageUnavailable)
     }
-    // The durable walk syncs the root entry for the host directory, then
-    // sync_parent flushes the host directory entry for the renamed state file.
-    if unsafe { keel_fs_os_cache_sync_parent(state_root, path) } != 0 {
-        return Err(HistoryError.StorageUnavailable)
-    }
-    return Ok(void)
+    return sync_parent(state_root, path)
 }
 
 fn encode_body(bytes: Bytes, body: StoredHistoryBody) -> Result[void, HistoryError] {
@@ -329,21 +332,32 @@ fn read_metadata(ctx: usize, id: HistoryRecordId) -> Result[Option[HistoryMetada
 }
 
 fn append(ctx: usize, metadata: HistoryMetadata, body: Option[StoredHistoryBody]) -> Result[void, HistoryError] {
-    let fs = filesystem(ctx)
+    let backend = history_filesystem(ctx)
+    let fs = backend.fs
     let id = metadata.id
     let state = load_state(fs, id.host_id)?
     let capture = state.policy.capture_for(metadata.kind)
     if capture == HistoryCapture.Skip { return Ok(void) }
     if id.generation == 0 || id.generation > state.generation { return Err(HistoryError.InvalidRecord) }
+    let metadata_path = record_path(id, "m")
+    let index_path = record_path(id, "i")
     let existing = read_metadata(ctx, id)?
-    if existing.is_some() { return Ok(void) }
+    if existing.is_some() {
+        // A retry after a failed sync must flush again. Restore the index if
+        // an older writer left metadata published without it.
+        if let Some(index) = read_file(fs, index_path, 1)? {
+            index.destroy()
+        } else {
+            fs.write_atomic(index_path, "") catch { return Err(HistoryError.StorageUnavailable) }
+        }
+        return sync_parent(backend.state_root, metadata_path)
+    }
 
     let metadata_bytes = Bytes.with_capacity(9) catch { return Err(HistoryError.StorageUnavailable) }
     defer metadata_bytes.destroy()
     put_byte(metadata_bytes, kind_tag(metadata.kind))?
     put_u64(metadata_bytes, metadata.timestamp_ms)?
     let body_path = record_path(id, "b")
-    let index_path = record_path(id, "i")
     // Remove any body from a failed earlier attempt, including after a downgrade.
     remove_file(fs, body_path)?
     fs.write_atomic(index_path, "") catch { return Err(HistoryError.StorageUnavailable) }
@@ -355,13 +369,15 @@ fn append(ctx: usize, metadata: HistoryMetadata, body: Option[StoredHistoryBody]
             fs.write_bytes_atomic(body_path, bytes) catch { return Err(HistoryError.StorageUnavailable) }
         }
     }
-    // Metadata is the commit point. Readers ignore an unpublished body/index.
-    fs.write_bytes_atomic(record_path(id, "m"), metadata_bytes) catch {
+    // Make the body and index durable before publishing the metadata that
+    // makes them visible. Then flush the metadata rename itself.
+    sync_parent(backend.state_root, metadata_path)?
+    fs.write_bytes_atomic(metadata_path, metadata_bytes) catch {
         remove_file(fs, body_path) catch {}
         remove_file(fs, index_path) catch {}
         return Err(HistoryError.StorageUnavailable)
     }
-    return Ok(void)
+    return sync_parent(backend.state_root, metadata_path)
 }
 
 fn read_body(ctx: usize, id: HistoryRecordId) -> Result[Option[StoredHistoryBody], HistoryError] {
@@ -448,13 +464,14 @@ fn maintain_record(ctx: usize, fs: OsFs, id: HistoryRecordId, name: String, cuto
 }
 
 fn maintain(ctx: usize, host: HostId, cutoff: Option[u64], deleting: bool) -> Result[void, HistoryError] {
-    let fs = filesystem(ctx)
+    let backend = history_filesystem(ctx)
+    let fs = backend.fs
     let snapshot = entries(fs, host)? ?? { return Ok(void) }
     let mut dir = move snapshot
     defer dir.destroy()
     let mut failure: Option[HistoryError] = None
     while true {
-        let next = dir.next() catch { return Err(HistoryError.StorageUnavailable) }
+        let next = dir.next() catch { failure = Some(HistoryError.StorageUnavailable); break }
         let entry = next ?? { break }
         let id = entry_id(host, entry.name) ?? {
             // A killed atomic write may leave a staging file in this private
@@ -466,6 +483,8 @@ fn maintain(ctx: usize, host: HostId, cutoff: Option[u64], deleting: bool) -> Re
         }
         maintain_record(ctx, fs, id, entry.name, cutoff, deleting) catch e { failure = Some(e) }
     }
+    // Even an empty retry must flush unlinks from an earlier failed sync.
+    sync_parent(backend.state_root, host_path(host) + "/state")?
     if let Some(error) = failure { return Err(error) }
     return Ok(void)
 }
@@ -612,7 +631,8 @@ impl SshHistoryWorker {
 
     @io
     pub fn expire(self, now_ms: u64) -> Result[void, HistoryError] {
-        let cutoff = retention_cutoff(self.policy, now_ms)
+        let policy = self.storage.load_policy(self.storage.context, self.host)?
+        let cutoff = retention_cutoff(policy, now_ms)
         if cutoff == 0 { return Ok(void) }
         return self.storage.purge_before(self.storage.context, self.host, cutoff)
     }
