@@ -53,7 +53,7 @@ fn test_settings() {
 }
 
 @io
-@test("SSH history excludes authentication and records a bodyless disconnect before reconnect")
+@test("SSH history excludes authentication and retries a failed disconnect write before reconnect")
 fn test_session_events() -> Result[void, HistoryError] {
     let fs = OsFs.open(".") catch { return Err(HistoryError.StorageUnavailable) }
     defer fs.destroy()
@@ -81,8 +81,19 @@ fn test_session_events() -> Result[void, HistoryError] {
         { return Err(HistoryError.InvalidRecord) }
     assert(worker.enqueue(output, origin, Some(body)))
     let gap = hook.on_disconnect(policy, 13) ?? { return Err(HistoryError.InvalidRecord) }
-    assert(worker.enqueue(gap, origin, None))
-    hook.acknowledge_disconnect(gap.id)
+    // Block publication of the gap's index entry while leaving the output writable.
+    let fault_path = dir + "/v1-41/i-1-2-2"
+    fs.mkdir_all(fault_path) catch { return Err(HistoryError.StorageUnavailable) }
+    defer fs.remove(fault_path) catch {}
+    assert(worker.drain_one(13)?)
+    assert(hook.persist_disconnect(storage, 13).is_err())
+    assert((storage.read_metadata(storage.context, output.id)?).is_some())
+    assert((storage.read_metadata(storage.context, gap.id)?).is_none())
+    let retry = hook.on_disconnect(policy, 14) ?? { return Err(HistoryError.InvalidRecord) }
+    assert(retry.id == gap.id)
+    assert_eq(retry.timestamp_ms, 13)
+    fs.remove(fault_path) catch { return Err(HistoryError.StorageUnavailable) }
+    hook.persist_disconnect(storage, 14)?
     assert(hook.on_disconnect(policy, 14).is_none())
     assert(hook.on_event(policy, HistoryRecordKind.Output, origin, 14).is_none())
 
@@ -93,7 +104,7 @@ fn test_session_events() -> Result[void, HistoryError] {
         { return Err(HistoryError.InvalidRecord) }
     assert(worker.enqueue(replay, origin, Some(body)))
 
-    for _ in 0..3 { assert(worker.drain_one(15)?) }
+    assert(worker.drain_one(15)?)
     assert(!worker.drain_one(15)?)
     let page = storage.list_metadata(storage.context, HOST, None, 10)?
     defer page.records.destroy()
@@ -104,6 +115,7 @@ fn test_session_events() -> Result[void, HistoryError] {
     let stored_gap = page.records.index_get(1)
     let gap_id = stored_gap.id
     assert(stored_gap.kind == HistoryRecordKind.DisconnectGap)
+    assert(gap_id == gap.id)
     assert_eq(gap_id.generation, output_id.generation)
     assert_eq(gap_id.seq, 2)
     assert_eq(stored_gap.timestamp_ms, 13)
@@ -194,16 +206,14 @@ fn test_storage_fault_isolation() -> Result[void, HistoryError] {
     assert(worker.enqueue(output, origin, None))
     let drain = worker.drain_one(11)
     assert(drain.is_err())
-    let gap = hook.on_disconnect(policy, 12) ?? { return Err(HistoryError.InvalidRecord) }
-    assert(worker.enqueue(gap, origin, None))
-    hook.acknowledge_disconnect(gap.id)
-    assert(worker.drain_one(12)?)
+    assert(hook.on_disconnect(policy, 12).is_some())
+    hook.persist_disconnect(storage, 12)?
     assert(!worker.drain_one(12)?)
     return Ok(void)
 }
 
 @io
-@test("SSH history enforces the byte budget and retries a gap after queue saturation")
+@test("SSH history enforces the byte budget and flushes a gap after a full queue")
 fn test_handoff_limits() -> Result[void, HistoryError] {
     let fs = OsFs.open(".") catch { return Err(HistoryError.StorageUnavailable) }
     defer fs.destroy()
@@ -238,19 +248,12 @@ fn test_handoff_limits() -> Result[void, HistoryError] {
         let output = hook.on_event(policy, kind, origin, 14) ?? { return Err(HistoryError.InvalidRecord) }
         assert(worker.enqueue(output, origin, None))
     }
+    assert(!worker.enqueue(over_budget, origin, None))
 
     let gap = hook.on_disconnect(policy, 15) ?? { return Err(HistoryError.InvalidRecord) }
-    assert(!worker.enqueue(gap, origin, None))
-    let still_full = hook.on_disconnect(policy, 16) ?? { return Err(HistoryError.InvalidRecord) }
-    assert(!worker.enqueue(still_full, origin, None))
-    assert(worker.drain_one(17)?)
     assert(hook.on_event(policy, kind, origin, 17).is_none())
-    let retry = hook.on_disconnect(policy, 17) ?? { return Err(HistoryError.InvalidRecord) }
-    assert(retry.id == gap.id)
-    assert_eq(retry.timestamp_ms, 15)
-    assert(worker.enqueue(retry, origin, None))
-    hook.acknowledge_disconnect(retry.id)
     for _ in 0..64 { assert(worker.drain_one(17)?) }
+    hook.persist_disconnect(storage, 17)?
     assert(hook.on_disconnect(policy, 18).is_none())
     assert(!worker.drain_one(18)?)
 
