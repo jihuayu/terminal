@@ -88,6 +88,7 @@ impl HerdrSshForward {
         tcp_send_line(socket, request, MAX_LINE_BYTES) catch { return None }
         let line = tcp_recv_line(socket, MAX_LINE_BYTES) catch { return None }
         if subscribe {
+            if self.events.len() != 0 { return None }
             self.events.push(ForwardedStream { generation: generation, socket: socket })
             retained = true
         }
@@ -305,6 +306,8 @@ struct Connection {
     generation: u64 = 0,
     error: ProviderError = ProviderError.Disconnected,
     sequence: i64 = 0,
+    opening: bool = false,
+    previous_generation: u64 = 0,
 }
 
 pub struct HerdrAdapter {
@@ -346,6 +349,15 @@ impl HerdrAdapter {
         return ProtocolOffer { capabilities: CAP_LIST | CAP_ATTACH | CAP_DETACH | CAP_OBSERVE }
     }
 
+    fn stream_error(self, generation: u64, opening: bool) -> ProviderError {
+        let current = self.connection[0]
+        if generation != current.generation { return ProviderError.InvalidCursor }
+        if current.opening != opening {
+            return if current.error == ProviderError.Ok { ProviderError.InvalidCursor } else { current.error }
+        }
+        return if opening { ProviderError.Ok } else { current.error }
+    }
+
     @io
     fn lose_stream(self, generation: u64, error: ProviderError) -> ProviderError {
         let mut connection = self.connection
@@ -359,26 +371,41 @@ impl HerdrAdapter {
     // The remote Herdr server continues to own its panes and their processes.
     @io
     pub fn cancel(self, generation: u64) -> void {
-        if generation != self.generation() || self.connection[0].error != ProviderError.Ok { return }
-        let _ = self.lose_stream(generation, ProviderError.Disconnected)
+        let current = self.connection[0]
+        if generation != current.generation &&
+            (current.previous_generation == 0 || generation != current.previous_generation) { return }
+        if !current.opening && current.error != ProviderError.Ok { return }
+        let _ = self.lose_stream(current.generation, ProviderError.Disconnected)
     }
 
     @io
     pub fn connect(self) -> ProviderError {
         if self.host.value == 0 { return ProviderError.InvalidIdentity }
         let current = self.connection[0]
-        if current.error == ProviderError.Ok { return ProviderError.Ok }
+        if current.opening || current.error == ProviderError.Ok { return current.error }
         let generation = current.generation + 1
         let panes = Vec[Pane].new()
         defer panes.destroy()
+        let mut connection = self.connection
+        connection.index_set(0, Connection { generation: generation, opening: true })
         let error = self.fetch_snapshot(generation, panes)
+        let active = self.stream_error(generation, true)
+        if active != ProviderError.Ok { return active }
         if error != ProviderError.Ok { return self.lose_stream(generation, error) }
-        return self.subscribe(generation, panes, false)
+        return self.subscribe(generation, panes, false, "")
     }
 
     @io
-    fn subscribe(self, generation: u64, known: Vec[Pane], live: bool) -> ProviderError {
-        let Some(ack) = self.ssh.exchange(generation, subscription(known), true) else {
+    fn subscribe(self, generation: u64, known: Vec[Pane], live: bool, exited_pane: String) -> ProviderError {
+        let reply = self.ssh.exchange(generation, subscription(known), true)
+        let active = self.stream_error(generation, true)
+        if active != ProviderError.Ok {
+            // A transport can retain the socket after cancellation, as its
+            // subscription exchange returns. This generation is reserved.
+            self.ssh.cancel_events(generation)
+            return active
+        }
+        let Some(ack) = reply else {
             return self.lose_stream(generation, ProviderError.Disconnected)
         }
         let _ = response(ack, "events", "subscription_started") catch {
@@ -388,6 +415,8 @@ impl HerdrAdapter {
         let next = Vec[Pane].new()
         defer next.destroy()
         let error = self.fetch_snapshot(generation, next)
+        let active = self.stream_error(generation, true)
+        if active != ProviderError.Ok { return active }
         if error != ProviderError.Ok { return self.lose_stream(generation, error) }
         if !same_bindings(known, next) {
             return self.lose_stream(generation, ProviderError.Disconnected)
@@ -395,11 +424,11 @@ impl HerdrAdapter {
         if live {
             // Both snapshots were verified. Preserve changes seen before the
             // ack even when a subsequent change is in the post-ack snapshot.
-            self.rebind_pending(generation, next)
-            let error = self.reconcile(generation, known, true)
+            self.rebind_pending(generation)
+            let error = self.reconcile(generation, known, true, exited_pane)
             if error != ProviderError.Ok { return error }
         }
-        return self.reconcile(generation, next, live)
+        return self.reconcile(generation, next, live, "")
     }
 
     @io
@@ -421,8 +450,19 @@ impl HerdrAdapter {
         return ProviderError.Ok
     }
 
+    fn enqueue(self, generation: u64, serial: i64, id: RemoteIdentity, kind: ProviderEventKind, payload: String) -> bool {
+        if self.pending.len() >= MAX_PENDING { return false }
+        self.pending.push(ProviderEvent {
+            identity: id,
+            position: EventPosition { generation: generation, cursor: fmt_i64(serial) },
+            kind: kind,
+            payload: payload,
+        })
+        return true
+    }
+
     @io
-    fn reconcile(self, generation: u64, mut next: Vec[Pane], live: bool) -> ProviderError {
+    fn reconcile(self, generation: u64, mut next: Vec[Pane], live: bool, exited_pane: String) -> ProviderError {
         let mut serial = if live { self.connection[0].sequence } else { 0 }
         let mut i = 0
         while i < next.len() {
@@ -435,16 +475,21 @@ impl HerdrAdapter {
             pane.attached = old.attached
             next.index_set(i - 1, pane)
             if !old.attached || !live || old.state == pane.state { continue }
-            if self.pending.len() >= MAX_PENDING {
+            serial += 1
+            if !self.enqueue(generation, serial, pane.session.identity, ProviderEventKind.StateChanged, pane.state) {
                 return self.lose_stream(generation, ProviderError.Disconnected)
             }
-            serial += 1
-            self.pending.push(ProviderEvent {
-                identity: pane.session.identity,
-                position: EventPosition { generation: generation, cursor: fmt_i64(serial) },
-                kind: ProviderEventKind.StateChanged,
-                payload: pane.state,
-            })
+        }
+        if exited_pane != "" {
+            for old in self.panes {
+                let id = old.session.identity
+                if old.pane_id != exited_pane || !old.attached || terminal_index(next, id.run_id) >= 0 { continue }
+                serial += 1
+                if !self.enqueue(generation, serial, id, ProviderEventKind.Exited, "") {
+                    return self.lose_stream(generation, ProviderError.Disconnected)
+                }
+                break
+            }
         }
         let panes = self.panes
         panes.clear()
@@ -456,14 +501,15 @@ impl HerdrAdapter {
 
     // Call for the generation of the scheduled read. Stream loss (including
     // events_lost) requires a new subscription and an authoritative snapshot.
-    // Herdr's event IDs can refer to replaced panes. Treat payloads as cache
-    // invalidations and derive changes only from the current snapshot.
+    // Treat events as invalidations and confirm changes against the snapshot.
     @io
     pub fn read_event(self, generation: u64) -> ProviderError {
-        let current = self.connection[0]
-        if generation != current.generation { return ProviderError.InvalidCursor }
-        if current.error != ProviderError.Ok { return current.error }
-        let Some(line) = self.ssh.read_event(generation) else {
+        let active = self.stream_error(generation, false)
+        if active != ProviderError.Ok { return active }
+        let event = self.ssh.read_event(generation)
+        let active = self.stream_error(generation, false)
+        if active != ProviderError.Ok { return active }
+        let Some(line) = event else {
             return self.lose_stream(generation, ProviderError.Disconnected)
         }
         let error = field(line, "error")
@@ -475,14 +521,29 @@ impl HerdrAdapter {
         let next = Vec[Pane].new()
         defer next.destroy()
         let refreshed = self.fetch_snapshot(generation, next)
+        let active = self.stream_error(generation, false)
+        if active != ProviderError.Ok { return active }
         if refreshed != ProviderError.Ok { return self.lose_stream(generation, refreshed) }
         if !same_bindings(self.panes, next) {
-            // A move or membership change needs new subscriptions. If the
-            // rebind fails, lose_stream drops the queue and reports the gap.
+            // Lifecycle events use snake case on the wire.
+            let exited_pane = if kind == "pane_exited" || kind == "pane.exited" {
+                let data = field(line, "data") catch { "null" }
+                string_field(data, "pane_id") catch { "" }
+            } else { "" }
+            // Reserve the replacement generation before closing the old
+            // channel, and allow cancellation by the read that initiated it.
+            let next_generation = generation + 1
+            let mut connection = self.connection
+            connection.index_set(0, Connection {
+                generation: next_generation, error: ProviderError.Ok, sequence: connection[0].sequence,
+                opening: true, previous_generation: generation,
+            })
             self.ssh.cancel_events(generation)
-            return self.subscribe(generation + 1, next, true)
+            let active = self.stream_error(next_generation, true)
+            if active != ProviderError.Ok { return active }
+            return self.subscribe(next_generation, next, true, exited_pane)
         }
-        return self.reconcile(generation, next, true)
+        return self.reconcile(generation, next, true, "")
     }
 
     fn index(self, id: RemoteIdentity) -> i64 {
@@ -491,18 +552,15 @@ impl HerdrAdapter {
         return index
     }
 
-    fn rebind_pending(self, generation: u64, next: Vec[Pane]) -> void {
+    fn rebind_pending(self, generation: u64) -> void {
+        // Verified events remain drainable even if their pane was removed.
         let mut pending = self.pending
         let mut i = 0
         while i < pending.len() {
             let mut event = pending[i]
-            if terminal_index(next, event.identity.run_id) < 0 {
-                let _ = pending.remove(i)
-            } else {
-                event.position.generation = generation
-                pending.index_set(i, event)
-                i += 1
-            }
+            event.position.generation = generation
+            pending.index_set(i, event)
+            i += 1
         }
     }
 
@@ -535,7 +593,14 @@ impl HerdrAdapter {
 
     fn set_attached(self, id: RemoteIdentity, attached: bool) -> ProviderError {
         let error = self.identity_error(id)
-        if error != ProviderError.Ok && (attached || error != ProviderError.Disconnected) { return error }
+        if error != ProviderError.Ok {
+            if attached { return error }
+            if error == ProviderError.NotFound && self.has_pending(id) {
+                self.drain(id).destroy()
+                return ProviderError.Ok
+            }
+            if error != ProviderError.Disconnected { return error }
+        }
         let index = self.index(id)
         if index < 0 { return ProviderError.NotFound }
         let mut panes = self.panes
@@ -560,9 +625,18 @@ impl HerdrAdapter {
         return events
     }
 
+    fn has_pending(self, id: RemoteIdentity) -> bool {
+        for event in self.pending {
+            if same_run(event.identity, id) { return true }
+        }
+        return false
+    }
+
     fn observe(self, id: RemoteIdentity) -> EventsResult {
         let error = self.identity_error(id)
-        if error != ProviderError.Ok { return EventsResult { error: error } }
+        if error != ProviderError.Ok && (error != ProviderError.NotFound || !self.has_pending(id)) {
+            return EventsResult { error: error }
+        }
         return EventsResult { error: ProviderError.Ok, events: Some(self.drain(id)) }
     }
 

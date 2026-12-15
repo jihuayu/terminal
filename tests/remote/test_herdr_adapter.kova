@@ -16,6 +16,7 @@ import x.terminal.remote.provider_protocol.{
 const ACK: String = "{\"id\":\"events\",\"result\":{\"type\":\"subscription_started\"}}"
 const DONE: String = "{\"event\":\"pane.agent_status_changed\",\"data\":{\"pane_id\":\"w1:p1\",\"workspace_id\":\"w1\",\"agent_status\":\"done\"}}"
 const UPDATED: String = "{\"event\":\"pane.updated\",\"data\":{\"pane\":{\"pane_id\":\"w1:p1\",\"workspace_id\":\"w1\"}}}"
+const EXITED: String = "{\"event\":\"pane_exited\",\"data\":{\"pane_id\":\"w1:p1\",\"workspace_id\":\"w1\"}}"
 const LOST: String = "{\"id\":\"events\",\"error\":{\"code\":\"events_lost\",\"message\":\"history gap\"}}"
 const WIRE_VERSION: i64 = 42
 
@@ -317,6 +318,111 @@ fn with_replay_memory(run: fn() -> void) -> void {
     let arena = QuotaArenaMgr.new(256 * 1024)
     defer { unsafe { arena.destroy() } }
     with (mem: arena) { run() }
+}
+
+@test("an in-flight snapshot cannot revive a canceled stream or disconnect its replacement")
+fn cancels_in_flight_refresh() -> void {
+    with_replay_memory(|| {
+        let replay = Replay.create()
+        defer replay.destroy()
+        let owner = Vec[HerdrAdapter].new()
+        defer owner.destroy()
+        let interrupt = Vec[bool].new()
+        defer interrupt.destroy()
+        let transport = replay.transport()
+        let adapter = HerdrAdapter.create(HostId { value: 17 }, WIRE_VERSION, HerdrSshTransport {
+            exchange: move |generation: u64, request: String, subscribe: bool| {
+                let reply = transport.exchange(generation, request, subscribe)
+                if let Some(reconnect) = interrupt.pop() {
+                    let adapter = owner[0]
+                    adapter.cancel(generation)
+                    if reconnect { assert(adapter.connect() == ProviderError.Ok) }
+                }
+                return reply
+            },
+            read_event: transport.read_event,
+            cancel_events: transport.cancel_events,
+        })
+        defer adapter.destroy()
+        owner.push(adapter)
+        let id = identity("w1:p1", "term_a")
+        let working = pane("w1:p1", "term_a", "working")
+        replay.bootstrap(working)
+        assert(adapter.connect() == ProviderError.Ok)
+        let old = adapter.generation()
+        let api = adapter.protocol()
+        let protocol = agreed(adapter)
+        assert(api.attach(protocol, id) == ProviderError.Ok)
+        replay.refresh(UPDATED, pane("w1:p1", "term_a", "blocked"))
+        assert(adapter.read_event(old) == ProviderError.Ok)
+        replay.refresh(DONE, pane("w1:p1", "term_a", "done"))
+        interrupt.push(false)
+        assert(adapter.read_event(old) == ProviderError.Disconnected)
+        assert(replay.active[0] == 0 && replay.closed.len() == 1)
+        let offline = api.observe(protocol, id)
+        assert(offline.error == ProviderError.Disconnected && offline.events == None)
+        assert(adapter.agent_state(id) == None)
+
+        replay.bootstrap(working)
+        assert(adapter.connect() == ProviderError.Ok)
+        let generation = adapter.generation()
+        assert(count(api.observe(protocol, id)) == 0)
+        replay.events.push(Some(DONE))
+        replay.replies.push(None)
+        replay.bootstrap(working)
+        interrupt.push(true)
+        assert(adapter.read_event(generation) == ProviderError.InvalidCursor)
+        assert(adapter.generation() > generation && replay.active[0] == adapter.generation())
+        assert(replay.closed.len() == 2)
+        assert(count(api.observe(protocol, id)) == 0)
+    })
+}
+
+@test("a confirmed exit leaves completion and exit drainable for the retired identity")
+fn drains_retired_pane_events() -> void {
+    with_replay_memory(|| {
+        let replay = Replay.create()
+        defer replay.destroy()
+        let adapter = HerdrAdapter.create(HostId { value: 17 }, WIRE_VERSION, replay.transport())
+        defer adapter.destroy()
+        let id = identity("w1:p1", "term_a")
+        let working = pane("w1:p1", "term_a", "working")
+        replay.bootstrap(working)
+        assert(adapter.connect() == ProviderError.Ok)
+        let old = adapter.generation()
+        let api = adapter.protocol()
+        let protocol = agreed(adapter)
+        assert(api.attach(protocol, id) == ProviderError.Ok)
+        replay.refresh(EXITED, working)
+        assert(adapter.read_event(old) == ProviderError.Ok)
+        assert(count(api.observe(protocol, id)) == 0)
+        replay.refresh(DONE, pane("w1:p1", "term_a", "done"))
+        assert(adapter.read_event(old) == ProviderError.Ok)
+
+        replay.refresh(EXITED, "")
+        replay.replies.push(Some(snapshot(WIRE_VERSION, "")))
+        assert(adapter.read_event(old) == ProviderError.Ok)
+        let rebound = adapter.generation()
+        assert(rebound > old && replay.active[0] == rebound)
+        assert(api.attach(protocol, id) == ProviderError.NotFound)
+        assert(adapter.agent_state(id) == None)
+        let observed = api.observe(protocol, id)
+        assert(observed.error == ProviderError.Ok)
+        let Some(events) = observed.events else { assert(false); return }
+        defer events.destroy()
+        assert(events.len() == 2)
+        assert(events[0].kind == ProviderEventKind.StateChanged && events[0].payload == "Completed")
+        assert(events[1].kind == ProviderEventKind.Exited)
+        for event in events {
+            assert(event.identity.host_id.value == id.host_id.value)
+            assert(event.identity.provider_id.value == id.provider_id.value)
+            assert(event.identity.session_id.value == id.session_id.value)
+            assert(event.identity.run_id.value == id.run_id.value)
+            assert(event.position.generation == rebound && event.position.cursor != "")
+        }
+        assert(events[0].position.cursor != events[1].position.cursor)
+        assert(api.observe(protocol, id).error == ProviderError.NotFound)
+    })
 }
 
 @test("cross-workspace moves keep the attached identity and rebind to the new pane ID")
