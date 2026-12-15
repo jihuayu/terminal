@@ -18,7 +18,8 @@ struct BackingFile {
     version: FileVersion = BASE,
     size: u64 = 0,
     connected: bool = true,
-    historical_missing: bool = false,
+    fail_read_for: Option[FileVersion] = None,
+    deleted: bool = false,
     watchers: i64 = 0,
     queued: i64 = 0,
 }
@@ -53,12 +54,16 @@ fn attach(text: String, size: u64) -> (FileService, Vec[BackingFile], Vec[FileWi
             if historical == Some(BASE) && file.version != BASE {
                 return Ok(Some(info(BASE, bytes(file.original))))
             }
+            if historical == None && file.deleted { return Ok(None) }
             return Ok(Some(info(file.version, file.size)))
         },
         read: move |source: FileSource, version: FileVersion, offset: u64, count: u32| {
             reads.push(FileWindow { offset: offset, byte_limit: count })
-            let file = state[0]
-            if version == BASE && file.historical_missing { return Err(FileServiceError.NotFound) }
+            let mut file = state[0]
+            if file.fail_read_for == Some(version) {
+                if version == file.version { file.deleted = true; state.index_set(0, file) }
+                return Err(FileServiceError.NotFound)
+            }
             if file.size == LARGE_LENGTH {
                 if count > 9 { return Err(FileServiceError.InvalidRange) }
                 let samples = if offset == 0 { "head data" } else { "tail data" }
@@ -110,11 +115,9 @@ fn large_file() -> void {
     defer reads.destroy()
     assert(service.open(SOURCE, 1).result == Ok(info(BASE, LARGE_LENGTH)))
     assert(reads.len() == 0)
-    let first = service.read_visible(revision(1), window(0, 4)).result catch { assert(false); return }
     let distant = LARGE_LENGTH - 4096
-    let last = service.read_visible(revision(1), window(distant, 8)).result catch { assert(false); return }
-    assert(first.text == "head" && first.offset == 0 && !first.eof)
-    assert(last.text == "tail dat" && last.offset == distant && !last.eof)
+    assert(service.read_visible(revision(1), window(0, 4)).result == Ok(FileChunk { offset: 0, text: "head", eof: false }))
+    assert(service.read_visible(revision(1), window(distant, 8)).result == Ok(FileChunk { offset: distant, text: "tail dat", eof: false }))
     assert(reads.len() == 2 && reads[0] == window(0, 5) && reads[1] == window(distant, 9))
 }
 
@@ -128,8 +131,7 @@ fn chinese_edits() -> void {
     defer reads.destroy()
     defer empty.destroy()
     assert(service.open(SOURCE, 1).result == Ok(info(BASE, bytes(text))))
-    let boundary = service.read_visible(revision(1), window(2, 4)).result catch { assert(false); return }
-    assert(boundary.offset == 4 && boundary.text == "" && !boundary.eof)
+    assert(service.read_visible(revision(1), window(2, 4)).result == Ok(FileChunk { offset: 4, text: "", eof: false }))
     assert(service.replace(1, draft(empty), edit(2, 4, "")).result == Err(FileServiceError.InvalidRange))
     let inserted = service.replace(1, draft(empty), edit(4, 4, "好")).result catch { assert(false); return }
     defer inserted.edits.destroy()
@@ -137,8 +139,7 @@ fn chinese_edits() -> void {
     defer replaced.edits.destroy()
     let deleted = service.replace(1, replaced, edit(7, 10, "")).result catch { assert(false); return }
     defer deleted.edits.destroy()
-    let saved = service.save(1, deleted).result catch { assert(false); return }
-    assert(saved == FileSaveOutcome.Saved(info(FileVersion { token: "saved" }, 11)))
+    assert(service.save(1, deleted).result == Ok(FileSaveOutcome.Saved(info(FileVersion { token: "saved" }, 11))))
     assert(state[0].text == "a你好文b" && inserted.edits.len() == 1 && empty.len() == 0)
 }
 
@@ -152,9 +153,8 @@ fn mixed_endings() -> void {
     defer reads.destroy()
     defer empty.destroy()
     assert(service.open(SOURCE, 1).result == Ok(info(BASE, bytes(text))))
-    let left = service.read_visible(revision(1), window(0, 4)).result catch { assert(false); return }
-    let right = service.read_visible(revision(1), window(4, 8)).result catch { assert(false); return }
-    assert(left.text == "abc\r" && right.text == "\nsecond\n")
+    assert(service.read_visible(revision(1), window(0, 4)).result == Ok(FileChunk { offset: 0, text: "abc\r", eof: false }))
+    assert(service.read_visible(revision(1), window(4, 8)).result == Ok(FileChunk { offset: 4, text: "\nsecond\n", eof: false }))
     let changed = service.replace(1, draft(empty), edit(5, 11, "changed")).result catch { assert(false); return }
     defer changed.edits.destroy()
     service.save(1, changed).result catch { assert(false); return }
@@ -184,7 +184,7 @@ fn reconnect() -> void {
     assert(state[0].text == "draft")
 }
 
-@test("external edit produces a conflict with bounded draft and current previews")
+@test("conflict previews are bounded and refresh when the current file is deleted during reading")
 @io
 fn conflict_preview() -> void {
     let (mut service, mut state, reads) = attach("start base end", 14)
@@ -199,18 +199,18 @@ fn conflict_preview() -> void {
     file.text = "start peer end"
     file.version = FileVersion { token: "external" }
     state.index_set(0, file)
-    let outcome = service.save(1, retained).result catch { assert(false); return }
-    let FileSaveOutcome.Conflict(conflict) = outcome else { assert(false); return }
+    let Ok(FileSaveOutcome.Conflict(conflict)) = service.save(1, retained).result else { assert(false); return }
     assert(conflict.current == Some(info(file.version, 14)) && state[0].text == file.text)
     let pair = service.preview_conflict(1, retained, conflict, window(4, 8), window(4, 8)).result catch { assert(false); return }
-    let Some(current) = pair.current else { assert(false); return }
-    assert(pair.draft.text == "t draft " && current.text == "t peer e" && retained.edits.len() == 1)
-    assert(reads.len() == 3 && state[0].text == file.text)
-    file.historical_missing = true
+    assert(pair.draft.text == "t draft " && pair.current == Some(FileChunk { offset: 4, text: "t peer e", eof: false }))
+    assert(reads.len() == 3 && state[0].text == file.text && retained.edits.len() == 1)
+    file.fail_read_for = Some(BASE)
     state.index_set(0, file)
     assert(service.preview_conflict(1, retained, conflict, window(4, 8), window(4, 8)).result == Err(FileServiceError.BaseUnavailable))
-    file.version = FileVersion { token: "newer" }
+    file.fail_read_for = Some(file.version)
     state.index_set(0, file)
+    assert(service.preview_conflict(1, retained, conflict, window(4, 8), window(4, 8)).result == Err(FileServiceError.VersionChanged))
+    assert(state[0].deleted)
     assert(service.preview_conflict(1, retained, conflict, window(4, 8), window(4, 8)).result == Err(FileServiceError.VersionChanged))
 }
 
