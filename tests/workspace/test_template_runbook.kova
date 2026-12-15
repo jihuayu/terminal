@@ -1,0 +1,372 @@
+//! Exercise the coordinator through its persistence and resource boundaries.
+package tests.workspace.test_template_runbook
+
+import std.collections.{Vec}
+import x.terminal.hosts.host_catalog.{HostId}
+import x.terminal.remote.provider_protocol.{ProviderId, RemoteIdentity, RemoteSessionId, RunId}
+import x.terminal.workspace.template_runbook.{
+    DurableSessionKey, HistoryCommandRef, RunbookStep, SessionRef, VersionedWorkspaceTemplate, Worktree,
+    WorkspaceDisplayOptions, WorkspaceHostAvailability, WorkspaceLayout, WorkspaceLayoutNode,
+    WorkspacePane, WorkspacePaneLocation, WorkspacePlaceholder, WorkspaceReconnectOutcome,
+    WorkspaceRestorePreview, WorkspaceSplit, WorkspaceSplitAxis, WorkspaceTab, WorkspaceTemplate,
+    WorkspaceTemplateBackend, WorkspaceTemplateCoordinator, WorkspaceTemplateError, WorkspaceTemplateV1,
+}
+
+fn history(seq: u64) -> HistoryCommandRef {
+    return HistoryCommandRef { history_host_id: 73, session_id: 8, generation: 2, seq: seq }
+}
+
+fn runbook() -> Vec[RunbookStep] {
+    let steps = Vec[RunbookStep].new()
+    steps.push(RunbookStep { command_record: history(19) })
+    steps.push(RunbookStep { command_record: history(12) })
+    return steps
+}
+
+fn live_identity(run: String) -> RemoteIdentity {
+    return RemoteIdentity {
+        host_id: HostId { value: 1 }, provider_id: ProviderId { value: "mux" },
+        session_id: RemoteSessionId { value: "live-session-handle" }, run_id: RunId { value: run },
+    }
+}
+
+fn session_ref() -> SessionRef {
+    return SessionRef { provider_id: ProviderId { value: "mux" }, key: DurableSessionKey { value: "durable-mux-key" } }
+}
+
+fn session_pane() -> WorkspacePane {
+    return WorkspacePane { host_id: HostId { value: 1 }, session: Some(session_ref()) }
+}
+
+fn worktree_pane() -> WorkspacePane {
+    return WorkspacePane {
+        host_id: HostId { value: 2 }, worktree: Some(Worktree { repository_id: "repo", worktree_id: "branch-a" }),
+    }
+}
+
+struct Resources {
+    host_online: bool = true,
+    tree_exists: bool = true,
+    live_run: String = "live-process-handle-1",
+    authentication_secret: String = "fixture-auth-secret",
+    command_body: String = "fixture-history-body",
+}
+
+pub struct Fixture {
+    resources: Vec[Resources],
+    writes: Vec[WorkspaceTemplate],
+    reconnects: Vec[HostId],
+    attachments: Vec[RemoteIdentity],
+    submissions: Vec[String],
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        let resources = Vec[Resources].new()
+        resources.push(Resources {})
+        return Fixture {
+            resources: resources, writes: Vec[WorkspaceTemplate].new(), reconnects: Vec[HostId].new(),
+            attachments: Vec[RemoteIdentity].new(), submissions: Vec[String].new(),
+        }
+    }
+
+    fn destroy(self) -> void {
+        let Fixture { resources, writes, reconnects, attachments, submissions } = self
+        for saved in writes { saved.destroy() }
+        writes.destroy()
+        resources.destroy()
+        reconnects.destroy()
+        attachments.destroy()
+        submissions.destroy()
+    }
+
+    fn set_resources(self, state: Resources) -> void {
+        let mut resources = self.resources
+        resources.index_set(0, state)
+    }
+
+    fn assert_before_reconnect(self) -> void {
+        assert_eq(self.reconnects.len(), 0)
+        assert_eq(self.attachments.len(), 0)
+        assert_eq(self.submissions.len(), 0)
+    }
+
+    // Inspect the storage payload, including all string fields. Live identity,
+    // credentials and history text all exist in the fixture at this boundary.
+    fn assert_safe_write(self, legacy: bool) -> void {
+        assert_eq(self.writes.len(), 1)
+        assert_eq(self.submissions.len(), 0)
+        let WorkspaceTemplate { layout, runbook: steps, display } = self.writes[0]
+        let WorkspaceLayout { tabs, active_tab } = layout
+        let WorkspaceDisplayOptions { theme_name, font_size_px, ligatures } = display
+        assert_eq(steps.len(), 2)
+        assert_record(steps[0], 19)
+        assert_record(steps[1], 12)
+        if legacy {
+            assert_eq(tabs.len(), 2)
+            assert(active_tab == Some(1))
+            assert(theme_name.is_none() && font_size_px.is_none() && !ligatures)
+            assert(tabs[0].root == 0 && tabs[0].focused_pane == Some(0) && tabs[0].nodes.len() == 1)
+            assert(tabs[1].root == 0 && tabs[1].focused_pane == Some(0) && tabs[1].nodes.len() == 1)
+            assert_session_pane(tabs[0].nodes[0])
+            assert_worktree_pane(tabs[1].nodes[0])
+        } else {
+            assert_eq(tabs.len(), 1)
+            assert(active_tab == Some(0))
+            assert((theme_name ?? "") == "paper" && font_size_px == Some(14) && ligatures)
+            assert(tabs[0].root == 1 && tabs[0].focused_pane == Some(2) && tabs[0].nodes.len() == 3)
+            assert_session_pane(tabs[0].nodes[2])
+            assert_worktree_pane(tabs[0].nodes[0])
+            if let WorkspaceLayoutNode.Split(split) = tabs[0].nodes[1] {
+                assert(split.axis == WorkspaceSplitAxis.LeftRight && split.first == 2 && split.second == 0)
+                assert_eq(split.first_share_per_mille, 650)
+            } else { assert(false) }
+        }
+    }
+}
+
+impl WorkspaceTemplateBackend for Fixture {
+    pub fn read_template(self, template_id: String) -> Result[VersionedWorkspaceTemplate, WorkspaceTemplateError] {
+        if template_id == "legacy" {
+            let panes = Vec[WorkspacePane].new()
+            panes.push(session_pane())
+            panes.push(worktree_pane())
+            return Ok(VersionedWorkspaceTemplate.V1(WorkspaceTemplateV1 { panes: panes, active_tab: Some(1), runbook: runbook() }))
+        }
+        if template_id != "workspace" { return Err(WorkspaceTemplateError.NotFound) }
+        let saved = self.writes.get(0) ?? { return Err(WorkspaceTemplateError.NotFound) }
+        return Ok(VersionedWorkspaceTemplate.V2(saved.copy()))
+    }
+
+    pub fn write_template(mut self, template_id: String, saved: VersionedWorkspaceTemplate) -> Result[void, WorkspaceTemplateError] {
+        assert_eq(template_id, "workspace")
+        if let VersionedWorkspaceTemplate.V2(template) = saved {
+            self.writes.push(template.copy())
+            return Ok(void)
+        }
+        assert(false)
+        return Err(WorkspaceTemplateError.InvalidTemplate)
+    }
+
+    pub fn host_availability(self, host: HostId) -> WorkspaceHostAvailability {
+        if host.value == 1 || (host.value == 2 && self.resources[0].host_online) { return WorkspaceHostAvailability.Online }
+        if host.value == 2 { return WorkspaceHostAvailability.Offline }
+        return WorkspaceHostAvailability.Missing
+    }
+
+    pub fn has_worktree(self, host: HostId, worktree: Worktree) -> bool {
+        return host.value == 2 && worktree.repository_id == "repo" && worktree.worktree_id == "branch-a" && self.resources[0].tree_exists
+    }
+
+    pub fn session_key(self, identity: RemoteIdentity) -> Option[DurableSessionKey] {
+        return Some(session_ref().key)
+    }
+
+    pub fn is_issued_session_ref(self, host: HostId, reference: SessionRef) -> bool {
+        return host.value == 1 && reference.provider_id.value == "mux" && reference.key.value == "durable-mux-key"
+    }
+
+    pub fn resolve_session(self, host: HostId, reference: SessionRef) -> Option[RemoteIdentity] {
+        if !self.is_issued_session_ref(host, reference) { return None }
+        return Some(live_identity(self.resources[0].live_run))
+    }
+
+    pub fn is_history_command(self, record: HistoryCommandRef) -> bool {
+        return record.history_host_id == 73 && record.session_id == 8 && record.generation == 2 && (record.seq == 19 || record.seq == 12)
+    }
+
+    pub fn connect_or_reuse(mut self, pane: WorkspacePane, identity: Option[RemoteIdentity]) -> Result[void, WorkspaceTemplateError] {
+        self.reconnects.push(pane.host_id)
+        assert_eq(self.resources[0].authentication_secret, "fixture-auth-secret")
+        if let Some(current) = identity {
+            assert_eq(pane.host_id.value, 1)
+            assert_eq(current.session_id.value, "live-session-handle")
+            assert_eq(current.run_id.value, self.resources[0].live_run)
+            for attached in self.attachments {
+                if attached.run_id.value == current.run_id.value { return Ok(void) }
+            }
+            self.attachments.push(current)
+        }
+        return Ok(void)
+    }
+
+    pub fn submit_history_command(mut self, record: HistoryCommandRef) -> Result[void, WorkspaceTemplateError] {
+        assert_eq(record.seq, 19)
+        self.submissions.push(self.resources[0].command_body)
+        return Ok(void)
+    }
+}
+
+fn assert_record(step: RunbookStep, seq: u64) -> void {
+    let RunbookStep { command_record } = step
+    let HistoryCommandRef { history_host_id, session_id, generation, seq: stored_seq } = command_record
+    assert(history_host_id == 73 && session_id == 8 && generation == 2 && stored_seq == seq)
+}
+
+fn assert_session_pane(node: WorkspaceLayoutNode) -> void {
+    let WorkspaceLayoutNode.Pane(pane) = node else { assert(false); return }
+    let WorkspacePane { host_id, worktree, session } = pane
+    assert(host_id.value == 1 && worktree.is_none())
+    let SessionRef { provider_id, key } = session ?? { assert(false); return }
+    assert(provider_id.value == "mux" && key.value == "durable-mux-key")
+}
+
+fn assert_worktree_pane(node: WorkspaceLayoutNode) -> void {
+    let WorkspaceLayoutNode.Pane(pane) = node else { assert(false); return }
+    let WorkspacePane { host_id, worktree, session } = pane
+    assert(host_id.value == 2 && session.is_none())
+    let Worktree { repository_id, worktree_id } = worktree ?? { assert(false); return }
+    assert(repository_id == "repo" && worktree_id == "branch-a")
+}
+
+fn save_current(fixture: Fixture) -> WorkspaceTemplate {
+    let mut writer = WorkspaceTemplateCoordinator[Fixture].new(fixture)
+    defer writer.destroy()
+    let nodes = Vec[WorkspaceLayoutNode].new()
+    nodes.push(WorkspaceLayoutNode.Pane(worktree_pane()))
+    nodes.push(WorkspaceLayoutNode.Split(WorkspaceSplit {
+        axis: WorkspaceSplitAxis.LeftRight, first: 2, second: 0, first_share_per_mille: 650,
+    }))
+    let bookmark = writer.bookmark_session(live_identity("live-process-handle-1")) catch { assert(false); session_ref() }
+    nodes.push(WorkspaceLayoutNode.Pane(WorkspacePane { host_id: HostId { value: 1 }, session: Some(bookmark) }))
+    let tabs = Vec[WorkspaceTab].new()
+    tabs.push(WorkspaceTab { nodes: nodes, root: 1, focused_pane: Some(2) })
+    let template = WorkspaceTemplate {
+        layout: WorkspaceLayout { tabs: tabs, active_tab: Some(0) }, runbook: runbook(),
+        display: WorkspaceDisplayOptions { theme_name: Some("paper"), font_size_px: Some(14), ligatures: true },
+    }
+    defer template.destroy()
+    writer.save_template("workspace", template) catch { assert(false) }
+    return writer.load_template("workspace") catch { assert(false); template.copy() }
+}
+
+fn assert_split_preview(preview: WorkspaceRestorePreview, second: Option[WorkspacePlaceholder]) -> void {
+    assert_eq(preview.panes.len(), 2)
+    assert(preview.panes[0].location.tab_index == 0 && preview.panes[0].location.node_index == 2)
+    assert(preview.panes[0].placeholder.is_none())
+    assert(preview.panes[1].location.tab_index == 0 && preview.panes[1].location.node_index == 0)
+    assert(preview.panes[1].placeholder == second)
+}
+
+@test("legacy opens in tab and bookmark order and upgrades only on explicit save")
+fn legacy_upgrade() -> void {
+    let fixture = Fixture.new()
+    defer fixture.destroy()
+    let mut service = WorkspaceTemplateCoordinator[Fixture].new(fixture)
+    defer service.destroy()
+    let template = service.load_template("legacy") catch { assert(false); return }
+    defer template.destroy()
+    assert_eq(fixture.writes.len(), 0)
+    let preview = service.preview_restore(template) catch { assert(false); return }
+    defer preview.destroy()
+    assert_eq(preview.panes.len(), 2)
+    assert(preview.panes[0].location.tab_index == 0 && preview.panes[1].location.tab_index == 1)
+    assert(preview.panes[0].placeholder.is_none() && preview.panes[1].placeholder.is_none())
+    assert_eq(fixture.writes.len(), 0)
+    fixture.assert_before_reconnect()
+    service.save_template("workspace", template) catch { assert(false); return }
+    fixture.assert_safe_write(true)
+}
+
+fn check_placeholder(resources: Resources, reason: WorkspacePlaceholder) -> void {
+    let fixture = Fixture.new()
+    defer fixture.destroy()
+    let mut service = WorkspaceTemplateCoordinator[Fixture].new(fixture)
+    defer service.destroy()
+    let template = save_current(fixture)
+    defer template.destroy()
+    fixture.set_resources(resources)
+    let preview = service.preview_restore(template) catch { assert(false); return }
+    defer preview.destroy()
+    assert_split_preview(preview, Some(reason))
+    fixture.assert_before_reconnect()
+    let outcome = service.reconnect_pane(preview.preview_id, preview.panes[1].location) catch { assert(false); return }
+    if let WorkspaceReconnectOutcome.Placeholder(observed) = outcome { assert(observed == reason) } else { assert(false) }
+    fixture.assert_before_reconnect()
+    fixture.set_resources(Resources {})
+    let retry = service.reconnect_pane(preview.preview_id, preview.panes[1].location) catch { assert(false); return }
+    if let WorkspaceReconnectOutcome.Connected = retry { assert(true) } else { assert(false) }
+    assert_eq(fixture.reconnects.len(), 1)
+    assert_eq(fixture.reconnects[0].value, 2)
+    fixture.assert_safe_write(false)
+}
+
+@test("offline host remains a placeholder even if reconnect is requested")
+fn offline_host() -> void { check_placeholder(Resources { host_online: false }, WorkspacePlaceholder.OfflineHost) }
+
+@test("missing worktree remains a placeholder even if reconnect is requested")
+fn missing_worktree() -> void { check_placeholder(Resources { tree_exists: false }, WorkspacePlaceholder.MissingWorktree) }
+
+@test("partial restore revalidates resources and only reconnects the selected pane")
+fn partial_restore() -> void {
+    let fixture = Fixture.new()
+    defer fixture.destroy()
+    let mut service = WorkspaceTemplateCoordinator[Fixture].new(fixture)
+    defer service.destroy()
+    let template = save_current(fixture)
+    defer template.destroy()
+    let preview = service.preview_restore(template) catch { assert(false); return }
+    defer preview.destroy()
+    assert_split_preview(preview, None)
+    fixture.assert_before_reconnect()
+    fixture.set_resources(Resources { tree_exists: false, live_run: "live-process-handle-2" })
+    let missing = service.reconnect_pane(preview.preview_id, preview.panes[1].location) catch { assert(false); return }
+    if let WorkspaceReconnectOutcome.Placeholder(reason) = missing {
+        assert(reason == WorkspacePlaceholder.MissingWorktree)
+    } else { assert(false) }
+    let available = service.reconnect_pane(preview.preview_id, preview.panes[0].location) catch { assert(false); return }
+    if let WorkspaceReconnectOutcome.Connected = available { assert(true) } else { assert(false) }
+    assert_eq(fixture.reconnects.len(), 1)
+    assert_eq(fixture.reconnects[0].value, 1)
+    assert_eq(fixture.attachments[0].run_id.value, "live-process-handle-2")
+    fixture.assert_safe_write(false)
+}
+
+@test("repeated opens replace stale previews, reuse attachments and leave commands to a separate action")
+fn repeated_open() -> void {
+    let fixture = Fixture.new()
+    defer fixture.destroy()
+    let mut service = WorkspaceTemplateCoordinator[Fixture].new(fixture)
+    defer service.destroy()
+    let template = save_current(fixture)
+    defer template.destroy()
+    let pane = WorkspacePaneLocation { tab_index: 0, node_index: 2 }
+    if let Err(error) = service.reconnect_pane(0, pane) { assert(error == WorkspaceTemplateError.InvalidPreview) } else { assert(false) }
+    let first = service.preview_restore(template) catch { assert(false); return }
+    defer first.destroy()
+    fixture.assert_before_reconnect()
+    let _ = service.reconnect_pane(first.preview_id, pane) catch { assert(false); return }
+    let reopened = service.load_template("workspace") catch { assert(false); return }
+    defer reopened.destroy()
+    let second = service.preview_restore(reopened) catch { assert(false); return }
+    defer second.destroy()
+    assert(second.preview_id != first.preview_id)
+    let mut nodes = reopened.layout.tabs[0].nodes
+    for invalid_key in [fixture.resources[0].live_run, fixture.resources[0].authentication_secret] {
+        nodes.index_set(2, WorkspaceLayoutNode.Pane(WorkspacePane {
+            host_id: HostId { value: 1 }, session: Some(SessionRef {
+                provider_id: ProviderId { value: "mux" }, key: DurableSessionKey { value: invalid_key },
+            }),
+        }))
+        if let Err(error) = service.save_template("workspace", reopened) {
+            assert(error == WorkspaceTemplateError.InvalidSessionBookmark)
+        } else { assert(false) }
+    }
+    assert_session_pane(second.template.layout.tabs[0].nodes[2])
+    if let Err(error) = service.reconnect_pane(first.preview_id, pane) { assert(error == WorkspaceTemplateError.InvalidPreview) } else { assert(false) }
+    let split = WorkspacePaneLocation { tab_index: 0, node_index: 1 }
+    if let Err(error) = service.reconnect_pane(second.preview_id, split) { assert(error == WorkspaceTemplateError.InvalidPreview) } else { assert(false) }
+    assert_eq(fixture.reconnects.len(), 1)
+    let _ = service.reconnect_pane(second.preview_id, pane) catch { assert(false); return }
+    assert_eq(fixture.reconnects.len(), 2)
+    assert_eq(fixture.attachments.len(), 1)
+    let step = service.bookmark_history_command(second.template.runbook[0].command_record) catch { assert(false); return }
+    if let Err(error) = service.execute_runbook_step(RunbookStep { command_record: history(0) }) {
+        assert(error == WorkspaceTemplateError.InvalidCommandBookmark)
+    } else { assert(false) }
+    fixture.assert_safe_write(false)
+    service.execute_runbook_step(step) catch { assert(false); return }
+    assert_eq(fixture.submissions.len(), 1)
+    assert_eq(fixture.submissions[0], "fixture-history-body")
+    assert_eq(fixture.writes.len(), 1)
+}

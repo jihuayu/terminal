@@ -177,3 +177,258 @@ pub trait WorkspaceTemplateService {
     // or multiple matches. Restore operations never submit commands.
     fn reconnect_pane(mut self, preview_id: u64, pane: WorkspacePaneLocation) -> Result[WorkspaceReconnectOutcome, WorkspaceTemplateError]
 }
+
+pub enum WorkspaceHostAvailability { Missing, Offline, Online }
+
+// The storage owner decodes and encodes only the versioned template values.
+// Reads return owned vectors. Writes atomically persist a borrowed value.
+// Resource queries inspect metadata only. The backend retains live attachments.
+pub trait WorkspaceTemplateBackend {
+    fn read_template(self, template_id: String) -> Result[VersionedWorkspaceTemplate, WorkspaceTemplateError]
+    fn write_template(mut self, template_id: String, saved: VersionedWorkspaceTemplate) -> Result[void, WorkspaceTemplateError]
+    fn host_availability(self, host: HostId) -> WorkspaceHostAvailability
+    fn has_worktree(self, host: HostId, worktree: Worktree) -> bool
+    fn session_key(self, identity: RemoteIdentity) -> Option[DurableSessionKey]
+    fn is_issued_session_ref(self, host: HostId, reference: SessionRef) -> bool
+    // Return None for zero or multiple current matches in this host/provider.
+    fn resolve_session(self, host: HostId, reference: SessionRef) -> Option[RemoteIdentity]
+    fn is_history_command(self, record: HistoryCommandRef) -> bool
+    // Reuse an active attachment to the same target. Failures are retryable.
+    fn connect_or_reuse(mut self, pane: WorkspacePane, identity: Option[RemoteIdentity]) -> Result[void, WorkspaceTemplateError]
+    // Resolve the command body and submit it to the caller's selected target.
+    fn submit_history_command(mut self, record: HistoryCommandRef) -> Result[void, WorkspaceTemplateError]
+}
+
+impl WorkspaceTemplate {
+    pub fn destroy(self) -> void {
+        let WorkspaceTemplate { layout, runbook, .. } = self
+        for tab in layout.tabs { tab.nodes.destroy() }
+        layout.tabs.destroy()
+        runbook.destroy()
+    }
+
+    pub fn copy(self) -> WorkspaceTemplate {
+        let tabs = Vec[WorkspaceTab].with_capacity(self.layout.tabs.len())
+        for tab in self.layout.tabs {
+            tabs.push(WorkspaceTab { nodes: tab.nodes.clone(), root: tab.root, focused_pane: tab.focused_pane })
+        }
+        return WorkspaceTemplate {
+            layout: WorkspaceLayout { tabs: tabs, active_tab: self.layout.active_tab },
+            runbook: self.runbook.clone(), display: self.display,
+        }
+    }
+}
+
+impl WorkspaceRestorePreview {
+    pub fn destroy(self) -> void {
+        let WorkspaceRestorePreview { template, panes, .. } = self
+        template.destroy()
+        panes.destroy()
+    }
+}
+
+struct RestoreTarget {
+    location: WorkspacePaneLocation,
+    pane: WorkspacePane,
+}
+
+// Traverse from each root, left/top child first. A second visit means a
+// cycle or a shared child, and unvisited nodes mean the layout has orphans.
+fn collect_targets(layout: WorkspaceLayout, targets: Vec[RestoreTarget]) -> Result[void, WorkspaceTemplateError] {
+    if let Some(active) = layout.active_tab {
+        if (active as i64) >= layout.tabs.len() { return Err(WorkspaceTemplateError.InvalidTemplate) }
+    }
+    let mut tab_index: u32 = 0
+    for tab in layout.tabs {
+        let pending = Vec[u32].new()
+        defer pending.destroy()
+        let mut visited = Vec[bool].with_capacity(tab.nodes.len())
+        defer visited.destroy()
+        for node in tab.nodes { visited.push(false) }
+        let mut count: i64 = 0
+        let mut found_focus = tab.focused_pane.is_none()
+        pending.push(tab.root)
+        while let Some(index) = pending.pop() {
+            let offset = index as i64
+            let node = tab.nodes.get(offset) ?? { return Err(WorkspaceTemplateError.InvalidTemplate) }
+            if visited[offset] { return Err(WorkspaceTemplateError.InvalidTemplate) }
+            visited.index_set(offset, true)
+            count += 1
+            match node {
+                WorkspaceLayoutNode.Pane(pane) => {
+                    if tab.focused_pane == Some(index) { found_focus = true }
+                    targets.push(RestoreTarget {
+                        location: WorkspacePaneLocation { tab_index: tab_index, node_index: index }, pane: pane,
+                    })
+                },
+                WorkspaceLayoutNode.Split(split) => {
+                    if split.first_share_per_mille == 0 || split.first_share_per_mille >= 1000 {
+                        return Err(WorkspaceTemplateError.InvalidTemplate)
+                    }
+                    pending.push(split.second)
+                    pending.push(split.first)
+                },
+            }
+        }
+        if count != tab.nodes.len() || !found_focus { return Err(WorkspaceTemplateError.InvalidTemplate) }
+        tab_index += 1
+    }
+    return Ok(void)
+}
+
+// Serialize calls through the owner. A successful preview replaces the
+// previous plan. Preview IDs are local to this coordinator and never saved.
+pub struct WorkspaceTemplateCoordinator[B: WorkspaceTemplateBackend] {
+    backend: B,
+    preview_id: u64 = 0,
+    targets: Vec[RestoreTarget],
+}
+
+impl[B: WorkspaceTemplateBackend] WorkspaceTemplateCoordinator[B] {
+    pub fn new(backend: B) -> WorkspaceTemplateCoordinator[B] {
+        return WorkspaceTemplateCoordinator[B] { backend: backend, targets: Vec[RestoreTarget].new() }
+    }
+
+    pub fn destroy(self) -> void { self.targets.destroy() }
+
+    // Call only for a separate user action selecting one bookmark to run.
+    pub fn execute_runbook_step(mut self, step: RunbookStep) -> Result[void, WorkspaceTemplateError] {
+        if !self.backend.is_history_command(step.command_record) {
+            return Err(WorkspaceTemplateError.InvalidCommandBookmark)
+        }
+        return self.backend.submit_history_command(step.command_record)
+    }
+
+    fn resolve_bookmark(self, host: HostId, reference: SessionRef) -> Option[RemoteIdentity] {
+        if reference.key.value == "" { return None }
+        let identity = self.backend.resolve_session(host, reference) ?? { return None }
+        if identity.host_id.value != host.value || identity.provider_id.value != reference.provider_id.value ||
+            identity.session_id.value == "" || identity.run_id.value == "" { return None }
+        return Some(identity)
+    }
+
+    fn resolve_target(self, pane: WorkspacePane) -> Result[Option[RemoteIdentity], WorkspacePlaceholder] {
+        match self.backend.host_availability(pane.host_id) {
+            WorkspaceHostAvailability.Missing => { return Err(WorkspacePlaceholder.MissingHost) },
+            WorkspaceHostAvailability.Offline => { return Err(WorkspacePlaceholder.OfflineHost) },
+            WorkspaceHostAvailability.Online => {},
+        }
+        if let Some(tree) = pane.worktree {
+            if !self.backend.has_worktree(pane.host_id, tree) { return Err(WorkspacePlaceholder.MissingWorktree) }
+        }
+        if let Some(reference) = pane.session {
+            let identity = self.resolve_bookmark(pane.host_id, reference) ?? {
+                return Err(WorkspacePlaceholder.MissingSession)
+            }
+            return Ok(Some(identity))
+        }
+        return Ok(None)
+    }
+}
+
+impl[B: WorkspaceTemplateBackend] WorkspaceTemplateService for WorkspaceTemplateCoordinator[B] {
+    pub fn save_template(mut self, template_id: String, template: WorkspaceTemplate) -> Result[void, WorkspaceTemplateError] {
+        let targets = Vec[RestoreTarget].new()
+        defer targets.destroy()
+        try collect_targets(template.layout, targets)
+        for target in targets {
+            if let Some(reference) = target.pane.session {
+                if reference.key.value == "" || !self.backend.is_issued_session_ref(target.pane.host_id, reference) {
+                    return Err(WorkspaceTemplateError.InvalidSessionBookmark)
+                }
+            }
+        }
+        return self.backend.write_template(template_id, VersionedWorkspaceTemplate.V2(template))
+    }
+
+    pub fn load_template(self, template_id: String) -> Result[WorkspaceTemplate, WorkspaceTemplateError] {
+        let saved = try self.backend.read_template(template_id)
+        defer match saved {
+            VersionedWorkspaceTemplate.V1(legacy) => {
+                let WorkspaceTemplateV1 { panes, runbook, .. } = legacy
+                panes.destroy()
+                runbook.destroy()
+            },
+            VersionedWorkspaceTemplate.V2(template) => template.destroy(),
+        }
+        return self.upgrade_template(saved)
+    }
+
+    pub fn upgrade_template(self, saved: VersionedWorkspaceTemplate) -> Result[WorkspaceTemplate, WorkspaceTemplateError] {
+        match saved {
+            VersionedWorkspaceTemplate.V1(legacy) => {
+                if let Some(active) = legacy.active_tab {
+                    if (active as i64) >= legacy.panes.len() { return Err(WorkspaceTemplateError.InvalidTemplate) }
+                }
+                let tabs = Vec[WorkspaceTab].with_capacity(legacy.panes.len())
+                for pane in legacy.panes {
+                    let nodes = Vec[WorkspaceLayoutNode].new()
+                    nodes.push(WorkspaceLayoutNode.Pane(pane))
+                    tabs.push(WorkspaceTab { nodes: nodes, root: 0, focused_pane: Some(0) })
+                }
+                return Ok(WorkspaceTemplate {
+                    layout: WorkspaceLayout { tabs: tabs, active_tab: legacy.active_tab }, runbook: legacy.runbook.clone(),
+                })
+            },
+            VersionedWorkspaceTemplate.V2(template) => {
+                let targets = Vec[RestoreTarget].new()
+                defer targets.destroy()
+                try collect_targets(template.layout, targets)
+                return Ok(template.copy())
+            },
+        }
+    }
+
+    pub fn bookmark_session(self, identity: RemoteIdentity) -> Result[SessionRef, WorkspaceTemplateError] {
+        let key = self.backend.session_key(identity) ?? { return Err(WorkspaceTemplateError.InvalidSessionBookmark) }
+        let reference = SessionRef { provider_id: identity.provider_id, key: key }
+        let current = self.resolve_bookmark(identity.host_id, reference) ?? {
+            return Err(WorkspaceTemplateError.InvalidSessionBookmark)
+        }
+        if current.session_id.value != identity.session_id.value || current.run_id.value != identity.run_id.value {
+            return Err(WorkspaceTemplateError.InvalidSessionBookmark)
+        }
+        return Ok(reference)
+    }
+
+    pub fn bookmark_history_command(self, record: HistoryCommandRef) -> Result[RunbookStep, WorkspaceTemplateError] {
+        if !self.backend.is_history_command(record) { return Err(WorkspaceTemplateError.InvalidCommandBookmark) }
+        return Ok(RunbookStep { command_record: record })
+    }
+
+    pub fn preview_restore(mut self, template: WorkspaceTemplate) -> Result[WorkspaceRestorePreview, WorkspaceTemplateError] {
+        if self.preview_id == 0xffff_ffff_ffff_ffff { return Err(WorkspaceTemplateError.InvalidPreview) }
+        let targets = Vec[RestoreTarget].new()
+        if let Err(error) = collect_targets(template.layout, targets) {
+            targets.destroy()
+            return Err(error)
+        }
+        let panes = Vec[WorkspacePanePreview].with_capacity(targets.len())
+        for target in targets {
+            let placeholder: Option[WorkspacePlaceholder] = match self.resolve_target(target.pane) {
+                Ok(_) => None,
+                Err(reason) => Some(reason),
+            }
+            panes.push(WorkspacePanePreview { location: target.location, placeholder: placeholder })
+        }
+        let old_targets = self.targets
+        self.targets = targets
+        old_targets.destroy()
+        self.preview_id += 1
+        return Ok(WorkspaceRestorePreview { preview_id: self.preview_id, template: template.copy(), panes: panes })
+    }
+
+    pub fn reconnect_pane(mut self, preview_id: u64, pane: WorkspacePaneLocation) -> Result[WorkspaceReconnectOutcome, WorkspaceTemplateError] {
+        if preview_id == 0 || preview_id != self.preview_id { return Err(WorkspaceTemplateError.InvalidPreview) }
+        for target in self.targets {
+            if target.location.tab_index == pane.tab_index && target.location.node_index == pane.node_index {
+                let identity = self.resolve_target(target.pane) catch reason {
+                    return Ok(WorkspaceReconnectOutcome.Placeholder(reason))
+                }
+                try self.backend.connect_or_reuse(target.pane, identity)
+                return Ok(WorkspaceReconnectOutcome.Connected)
+            }
+        }
+        return Err(WorkspaceTemplateError.InvalidPreview)
+    }
+}
