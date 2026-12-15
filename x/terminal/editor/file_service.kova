@@ -1,8 +1,9 @@
-//! Public contract for the lazy file editor. Operations are stubs in this wave.
+//! Windowed file editing over a revision-aware storage adapter.
 
 package x.terminal.editor.file_service
 
 import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice, is_valid_utf8}
 import x.terminal.hosts.host_catalog.{HostId}
 
 pub struct SshFileSource {
@@ -116,6 +117,48 @@ pub struct FileConflictPreview {
     pub current: Option[FileChunk],
 }
 
+// Inspect with None for current metadata or Some for an exact historical version.
+// Reads return exact raw byte ranges. Writes compare the base as part of the commit.
+// Bind acquires watchers on success. Release cancels queued work and removes watchers.
+// The owner serializes service calls and delivers completions on the same lane.
+pub struct FileOperations {
+    pub bind: fn(FileSource, u64) -> Result[Option[FileInfo], FileServiceError],
+    pub release: fn(u64) -> void,
+    pub inspect: fn(FileSource, Option[FileVersion]) -> Result[Option[FileInfo], FileServiceError],
+    pub read: fn(FileSource, FileVersion, u64, u32) -> Result[String, FileServiceError],
+    pub write: fn(FileDraft) -> Result[FileSaveOutcome, FileServiceError],
+    pub queue: fn(FileRevision, FileWindow) -> Result[void, FileServiceError],
+}
+
+fn reply[T](generation: u64, version: Option[FileVersion], result: Result[T, FileServiceError]) -> FileReply[T] {
+    return FileReply[T] { generation: generation, version: version, result: move result }
+}
+
+fn valid_window(window: FileWindow) -> bool {
+    return window.byte_limit >= 4 && window.byte_limit <= MAX_FILE_CHUNK_BYTES
+}
+
+fn continuation(bytes: String, i: i64) -> bool {
+    return (byte_at(bytes, i) & 192) == 128
+}
+
+// One byte of lookahead distinguishes an exact boundary from a split code point.
+fn window_chunk(window: FileWindow, bytes: String) -> Result[FileChunk, FileServiceError] {
+    let len = byte_len(bytes)
+    let limit = window.byte_limit as i64
+    let mut start: i64 = 0
+    while start < len && continuation(bytes, start) { start += 1 }
+    if start > 3 || (start > 0 && window.offset == 0) { return Err(FileServiceError.InvalidUtf8) }
+    let mut end = len
+    if len > limit {
+        end = limit
+        while end > start && continuation(bytes, end) { end -= 1 }
+    }
+    let text = byte_slice(bytes, start, end)
+    if !is_valid_utf8(text) { return Err(FileServiceError.InvalidUtf8) }
+    return Ok(FileChunk { offset: window.offset + builtin.bitcast[u64](start), text: text, eof: end == len })
+}
+
 // One service binds one file at a time. Construction acquires no resources.
 // The caller supplies a fresh, increasing nonzero generation to open or
 // open_for_draft, including reentry after leave or reconnect. Read, edit and
@@ -123,20 +166,57 @@ pub struct FileConflictPreview {
 // or retired generation return StaleGeneration. Drafts must match the bound
 // source.
 pub struct FileService {
-    reserved: u8 = 0,
+    operations: Option[FileOperations] = None,
+    source: Option[FileSource] = None,
+    generation: u64 = 0,
+    version: Option[FileVersion] = None,
+    pending: Option[FileWindow] = None,
+    cached: Option[FileChunk] = None,
 }
 
 impl FileService {
     pub fn create() -> FileService { return FileService {} }
 
+    pub fn with_operations(operations: FileOperations) -> FileService {
+        return FileService { operations: Some(operations) }
+    }
+
+    fn retire(mut self) -> void {
+        let active = self.source != None
+        self.source = None
+        self.version = None
+        self.pending = None
+        self.cached = None
+        if active {
+            if let Some(ops) = self.operations { ops.release(self.generation) }
+        }
+    }
+
+    fn binding(self, generation: u64) -> Result[FileSource, FileServiceError] {
+        if generation != self.generation { return Err(FileServiceError.StaleGeneration) }
+        return Ok(self.source ?? { return Err(FileServiceError.StaleGeneration) })
+    }
+
+    fn draft_source(self, generation: u64, draft: FileDraft) -> Result[FileSource, FileServiceError] {
+        let source = self.binding(generation)?
+        if source != draft.source { return Err(FileServiceError.InvalidSource) }
+        return Ok(source)
+    }
+
     // Retire the previous binding and its prefetch, then bind the new source
     // and return existing-file metadata without loading contents. A missing
     // source returns NotFound. If binding fails, no file is active. The caller
     // keeps any draft.
+    @io
     pub fn open(mut self, source: FileSource, generation: u64) -> FileReply[FileInfo] {
-        return FileReply[FileInfo] {
-            generation: generation,
-            result: Err(FileServiceError.NotImplemented),
+        let opened = self.open_for_draft(source, generation)
+        match opened.result {
+            Ok(Some(info)) => { return reply[FileInfo](generation, None, Ok(info)) },
+            Ok(None) => {
+                self.retire()
+                return reply[FileInfo](generation, None, Err(FileServiceError.NotFound))
+            },
+            Err(error) => { return reply[FileInfo](generation, None, Err(error)) },
         }
     }
 
@@ -148,32 +228,71 @@ impl FileService {
     // retained draft. Requests for saved contents of an absent source return
     // NotFound. A permission, connection or lookup failure returns an error
     // and leaves no active binding. The caller keeps the draft and its base.
+    @io
     pub fn open_for_draft(mut self, source: FileSource, generation: u64) -> FileReply[Option[FileInfo]] {
-        return FileReply[Option[FileInfo]] {
-            generation: generation,
-            result: Err(FileServiceError.NotImplemented),
+        if generation <= self.generation {
+            return reply[Option[FileInfo]](generation, None, Err(FileServiceError.StaleGeneration))
+        }
+        self.retire()
+        self.generation = generation
+        let ops = self.operations ?? {
+            return reply[Option[FileInfo]](generation, None, Err(FileServiceError.NotImplemented))
+        }
+        match ops.bind(source, generation) {
+            Ok(info) => {
+                self.source = Some(source)
+                if let Some(found) = info { self.version = Some(found.version) }
+                return reply[Option[FileInfo]](generation, None, Ok(info))
+            },
+            Err(error) => { return reply[Option[FileInfo]](generation, None, Err(error)) },
         }
     }
 
     // Read only the requested visible window, allowing bounded UTF-8 boundary
     // inspection. An offset at EOF returns an empty chunk. An offset past EOF
     // returns InvalidRange. A mismatched saved version returns VersionChanged.
+    @io
     pub fn read_visible(mut self, revision: FileRevision, window: FileWindow) -> FileReply[FileChunk] {
-        return FileReply[FileChunk] {
-            generation: revision.generation,
-            version: Some(revision.version),
-            result: Err(FileServiceError.NotImplemented),
+        return reply[FileChunk](revision.generation, Some(revision.version), self.visible(revision, window))
+    }
+
+    fn visible(self, revision: FileRevision, window: FileWindow) -> Result[FileChunk, FileServiceError] {
+        let source = self.binding(revision.generation)?
+        let ops = self.operations ?? { return Err(FileServiceError.NotImplemented) }
+        let info = ops.inspect(source, None)? ?? { return Err(FileServiceError.NotFound) }
+        if info.version.token != revision.version.token { return Err(FileServiceError.VersionChanged) }
+        if self.version == Some(revision.version) && self.pending == Some(window) {
+            if let Some(chunk) = self.cached { return Ok(chunk) }
         }
+        return read_chunk(ops, source, info, window)
     }
 
     // Queue an explicit bounded window for this revision. A successful reply
     // acknowledges scheduling. The caller obtains bytes through read_visible.
+    @io
     pub fn prefetch(mut self, revision: FileRevision, window: FileWindow) -> FileReply[void] {
-        return FileReply[void] {
-            generation: revision.generation,
-            version: Some(revision.version),
-            result: Err(FileServiceError.NotImplemented),
-        }
+        return reply[void](revision.generation, Some(revision.version), self.schedule(revision, window))
+    }
+
+    fn schedule(mut self, revision: FileRevision, window: FileWindow) -> Result[void, FileServiceError] {
+        let source = self.binding(revision.generation)?
+        let ops = self.operations ?? { return Err(FileServiceError.NotImplemented) }
+        let info = ops.inspect(source, None)? ?? { return Err(FileServiceError.NotFound) }
+        if info.version.token != revision.version.token { return Err(FileServiceError.VersionChanged) }
+        if !valid_window(window) || window.offset > info.byte_length { return Err(FileServiceError.InvalidRange) }
+        ops.queue(revision, window)?
+        self.version = Some(revision.version)
+        self.pending = Some(window)
+        self.cached = None
+        return Ok(void)
+    }
+
+    // Accept a queued completion only for the active revision and window.
+    pub fn complete_prefetch(mut self, window: FileWindow, completion: FileReply[FileChunk]) -> bool {
+        if self.source == None || completion.generation != self.generation ||
+            completion.version != self.version || self.pending != Some(window) { return false }
+        if let Ok(chunk) = completion.result { self.cached = Some(chunk) }
+        return true
     }
 
     // Return the saved byte offset of a one-based line. Line 1 starts at zero,
@@ -206,12 +325,33 @@ impl FileService {
     // the exact range updates its edit.
     // Other overlaps or shared starts return InvalidRange. The caller owns
     // the returned edit vector and releases it with Vec.destroy().
+    @io
     pub fn replace(mut self, generation: u64, draft: FileDraft, edit: FileEdit) -> FileReply[FileDraft] {
-        return FileReply[FileDraft] {
-            generation: generation,
-            version: Some(draft.base_version),
-            result: Err(FileServiceError.NotImplemented),
+        return reply[FileDraft](generation, Some(draft.base_version), self.edited(generation, draft, edit))
+    }
+
+    fn edited(self, generation: u64, draft: FileDraft, edit: FileEdit) -> Result[FileDraft, FileServiceError] {
+        let source = self.draft_source(generation, draft)?
+        let ops = self.operations ?? { return Err(FileServiceError.NotImplemented) }
+        let info = ops.inspect(source, Some(draft.base_version))? ?? { return Err(FileServiceError.BaseUnavailable) }
+        let r = edit.range
+        if r.start > r.end || r.end > info.byte_length { return Err(FileServiceError.InvalidRange) }
+        if !is_valid_utf8(edit.replacement) { return Err(FileServiceError.InvalidUtf8) }
+        if !boundary(ops, source, info, r.start)? || (r.end != r.start && !boundary(ops, source, info, r.end)?) {
+            return Err(FileServiceError.InvalidRange)
         }
+        for old in draft.edits {
+            if old.range != r && (old.range.start == r.start ||
+                (old.range.start < r.end && r.start < old.range.end)) { return Err(FileServiceError.InvalidRange) }
+        }
+        let edits = Vec[FileEdit].new()
+        let mut inserted = false
+        for old in draft.edits {
+            if !inserted && r.start <= old.range.start { edits.push(edit); inserted = true }
+            if old.range != r { edits.push(old) }
+        }
+        if !inserted { edits.push(edit) }
+        return Ok(FileDraft { source: source, base_version: draft.base_version, edits: edits })
     }
 
     // Compare the draft's base token with the current source as part of the
@@ -222,12 +362,19 @@ impl FileService {
     // The caller retains the input draft on conflict, disconnect and all errors.
     // After reconnect, use open_for_draft and retry with the new generation
     // and the draft's original base token.
+    @io
     pub fn save(mut self, generation: u64, draft: FileDraft) -> FileReply[FileSaveOutcome] {
-        return FileReply[FileSaveOutcome] {
-            generation: generation,
-            version: Some(draft.base_version),
-            result: Err(FileServiceError.NotImplemented),
-        }
+        return reply[FileSaveOutcome](generation, Some(draft.base_version), self.save_draft(generation, draft))
+    }
+
+    fn save_draft(mut self, generation: u64, draft: FileDraft) -> Result[FileSaveOutcome, FileServiceError] {
+        let _ = self.draft_source(generation, draft)?
+        let ops = self.operations ?? { return Err(FileServiceError.NotImplemented) }
+        let outcome = ops.write(draft)?
+        if let FileSaveOutcome.Saved(info) = outcome { self.version = Some(info.version) }
+        self.pending = None
+        self.cached = None
+        return Ok(outcome)
     }
 
     // Read a pair of bounded windows for a conflict without mutating either
@@ -235,36 +382,101 @@ impl FileService {
     // BaseUnavailable if required draft base bytes cannot be recovered. A
     // deleted source has no current window. If it reappears after a conflict
     // with current = None, return VersionChanged. The caller retains the draft.
+    @io
     pub fn preview_conflict(
         mut self, generation: u64, draft: FileDraft, conflict: FileConflict,
         draft_window: FileWindow, current_window: FileWindow,
     ) -> FileReply[FileConflictPreview] {
-        return FileReply[FileConflictPreview] {
-            generation: generation,
-            version: Some(draft.base_version),
-            result: Err(FileServiceError.NotImplemented),
-        }
+        return reply[FileConflictPreview](generation, Some(draft.base_version),
+            self.preview(generation, draft, conflict, draft_window, current_window))
+    }
+
+    fn preview(self, generation: u64, draft: FileDraft, conflict: FileConflict,
+        draft_window: FileWindow, current_window: FileWindow,
+    ) -> Result[FileConflictPreview, FileServiceError] {
+        let source = self.draft_source(generation, draft)?
+        let ops = self.operations ?? { return Err(FileServiceError.NotImplemented) }
+        if ops.inspect(source, None)? != conflict.current { return Err(FileServiceError.VersionChanged) }
+        let base = ops.inspect(source, Some(draft.base_version))? ?? { return Err(FileServiceError.BaseUnavailable) }
+        let projected = draft_chunk(ops, draft, base, draft_window)?
+        let mut current: Option[FileChunk] = None
+        if let Some(info) = conflict.current { current = Some(read_chunk(ops, source, info, current_window)?) }
+        if ops.inspect(source, None)? != conflict.current { return Err(FileServiceError.VersionChanged) }
+        return Ok(FileConflictPreview { draft: projected, current: current })
     }
 
     // Immediately cancel queued and in-flight prefetch for this generation.
     // Late completions cannot populate the cache or publish updates. Reentry
     // requires open or open_for_draft with a fresh generation. The caller
     // keeps any draft.
+    @io
     pub fn leave(mut self, generation: u64) -> FileReply[void] {
-        return FileReply[void] {
-            generation: generation,
-            result: Err(FileServiceError.NotImplemented),
-        }
+        if self.source == None { return reply[void](generation, None, Err(FileServiceError.StaleGeneration)) }
+        return self.close(generation)
     }
 
     // Leave and release file handles, caches and subscriptions. On successful
     // close there are no source watchers or background reads. Closing the
     // latest generation after leave or repeated close is safe. A stale close
     // cannot affect a newer open. Draft ownership stays with the caller.
+    @io
     pub fn close(mut self, generation: u64) -> FileReply[void] {
-        return FileReply[void] {
-            generation: generation,
-            result: Err(FileServiceError.NotImplemented),
+        if generation == 0 || generation != self.generation {
+            return reply[void](generation, None, Err(FileServiceError.StaleGeneration))
         }
+        self.retire()
+        return reply[void](generation, None, Ok(void))
     }
+}
+
+fn boundary(ops: FileOperations, source: FileSource, info: FileInfo, at: u64) -> Result[bool, FileServiceError] {
+    if at == info.byte_length { return Ok(true) }
+    let byte = ops.read(source, info.version, at, 1)?
+    return Ok(!continuation(byte, 0))
+}
+
+fn read_chunk(ops: FileOperations, source: FileSource, info: FileInfo, window: FileWindow) -> Result[FileChunk, FileServiceError] {
+    if !valid_window(window) || window.offset > info.byte_length { return Err(FileServiceError.InvalidRange) }
+    let available = info.byte_length - window.offset
+    let lookahead = window.byte_limit as u64 + 1
+    let count = if available < lookahead { available } else { lookahead }
+    if count == 0 { return window_chunk(window, "") }
+    return window_chunk(window, ops.read(source, info.version, window.offset, builtin.truncate[u32](count))?)
+}
+
+// Project only segments intersecting the requested draft window. Coordinates
+// in the saved revision and the patched view advance independently.
+fn draft_chunk(ops: FileOperations, draft: FileDraft, base: FileInfo, window: FileWindow) -> Result[FileChunk, FileServiceError] {
+    if !valid_window(window) { return Err(FileServiceError.InvalidRange) }
+    let mut skip = window.offset
+    let mut remaining = window.byte_limit as u64 + 1
+    let mut cursor: u64 = 0
+    let mut index: i64 = 0
+    let mut bytes = ""
+    while index <= draft.edits.len() && remaining > 0 {
+        let tail = index == draft.edits.len()
+        let edit = if tail { FileEdit { range: FileByteRange { start: base.byte_length, end: base.byte_length }, replacement: "" } }
+            else { draft.edits[index] }
+        if edit.range.start < cursor || edit.range.end < edit.range.start || edit.range.end > base.byte_length {
+            return Err(FileServiceError.InvalidRange)
+        }
+        let gap = edit.range.start - cursor
+        if skip >= gap { skip -= gap } else {
+            let take = if gap - skip < remaining { gap - skip } else { remaining }
+            bytes = bytes + ops.read(draft.source, base.version, cursor + skip, builtin.truncate[u32](take))?
+            remaining -= take
+            skip = 0
+        }
+        let size = builtin.bitcast[u64](byte_len(edit.replacement))
+        if skip >= size { skip -= size } else {
+            let take = if size - skip < remaining { size - skip } else { remaining }
+            bytes = bytes + byte_slice(edit.replacement, builtin.bitcast[i64](skip), builtin.bitcast[i64](skip + take))
+            remaining -= take
+            skip = 0
+        }
+        cursor = edit.range.end
+        index += 1
+    }
+    if skip > 0 { return Err(FileServiceError.InvalidRange) }
+    return window_chunk(window, bytes)
 }
