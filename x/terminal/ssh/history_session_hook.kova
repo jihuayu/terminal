@@ -1,0 +1,86 @@
+//! Prepare SSH session events for the bounded history worker.
+
+package x.terminal.ssh.history_session_hook
+
+import std.bytes.{Bytes}
+import x.terminal.history.contract.{
+    HistoryCapture, HistoryError, HistoryMetadata, HistoryRecordId, HistoryRecordKind,
+    HistoryStorageHooks, HostHistoryPolicy, HostId, SessionId,
+}
+import x.terminal.ssh.history_policy.{
+    HistoryEventOrigin, PendingHistoryRecord, SSH_HISTORY_CONTENT_WARNING, SshHistoryPolicy,
+}
+
+// UI projection of the saved policy. The caller applies changes through
+// SshHistoryMaintenance so capture and persisted settings share one policy.
+pub struct SshHistorySettings {
+    pub host_id: HostId,
+    pub policy: HostHistoryPolicy,
+    pub warn_sensitive_output: bool,
+    pub content_warning: Option[String],
+}
+
+impl SshHistorySettings {
+    pub fn from_policy(host_id: HostId, policy: HostHistoryPolicy) -> SshHistorySettings {
+        // Show the warning for the selected tier even while capture is paused.
+        let mut selected = policy
+        selected.paused = false
+        let output = selected.capture_for(HistoryRecordKind.Output) == HistoryCapture.Body
+        let commands = selected.capture_for(HistoryRecordKind.Command) == HistoryCapture.Body
+        return SshHistorySettings {
+            host_id: host_id, policy: policy, warn_sensitive_output: output,
+            content_warning: if output || commands { Some(SSH_HISTORY_CONTENT_WARNING) } else { None },
+        }
+    }
+}
+
+@unique
+pub struct SshHistorySessionHook {
+    last_id: HistoryRecordId,
+    disconnected: bool = false,
+}
+
+impl SshHistorySessionHook {
+    // Run on the history worker with the saved policy for this host. Keep one
+    // successful attachment per SSH incarnation. Without a hook the session
+    // continues without capture and needs no history queue.
+    @io
+    pub fn attach(host_id: HostId, session_id: SessionId, policy: HostHistoryPolicy, storage: HistoryStorageHooks)
+        -> Result[Option[SshHistorySessionHook], HistoryError] {
+        if policy.capture_for(HistoryRecordKind.DisconnectGap) == HistoryCapture.Skip {
+            return Ok(None)
+        }
+        let generation = storage.reserve_generation(storage.context, host_id)?
+        return Ok(Some(SshHistorySessionHook {
+            last_id: HistoryRecordId { host_id: host_id, session_id: session_id, generation: generation, seq: 0 },
+        }))
+    }
+
+    pub fn detach(move self) {
+        let SshHistorySessionHook { .. } = move self
+    }
+
+    // Borrow the payload and use the current policy for this hook's host.
+    // Transfer returned records through the bounded handoff to the worker's
+    // accept_pending. The handoff owner discards in-transit bodies on policy
+    // changes or deletion. No storage callbacks run here.
+    pub fn on_event(
+        mut self, policy: SshHistoryPolicy, kind: HistoryRecordKind, origin: HistoryEventOrigin,
+        timestamp_ms: u64, payload: Option[Bytes],
+    ) -> Option[PendingHistoryRecord] {
+        if self.disconnected || origin != HistoryEventOrigin.Session { return None }
+        if kind == HistoryRecordKind.DisconnectGap { self.disconnected = true }
+        if self.last_id.seq == 18446744073709551615 { return None }
+
+        let mut id = self.last_id
+        id.seq += 1
+        let metadata = HistoryMetadata { id: id, kind: kind, timestamp_ms: timestamp_ms }
+        let record = policy.prepare_for_enqueue(metadata, origin, payload) catch { return None }
+        if record.is_some() { self.last_id = id }
+        return record
+    }
+
+    pub fn on_disconnect(mut self, policy: SshHistoryPolicy, timestamp_ms: u64) -> Option[PendingHistoryRecord] {
+        return self.on_event(policy, HistoryRecordKind.DisconnectGap, HistoryEventOrigin.Session, timestamp_ms, None)
+    }
+}
