@@ -18,6 +18,7 @@ struct BackingFile {
     version: FileVersion = BASE,
     size: u64 = 0,
     connected: bool = true,
+    historical_missing: bool = false,
     watchers: i64 = 0,
     queued: i64 = 0,
 }
@@ -28,9 +29,11 @@ fn info(version: FileVersion, size: u64) -> FileInfo {
 
 fn bytes(text: String) -> u64 { return builtin.bitcast[u64](byte_len(text)) }
 
-fn attach(mut state: Vec[BackingFile], reads: Vec[FileWindow], text: String, size: u64) -> FileService {
+fn attach(text: String, size: u64) -> (FileService, Vec[BackingFile], Vec[FileWindow]) {
+    let mut state = Vec[BackingFile].new()
+    let reads = Vec[FileWindow].new()
     state.push(BackingFile { original: text, text: text, size: size })
-    return FileService.with_operations(FileOperations {
+    let service = FileService.with_operations(FileOperations {
         bind: move |source: FileSource, generation: u64| {
             let mut file = state[0]
             if !file.connected { return Err(FileServiceError.Disconnected) }
@@ -55,6 +58,7 @@ fn attach(mut state: Vec[BackingFile], reads: Vec[FileWindow], text: String, siz
         read: move |source: FileSource, version: FileVersion, offset: u64, count: u32| {
             reads.push(FileWindow { offset: offset, byte_limit: count })
             let file = state[0]
+            if version == BASE && file.historical_missing { return Err(FileServiceError.NotFound) }
             if file.size == LARGE_LENGTH {
                 if count > 9 { return Err(FileServiceError.InvalidRange) }
                 let samples = if offset == 0 { "head data" } else { "tail data" }
@@ -88,6 +92,7 @@ fn attach(mut state: Vec[BackingFile], reads: Vec[FileWindow], text: String, siz
             return Ok(void)
         },
     })
+    return (service, state, reads)
 }
 
 fn revision(generation: u64) -> FileRevision { return FileRevision { generation: generation, version: BASE } }
@@ -100,11 +105,9 @@ fn draft(edits: Vec[FileEdit]) -> FileDraft { return FileDraft { source: SOURCE,
 @test("large files issue only bounded reads at the visible offsets")
 @io
 fn large_file() -> void {
-    let mut state = Vec[BackingFile].new()
-    let reads = Vec[FileWindow].new()
+    let (mut service, state, reads) = attach("", LARGE_LENGTH)
     defer state.destroy()
     defer reads.destroy()
-    let mut service = attach(state, reads, "", LARGE_LENGTH)
     assert(service.open(SOURCE, 1).result == Ok(info(BASE, LARGE_LENGTH)))
     assert(reads.len() == 0)
     let first = service.read_visible(revision(1), window(0, 4)).result catch { assert(false); return }
@@ -118,14 +121,12 @@ fn large_file() -> void {
 @test("Chinese insert, replace and delete use UTF-8 byte boundaries")
 @io
 fn chinese_edits() -> void {
-    let mut state = Vec[BackingFile].new()
-    let reads = Vec[FileWindow].new()
+    let text = "a中文界b"
+    let (mut service, state, reads) = attach(text, bytes(text))
     let empty = Vec[FileEdit].new()
     defer state.destroy()
     defer reads.destroy()
     defer empty.destroy()
-    let text = "a中文界b"
-    let mut service = attach(state, reads, text, bytes(text))
     assert(service.open(SOURCE, 1).result == Ok(info(BASE, bytes(text))))
     let boundary = service.read_visible(revision(1), window(2, 4)).result catch { assert(false); return }
     assert(boundary.offset == 4 && boundary.text == "" && !boundary.eof)
@@ -144,14 +145,12 @@ fn chinese_edits() -> void {
 @test("editing mixed line endings preserves a CRLF split between windows")
 @io
 fn mixed_endings() -> void {
-    let mut state = Vec[BackingFile].new()
-    let reads = Vec[FileWindow].new()
+    let text = "abc\r\nsecond\nend\r\n"
+    let (mut service, state, reads) = attach(text, bytes(text))
     let empty = Vec[FileEdit].new()
     defer state.destroy()
     defer reads.destroy()
     defer empty.destroy()
-    let text = "abc\r\nsecond\nend\r\n"
-    let mut service = attach(state, reads, text, bytes(text))
     assert(service.open(SOURCE, 1).result == Ok(info(BASE, bytes(text))))
     let left = service.read_visible(revision(1), window(0, 4)).result catch { assert(false); return }
     let right = service.read_visible(revision(1), window(4, 8)).result catch { assert(false); return }
@@ -165,13 +164,11 @@ fn mixed_endings() -> void {
 @test("disconnect preserves the sparse draft for a retry in a new generation")
 @io
 fn reconnect() -> void {
-    let mut state = Vec[BackingFile].new()
-    let reads = Vec[FileWindow].new()
+    let (mut service, mut state, reads) = attach("hello", 5)
     let edits = Vec[FileEdit].new()
     defer state.destroy()
     defer reads.destroy()
     defer edits.destroy()
-    let mut service = attach(state, reads, "hello", 5)
     assert(service.open(SOURCE, 1).result == Ok(info(BASE, 5)))
     edits.push(edit(0, 5, "draft"))
     let retained = draft(edits)
@@ -190,13 +187,11 @@ fn reconnect() -> void {
 @test("external edit produces a conflict with bounded draft and current previews")
 @io
 fn conflict_preview() -> void {
-    let mut state = Vec[BackingFile].new()
-    let reads = Vec[FileWindow].new()
+    let (mut service, mut state, reads) = attach("start base end", 14)
     let edits = Vec[FileEdit].new()
     defer state.destroy()
     defer reads.destroy()
     defer edits.destroy()
-    let mut service = attach(state, reads, "start base end", 14)
     assert(service.open(SOURCE, 1).result == Ok(info(BASE, 14)))
     edits.push(edit(6, 10, "draft"))
     let retained = draft(edits)
@@ -211,19 +206,20 @@ fn conflict_preview() -> void {
     let Some(current) = pair.current else { assert(false); return }
     assert(pair.draft.text == "t draft " && current.text == "t peer e" && retained.edits.len() == 1)
     assert(reads.len() == 3 && state[0].text == file.text)
+    file.historical_missing = true
+    state.index_set(0, file)
+    assert(service.preview_conflict(1, retained, conflict, window(4, 8), window(4, 8)).result == Err(FileServiceError.BaseUnavailable))
     file.version = FileVersion { token: "newer" }
     state.index_set(0, file)
     assert(service.preview_conflict(1, retained, conflict, window(4, 8), window(4, 8)).result == Err(FileServiceError.VersionChanged))
 }
 
-@test("late success and failure from a retired generation cannot publish")
+@test("late completions from retired generations or superseded revisions cannot publish")
 @io
 fn stale_completions() -> void {
-    let mut state = Vec[BackingFile].new()
-    let reads = Vec[FileWindow].new()
+    let (mut service, mut state, reads) = attach("current", 7)
     defer state.destroy()
     defer reads.destroy()
-    let mut service = attach(state, reads, "current", 7)
     let visible = window(0, 4)
     assert(service.open(SOURCE, 1).result == Ok(info(BASE, 7)))
     assert(service.prefetch(revision(1), visible).result == Ok(void))
@@ -239,16 +235,26 @@ fn stale_completions() -> void {
     assert(service.complete_prefetch(visible, current))
     let chunk = service.read_visible(revision(2), visible).result catch { assert(false); return }
     assert(chunk.text == "curr" && reads.len() == 1)
+    assert(service.prefetch(revision(2), visible).result == Ok(void))
+    let mut file = state[0]
+    file.version = FileVersion { token: "external" }
+    state.index_set(0, file)
+    let external = FileRevision { generation: 2, version: file.version }
+    let updated = service.read_visible(external, visible)
+    assert(updated.result == Ok(chunk) && reads.len() == 2)
+    assert(!service.complete_prefetch(visible, current))
+    assert(service.prefetch(external, visible).result == Ok(void))
+    file.version = FileVersion { token: "newer" }
+    state.index_set(0, file)
+    assert(!service.complete_prefetch(visible, updated))
 }
 
 @test("closing twice removes watchers and queued work and rejects late delivery")
 @io
 fn close_cleanup() -> void {
-    let mut state = Vec[BackingFile].new()
-    let reads = Vec[FileWindow].new()
+    let (mut service, state, reads) = attach("current", 7)
     defer state.destroy()
     defer reads.destroy()
-    let mut service = attach(state, reads, "current", 7)
     let visible = window(0, 4)
     assert(service.open(SOURCE, 1).result == Ok(info(BASE, 7)))
     assert(service.prefetch(revision(1), visible).result == Ok(void))
