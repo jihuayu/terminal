@@ -1,0 +1,135 @@
+//! Recorded protocol conformance cases. Each fixture owns its adapter and all
+//! returned vectors; event order below is the provider's recorded order.
+package tests.remote.test_provider_conformance
+
+import x.terminal.hosts.host_catalog.{HostId}
+import x.terminal.remote.provider_protocol.{
+    ProviderId, RemoteSessionId, RunId, RemoteIdentity, RemoteSession,
+    ProviderEvent, EventPosition, ProtocolOffer, ProtocolMode, ProviderError,
+    CAP_LIST, CAP_ATTACH, CAP_DETACH, CAP_OBSERVE, CAP_CATCHUP, CAP_KNOWN,
+    negotiate, has_capability,
+}
+import x.terminal.remote.fake_provider_adapter.{FakeProviderAdapter}
+
+fn identity(run: String) -> RemoteIdentity {
+    return RemoteIdentity { host_id: HostId { value: 7 }, provider_id: ProviderId { value: "provider" }, session_id: RemoteSessionId { value: "session" }, run_id: RunId { value: run } }
+}
+
+fn event(id: RemoteIdentity, cursor: String, generation: u64) -> ProviderEvent {
+    return ProviderEvent { identity: id, position: EventPosition { cursor: cursor, generation: generation }, payload: cursor }
+}
+
+@test("capability intersection controls operations and visible actions")
+fn capability_visibility() -> void {
+    let adapter = FakeProviderAdapter.create(true)
+    defer adapter.destroy()
+    let api = adapter.protocol()
+    let id = identity("run")
+    assert(adapter.add_session(RemoteSession { identity: id }) == ProviderError.Ok)
+    let agreed = negotiate(ProtocolOffer { capabilities: CAP_KNOWN }, ProtocolOffer { capabilities: CAP_LIST | CAP_OBSERVE | 128 })
+    assert(agreed.mode == ProtocolMode.Provider)
+    assert(has_capability(agreed, CAP_LIST))
+    assert(has_capability(agreed, CAP_OBSERVE))
+    assert(!has_capability(agreed, CAP_ATTACH))
+    assert(!has_capability(agreed, CAP_DETACH))
+    assert(!has_capability(agreed, CAP_CATCHUP))
+    assert(!has_capability(agreed, 128))
+    let listed = api.list(agreed, id.host_id, id.provider_id)
+    assert(listed.error == ProviderError.Ok)
+    if let Some(sessions) = listed.sessions { assert(sessions.len() == 1); sessions.destroy() } else { assert(false) }
+    assert(api.attach(agreed, id) == ProviderError.UnsupportedCapability)
+    assert(api.detach(agreed, id) == ProviderError.UnsupportedCapability)
+    assert(api.catchup(agreed, id, EventPosition {}).error == ProviderError.UnsupportedCapability)
+}
+
+@test("unknown versions degrade to terminal with no provider actions")
+fn unknown_version() -> void {
+    let adapter = FakeProviderAdapter.create(true)
+    defer adapter.destroy()
+    let api = adapter.protocol()
+    let agreed = negotiate(ProtocolOffer { capabilities: CAP_KNOWN }, ProtocolOffer { version: 99, capabilities: CAP_KNOWN })
+    assert(agreed.mode == ProtocolMode.PlainTerminal)
+    assert(agreed.capabilities == 0)
+    assert(!has_capability(agreed, CAP_LIST))
+    assert(!has_capability(agreed, CAP_ATTACH))
+    assert(!has_capability(agreed, CAP_DETACH))
+    assert(!has_capability(agreed, CAP_OBSERVE))
+    assert(!has_capability(agreed, CAP_CATCHUP))
+    assert(api.attach(agreed, identity("run")) == ProviderError.ProtocolMismatch)
+}
+
+@test("recorded events retain opaque cursors and full identity in delivery order")
+fn reordered_events() -> void {
+    let adapter = FakeProviderAdapter.create(true)
+    defer adapter.destroy()
+    let api = adapter.protocol()
+    let agreed = negotiate(ProtocolOffer { capabilities: CAP_KNOWN }, ProtocolOffer { capabilities: CAP_KNOWN })
+    let id = identity("one")
+    let other = identity("two")
+    assert(adapter.add_session(RemoteSession { identity: id }) == ProviderError.Ok)
+    assert(adapter.add_session(RemoteSession { identity: other }) == ProviderError.Ok)
+    assert(adapter.record(event(id, "third", 4), true) == ProviderError.Ok)
+    assert(adapter.record(event(other, "other", 4), true) == ProviderError.Ok)
+    assert(adapter.record(event(id, "first", 4), true) == ProviderError.Ok)
+    assert(adapter.record(event(id, "first", 4), true) == ProviderError.InvalidCursor)
+    let observed = api.observe(agreed, id)
+    assert(observed.error == ProviderError.Ok)
+    if let Some(events) = observed.events {
+        assert(events.len() == 2)
+        assert(events[0].position.cursor == "third")
+        assert(events[1].position.cursor == "first")
+        assert(events[0].position.generation == 4)
+        assert(events[0].identity.run_id.value == "one")
+        events.destroy()
+    } else { assert(false) }
+    let remainder = api.observe(agreed, other)
+    if let Some(events) = remainder.events { assert(events.len() == 1); assert(events[0].position.cursor == "other"); events.destroy() } else { assert(false) }
+    assert(api.attach(agreed, identity("unknown")) == ProviderError.NotFound)
+    assert(api.attach(agreed, RemoteIdentity {}) == ProviderError.InvalidIdentity)
+}
+
+@test("reconnect catches up strictly after cursor and rejects stale generation")
+fn reconnect() -> void {
+    let mut adapter = FakeProviderAdapter.create(true)
+    defer adapter.destroy()
+    let api = adapter.protocol()
+    let agreed = negotiate(ProtocolOffer { capabilities: CAP_KNOWN }, ProtocolOffer { capabilities: CAP_KNOWN })
+    let id = identity("run")
+    assert(adapter.add_session(RemoteSession { identity: id }) == ProviderError.Ok)
+    assert(api.attach(agreed, id) == ProviderError.Ok)
+    assert(adapter.record(event(id, "a", 1), false) == ProviderError.Ok)
+    adapter.set_connected(false)
+    assert(api.observe(agreed, id).error == ProviderError.Disconnected)
+    assert(adapter.record(event(id, "b", 1), false) == ProviderError.Ok)
+    assert(adapter.record(event(id, "c", 1), false) == ProviderError.Ok)
+    adapter.set_connected(true)
+    let caught = api.catchup(agreed, id, EventPosition { cursor: "a", generation: 1 })
+    assert(caught.error == ProviderError.Ok)
+    if let Some(events) = caught.events {
+        assert(events.len() == 2)
+        assert(events[0].position.cursor == "b")
+        assert(events[1].position.cursor == "c")
+        events.destroy()
+    } else { assert(false) }
+    assert(api.catchup(agreed, id, EventPosition { cursor: "missing", generation: 1 }).error == ProviderError.InvalidCursor)
+    assert(adapter.record(event(id, "new", 2), false) == ProviderError.Ok)
+    assert(api.catchup(agreed, id, EventPosition { cursor: "a", generation: 1 }).error == ProviderError.InvalidCursor)
+    assert(adapter.record(event(id, "late", 1), false) == ProviderError.InvalidCursor)
+    assert(api.detach(agreed, id) == ProviderError.Ok)
+}
+
+@test("no-history mode reports unavailable rather than empty success")
+fn no_history() -> void {
+    let adapter = FakeProviderAdapter.create(false)
+    defer adapter.destroy()
+    let api = adapter.protocol()
+    let agreed = negotiate(ProtocolOffer { capabilities: CAP_KNOWN }, ProtocolOffer { capabilities: CAP_KNOWN })
+    let id = identity("run")
+    assert(adapter.add_session(RemoteSession { identity: id }) == ProviderError.Ok)
+    assert(adapter.record(event(id, "a", 1), true) == ProviderError.Ok)
+    let caught = api.catchup(agreed, id, EventPosition { cursor: "a", generation: 1 })
+    assert(caught.error == ProviderError.HistoryUnavailable)
+    assert(caught.events == None)
+    let live = api.observe(agreed, id)
+    if let Some(events) = live.events { assert(events.len() == 1); events.destroy() } else { assert(false) }
+}
