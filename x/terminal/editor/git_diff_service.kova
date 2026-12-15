@@ -185,7 +185,7 @@ impl GitDiffPage {
     pub fn destroy(self) -> void { destroy_hunks(self.hunks) }
 }
 
-enum PageGeneration { Preparing, Reading, Retired }
+enum PageGeneration { Preparing, Reading(Vec[GitDiffHunk]), Retired }
 
 struct MappedLine {
     unified: GitUnifiedPosition,
@@ -347,18 +347,31 @@ impl GitDiffService {
 
     fn cancel_generation(self, id: u64) -> void {
         let previous = self.generations.insert(id, PageGeneration.Retired)
-        if previous == Some(PageGeneration.Reading) { self.repository.cancel_read(id) }
+        if let Some(PageGeneration.Reading(hunks)) = previous {
+            destroy_hunks(hunks)
+            self.repository.cancel_read(id)
+        }
     }
 
     fn load_page(self, request: GitDiffPageRequest) -> Result[GitDiffPage, GitDiffError] {
         let id = request.generation
         let generations = self.generations
-        let pending = generations.get(id)
-        if pending == Some(PageGeneration.Retired) { return Err(GitDiffError.StaleGeneration) }
-        if pending != None || request.max_hunks == 0 { return Err(GitDiffError.InvalidRequest) }
+        match generations.get(id) {
+            Some(PageGeneration.Retired) => { return Err(GitDiffError.StaleGeneration) },
+            Some(_) => { return Err(GitDiffError.InvalidRequest) },
+            None => {},
+        }
+        if request.max_hunks == 0 { return Err(GitDiffError.InvalidRequest) }
         let _ = generations.insert(id, PageGeneration.Preparing)
         defer {
-            if generations.get(id) != Some(PageGeneration.Retired) { let _ = generations.remove(id) }
+            match generations.get(id) {
+                Some(PageGeneration.Preparing) => { let _ = generations.remove(id) },
+                Some(PageGeneration.Reading(hunks)) => {
+                    let _ = generations.remove(id)
+                    destroy_hunks(hunks)
+                },
+                _ => {},
+            }
         }
         let prefix = cursor_part(self.repository.cursor_namespace) + cursor_part(request.version.token) +
             cursor_part(request.path) + fmt_u64(request.generation) + ":"
@@ -370,26 +383,28 @@ impl GitDiffService {
             if index <= 0 || fmt_i64(index) != suffix { return Err(GitDiffError.InvalidCursor) }
         }
         let count = self.hunk_count(request.version, request.path) catch error {
-            if generations.get(id) == Some(PageGeneration.Retired) { return Err(GitDiffError.Cancelled) }
+            if let Some(PageGeneration.Retired) = generations.get(id) { return Err(GitDiffError.Cancelled) }
             return Err(error)
         }
-        if generations.get(id) == Some(PageGeneration.Retired) { return Err(GitDiffError.Cancelled) }
+        if let Some(PageGeneration.Retired) = generations.get(id) { return Err(GitDiffError.Cancelled) }
         if index > 0 && index >= count { return Err(GitDiffError.InvalidCursor) }
 
-        let _ = generations.insert(id, PageGeneration.Reading)
         let hunks = Vec[GitDiffHunk].new()
-        let mut complete = false
-        defer { if !complete { destroy_hunks(hunks) } }
+        let _ = generations.insert(id, PageGeneration.Reading(hunks))
         while index < count && hunks.len() < request.max_hunks as i64 {
             let hunk = self.repository.read_hunk(request.version, request.path, index, Some(id)) catch error {
-                if generations.get(id) == Some(PageGeneration.Retired) { return Err(GitDiffError.Cancelled) }
+                if let Some(PageGeneration.Retired) = generations.get(id) { return Err(GitDiffError.Cancelled) }
                 return Err(error)
             }
+            // The read may have cancelled the generation and released its buffer.
+            if let Some(PageGeneration.Retired) = generations.get(id) {
+                hunk.destroy()
+                return Err(GitDiffError.Cancelled)
+            }
             hunks.push(hunk)
-            if generations.get(id) == Some(PageGeneration.Retired) { return Err(GitDiffError.Cancelled) }
             index += 1
         }
-        complete = true
+        let _ = generations.remove(id)
         return Ok(GitDiffPage {
             version: request.version, generation: request.generation, hunks: hunks,
             next_cursor: if index < count { Some(prefix + fmt_i64(index)) } else { None },
