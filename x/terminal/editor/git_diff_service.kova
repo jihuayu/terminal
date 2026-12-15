@@ -154,16 +154,17 @@ pub struct GitDiffSnapshot {
 // scan and read_hunk transfer ownership of their vectors. Reads use zero-based
 // hunk indices within the snapshot's count. They return stable IDs for the
 // given version and VersionChanged if the version is no longer readable.
-// The host serializes calls, including when a page read yields to cancellation.
-// cancel_read releases any outstanding read resources for that generation;
-// reads that finish normally release their I/O resources before returning.
+// Page scans and hunk reads receive Some(generation); other calls receive None.
+// The host serializes calls, including when a scan or read yields to cancellation.
+// cancel_read releases outstanding scan or hunk read resources for that
+// generation. Operations that finish normally release their own I/O resources.
 // compare_and_stage checks the full version and resolves the hunk again under
 // the same transaction that writes the index, returning VersionChanged or
 // StaleHunk on a mismatch.
 pub struct GitDiffRepository {
     // A stable identity unique to this repository within the host.
     pub cursor_namespace: String,
-    pub scan: fn() -> Result[GitDiffSnapshot, GitDiffError],
+    pub scan: fn(Option[u64]) -> Result[GitDiffSnapshot, GitDiffError],
     pub read_hunk: fn(GitDiffVersion, String, i64, Option[u64]) -> Result[GitDiffHunk, GitDiffError],
     pub compare_and_stage: fn(GitDiffSelection) -> Result[GitDiffVersion, GitDiffError],
     pub cancel_read: fn(u64) -> void,
@@ -185,7 +186,7 @@ impl GitDiffPage {
     pub fn destroy(self) -> void { destroy_hunks(self.hunks) }
 }
 
-enum PageGeneration { Preparing, Reading(Vec[GitDiffHunk]), Retired }
+enum PageGeneration { Scanning, Reading(Vec[GitDiffHunk]), Retired }
 
 struct MappedLine {
     unified: GitUnifiedPosition,
@@ -243,7 +244,7 @@ impl GitDiffService {
     }
 
     fn change_tree(self) -> Result[GitChangeTree, GitDiffError] {
-        let snapshot = self.repository.scan()?
+        let snapshot = self.repository.scan(None)?
         defer snapshot.files.destroy()
         let entries = Vec[GitChangeTreeEntry].new()
         for stat in snapshot.files {
@@ -259,8 +260,8 @@ impl GitDiffService {
         return Ok(GitChangeTree { version: snapshot.version, entries: entries })
     }
 
-    fn hunk_count(self, version: GitDiffVersion, path: String) -> Result[i64, GitDiffError] {
-        let snapshot = self.repository.scan()?
+    fn hunk_count(self, version: GitDiffVersion, path: String, generation: Option[u64]) -> Result[i64, GitDiffError] {
+        let snapshot = self.repository.scan(generation)?
         defer snapshot.files.destroy()
         if snapshot.version != version { return Err(GitDiffError.VersionChanged) }
         for stat in snapshot.files {
@@ -273,7 +274,7 @@ impl GitDiffService {
     }
 
     fn find_hunk(self, selection: GitDiffSelection) -> Result[GitDiffHunk, GitDiffError] {
-        let count = self.hunk_count(selection.version, selection.path)?
+        let count = self.hunk_count(selection.version, selection.path, None)?
         let mut index: i64 = 0
         while index < count {
             let hunk = self.repository.read_hunk(selection.version, selection.path, index, None)?
@@ -310,7 +311,7 @@ impl GitDiffService {
     }
 
     fn map_line(self, version: GitDiffVersion, path: String, unified: Option[GitUnifiedPosition], cell: Option[GitSideBySidePosition]) -> Result[Option[MappedLine], GitDiffError] {
-        let count = self.hunk_count(version, path)?
+        let count = self.hunk_count(version, path, None)?
         let mut index: i64 = 0
         let mut unified_row: u64 = 0
         let mut side_row: u64 = 0
@@ -346,10 +347,13 @@ impl GitDiffService {
     }
 
     fn cancel_generation(self, id: u64) -> void {
-        let previous = self.generations.insert(id, PageGeneration.Retired)
-        if let Some(PageGeneration.Reading(hunks)) = previous {
-            destroy_hunks(hunks)
-            self.repository.cancel_read(id)
+        match self.generations.insert(id, PageGeneration.Retired) {
+            Some(PageGeneration.Scanning) => { self.repository.cancel_read(id) },
+            Some(PageGeneration.Reading(hunks)) => {
+                destroy_hunks(hunks)
+                self.repository.cancel_read(id)
+            },
+            _ => {},
         }
     }
 
@@ -362,17 +366,6 @@ impl GitDiffService {
             None => {},
         }
         if request.max_hunks == 0 { return Err(GitDiffError.InvalidRequest) }
-        let _ = generations.insert(id, PageGeneration.Preparing)
-        defer {
-            match generations.get(id) {
-                Some(PageGeneration.Preparing) => { let _ = generations.remove(id) },
-                Some(PageGeneration.Reading(hunks)) => {
-                    let _ = generations.remove(id)
-                    destroy_hunks(hunks)
-                },
-                _ => {},
-            }
-        }
         let prefix = cursor_part(self.repository.cursor_namespace) + cursor_part(request.version.token) +
             cursor_part(request.path) + fmt_u64(request.generation) + ":"
         let mut index: i64 = 0
@@ -382,7 +375,18 @@ impl GitDiffService {
             index = parse_i64(suffix) ?? { return Err(GitDiffError.InvalidCursor) }
             if index <= 0 || fmt_i64(index) != suffix { return Err(GitDiffError.InvalidCursor) }
         }
-        let count = self.hunk_count(request.version, request.path) catch error {
+        let _ = generations.insert(id, PageGeneration.Scanning)
+        defer {
+            match generations.get(id) {
+                Some(PageGeneration.Scanning) => { let _ = generations.remove(id) },
+                Some(PageGeneration.Reading(hunks)) => {
+                    let _ = generations.remove(id)
+                    destroy_hunks(hunks)
+                },
+                _ => {},
+            }
+        }
+        let count = self.hunk_count(request.version, request.path, Some(id)) catch error {
             if let Some(PageGeneration.Retired) = generations.get(id) { return Err(GitDiffError.Cancelled) }
             return Err(error)
         }
