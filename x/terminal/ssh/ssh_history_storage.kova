@@ -331,6 +331,25 @@ fn read_metadata(ctx: usize, id: HistoryRecordId) -> Result[Option[HistoryMetada
     return Ok(Some(HistoryMetadata { id: id, kind: kind, timestamp_ms: get_u64(bytes, 1) }))
 }
 
+fn write_body(fs: OsFs, path: String, payload: StoredHistoryBody) -> Result[void, HistoryError] {
+    let bytes = Bytes.new() catch { return Err(HistoryError.StorageUnavailable) }
+    defer bytes.destroy()
+    encode_body(bytes, payload)?
+    fs.write_bytes_atomic(path, bytes) catch { return Err(HistoryError.StorageUnavailable) }
+    return Ok(void)
+}
+
+fn restore_body(fs: OsFs, path: String, payload: StoredHistoryBody) -> Result[void, HistoryError] {
+    let file = fs.open_file(path, OpenOptions.read_only()) catch e {
+        if e != FsErr.NotFound { return Err(HistoryError.StorageUnavailable) }
+        return write_body(fs, path, payload)
+    }
+    defer file.destroy()
+    let metadata = file.metadata() catch { return Err(HistoryError.StorageUnavailable) }
+    if !metadata.is_file() { return Err(HistoryError.InvalidRecord) }
+    return Ok(void)
+}
+
 fn append(ctx: usize, metadata: HistoryMetadata, body: Option[StoredHistoryBody]) -> Result[void, HistoryError] {
     let backend = history_filesystem(ctx)
     let fs = backend.fs
@@ -341,15 +360,19 @@ fn append(ctx: usize, metadata: HistoryMetadata, body: Option[StoredHistoryBody]
     if id.generation == 0 || id.generation > state.generation { return Err(HistoryError.InvalidRecord) }
     let metadata_path = record_path(id, "m")
     let index_path = record_path(id, "i")
-    let existing = read_metadata(ctx, id)?
-    if existing.is_some() {
-        // A retry after a failed sync must flush again. Restore the index if
-        // an older writer left metadata published without it.
+    let body_path = record_path(id, "b")
+    if let Some(existing) = read_metadata(ctx, id)? {
+        // Older writers could leave metadata without a body or index. Only
+        // restore a body for the same event when current policy permits it.
+        if capture == HistoryCapture.Body && existing.kind == metadata.kind && existing.timestamp_ms == metadata.timestamp_ms {
+            if let Some(payload) = body { restore_body(fs, body_path, payload)? }
+        }
         if let Some(index) = read_file(fs, index_path, 1)? {
             index.destroy()
         } else {
             fs.write_atomic(index_path, "") catch { return Err(HistoryError.StorageUnavailable) }
         }
+        // A retry after a failed sync must flush even if every file exists.
         return sync_parent(backend.state_root, metadata_path)
     }
 
@@ -357,17 +380,11 @@ fn append(ctx: usize, metadata: HistoryMetadata, body: Option[StoredHistoryBody]
     defer metadata_bytes.destroy()
     put_byte(metadata_bytes, kind_tag(metadata.kind))?
     put_u64(metadata_bytes, metadata.timestamp_ms)?
-    let body_path = record_path(id, "b")
     // Remove any body from a failed earlier attempt, including after a downgrade.
     remove_file(fs, body_path)?
     fs.write_atomic(index_path, "") catch { return Err(HistoryError.StorageUnavailable) }
     if capture == HistoryCapture.Body {
-        if let Some(payload) = body {
-            let bytes = Bytes.new() catch { return Err(HistoryError.StorageUnavailable) }
-            defer bytes.destroy()
-            encode_body(bytes, payload)?
-            fs.write_bytes_atomic(body_path, bytes) catch { return Err(HistoryError.StorageUnavailable) }
-        }
+        if let Some(payload) = body { write_body(fs, body_path, payload)? }
     }
     // Make the body and index durable before publishing the metadata that
     // makes them visible. Then flush the metadata rename itself.
