@@ -70,11 +70,15 @@ pub struct RexBatch {
 // epoch of the original request. The context must outlive the adapter.
 // list, attach and detach map to Rex session.list, session.attach and
 // session.detach. attach verifies the run and opens the selected data stream.
+// detach may be retried with the same identity and epoch after an uncertain
+// outcome. It returns Ok once the attachment is confirmed gone.
 // Only an independently validated structured stream may reply with Chat.
 // read returns one bounded, ordered batch strictly after request.after. For
 // reconnect it verifies the negotiated protocol and reopens the same run,
 // resumes the selected stream, and leaves subsequent observes at the returned
-// position. Rex terminal v1 uses its reconnect token and byte position.
+// position. An empty cursor on reconnect denotes the initial position; the
+// transport decides whether its retained state can resume there. Rex terminal
+// v1 uses its reconnect token and byte position.
 // Catchup leaves the live stream alone. Report HistoryUnavailable when there
 // is no replay instead of manufacturing events from a terminal snapshot.
 // cancel closes epoch-scoped local resources and drops queued replies. When
@@ -92,6 +96,7 @@ enum AttachmentPhase {
     Idle,
     Attached,
     Interrupted,
+    Detaching,
 }
 
 struct AttachmentState {
@@ -284,17 +289,14 @@ impl RexAdapter {
         let error = self.capability_error(CAP_DETACH)
         if error != ProviderError.Ok { return error }
         if !self.valid_identity(identity) { return ProviderError.InvalidIdentity }
-        let current = self.state[0]
+        let mut current = self.state[0]
         if current.phase == AttachmentPhase.Idle { return ProviderError.Ok }
         if !same_identity(current.identity, identity) { return ProviderError.NotFound }
         let Some(detach) = self.transport.detach else { return ProviderError.NotImplemented }
-        if current.phase == AttachmentPhase.Interrupted {
-            self.cancel()
-            return ProviderError.Ok
-        }
-        self.set_state(AttachmentState { epoch: current.epoch + 1 })
+        current.phase = AttachmentPhase.Detaching
+        self.set_state(current)
         let result = detach(self.transport.context, identity, current.epoch)
-        self.release_epoch(identity, current.epoch, false)
+        if result == ProviderError.Ok { self.cancel() }
         return result
     }
 
@@ -332,9 +334,8 @@ impl RexAdapter {
         if after.generation != current.position.generation {
             return EventsResult { error: ProviderError.InvalidCursor }
         }
-        if after.cursor == "" && kind != RexReadKind.Observe {
-            let error = if reconnecting { ProviderError.HistoryUnavailable } else { ProviderError.InvalidCursor }
-            return EventsResult { error: error }
+        if after.cursor == "" && kind == RexReadKind.Catchup {
+            return EventsResult { error: ProviderError.InvalidCursor }
         }
         let Some(read) = self.transport.read else { return EventsResult {} }
         if reconnecting {
