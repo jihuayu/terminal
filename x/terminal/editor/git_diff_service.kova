@@ -1,0 +1,417 @@
+//! Public contracts for a versioned Git diff projection and review service.
+//!
+//! The host supplies repository I/O. The service projects that data for review.
+
+package x.terminal.editor.git_diff_service
+
+import std.collections.{HashMap, Vec}
+import std.fmt.{Buf, fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, parse_i64, starts_with}
+
+// Opaque values are meaningful only within the repository that issued them.
+// A version covers the base, index and workspace inputs to the projection;
+// any change affecting the projection or staging must change the token.
+pub struct GitDiffVersion { pub token: String, }
+pub struct GitHunkId { pub value: String, }
+
+pub enum GitDiffError {
+    InvalidRequest,
+    RepositoryUnavailable,
+    PermissionDenied,
+    IoFailure,
+    VersionChanged,
+    StaleHunk,
+    StaleGeneration,
+    InvalidCursor,
+    Cancelled,
+    UnsupportedFile,
+}
+
+pub enum GitChangeKind { Added, Modified, Deleted, Renamed, Copied, Untracked }
+pub enum GitFileContentKind { Text, Binary, Oversized }
+
+// Repository-relative paths use Git's path spelling. A rename retains both
+// paths. Content classification is independent of change kind, so a renamed
+// or untracked file can also be binary or oversized.
+pub struct GitChangedFile {
+    pub path: String,
+    pub previous_path: Option[String] = None,
+    pub change: GitChangeKind,
+    pub content: GitFileContentKind,
+    pub byte_length: u64,
+}
+
+// A flat tree in parent-before-child order. None identifies a root entry;
+// parent indices refer to entries in this same tree. Directory paths and file
+// paths are repository-relative; only file entries carry file metadata.
+pub struct GitChangeTreeEntry {
+    pub path: String,
+    pub parent: Option[u32] = None,
+    pub file: Option[GitChangedFile] = None,
+}
+pub struct GitChangeTree {
+    pub version: GitDiffVersion,
+    pub entries: Vec[GitChangeTreeEntry],
+}
+
+pub enum GitDiffLineKind { Context, Addition, Deletion }
+pub enum GitDiffSide { Old, New }
+
+// Byte offsets are half-open UTF-8 boundaries within the line text.
+pub struct GitInlineSpan { pub start: u32, pub end: u32, }
+pub struct GitDiffLine {
+    pub kind: GitDiffLineKind,
+    pub text: String,
+    pub old_line: Option[u64] = None,
+    pub new_line: Option[u64] = None,
+    pub spans: Vec[GitInlineSpan],
+}
+
+// Line numbers are one-based; counts may be zero for insertions/deletions.
+// The opaque ID is stable for the same repository, version, file and hunk,
+// and must not be reused to authorize staging against another version.
+pub struct GitDiffHunk {
+    pub id: GitHunkId,
+    pub old_start: u64,
+    pub old_count: u64,
+    pub new_start: u64,
+    pub new_count: u64,
+    pub lines: Vec[GitDiffLine],
+}
+
+// Projection row indices are zero-based and scoped to a file and version.
+// A side-by-side row may pair a deletion and addition. Each occupied cell
+// maps to exactly one unified row; blank cells map to None. The inverse maps
+// each unified row to its occupied cell, choosing Old for context rows.
+pub struct GitSideBySidePosition { pub row: u64, pub side: GitDiffSide, }
+pub struct GitUnifiedPosition { pub row: u64, }
+
+pub struct GitDiffSelection {
+    pub version: GitDiffVersion,
+    pub path: String,
+    pub hunk_id: GitHunkId,
+}
+
+// A bounded excerpt is returned as data only: extracting it does not send it
+// to an Agent. The consumer decides whether and where to transmit it.
+pub struct GitAgentSnippet {
+    pub selection: GitDiffSelection,
+    pub text: String,
+    pub truncated: bool,
+}
+
+// Cursors are opaque and bound to repository, version, path and generation.
+// A missing cursor starts at the beginning; next_cursor None means exhaustion.
+pub struct GitDiffPageRequest {
+    pub version: GitDiffVersion,
+    pub path: String,
+    pub generation: u64,
+    pub cursor: Option[String] = None,
+    pub max_hunks: u32,
+}
+pub struct GitDiffPage {
+    pub version: GitDiffVersion,
+    pub generation: u64,
+    pub hunks: Vec[GitDiffHunk],
+    pub next_cursor: Option[String] = None,
+}
+
+// All operations refer to the repository bound by the host implementation.
+// stage_hunk must compare the current workspace/index/base version and resolve
+// the ID immediately as part of the same atomic staging transaction. A stale
+// version or ID leaves the index unchanged. Mapping is scoped to the complete
+// projection, not just the current page. For context lines unified_to_side
+// chooses Old; both occupied context cells map to that same unified row.
+// cancel_generation retires that generation, releases its in-flight state, and
+// makes subsequent requests/completions for it return StaleGeneration or
+// Cancelled. The host serializes cancellation with request completion.
+pub struct GitDiffOperations {
+    pub change_tree: fn() -> Result[GitChangeTree, GitDiffError],
+    pub load_page: fn(GitDiffPageRequest) -> Result[GitDiffPage, GitDiffError],
+    pub unified_to_side: fn(GitDiffVersion, String, GitUnifiedPosition) -> Result[GitSideBySidePosition, GitDiffError],
+    pub side_to_unified: fn(GitDiffVersion, String, GitSideBySidePosition) -> Result[Option[GitUnifiedPosition], GitDiffError],
+    pub stage_hunk: fn(GitDiffSelection) -> Result[GitDiffVersion, GitDiffError],
+    pub agent_snippet: fn(GitDiffSelection, u32) -> Result[GitAgentSnippet, GitDiffError],
+    pub cancel_generation: fn(u64) -> void,
+}
+
+// Metadata in parent-before-child order. Directories have no change kind.
+pub struct GitDiffFileStat {
+    pub path: String,
+    pub parent: Option[u32] = None,
+    pub previous_path: Option[String] = None,
+    pub change: Option[GitChangeKind] = None,
+    pub binary: bool = false,
+    pub byte_length: u64 = 0,
+    pub hunk_count: i64 = 0,
+}
+
+pub struct GitDiffSnapshot {
+    pub version: GitDiffVersion,
+    pub files: Vec[GitDiffFileStat],
+}
+
+// scan and read_hunk transfer ownership of their vectors. Reads use zero-based
+// hunk indices within the snapshot's count. They return stable IDs for the
+// given version and VersionChanged if the version is no longer readable.
+// Page scans and hunk reads receive Some(generation); other calls receive None.
+// The host serializes calls, including when a scan or read yields to cancellation.
+// cancel_read releases outstanding scan or hunk read resources for that
+// generation. Operations that finish normally release their own I/O resources.
+// compare_and_stage checks the full version and resolves the hunk again under
+// the same transaction that writes the index, returning VersionChanged or
+// StaleHunk on a mismatch.
+pub struct GitDiffRepository {
+    // A stable identity unique to this repository within the host.
+    pub cursor_namespace: String,
+    pub scan: fn(Option[u64]) -> Result[GitDiffSnapshot, GitDiffError],
+    pub read_hunk: fn(GitDiffVersion, String, i64, Option[u64]) -> Result[GitDiffHunk, GitDiffError],
+    pub compare_and_stage: fn(GitDiffSelection) -> Result[GitDiffVersion, GitDiffError],
+    pub cancel_read: fn(u64) -> void,
+}
+
+impl GitDiffHunk {
+    pub fn destroy(self) -> void {
+        for line in self.lines { line.spans.destroy() }
+        self.lines.destroy()
+    }
+}
+
+fn destroy_hunks(hunks: Vec[GitDiffHunk]) -> void {
+    for hunk in hunks { hunk.destroy() }
+    hunks.destroy()
+}
+
+impl GitDiffPage {
+    pub fn destroy(self) -> void { destroy_hunks(self.hunks) }
+}
+
+enum PageGeneration { Scanning, Reading(Vec[GitDiffHunk]), Retired }
+
+struct MappedLine {
+    unified: GitUnifiedPosition,
+    cell: GitSideBySidePosition,
+}
+
+pub struct GitDiffService {
+    repository: GitDiffRepository,
+    max_text_bytes: u64,
+    generations: HashMap[u64, PageGeneration],
+}
+
+fn cursor_part(value: String) -> String { return fmt_i64(byte_len(value)) + ":" + value }
+
+impl GitDiffService {
+    pub fn with_repository(repository: GitDiffRepository, max_text_bytes: u64) -> GitDiffService {
+        return GitDiffService {
+            repository: repository, max_text_bytes: max_text_bytes, generations: HashMap[u64, PageGeneration].new(),
+        }
+    }
+
+    // Call once, when operations are quiescent and the table is no longer used.
+    pub fn destroy(self) -> void { self.generations.destroy() }
+
+    pub fn operations(self) -> GitDiffOperations {
+        return GitDiffOperations {
+            change_tree: move || { return self.change_tree() },
+            load_page: move |request: GitDiffPageRequest| { return self.load_page(request) },
+            unified_to_side: move |version: GitDiffVersion, path: String, position: GitUnifiedPosition| {
+                let mapped = self.map_line(version, path, Some(position), None)?
+                let line = mapped ?? { return Err(GitDiffError.InvalidRequest) }
+                return Ok(line.cell)
+            },
+            side_to_unified: move |version: GitDiffVersion, path: String, position: GitSideBySidePosition| {
+                let mapped = self.map_line(version, path, None, Some(position))?
+                if let Some(line) = mapped { return Ok(Some(line.unified)) }
+                return Ok(None)
+            },
+            stage_hunk: move |selection: GitDiffSelection| {
+                let hunk = self.find_hunk(selection)?
+                hunk.destroy()
+                return self.repository.compare_and_stage(selection)
+            },
+            agent_snippet: move |selection: GitDiffSelection, max_bytes: u32| {
+                return self.agent_snippet(selection, max_bytes)
+            },
+            cancel_generation: move |generation: u64| { self.cancel_generation(generation) },
+        }
+    }
+
+    fn content_kind(self, stat: GitDiffFileStat) -> GitFileContentKind {
+        if stat.binary { return GitFileContentKind.Binary }
+        if stat.byte_length > self.max_text_bytes { return GitFileContentKind.Oversized }
+        return GitFileContentKind.Text
+    }
+
+    fn change_tree(self) -> Result[GitChangeTree, GitDiffError] {
+        let snapshot = self.repository.scan(None)?
+        defer snapshot.files.destroy()
+        let entries = Vec[GitChangeTreeEntry].new()
+        for stat in snapshot.files {
+            let mut entry = GitChangeTreeEntry { path: stat.path, parent: stat.parent }
+            if let Some(change) = stat.change {
+                entry.file = Some(GitChangedFile {
+                    path: stat.path, previous_path: stat.previous_path, change: change,
+                    content: self.content_kind(stat), byte_length: stat.byte_length,
+                })
+            }
+            entries.push(entry)
+        }
+        return Ok(GitChangeTree { version: snapshot.version, entries: entries })
+    }
+
+    fn hunk_count(self, version: GitDiffVersion, path: String, generation: Option[u64]) -> Result[i64, GitDiffError] {
+        let snapshot = self.repository.scan(generation)?
+        defer snapshot.files.destroy()
+        if snapshot.version != version { return Err(GitDiffError.VersionChanged) }
+        for stat in snapshot.files {
+            if stat.path == path && stat.change != None {
+                if self.content_kind(stat) != GitFileContentKind.Text { return Err(GitDiffError.UnsupportedFile) }
+                return Ok(stat.hunk_count)
+            }
+        }
+        return Err(GitDiffError.InvalidRequest)
+    }
+
+    fn find_hunk(self, selection: GitDiffSelection) -> Result[GitDiffHunk, GitDiffError] {
+        let count = self.hunk_count(selection.version, selection.path, None)?
+        let mut index: i64 = 0
+        while index < count {
+            let hunk = self.repository.read_hunk(selection.version, selection.path, index, None)?
+            if hunk.id == selection.hunk_id { return Ok(hunk) }
+            hunk.destroy()
+            index += 1
+        }
+        return Err(GitDiffError.StaleHunk)
+    }
+
+    fn agent_snippet(self, selection: GitDiffSelection, max_bytes: u32) -> Result[GitAgentSnippet, GitDiffError] {
+        let hunk = self.find_hunk(selection)?
+        defer hunk.destroy()
+        let mut buf = Buf.new()
+        defer buf.close()
+        let mut remaining = max_bytes as i64
+        for line in hunk.lines {
+            let prefix = match line.kind {
+                .Context => " ",
+                .Addition => "+",
+                .Deletion => "-",
+            }
+            let text = prefix + line.text + "\n"
+            let length = byte_len(text)
+            if length > remaining {
+                while remaining > 0 && (byte_at(text, remaining) & 192) == 128 { remaining -= 1 }
+                buf.append(byte_slice(text, 0, remaining))
+                return Ok(GitAgentSnippet { selection: selection, text: buf.finish(), truncated: true })
+            }
+            buf.append(text)
+            remaining -= length
+        }
+        return Ok(GitAgentSnippet { selection: selection, text: buf.finish(), truncated: false })
+    }
+
+    fn map_line(self, version: GitDiffVersion, path: String, unified: Option[GitUnifiedPosition], cell: Option[GitSideBySidePosition]) -> Result[Option[MappedLine], GitDiffError] {
+        let count = self.hunk_count(version, path, None)?
+        let mut index: i64 = 0
+        let mut unified_row: u64 = 0
+        let mut side_row: u64 = 0
+        while index < count {
+            let hunk = self.repository.read_hunk(version, path, index, None)?
+            defer hunk.destroy()
+            let mut old_run: u64 = 0
+            let mut new_run: u64 = 0
+            for line in hunk.lines {
+                let is_context = line.kind == GitDiffLineKind.Context
+                if is_context {
+                    side_row += if old_run > new_run { old_run } else { new_run }
+                    old_run = 0
+                    new_run = 0
+                }
+                let side = if line.kind == GitDiffLineKind.Addition { GitDiffSide.New } else { GitDiffSide.Old }
+                let offset = if side == GitDiffSide.Old { old_run } else { new_run }
+                let from = GitUnifiedPosition { row: unified_row }
+                let to = GitSideBySidePosition { row: side_row + offset, side: side }
+                let other_context_cell = GitSideBySidePosition { row: side_row, side: GitDiffSide.New }
+                if unified == Some(from) || cell == Some(to) || (is_context && cell == Some(other_context_cell)) {
+                    return Ok(Some(MappedLine { unified: from, cell: to }))
+                }
+                if is_context { side_row += 1 }
+                else if side == GitDiffSide.Old { old_run += 1 }
+                else { new_run += 1 }
+                unified_row += 1
+            }
+            side_row += if old_run > new_run { old_run } else { new_run }
+            index += 1
+        }
+        return Ok(None)
+    }
+
+    fn cancel_generation(self, id: u64) -> void {
+        match self.generations.insert(id, PageGeneration.Retired) {
+            Some(PageGeneration.Scanning) => { self.repository.cancel_read(id) },
+            Some(PageGeneration.Reading(hunks)) => {
+                destroy_hunks(hunks)
+                self.repository.cancel_read(id)
+            },
+            _ => {},
+        }
+    }
+
+    fn load_page(self, request: GitDiffPageRequest) -> Result[GitDiffPage, GitDiffError] {
+        let id = request.generation
+        let generations = self.generations
+        match generations.get(id) {
+            Some(PageGeneration.Retired) => { return Err(GitDiffError.StaleGeneration) },
+            Some(_) => { return Err(GitDiffError.InvalidRequest) },
+            None => {},
+        }
+        if request.max_hunks == 0 { return Err(GitDiffError.InvalidRequest) }
+        let prefix = cursor_part(self.repository.cursor_namespace) + cursor_part(request.version.token) +
+            cursor_part(request.path) + fmt_u64(request.generation) + ":"
+        let mut index: i64 = 0
+        if let Some(cursor) = request.cursor {
+            if !starts_with(cursor, prefix) { return Err(GitDiffError.InvalidCursor) }
+            let suffix = byte_slice(cursor, byte_len(prefix), byte_len(cursor))
+            index = parse_i64(suffix) ?? { return Err(GitDiffError.InvalidCursor) }
+            if index <= 0 || fmt_i64(index) != suffix { return Err(GitDiffError.InvalidCursor) }
+        }
+        let _ = generations.insert(id, PageGeneration.Scanning)
+        defer {
+            match generations.get(id) {
+                Some(PageGeneration.Scanning) => { let _ = generations.remove(id) },
+                Some(PageGeneration.Reading(hunks)) => {
+                    let _ = generations.remove(id)
+                    destroy_hunks(hunks)
+                },
+                _ => {},
+            }
+        }
+        let count = self.hunk_count(request.version, request.path, Some(id)) catch error {
+            if let Some(PageGeneration.Retired) = generations.get(id) { return Err(GitDiffError.Cancelled) }
+            return Err(error)
+        }
+        if let Some(PageGeneration.Retired) = generations.get(id) { return Err(GitDiffError.Cancelled) }
+        if index > 0 && index >= count { return Err(GitDiffError.InvalidCursor) }
+
+        let hunks = Vec[GitDiffHunk].new()
+        let _ = generations.insert(id, PageGeneration.Reading(hunks))
+        while index < count && hunks.len() < request.max_hunks as i64 {
+            let hunk = self.repository.read_hunk(request.version, request.path, index, Some(id)) catch error {
+                if let Some(PageGeneration.Retired) = generations.get(id) { return Err(GitDiffError.Cancelled) }
+                return Err(error)
+            }
+            // The read may have cancelled the generation and released its buffer.
+            if let Some(PageGeneration.Retired) = generations.get(id) {
+                hunk.destroy()
+                return Err(GitDiffError.Cancelled)
+            }
+            hunks.push(hunk)
+            index += 1
+        }
+        let _ = generations.remove(id)
+        return Ok(GitDiffPage {
+            version: request.version, generation: request.generation, hunks: hunks,
+            next_cursor: if index < count { Some(prefix + fmt_i64(index)) } else { None },
+        })
+    }
+}
