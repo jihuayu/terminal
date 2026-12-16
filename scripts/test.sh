@@ -32,8 +32,7 @@ echo "=== 0a. Stage Exported Kova UI Desktop SDK v1 ==="
 (cd "${KOVA_UI_DIR}" && "${KOVA_BIN}" build --release -Dnative=false -Dtools=false -Dobjects=false -Ddesktopsdk=true)
 ln -sfn "${KOVA_UI_DIR}/kova-out/desktop-sdk/x/app" "${ROOT_DIR}/x/app"
 ln -sfn "${KOVA_UI_DIR}/kova-out/desktop-sdk/x/ui" "${ROOT_DIR}/x/ui"
-ln -sfn "${KOVA_UI_DIR}/x/infra" "${ROOT_DIR}/x/infra"
-ln -sfn "${KOVA_UI_DIR}/x/pal" "${ROOT_DIR}/x/pal"
+ln -sfn "${KOVA_UI_DIR}/kova-out/desktop-sdk/x/infra" "${ROOT_DIR}/x/infra"
 
 echo "=== 0b. Kova-Driven Native Package Build (mod.kova + build.kova) ==="
 "${KOVA_BIN}" build --release

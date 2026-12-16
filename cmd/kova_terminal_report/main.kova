@@ -6,11 +6,16 @@
 
 package cmd.kova_terminal_report
 
-import std.fmt.{fmt_u64}
-import std.text.{byte_len}
-import x.pal.sys.{
-    alloc_cstr, cstr_to_string, kova_pal_free, kova_pal_fs_mkdir_p, kova_pal_fs_write_file,
+import x.terminal.pal.pal_core.{
+    alloc_cstr, kova_pal_free, kova_pal_fs_mkdir_p, kova_pal_fs_write_file,
+    pal_monotonic_now_ns,
 }
+import cmd.kova_terminal_report.phase1_ui_shots.{export_phase1_pure_kova_screenshots}
+import std.bytes.{Bytes}
+import std.fmt.{fmt_u64}
+import std.mem.{ArenaMgr}
+import std.process.{current_args, exit as proc_exit}
+import std.text.{byte_len, byte_slice, starts_with}
 import x.terminal.core.raw_mem.{
     DEFAULT_BG_RGB, GpuTextureHandleC, RawBuf, TerminalRenderOptsC, TerminalRenderV2StatsC,
     kova_pty_pal_calloc, kova_pty_pal_free,
@@ -20,11 +25,21 @@ import x.terminal.testing.visual_report.{
     analyze_rect_rgba_pixels, analyze_rgba_pixels, base64_encode_bytes, encode_small_rgba_to_png,
     format_hex_u64, sample_rgba_rgb24, validate_apng_buffer, validate_png_buffer,
 }
-import x.terminal.testing.process_args.{acquire_process_argv, finish_process_argv}
-import x.terminal.workbench.desktop_host_logic.{host_arg_cstr, host_cstr_eq_lit}
+import x.terminal.ffi.c_abi_exports.{
+    kova_pty_platform_backend_kind,
+    kova_terminal_quick_hints_create, kova_terminal_quick_hints_destroy,
+    kova_terminal_quick_hints_exit, kova_terminal_quick_hints_scan,
+    kova_terminal_renderer_v2_create, kova_terminal_renderer_v2_destroy,
+    kova_terminal_renderer_v2_render_incremental, kova_terminal_renderer_v2_set_glyph_opts,
+    kova_terminal_renderer_v2_set_quick_hints,
+    kova_terminal_vi_copy_create, kova_terminal_vi_copy_destroy,
+    kova_terminal_vi_copy_enter, kova_terminal_vi_copy_exit, kova_terminal_vi_copy_handle_key,
+    kova_vt_session_clear_viewport_selection, kova_vt_session_create, kova_vt_session_destroy,
+    kova_vt_session_feed, kova_vt_session_set_scroll_offset,
+    kova_vt_session_set_shell_integration, kova_vt_session_set_viewport_selection,
+}
 
 // kova-ui offscreen GPU & filesystem PAL (linked via kova_terminal -> kova_ui)
-extern "C" fn kova_pal_mux_monotonic_ms() -> u64
 extern "C" fn kova_ui_host_create(viewport_w: f32, viewport_h: f32) -> usize
 extern "C" fn kova_ui_host_destroy(host: usize) -> void
 extern "C" fn kova_gpu_device_create_for_host(host: usize) -> usize
@@ -36,47 +51,7 @@ extern "C" fn kova_gpu_texture_encode_png(dev: usize, tex: GpuTextureHandleC, ou
 extern "C" fn kova_glyph_atlas_create(width: u32, height: u32) -> usize
 extern "C" fn kova_glyph_atlas_destroy(atlas: usize) -> void
 
-// Pure-Kova Terminal Engine C11 ABI
-extern "C" fn kova_pty_platform_backend_kind() -> u32
-extern "C" fn kova_vt_session_create(cols: u32, rows: u32) -> usize
-extern "C" fn kova_vt_session_destroy(session: usize) -> void
-extern "C" fn kova_vt_session_feed(session: usize, bytes: usize, len: usize) -> bool
-extern "C" fn kova_vt_session_set_shell_integration(session: usize, enabled: bool) -> void
-extern "C" fn kova_vt_session_set_scroll_offset(session: usize, offset_lines: u32) -> u32
-extern "C" fn kova_vt_session_set_viewport_selection(
-    session: usize,
-    sr: i32,
-    sc: u32,
-    er: i32,
-    ec: u32,
-) -> bool
-extern "C" fn kova_vt_session_clear_viewport_selection(session: usize) -> void
-extern "C" fn kova_terminal_renderer_v2_create() -> usize
-extern "C" fn kova_terminal_renderer_v2_destroy(renderer: usize) -> void
-extern "C" fn kova_terminal_renderer_v2_set_glyph_opts(renderer: usize, custom_glyphs: bool, ligatures: bool) -> bool
-extern "C" fn kova_terminal_renderer_v2_set_quick_hints(renderer: usize, hints: usize) -> bool
-extern "C" fn kova_terminal_renderer_v2_render_incremental(
-    renderer: usize,
-    dev: usize,
-    target_tex: GpuTextureHandleC,
-    shared_atlas: usize,
-    session: usize,
-    opts: usize,
-    now_ms: u64,
-    sync_timeout_ms: u64,
-    completed_gpu_fence: u64,
-    submit_gpu_fence: u64,
-    out_stats: usize,
-) -> bool
-extern "C" fn kova_terminal_vi_copy_create() -> usize
-extern "C" fn kova_terminal_vi_copy_destroy(vi: usize) -> void
-extern "C" fn kova_terminal_vi_copy_enter(vi: usize, session: usize) -> bool
-extern "C" fn kova_terminal_vi_copy_exit(vi: usize, session: usize) -> void
-extern "C" fn kova_terminal_vi_copy_handle_key(vi: usize, session: usize, key_code: u32, mods: u8) -> u32
-extern "C" fn kova_terminal_quick_hints_create() -> usize
-extern "C" fn kova_terminal_quick_hints_destroy(hints: usize) -> void
-extern "C" fn kova_terminal_quick_hints_scan(hints: usize, session: usize) -> u32
-extern "C" fn kova_terminal_quick_hints_exit(hints: usize) -> void
+
 
 const FRAME_W: u32 = 640
 const FRAME_H: u32 = 320
@@ -85,7 +60,7 @@ const GRID_ROWS: u32 = 17
 
 @io
 fn mono_us() -> u64 {
-    return unsafe { kova_pal_mux_monotonic_ms() } * 1000
+    return pal_monotonic_now_ns() / 1000
 }
 
 @io
@@ -107,6 +82,26 @@ fn write_file_str(path: String, data_ptr: usize, data_len: usize) -> bool {
 }
 
 @io
+fn write_lit_file(path: String, content: String) -> bool {
+    let n = byte_len(content)
+    let buf = alloc_cstr(content)
+    if buf == 0 { return false }
+    let ok = write_file_str(path, buf, builtin.bitcast[usize](n))
+    unsafe { kova_pal_free(buf) }
+    return ok
+}
+
+@io
+fn create_gpu_tex_checked(gpu_dev: usize, w: u32, h: u32, out_tex_ptr: usize) -> bool {
+    return unsafe { kova_gpu_texture_create(gpu_dev, w, h, out_tex_ptr) }
+}
+
+@io
+fn release_gpu_tex_checked(gpu_dev: usize, tex: GpuTextureHandleC) -> bool {
+    return unsafe { kova_gpu_texture_release(gpu_dev, tex) }
+}
+
+@io
 fn feed_lit(vt: usize, text: String, mut replay: VtReplayJsonlBuilder, ts_ms: u64) -> VtReplayJsonlBuilder {
     let n = byte_len(text)
     let buf = alloc_cstr(text)
@@ -119,7 +114,7 @@ fn feed_lit(vt: usize, text: String, mut replay: VtReplayJsonlBuilder, ts_ms: u6
 }
 
 @io
-fn render_and_encode_png(
+fn render_and_encode_png_metrics(
     renderer: usize,
     gpu_dev: usize,
     tex: GpuTextureHandleC,
@@ -129,6 +124,9 @@ fn render_and_encode_png(
     stats_ptr: usize,
     now_ms: u64,
     fence: u64,
+    cell_w: f32,
+    cell_h: f32,
+    font_px: f32,
     sel_sc: i32,
     sel_sr: i32,
     sel_ec: i32,
@@ -136,9 +134,9 @@ fn render_and_encode_png(
 ) -> (RawBuf, u32, u64) {
     unsafe {
         ptr_store[TerminalRenderOptsC](builtin.bitcast[i64](opts_ptr), 0, TerminalRenderOptsC {
-            cell_width_px: 8.0,
-            cell_height_px: 17.0,
-            font_size_px: 14.0,
+            cell_width_px: cell_w,
+            cell_height_px: cell_h,
+            font_size_px: font_px,
             padding_px: 8.0,
             sel_start_col: sel_sc,
             sel_start_row: sel_sr,
@@ -164,6 +162,79 @@ fn render_and_encode_png(
         }
     }
     return (png, st.dirty_rows_painted, dt_us)
+}
+
+@io
+fn render_and_encode_png(
+    renderer: usize,
+    gpu_dev: usize,
+    tex: GpuTextureHandleC,
+    atlas: usize,
+    vt: usize,
+    opts_ptr: usize,
+    stats_ptr: usize,
+    now_ms: u64,
+    fence: u64,
+    sel_sc: i32,
+    sel_sr: i32,
+    sel_ec: i32,
+    sel_er: i32,
+) -> (RawBuf, u32, u64) {
+    return render_and_encode_png_metrics(
+        renderer, gpu_dev, tex, atlas, vt, opts_ptr, stats_ptr, now_ms, fence,
+        8.0, 17.0, 14.0, sel_sc, sel_sr, sel_ec, sel_er,
+    )
+}
+
+@io
+fn render_custom_vt_png_bytes(
+    gpu_dev: usize,
+    atlas: usize,
+    opts_ptr: usize,
+    stats_ptr: usize,
+    tex_w: u32,
+    tex_h: u32,
+    cols: u32,
+    rows: u32,
+    cell_w: f32,
+    cell_h: f32,
+    font_px: f32,
+    vt_stream: String,
+) -> (Option[Bytes], u64) {
+    let c_tex_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
+    if c_tex_ptr == 0 || !create_gpu_tex_checked(gpu_dev, tex_w, tex_h, c_tex_ptr) {
+        if c_tex_ptr != 0 { unsafe { kova_pty_pal_free(c_tex_ptr) } }
+        return (None, 0)
+    }
+    let c_tex = unsafe { ptr_load[GpuTextureHandleC](builtin.bitcast[i64](c_tex_ptr), 0) }
+    let vt = unsafe { kova_vt_session_create(cols, rows) }
+    let rend = unsafe { kova_terminal_renderer_v2_create() }
+    let _ = unsafe { kova_terminal_renderer_v2_set_glyph_opts(rend, true, true) }
+    let mut rep = VtReplayJsonlBuilder.new("phase1_ui", cols, rows)
+    rep = feed_lit(vt, vt_stream, rep, 0)
+    rep.destroy()
+    let (mut raw_png, _, dt_us) = render_and_encode_png_metrics(
+        rend, gpu_dev, c_tex, atlas, vt, opts_ptr, stats_ptr, 100, 900,
+        cell_w, cell_h, font_px, -1, -1, -1, -1,
+    )
+    let mut opt_out: Option[Bytes] = None
+    if let Ok(out) = Bytes.with_capacity(builtin.lossy_to[i64](raw_png.len)) {
+        let mut bi: usize = 0
+        while bi < raw_png.len {
+            let b = unsafe { ptr_load[u8](builtin.bitcast[i64](raw_png.ptr), builtin.lossy_to[i64](bi)) }
+            let _ = out.push_byte(b).is_ok()
+            bi = bi + 1
+        }
+        opt_out = Some(out)
+    }
+    raw_png.destroy()
+    unsafe {
+        kova_terminal_renderer_v2_destroy(rend)
+        kova_vt_session_destroy(vt)
+    }
+    let _ = release_gpu_tex_checked(gpu_dev, c_tex)
+    unsafe { kova_pty_pal_free(c_tex_ptr) }
+    return (opt_out, dt_us)
 }
 
 @io
@@ -210,16 +281,33 @@ fn build_kitty_test_payload() -> RawBuf {
 
 @export
 @io
-pub fn kova_terminal_visual_report_main(argc: i32, argv: usize) -> i32 {
+pub fn kova_terminal_visual_report_main(_argc: i32, _argv: usize) -> i32 {
     let mut out_dir = "kova-visual-report-out"
-    let mut argi: i32 = 1
-    while argi < argc {
-        let a = host_arg_cstr(argv, argi)
-        if host_cstr_eq_lit(a, "--out-dir") && (argi + 1) < argc {
+    let mut phase1_dir = ""
+    let mut plugin_lib = ""
+    let args = current_args()
+    defer args.destroy()
+    let argc_n = args.len()
+    let mut argi: i64 = 1
+    while argi < argc_n {
+        let a = args.get(argi) ?? ""
+        if a == "--out-dir" && (argi + 1) < argc_n {
             argi = argi + 1
-            out_dir = cstr_to_string(host_arg_cstr(argv, argi))
-        } else if host_cstr_eq_lit(a, "--help") || host_cstr_eq_lit(a, "-h") {
-            println("Usage: kova-terminal-visual-report --out-dir <dir>")
+            out_dir = args.get(argi) ?? out_dir
+        } else if starts_with(a, "--out-dir=") {
+            out_dir = byte_slice(a, 10, byte_len(a))
+        } else if a == "--phase1-out-dir" && (argi + 1) < argc_n {
+            argi = argi + 1
+            phase1_dir = args.get(argi) ?? phase1_dir
+        } else if starts_with(a, "--phase1-out-dir=") {
+            phase1_dir = byte_slice(a, 17, byte_len(a))
+        } else if a == "--plugin-lib" && (argi + 1) < argc_n {
+            argi = argi + 1
+            plugin_lib = args.get(argi) ?? plugin_lib
+        } else if starts_with(a, "--plugin-lib=") {
+            plugin_lib = byte_slice(a, 13, byte_len(a))
+        } else if a == "--help" || a == "-h" {
+            println("Usage: kova-terminal-visual-report --out-dir <dir> [--phase1-out-dir <dir> --plugin-lib <so>]")
             return 0
         }
         argi = argi + 1
@@ -238,7 +326,7 @@ pub fn kova_terminal_visual_report_main(argc: i32, argv: usize) -> i32 {
     let gpu_dev = unsafe { kova_gpu_device_create_for_host(ui_host) }
     let atlas = unsafe { kova_glyph_atlas_create(1024, 1024) }
     let tex_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[GpuTextureHandleC]())) }
-    let tex_ok = unsafe { kova_gpu_texture_create(gpu_dev, FRAME_W, FRAME_H, tex_ptr) }
+    let tex_ok = create_gpu_tex_checked(gpu_dev, FRAME_W, FRAME_H, tex_ptr)
     let opts_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderOptsC]())) }
     let stats_ptr = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[TerminalRenderV2StatsC]())) }
     let rgba_bytes: usize = (FRAME_W as usize) * (FRAME_H as usize) * 4
@@ -677,6 +765,17 @@ pub fn kova_terminal_visual_report_main(argc: i32, argv: usize) -> i32 {
         unsafe { kova_terminal_renderer_v2_destroy(rend); kova_vt_session_destroy(vt) }
     }
 
+    let mut phase1_ok = true
+    if byte_len(phase1_dir) > 0 && byte_len(plugin_lib) > 0 {
+        phase1_ok = export_phase1_pure_kova_screenshots(
+            phase1_dir,
+            plugin_lib,
+            |tw: u32, th: u32, c: u32, r: u32, cw: f32, ch: f32, fp: f32, txt: String| {
+                render_custom_vt_png_bytes(gpu_dev, atlas, opts_ptr, stats_ptr, tw, th, c, r, cw, ch, fp, txt)
+            },
+        )
+    }
+
     let total_ms = (mono_us() - t_start) / 1000
     let backend = unsafe { kova_pty_platform_backend_kind() }
     let plat_str = if backend == 3 { "windows-x86_64" } else if backend == 2 { "macos" } else { "linux" }
@@ -688,7 +787,7 @@ pub fn kova_terminal_visual_report_main(argc: i32, argv: usize) -> i32 {
     report.destroy()
 
     unsafe {
-        let _ = kova_gpu_texture_release(gpu_dev, tex)
+        let _ = release_gpu_tex_checked(gpu_dev, tex)
         kova_glyph_atlas_destroy(atlas)
         kova_gpu_device_destroy(gpu_dev)
         kova_ui_host_destroy(ui_host)
@@ -698,7 +797,7 @@ pub fn kova_terminal_visual_report_main(argc: i32, argv: usize) -> i32 {
         kova_pty_pal_free(tex_ptr)
     }
 
-    if md_ok && passed == total && total == 6 {
+    if md_ok && phase1_ok && passed == total && total == 6 {
         println("[PASS] kova-terminal-visual-report: " + fmt_u64(passed as u64) + "/" + fmt_u64(total as u64) +
             " visual checkpoints passed in " + fmt_u64(total_ms) + " ms -> " + out_dir + "/report.md")
         return 0
@@ -709,7 +808,12 @@ pub fn kova_terminal_visual_report_main(argc: i32, argv: usize) -> i32 {
 }
 
 fn main() {
-    let av = acquire_process_argv()
-    let rc = kova_terminal_visual_report_main(av.argc, av.argv)
-    finish_process_argv(av, rc)
+    let arena = ArenaMgr.new(536870912)
+    defer arena.destroy()
+    with (mem: arena) {
+        let rc = kova_terminal_visual_report_main(0, 0)
+        if rc != 0 {
+            proc_exit(rc as i64)
+        }
+    }
 }

@@ -1,0 +1,890 @@
+//! TERMINA-45 (`[Terrim H08]`): Phase-1 Three-Group Control & 30-OS-PTY High-Output Release Signoff.
+//! Compares Group 1 (Bare Terminal), Group 2 (+ 10k `Tree` + `VirtualList` Session Sidebar, 0 `dlopen`), and
+//! Group 3 (+ Full `x.ui.kit` Window Root + `terrim.hosts` Dynamic Shared-Library Plugin, lazy `dlopen = 1`).
+
+package benchmarks.phase1_three_group_release
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.mem.{ArenaMgr, UnsafeCell}
+import std.process.{current_args}
+import std.text.{byte_at, byte_len, byte_slice, starts_with}
+import x.terminal.agent.program_status.{BlockedKind, ProgramState}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.vt_engine.{
+    CoreExtensionConfigC,
+    vt_session_configure_extensions_obj, vt_session_create_obj, vt_session_destroy_obj,
+}
+import x.terminal.pal.pal_core.{
+    alloc_cstr, fclose, fopen, fread, kova_pal_free, kova_pal_fs_write_file,
+    pal_alloc_cstr, pal_free, pal_monotonic_now_ns, pal_os_kind, pal_setenv_str, pal_sleep_ms,
+}
+import x.terminal.plugin.loader.{PluginLifecycleState, TERRIM_OK}
+import x.terminal.session.session.{
+    PtyActorObj, Transport, session_attach, session_detach, session_has_exited, session_pump,
+}
+import x.terminal.telemetry.perf_baseline.{compute_quantiles_us}
+import x.terminal.transport.pty.{
+    kova_pal_pty_destroy, kova_pal_pty_poll_exit, kova_pal_pty_read,
+    kova_pal_pty_resize, kova_pal_pty_spawn, kova_pal_pty_write,
+}
+import x.terminal.view.public_surface.{SurfaceRowInput}
+import x.terminal.workbench.config.{default_terminal_config}
+import x.terminal.workbench.desktop_host_app.{
+    SemanticWorkbenchShellProps, TerminalDesktopComposition, assemble_semantic_workbench_shell,
+    audit_workbench_ui_tree, probe_and_negotiate_desktop_host,
+}
+import x.terminal.workbench.semantic_ui_compositor.{
+    click_semantic_control, inspect_semantic_scene,
+}
+import x.terminal.workbench.split_tabs_workbench.{DockSessionWorkbench}
+import x.terminal.workbench.ssh_host_directory.{SshHostDirectoryController}
+import x.terminal.workbench.virtual_session_sidebar.{VirtualSessionSidebar}
+import x.ui.{Container, ContainerProps, ReactiveGraph, Role, UiChildren, WriteCtx}
+import x.ui.desktop.{Backend}
+import x.ui.workbench.dock_model.{DockAxis, DockRect}
+
+pub struct ThreeGroupSignoffSummary {
+    pub g2_loaded_libs: u32,
+    pub g3_root_role_ok: bool,
+    pub g3_button_count: u32,
+    pub g3_loaded_libs: u32 = 0,
+    pub g3_virtual_list_count: u32 = 0,
+    pub g3_tree_item_count: u32 = 0,
+    pub g3_audited_nodes: u32 = 0,
+    pub g3_audit_errors: u32 = 0,
+    pub g3_audit_warnings: u32 = 0,
+    pub g3_dlopen_us: u64 = 0,
+}
+
+struct BgStormPtySlot {
+    index: u32,
+    pty: usize,
+    vt: usize,
+    actor: usize,
+    generation: u64,
+    expected_bytes: u64,
+    fed_bytes: u64,
+    dropped_bytes: u64,
+    exit_code: i32,
+    exited: bool,
+}
+
+struct GroupStormMetrics {
+    group_id: u32,
+    frame_count: u32 = 0,
+    p50_us: u64 = 0,
+    p95_us: u64 = 0,
+    p99_us: u64 = 0,
+    total_40f_us: u64 = 0,
+    bg_pty_count: u32 = 0,
+    bg_expected_bytes: u64 = 0,
+    bg_fed_bytes: u64 = 0,
+    bg_dropped_bytes: u64 = 0,
+    bg_clean_exits: u32 = 0,
+    dlopen_libs: u32 = 0,
+    dlopen_us: u64 = 0,
+    steady_readbacks: u64 = 0,
+    rss_before_kib: u64 = 0,
+    rss_peak_kib: u64 = 0,
+    rss_after_kib: u64 = 0,
+    audited_nodes: u32 = 0,
+    audit_errors: u32 = 0,
+    audit_warnings: u32 = 0,
+    virtual_list_count: u32 = 0,
+    tree_item_count: u32 = 0,
+    button_count: u32 = 0,
+    canvas_count: u32 = 0,
+    tab_count: u32 = 0,
+}
+
+@io
+fn write_text_file(path: String, content: String) -> bool {
+    let c_path = alloc_cstr(path)
+    let c_buf = alloc_cstr(content)
+    let n = byte_len(content)
+    if c_path == 0 || c_buf == 0 {
+        if c_path != 0 { unsafe { kova_pal_free(c_path) } }
+        if c_buf != 0 { unsafe { kova_pal_free(c_buf) } }
+        return false
+    }
+    let ok = unsafe { kova_pal_fs_write_file(c_path, c_buf, builtin.bitcast[usize](n), false) }
+    unsafe {
+        kova_pal_free(c_buf)
+        kova_pal_free(c_path)
+    }
+    return ok
+}
+
+@io
+fn ensure_deterministic_ssh_fixture() -> String {
+    let cfg_path = "/dev/shm/tmp/termina45_phase1_ssh_config"
+    let cfg_text = "# Deterministic OpenSSH Host Directory Fixture (TERMINA-45)\n" +
+        "Host *\n    ServerAliveInterval 30\n    IdentityFile ~/.ssh/id_ed25519\n\n" +
+        "Host prod-bastion\n    HostName 10.24.0.10\n    User ops\n    Port 2222\n    IdentityFile ~/.ssh/id_ed25519_prod\n    ProxyCommand ssh -W %h:%p jump\n\n" +
+        "Host gpu-train-01\n    HostName 10.24.8.51\n    User ml\n    Port 22\n\n" +
+        "Host edge-sg-core\n    HostName sg-01.edge.internal\n    User deploy\n    Port 22\n\n" +
+        "Host *.corp.internal !bad.corp.internal\n    User wildcard_ignored\n\n" +
+        "Host -oProxyCommand=id\n    HostName 127.0.0.1\n\n" +
+        "Match host 192.168.*\n    User guest_match_ignored\n"
+    let _ = write_text_file(cfg_path, cfg_text)
+    let _ = pal_setenv_str("TERRIM_SSH_CONFIG_PATH", cfg_path)
+    let _ = pal_setenv_str("TERRIM_SSH_PENDING_POLLS", "0")
+    return cfg_path
+}
+
+@io
+pub fn verify_three_group_control_invariants(plugin_lib: String) -> ThreeGroupSignoffSummary {
+    let _ = ensure_deterministic_ssh_fixture()
+
+    let g2_plugin = SshHostDirectoryController.create(false, false, plugin_lib, false, None)
+    let g2_libs = g2_plugin.telemetry().loaded_libraries
+    assert(g2_libs == 0)
+    g2_plugin.destroy()
+
+    let sb = VirtualSessionSidebar.create(28.0, 240.0, 600.0, 4) catch {
+        return ThreeGroupSignoffSummary { g2_loaded_libs: g2_libs, g3_root_role_ok: false, g3_button_count: 0 }
+    }
+    let _ = sb.seed_bulk_project_conversations(3, 10000)
+    let _ = sb.upsert_project(1, "terrim-core")
+    let _ = sb.upsert_project(2, "kova-compiler")
+    let _ = sb.upsert_project(3, "prod-ssh-fleet")
+    let _ = sb.create_conversation(1, 10001, 1, 1, 1, 1, "local-main", "local", "")
+    let _ = sb.focus_conversation(10001)
+
+    let g3_plugin = SshHostDirectoryController.create(true, true, plugin_lib, false, None)
+    assert(g3_plugin.telemetry().loaded_libraries == 0)
+    let t_dl0 = pal_monotonic_now_ns()
+    let rc_open = g3_plugin.open_panel_and_refresh_sync(100, 8, 65536)
+    let dlopen_us = (pal_monotonic_now_ns() - t_dl0) / 1000
+    assert(rc_open == TERRIM_OK)
+    let g3_tel = g3_plugin.telemetry()
+    assert(g3_tel.loaded_libraries == 1)
+    assert(g3_tel.lifecycle_state == PluginLifecycleState.Ready)
+
+    let root = assemble_semantic_workbench_shell(SemanticWorkbenchShellProps {
+        window_title: "Terrim · Kova Terminal",
+        subtitle_badge: "JetBrains Mono · 15px (9×20)",
+        status_left: "slot1=LocalPty · x.ui.kit W1301..W1306",
+        status_right: "terrim.hosts: Ready (3 hosts, dlopen=1)",
+        show_sidebar: true,
+        sidebar_node: Some(sb.render_ui(230, "项目会话")),
+        show_ssh_hosts: true,
+        ssh_hosts_node: Some(g3_plugin.render_ui(270, None)),
+        dock_node: Container(ContainerProps { children: UiChildren.from_slice([]) }),
+    })
+
+    let audit_rep = audit_workbench_ui_tree(root, 1280, 760)
+    let audited_nodes = audit_rep.audited_node_count
+    let audit_errs = audit_rep.error_count
+    let audit_warns = audit_rep.warning_count
+    assert(audit_errs == 0)
+    audit_rep.destroy()
+
+    let insp = inspect_semantic_scene(root, 1280, 760)
+    let btns = insp.button_count
+    let vl_cnt = insp.virtual_list_count
+    let ti_cnt = insp.tree_item_count
+    assert(vl_cnt == 2)
+    assert(ti_cnt >= 1)
+    let role_ok = root.role == Role.Group &&
+        g3_tel.lifecycle_state == PluginLifecycleState.Ready &&
+        audit_errs == 0 &&
+        vl_cnt == 2 &&
+        ti_cnt >= 1
+    insp.destroy()
+    g3_plugin.destroy()
+    sb.destroy()
+
+    return ThreeGroupSignoffSummary {
+        g2_loaded_libs: g2_libs,
+        g3_root_role_ok: role_ok,
+        g3_button_count: btns,
+        g3_loaded_libs: g3_tel.loaded_libraries,
+        g3_virtual_list_count: vl_cnt,
+        g3_tree_item_count: ti_cnt,
+        g3_audited_nodes: audited_nodes,
+        g3_audit_errors: audit_errs,
+        g3_audit_warnings: audit_warns,
+        g3_dlopen_us: dlopen_us,
+    }
+}
+
+@io
+fn read_proc_text_ascii(path: String, max_bytes: usize) -> String {
+    let p = pal_alloc_cstr(path)
+    let mode = pal_alloc_cstr("rb")
+    if p == 0 || mode == 0 {
+        pal_free(p)
+        pal_free(mode)
+        return ""
+    }
+    let fp = unsafe { fopen(p, mode) }
+    pal_free(p)
+    pal_free(mode)
+    if fp == 0 { return "" }
+    let buf = kova_pty_pal_calloc(max_bytes, 1)
+    if buf == 0 {
+        let _ = unsafe { fclose(fp) }
+        return ""
+    }
+    let got = unsafe { fread(buf, 1, max_bytes, fp) }
+    let _ = unsafe { fclose(fp) }
+    let ascii_tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    let mut out = ""
+    let mut i: usize = 0
+    while i < got {
+        let b = unsafe { ptr_load[u8](builtin.bitcast[i64](buf), builtin.bitcast[i64](i)) }
+        if b == 10 {
+            out = out + "\n"
+        } else if b == 9 {
+            out = out + " "
+        } else if b >= 32 && b <= 126 {
+            let idx = builtin.lossy_to[i64](b - 32)
+            out = out + byte_slice(ascii_tbl, idx, idx + 1)
+        }
+        i = i + 1
+    }
+    kova_pty_pal_free(buf)
+    return out
+}
+
+@io
+fn sample_rss_kib() -> u64 {
+    let statm = read_proc_text_ascii("/proc/self/statm", 256)
+    let n = byte_len(statm)
+    let mut i: i64 = 0
+    while i < n && byte_at(statm, i) <= 32 { i = i + 1 }
+    while i < n && byte_at(statm, i) > 32 { i = i + 1 }
+    while i < n && byte_at(statm, i) <= 32 { i = i + 1 }
+    let mut pages: u64 = 0
+    while i < n {
+        let b = byte_at(statm, i)
+        if b < 48 || b > 57 { break }
+        pages = pages * 10 + builtin.lossy_to[u64](b - 48)
+        i = i + 1
+    }
+    return pages * 4
+}
+
+fn make_real_pty_transport() -> Transport {
+    return Transport {
+        read_bytes: kova_pal_pty_read,
+        write_bytes: kova_pal_pty_write,
+        resize: kova_pal_pty_resize,
+        poll_exit: kova_pal_pty_poll_exit,
+        close: kova_pal_pty_destroy,
+    }
+}
+
+@io
+fn spawn_sh_pty(cmd_str: String, cols: u16, rows: u16) -> usize {
+    let shell = pal_alloc_cstr("/bin/sh")
+    let flag = pal_alloc_cstr("-c")
+    let cmd = pal_alloc_cstr(cmd_str)
+    let argv = kova_pty_pal_calloc(4, builtin.bitcast[usize](sizeof[usize]()))
+    if shell == 0 || flag == 0 || cmd == 0 || argv == 0 {
+        pal_free(shell)
+        pal_free(flag)
+        pal_free(cmd)
+        kova_pty_pal_free(argv)
+        return 0
+    }
+    unsafe {
+        ptr_store[usize](builtin.bitcast[i64](argv), 0, shell)
+        ptr_store[usize](builtin.bitcast[i64](argv), 1, flag)
+        ptr_store[usize](builtin.bitcast[i64](argv), 2, cmd)
+    }
+    let pty = kova_pal_pty_spawn(shell, argv, cols, rows)
+    pal_free(shell)
+    pal_free(flag)
+    pal_free(cmd)
+    kova_pty_pal_free(argv)
+    return pty
+}
+
+fn fmt_us_as_ms3(us: u64) -> String {
+    let ms = us / 1000
+    let rem = us % 1000
+    let pad = if rem < 10 {
+        "00"
+    } else if rem < 100 {
+        "0"
+    } else {
+        ""
+    }
+    return fmt_u64(ms) + "." + pad + fmt_u64(rem)
+}
+
+@io
+fn build_fg_rows(cols: u32, rows: u32, frame_idx: u32, group_id: u32) -> Vec[SurfaceRowInput] {
+    let vis_rows = if rows > 0 && rows <= 36 { rows } else { 32 }
+    let out = Vec[SurfaceRowInput].with_capacity(builtin.lossy_to[i64](vis_rows))
+    let mut r: u32 = 0
+    while r < vis_rows {
+        let mutating = (r == (frame_idx % vis_rows)) || (r == ((frame_idx + 7) % vis_rows)) || (frame_idx == 0)
+        let r_gen: u64 = if mutating {
+            1000 + (frame_idx as u64) * 64 + (r as u64)
+        } else {
+            100 + (r as u64)
+        }
+        let txt = "G" + fmt_u64(group_id as u64) +
+            " [JetBrains Mono 15px 9x20 cols=" + fmt_u64(cols as u64) +
+            "] row=" + fmt_u64(r as u64) +
+            " frame=" + fmt_u64(frame_idx as u64) +
+            " 30-OS-PTY storm active :: 0123456789 === !== => [OK]"
+        out.push(SurfaceRowInput {
+            row_index: r,
+            row_generation: r_gen,
+            utf8_text: txt,
+        })
+        r = r + 1
+    }
+    return out
+}
+
+@io
+fn spawn_30_os_pty_storm(pty_count: u32) -> Vec[BgStormPtySlot] {
+    let exact_per_pty: u64 = 267721
+    let py_cmd = "stty -opost 2>/dev/null || true; python3 -c '" +
+        "import sys; blk = (b\"TERRIM_H08_PTY_STORM_0123456789ABCDEF_0123456789ABCDEF_0123456\\r\\n\" * 64); " +
+        "[sys.stdout.buffer.write(blk) for _ in range(65)]; " +
+        "sys.stdout.buffer.write(b\"X\" * 1481); sys.stdout.buffer.flush()'"
+
+    let slots = Vec[BgStormPtySlot].new()
+    let mut idx: u32 = 0
+    while idx < pty_count {
+        let gen_id: u64 = 8000 + (idx as u64)
+        let pty = spawn_sh_pty(py_cmd, 80, 24)
+        assert(pty != 0)
+        let vt = vt_session_create_obj(80, 24)
+        let _ = vt_session_configure_extensions_obj(vt, CoreExtensionConfigC {
+            allow_extended_osc_replies: false,
+            record_builtin_blocks: false,
+            record_builtin_notifs: false,
+        })
+        let actor = session_attach(pty, vt, 524288, gen_id)
+        assert(actor != 0)
+        slots.push(BgStormPtySlot {
+            index: idx,
+            pty: pty,
+            vt: vt,
+            actor: actor,
+            generation: gen_id,
+            expected_bytes: exact_per_pty,
+            fed_bytes: 0,
+            dropped_bytes: 0,
+            exit_code: -1,
+            exited: false,
+        })
+        idx = idx + 1
+    }
+    return slots
+}
+
+@io
+fn pump_storm_slice(slots: Vec[BgStormPtySlot], t: Transport, code_box: usize, max_bytes_per_pty: usize) -> (u32, bool) {
+    let mut done_count: u32 = 0
+    let mut any_bytes = false
+    let mut si: i64 = 0
+    while si < slots.len() {
+        let mut sl = slots.index_get(si)
+        if sl.exited {
+            done_count = done_count + 1
+        } else {
+            let got = session_pump(sl.actor, sl.generation, t, max_bytes_per_pty)
+            if got > 0 { any_bytes = true }
+            if session_has_exited(sl.actor, sl.generation, t, code_box) {
+                let a_obj = unsafe { ptr_load[PtyActorObj](builtin.bitcast[i64](sl.actor), 0) }
+                sl.exited = true
+                sl.exit_code = unsafe { ptr_load[i32](builtin.bitcast[i64](code_box), 0) }
+                sl.fed_bytes = a_obj.total_fed
+                sl.dropped_bytes = a_obj.dropped_bytes
+                done_count = done_count + 1
+                let _ = slots.set(si, sl)
+            }
+        }
+        si = si + 1
+    }
+    return (done_count, any_bytes)
+}
+
+@io
+fn run_single_group_storm(group_id: u32, plugin_lib: String) -> GroupStormMetrics {
+    let _ = ensure_deterministic_ssh_fixture()
+    let pty_count: u32 = 30
+    let total_frames: u32 = 40
+    let rss_before = sample_rss_kib()
+    let rss_peak_cell = UnsafeCell[u64].new(rss_before)
+
+    let out_cell = UnsafeCell[GroupStormMetrics].new(GroupStormMetrics {
+        group_id: group_id,
+        rss_before_kib: rss_before,
+    })
+
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| {
+        let env = probe_and_negotiate_desktop_host(
+            Backend.Headless, pal_os_kind(), "", "", false, false, false,
+        ) catch { assert(false); return }
+        let comp = TerminalDesktopComposition.assemble(
+            write, (group_id as u64), env, default_terminal_config(), 1280, 760, 1.0, true,
+        ) catch { assert(false); return }
+
+        let (grid_cols, grid_rows) = comp.grid_dimensions()
+        let cell_m = comp.cell_metrics()
+        assert(cell_m.cell_width_px >= 8.0 && cell_m.cell_height_px >= 18.0)
+
+        let mut dlopen_libs: u32 = 0
+        let mut dlopen_us: u64 = 0
+        let mut audited_nodes: u32 = 0
+        let mut audit_errs: u32 = 0
+        let mut audit_warns: u32 = 0
+        let mut vl_cnt: u32 = 0
+        let mut ti_cnt: u32 = 0
+        let mut btn_cnt: u32 = 0
+        let mut canvas_cnt: u32 = 0
+        let mut tab_cnt: u32 = 0
+
+        let mut opt_sb: Option[VirtualSessionSidebar] = None
+        let mut opt_ctrl: Option[SshHostDirectoryController] = None
+        let mut opt_wb: Option[DockSessionWorkbench] = None
+        let mut loc_sid: u64 = 0
+
+        if group_id == 1 {
+            // Group 1: Bare Terminal Baseline (0 sidebar, 0 plugin dlopen)
+            let bare_root = comp.mount_root_view(1)
+            assert(comp.mounted_root_view().is_some())
+            let insp1 = inspect_semantic_scene(bare_root, 1280, 760)
+            canvas_cnt = insp1.canvas_count
+            insp1.destroy()
+        } else if group_id == 2 {
+            // Group 2: + 10,000-row Project Tree + VirtualList Session Sidebar (plugin strictly disabled, dlopen = 0)
+            let g2_ctrl = SshHostDirectoryController.create(false, false, plugin_lib, false, None)
+            assert(g2_ctrl.telemetry().lifecycle_state == PluginLifecycleState.Disabled)
+            assert(g2_ctrl.telemetry().loaded_libraries == 0)
+            dlopen_libs = g2_ctrl.telemetry().loaded_libraries
+
+            let sb = VirtualSessionSidebar.create(28.0, 240.0, 620.0, 4) catch {
+                g2_ctrl.destroy()
+                comp.close_and_destroy()
+                assert(false)
+                return
+            }
+            let _ = sb.seed_bulk_project_conversations(3, 10000)
+            let _ = sb.upsert_project(1, "terrim-core")
+            let _ = sb.upsert_project(2, "kova-compiler")
+            let _ = sb.upsert_project(3, "prod-ssh-fleet")
+            let _ = sb.create_conversation(1, 10001, 1, 1, 1, 1, "local-main", "local", "")
+            let _ = sb.set_pinned(10001, true)
+            let _ = sb.update_agent_status(10001, ProgramState.Working, BlockedKind.NoneKind, 0, 10)
+            let _ = sb.focus_conversation(10001)
+
+            let wb = DockSessionWorkbench.create(DockAxis.Horizontal, 0.50)
+            let _ = wb.dock.compute_geometry(DockRect { x: 0.0, y: 0.0, w: 1020.0, h: 688.0 })
+            let a1 = Vec[String].new()
+            a1.push("-c")
+            a1.push("printf 'G2_LOCAL_READY\\n'; sleep 1")
+            let (sid1, _, _) = wb.open_local_pty_in_slot(1, 1, "Local", "/bin/sh", a1, 80, 24) catch {
+                a1.destroy()
+                wb.destroy()
+                sb.destroy()
+                g2_ctrl.destroy()
+                comp.close_and_destroy()
+                assert(false)
+                return
+            }
+            a1.destroy()
+            loc_sid = sid1
+
+            let mounted_g2 = comp.mount_workbench_root_view(assemble_semantic_workbench_shell(SemanticWorkbenchShellProps {
+                window_title: "Terrim · Kova Terminal",
+                subtitle_badge: "JetBrains Mono · 15px (9×20)",
+                status_left: "G2: 10,000 sessions (Tree + VirtualList)",
+                status_right: "terrim.hosts: Disabled (dlopen=0)",
+                show_sidebar: true,
+                sidebar_node: Some(sb.render_ui(240, "项目与万级会话")),
+                show_ssh_hosts: false,
+                ssh_hosts_node: None,
+                dock_node: wb.render_dock_ui(),
+            }))
+            let audit2 = audit_workbench_ui_tree(mounted_g2, 1280, 760)
+            audited_nodes = audit2.audited_node_count
+            audit_errs = audit2.error_count
+            audit_warns = audit2.warning_count
+            assert(audit_errs == 0)
+            audit2.destroy()
+
+            let insp2 = inspect_semantic_scene(mounted_g2, 1280, 760)
+            vl_cnt = insp2.virtual_list_count
+            ti_cnt = insp2.tree_item_count
+            btn_cnt = insp2.button_count
+            canvas_cnt = insp2.canvas_count
+            tab_cnt = insp2.tab_count
+            assert(vl_cnt == 1)
+            assert(ti_cnt >= 1)
+            insp2.destroy()
+
+            opt_sb = Some(sb)
+            opt_ctrl = Some(g2_ctrl)
+            opt_wb = Some(wb)
+        } else {
+            // Group 3: + Full x.ui.kit Window Root + 10k Sidebar + terrim.hosts (.so) lazy dlopen = 1 + Dual Split Dock
+            let g3_ctrl = SshHostDirectoryController.create(true, true, plugin_lib, false, None)
+            assert(g3_ctrl.telemetry().lifecycle_state == PluginLifecycleState.Available)
+            assert(g3_ctrl.telemetry().loaded_libraries == 0)
+
+            let t_dl0 = pal_monotonic_now_ns()
+            let rc_sync = g3_ctrl.open_panel_and_refresh_sync(100, 12, 65536)
+            dlopen_us = (pal_monotonic_now_ns() - t_dl0) / 1000
+            assert(rc_sync == TERRIM_OK)
+            assert(g3_ctrl.telemetry().lifecycle_state == PluginLifecycleState.Ready)
+            assert(g3_ctrl.telemetry().loaded_libraries == 1)
+            assert(g3_ctrl.telemetry().visible_host_count == 3)
+            dlopen_libs = g3_ctrl.telemetry().loaded_libraries
+
+            let sb = VirtualSessionSidebar.create(28.0, 240.0, 620.0, 4) catch {
+                g3_ctrl.destroy()
+                comp.close_and_destroy()
+                assert(false)
+                return
+            }
+            let _ = sb.seed_bulk_project_conversations(3, 10000)
+            let _ = sb.upsert_project(1, "terrim-core")
+            let _ = sb.upsert_project(2, "kova-compiler")
+            let _ = sb.upsert_project(3, "prod-ssh-fleet")
+            let _ = sb.create_conversation(1, 10001, 1, 1, 1, 1, "x.ui.kit 根节点基准", "local", "")
+            let _ = sb.set_pinned(10001, true)
+            let _ = sb.update_agent_status(10001, ProgramState.Working, BlockedKind.NoneKind, 0, 10)
+            let _ = sb.create_conversation(3, 10002, 2, 2, 2, 2, "prod-bastion 运维", "ssh", "prod-bastion")
+            let _ = sb.focus_conversation(10001)
+
+            let wb = DockSessionWorkbench.create(DockAxis.Horizontal, 0.50)
+            let _ = wb.dock.compute_geometry(DockRect { x: 0.0, y: 0.0, w: 740.0, h: 688.0 })
+            let a1 = Vec[String].new()
+            a1.push("-c")
+            a1.push("printf 'G3_LOCAL_READY\\n'; sleep 1")
+            let (sid1, _, _) = wb.open_local_pty_in_slot(1, 1, "Local", "/bin/sh", a1, 80, 24) catch {
+                a1.destroy()
+                wb.destroy()
+                sb.destroy()
+                g3_ctrl.destroy()
+                comp.close_and_destroy()
+                assert(false)
+                return
+            }
+            a1.destroy()
+            loc_sid = sid1
+
+            let wb_cb = wb
+            let ctrl_cb = g3_ctrl
+            let ssh_ui = g3_ctrl.render_ui(270, Some(|alias: String| {
+                let da = Vec[String].new()
+                da.push("-c")
+                da.push("printf 'G3_SSH_READY host=%s\\n' \"$0\"; sleep 1")
+                da.push(alias)
+                let _ = ctrl_cb.connect_alias_in_workbench(wb_cb, 2, 2, alias, "/bin/sh", da, 80, 24).is_ok()
+                da.destroy()
+            }))
+
+            let mounted_pre = comp.mount_workbench_root_view(assemble_semantic_workbench_shell(SemanticWorkbenchShellProps {
+                window_title: "Terrim · Kova Terminal",
+                subtitle_badge: "JetBrains Mono · 15px (9×20)",
+                status_left: "slot1=LocalPty · x.ui.kit W1301..W1306",
+                status_right: "terrim.hosts (.so): Ready (3 hosts)",
+                show_sidebar: true,
+                sidebar_node: Some(sb.render_ui(230, "项目与万级会话")),
+                show_ssh_hosts: true,
+                ssh_hosts_node: Some(ssh_ui),
+                dock_node: wb.render_dock_ui(),
+            }))
+            assert(click_semantic_control(mounted_pre, 1280, 760, Role.Button, "连接 prod-bastion"))
+
+            let mounted_g3 = comp.mount_workbench_root_view(assemble_semantic_workbench_shell(SemanticWorkbenchShellProps {
+                window_title: "Terrim · Kova Terminal",
+                subtitle_badge: "JetBrains Mono · 15px (9×20)",
+                status_left: "slot1=LocalPty | slot2=SSH:prod-bastion",
+                status_right: "terrim.hosts (.so): Ready (dlopen=1)",
+                show_sidebar: true,
+                sidebar_node: Some(sb.render_ui(230, "项目与万级会话")),
+                show_ssh_hosts: true,
+                ssh_hosts_node: Some(g3_ctrl.render_ui(270, None)),
+                dock_node: wb.render_dock_ui(),
+            }))
+
+            let audit3 = audit_workbench_ui_tree(mounted_g3, 1280, 760)
+            audited_nodes = audit3.audited_node_count
+            audit_errs = audit3.error_count
+            audit_warns = audit3.warning_count
+            assert(audit_errs == 0)
+            assert(audited_nodes >= 25)
+            audit3.destroy()
+
+            let insp3 = inspect_semantic_scene(mounted_g3, 1280, 760)
+            vl_cnt = insp3.virtual_list_count
+            ti_cnt = insp3.tree_item_count
+            btn_cnt = insp3.button_count
+            canvas_cnt = insp3.canvas_count
+            tab_cnt = insp3.tab_count
+            assert(vl_cnt == 2)
+            assert(ti_cnt >= 1)
+            assert(canvas_cnt == 2)
+            assert(tab_cnt == 2)
+            insp3.destroy()
+
+            opt_sb = Some(sb)
+            opt_ctrl = Some(g3_ctrl)
+            opt_wb = Some(wb)
+        }
+
+        // Warm-up 1 frame before launching the 30-OS-PTY storm so initial cold surface setup is equalized
+        let warm_rows = build_fg_rows(grid_cols, grid_rows, 0, group_id)
+        let now0 = pal_monotonic_now_ns()
+        if let Ok(pr0) = comp.present_visible_rows(1, 0, true, 0, 0, 0x38bdf8, false, 0, 0, 0, warm_rows, now0, now0) {
+            pr0.destroy()
+        }
+        warm_rows.destroy()
+
+        // Launch 30 concurrent Linux `openpty` background storm processes
+        let t = make_real_pty_transport()
+        let code_box = kova_pty_pal_calloc(1, 4)
+        let storm_slots = spawn_30_os_pty_storm(pty_count)
+
+        let frame_lat_us = Vec[u64].with_capacity(builtin.lossy_to[i64](total_frames))
+        let mut total_40f_us: u64 = 0
+        let mut f_idx: u32 = 0
+
+        while f_idx < total_frames {
+            // Drain a non-blocking slice across all 30 concurrent background OS PTYs
+            let _ = pump_storm_slice(storm_slots, t, code_box, 16384)
+
+            let rows_in = build_fg_rows(grid_cols, grid_rows, f_idx + 1, group_id)
+            let tf0 = pal_monotonic_now_ns()
+
+            // Exercise mounted group extensions under background log storm without triggering steady-state readbacks
+            if let Some(sb_ref) = opt_sb {
+                sb_ref.notify_terminal_log_output_tick(1 + ((f_idx as u64) % 30), 16384)
+            }
+            if let Some(wb_ref) = opt_wb {
+                let _ = wb_ref.pump_all(4096)
+            }
+            if let Some(ctrl_ref) = opt_ctrl {
+                let expected_libs: u32 = if group_id == 3 { 1 } else { 0 }
+                assert(ctrl_ref.telemetry().loaded_libraries == expected_libs)
+            }
+
+            let cur_col: u32 = (f_idx * 3) % (if grid_cols > 1 { grid_cols } else { 80 })
+            let cur_row: u32 = f_idx % (if grid_rows > 1 && grid_rows <= 32 { grid_rows } else { 32 })
+            let sub_ns = pal_monotonic_now_ns()
+            let pres_res = comp.present_visible_rows(
+                1, 0, true, cur_col, cur_row, 0x38bdf8, false, 0, 0, 0, rows_in, sub_ns, sub_ns,
+            )
+            let dt_us = (pal_monotonic_now_ns() - tf0) / 1000
+            if let Ok(pr) = pres_res {
+                assert(pr.frame_produced)
+                pr.destroy()
+            } else {
+                assert(false)
+            }
+            rows_in.destroy()
+
+            frame_lat_us.push(dt_us)
+            total_40f_us = total_40f_us + dt_us
+
+            if (f_idx % 8) == 0 {
+                let cur_rss = sample_rss_kib()
+                if cur_rss > rss_peak_cell.get() {
+                    rss_peak_cell.set(cur_rss)
+                }
+            }
+            f_idx = f_idx + 1
+        }
+
+        // Finish draining all 30 concurrent background OS PTYs to verify 0 dropped bytes & 30/30 clean exit
+        let deadline_ns = pal_monotonic_now_ns() + 20000000000
+        let mut done_bg: u32 = 0
+        while done_bg < pty_count && pal_monotonic_now_ns() < deadline_ns {
+            let (dc, any_b) = pump_storm_slice(storm_slots, t, code_box, 65536)
+            done_bg = dc
+            if !any_b && done_bg < pty_count {
+                pal_sleep_ms(1)
+            }
+        }
+        kova_pty_pal_free(code_box)
+
+        let mut total_expected: u64 = 0
+        let mut total_fed: u64 = 0
+        let mut total_dropped: u64 = 0
+        let mut clean_exits: u32 = 0
+        let mut si: i64 = 0
+        while si < storm_slots.len() {
+            let sl = storm_slots.index_get(si)
+            assert(sl.exited)
+            if sl.exit_code == 0 {
+                clean_exits = clean_exits + 1
+            }
+            total_expected = total_expected + sl.expected_bytes
+            total_fed = total_fed + sl.fed_bytes
+            total_dropped = total_dropped + sl.dropped_bytes
+            let _ = session_detach(sl.actor, sl.generation, t)
+            vt_session_destroy_obj(sl.vt)
+            kova_pty_pal_free(sl.actor)
+            si = si + 1
+        }
+        storm_slots.destroy()
+
+        assert(clean_exits == pty_count)
+        assert(total_dropped == 0)
+        assert(total_fed == total_expected)
+
+        let steady_rb = comp.surface_readback_count()
+        assert(steady_rb == 0)
+
+        let q = compute_quantiles_us(frame_lat_us)
+        frame_lat_us.destroy()
+
+        if let Some(wb_ref) = opt_wb {
+            let ssh_vid = wb_ref.dock.active_content(2) ?? 0
+            if ssh_vid != 0 {
+                let _ = wb_ref.close_view_only(2, ssh_vid, true)
+            }
+            if loc_sid != 0 {
+                let _ = wb_ref.sessions.terminate_process(loc_sid)
+            }
+            wb_ref.destroy()
+        }
+        if let Some(sb_ref) = opt_sb {
+            sb_ref.destroy()
+        }
+        if let Some(ctrl_ref) = opt_ctrl {
+            ctrl_ref.destroy()
+        }
+        comp.close_and_destroy()
+
+        let rss_after = sample_rss_kib()
+        if rss_after > rss_peak_cell.get() {
+            rss_peak_cell.set(rss_after)
+        }
+
+        out_cell.set(GroupStormMetrics {
+            group_id: group_id,
+            frame_count: total_frames,
+            p50_us: q.p50_us,
+            p95_us: q.p95_us,
+            p99_us: q.p99_us,
+            total_40f_us: total_40f_us,
+            bg_pty_count: pty_count,
+            bg_expected_bytes: total_expected,
+            bg_fed_bytes: total_fed,
+            bg_dropped_bytes: total_dropped,
+            bg_clean_exits: clean_exits,
+            dlopen_libs: dlopen_libs,
+            dlopen_us: dlopen_us,
+            steady_readbacks: steady_rb,
+            rss_before_kib: rss_before,
+            rss_peak_kib: rss_peak_cell.get(),
+            rss_after_kib: rss_after,
+            audited_nodes: audited_nodes,
+            audit_errors: audit_errs,
+            audit_warnings: audit_warns,
+            virtual_list_count: vl_cnt,
+            tree_item_count: ti_cnt,
+            button_count: btn_cnt,
+            canvas_count: canvas_cnt,
+            tab_count: tab_cnt,
+        })
+    })
+    graph.destroy()
+    return out_cell.get()
+}
+
+@io
+fn print_group_metrics(label: String, m: GroupStormMetrics) {
+    println(
+        "[TERMINA-45 " + label + "]" +
+        " frames=" + fmt_u64(m.frame_count as u64) +
+        " p50=" + fmt_us_as_ms3(m.p50_us) + "ms (" + fmt_u64(m.p50_us) + "us)" +
+        " p95=" + fmt_us_as_ms3(m.p95_us) + "ms (" + fmt_u64(m.p95_us) + "us)" +
+        " p99=" + fmt_us_as_ms3(m.p99_us) + "ms (" + fmt_u64(m.p99_us) + "us)" +
+        " total_40f=" + fmt_us_as_ms3(m.total_40f_us) + "ms" +
+        " bg_ptys=" + fmt_u64(m.bg_pty_count as u64) +
+        " bg_bytes=" + fmt_u64(m.bg_fed_bytes) +
+        " dropped=" + fmt_u64(m.bg_dropped_bytes) +
+        " exits_0=" + fmt_u64(m.bg_clean_exits as u64) +
+        " dlopen=" + fmt_u64(m.dlopen_libs as u64) +
+        " dlopen_us=" + fmt_u64(m.dlopen_us) +
+        " readbacks=" + fmt_u64(m.steady_readbacks) +
+        " rss_kib=(" + fmt_u64(m.rss_before_kib) + "/" + fmt_u64(m.rss_peak_kib) + "/" + fmt_u64(m.rss_after_kib) + ")" +
+        " audit=(" + fmt_u64(m.audited_nodes as u64) + " nodes, " + fmt_u64(m.audit_errors as u64) + " errs, " + fmt_u64(m.audit_warnings as u64) + " warns)" +
+        " ui=(vlist=" + fmt_u64(m.virtual_list_count as u64) +
+        ", tree=" + fmt_u64(m.tree_item_count as u64) +
+        ", btn=" + fmt_u64(m.button_count as u64) +
+        ", canvas=" + fmt_u64(m.canvas_count as u64) +
+        ", tabs=" + fmt_u64(m.tab_count as u64) + ")"
+    )
+}
+
+@io
+fn run_phase1_three_group_bench() {
+    let mut plugin_lib = "/tmp/kova-bin/libterrim_ssh_hosts.so"
+    let args = current_args()
+    let mut ai: i64 = 0
+    while ai < args.len() {
+        let a = args.index_get(ai)
+        if starts_with(a, "--plugin-lib=") {
+            plugin_lib = byte_slice(a, 13, byte_len(a))
+        }
+        ai = ai + 1
+    }
+    args.destroy()
+
+    let signoff = verify_three_group_control_invariants(plugin_lib)
+    assert(signoff.g2_loaded_libs == 0)
+    assert(signoff.g3_loaded_libs == 1)
+    assert(signoff.g3_root_role_ok)
+    assert(signoff.g3_audit_errors == 0)
+    assert(signoff.g3_virtual_list_count == 2)
+    assert(signoff.g3_tree_item_count >= 1)
+
+    let g1 = run_single_group_storm(1, plugin_lib)
+    let g2 = run_single_group_storm(2, plugin_lib)
+    let g3 = run_single_group_storm(3, plugin_lib)
+
+    // H08 Hard Release Gates:
+    // 1. All three groups foreground P95 < 20,000 us (20 ms) under 30-OS-PTY high-output storm
+    assert(g1.p95_us < 20000)
+    assert(g2.p95_us < 20000)
+    assert(g3.p95_us < 20000)
+    // 2. Group 3 P95 overhead vs Group 1 bare terminal <= +2,000 us (+2 ms)
+    assert(g3.p95_us <= g1.p95_us + 2000)
+    // 3. Lazy plugin isolation: G1=0, G2=0, G3=1 dlopen; 0 steady-state readback; 0 audit errors
+    assert(g1.dlopen_libs == 0 && g2.dlopen_libs == 0 && g3.dlopen_libs == 1)
+    assert(g1.steady_readbacks == 0 && g2.steady_readbacks == 0 && g3.steady_readbacks == 0)
+    assert(g3.audit_errors == 0 && g3.virtual_list_count == 2 && g3.tree_item_count >= 1)
+
+    println("=== TERMINA-45 (H08) Phase-1 Three-Group Control & 30-OS-PTY Storm Signoff ===")
+    println(
+        "[SIGNOFF-INVARIANTS] g2_dlopen=" + fmt_u64(signoff.g2_loaded_libs as u64) +
+        " g3_dlopen=" + fmt_u64(signoff.g3_loaded_libs as u64) +
+        " g3_dlopen_us=" + fmt_u64(signoff.g3_dlopen_us) +
+        " root_role_ok=" + (if signoff.g3_root_role_ok { "true" } else { "false" }) +
+        " audit_nodes=" + fmt_u64(signoff.g3_audited_nodes as u64) +
+        " audit_errors=" + fmt_u64(signoff.g3_audit_errors as u64) +
+        " audit_warnings=" + fmt_u64(signoff.g3_audit_warnings as u64) +
+        " virtual_lists=" + fmt_u64(signoff.g3_virtual_list_count as u64) +
+        " tree_items=" + fmt_u64(signoff.g3_tree_item_count as u64) +
+        " buttons=" + fmt_u64(signoff.g3_button_count as u64)
+    )
+    print_group_metrics("G1-BARE", g1)
+    print_group_metrics("G2-SIDEBAR-10K", g2)
+    print_group_metrics("G3-WORKBENCH-PLUGIN", g3)
+    println("TERMINA-45: Phase-1 3-group x 30-OS-PTY release regression & x.ui.kit W1301..W1306 audit PASS")
+}
+
+fn main() {
+    let arena = ArenaMgr.new(268435456)
+    defer arena.destroy()
+    with (mem: arena) {
+        run_phase1_three_group_bench()
+    }
+}
