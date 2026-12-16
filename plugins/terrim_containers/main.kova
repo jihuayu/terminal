@@ -1,0 +1,1613 @@
+//! Second Production Dynamic Shared-Library Plugin (`terrim.containers` — Container & DevContainer
+//! Session Discovery Provider).
+//!
+//! Exports ONLY the frozen C11 ABI v1 symbol `terrim_plugin_query(requested_abi: u32) -> usize`
+//! matching `include/terrim/plugin_v1.h` (`sizeof(terrim_plugin_v1) == 56`,
+//! `sizeof(terrim_request_v1) == 40`, `sizeof(terrim_reply_v1) == 24`).
+//!
+//! Pure-Kova zero-global implementation:
+//!   - Compiles via `kova build plugins/terrim_containers/main.kova --emit-obj --export-only --release`
+//!     into a standalone shared library (`libterrim_containers.so` / `.dylib` / `.dll`) loaded lazily
+//!     with `RTLD_LOCAL` only when the Container Directory workbench panel is opened.
+//!   - Zero global mutable state: all lifecycle state (`generation`, single-flight `active_req_id`,
+//!     async `TERRIM_PENDING` countdown, and output buffer) lives in per-instance `ContainerInstanceC`.
+//!   - Supports `TERRIM_CONTAINERS_MANIFEST_PATH` (pipe-delimited
+//!     `runtime|container_id|name|image|status|workdir|shell`, Docker/Podman `ps --format` lines,
+//!     and Docker/Podman JSON-lines) plus optional safe DevContainer / Compose discovery via
+//!     `TERRIM_DEVCONTAINER_CONFIG_PATH` (`.devcontainer/devcontainer.json` and `compose.yaml`).
+//!   - Security & Secret Redaction Guardrails:
+//!     * Strict whitelist on `runtime` (`docker` | `podman`), `container_id` / `name`
+//!       (`[A-Za-z0-9][A-Za-z0-9_.-]*`, rejecting leading `-` option injection, `..`, whitespace,
+//!       and shell metacharacters), `workdir` (safe POSIX absolute path without `..`/quotes/spaces),
+//!       and `shell` (`/bin/bash`, `/bin/sh`, `/bin/zsh`, `sh`, `bash`, `zsh`).
+//!     * NEVER reads `.env`, `DOCKER_AUTH_CONFIG`, `~/.docker/config.json`, or `auth.json`, and
+//!       strips/ignores all `remoteEnv` / `containerEnv` / `environment` values.
+
+package plugins.terrim_containers
+
+extern "C" fn calloc(nmemb: usize, size: usize) -> usize
+extern "C" fn free(ptr: usize) -> void
+fn cntplug_memcpy(dst: usize, src: usize, n: usize) -> usize {
+    if n == 0 || dst == src { return dst }
+    let d = builtin.bitcast[i64](dst)
+    let s = builtin.bitcast[i64](src)
+    let total = builtin.bitcast[i64](n)
+    let mut i: i64 = 0
+    while i + 8 <= total {
+        let w = unsafe { ptr_load[u64](s.wrapping_add(i), 0) }
+        unsafe { ptr_store[u64](d.wrapping_add(i), 0, w) }
+        i = i + 8
+    }
+    while i < total {
+        let b = unsafe { ptr_load[u8](s, i) }
+        unsafe { ptr_store[u8](d, i, b) }
+        i = i + 1
+    }
+    return dst
+}
+extern "C" fn getenv(name: usize) -> usize
+extern "C" fn fopen(path: usize, mode: usize) -> usize
+extern "C" fn fread(ptr: usize, size: usize, nmemb: usize, stream: usize) -> usize
+extern "C" fn fclose(stream: usize) -> i32
+
+const TERRIM_ABI_V1: u32 = 1
+const TERRIM_CAP_HOST_DIRECTORY: u64 = 1
+const TERRIM_LIST_HOSTS: u32 = 1
+const TERRIM_MAX_BYTES: u32 = 1048576
+
+const TERRIM_OK: i32 = 0
+const TERRIM_PENDING: i32 = 1
+const TERRIM_INVALID: i32 = -1
+const TERRIM_BUSY: i32 = -2
+const TERRIM_STALE: i32 = -3
+const TERRIM_DENIED: i32 = -4
+const TERRIM_TOO_LARGE: i32 = -5
+const TERRIM_FAILED: i32 = -6
+
+const INSTANCE_MAGIC: u64 = 0x54455252494D4331
+const HANDLE_OBFUSCATE: u64 = 0xA5C39E3779B97F4B
+const MAX_SRC_BYTES: usize = 262144
+const MAX_JSON_BYTES: usize = 524288
+const ALIAS_SLOT_CAP: usize = 160
+const MAX_SEEN_ALIASES: usize = 512
+
+const RT_INVALID: u8 = 0
+const RT_DOCKER: u8 = 1
+const RT_PODMAN: u8 = 2
+
+const SH_INVALID: u8 = 0
+const SH_BIN_SH: u8 = 1
+const SH_BIN_BASH: u8 = 2
+const SH_BIN_ZSH: u8 = 3
+const SH_SH: u8 = 4
+const SH_BASH: u8 = 5
+const SH_ZSH: u8 = 6
+
+const SRC_MANIFEST: u8 = 1
+const SRC_DEVCONTAINER: u8 = 2
+const SRC_COMPOSE: u8 = 3
+
+@repr(c)
+struct TerrimRequestV1C {
+    pub size: u32,
+    pub operation: u32,
+    pub generation: u64,
+    pub request_id: u64,
+    pub bytes: usize,
+    pub length: u32,
+    pub timeout_ms: u32,
+}
+
+@repr(c)
+struct TerrimReplyV1C {
+    pub size: u32,
+    pub length: u32,
+    pub generation: u64,
+    pub request_id: u64,
+}
+
+@repr(c)
+struct TerrimPluginV1TableC {
+    pub size: u32,
+    pub abi: u32,
+    pub capabilities: u64,
+    pub open_fn: extern "C" fn(u64, u64, usize) -> i32,
+    pub begin_fn: extern "C" fn(u64, usize) -> i32,
+    pub poll_fn: extern "C" fn(u64, usize, usize, u32) -> i32,
+    pub cancel_fn: extern "C" fn(u64, u64) -> i32,
+    pub close_fn: extern "C" fn(u64) -> i32,
+}
+
+@repr(c)
+struct ContainerInstanceC {
+    pub magic: u64,
+    pub generation: u64,
+    pub active_req_id: u64,
+    pub pending_polls_left: u32,
+    pub ready_status: i32,
+    pub json_buf: usize,
+    pub json_len: u32,
+}
+
+@io
+fn load_u8(base: usize, idx: usize) -> u8 {
+    return unsafe { ptr_load[u8](builtin.bitcast[i64](base), builtin.bitcast[i64](idx)) }
+}
+
+@io
+fn store_u8(base: usize, idx: usize, val: u8) -> void {
+    unsafe { ptr_store[u8](builtin.bitcast[i64](base), builtin.bitcast[i64](idx), val) }
+}
+
+@io
+fn cstr_len_raw(p: usize) -> usize {
+    if p == 0 { return 0 }
+    let mut n: usize = 0
+    while n < 4096 {
+        if load_u8(p, n) == 0 { return n }
+        n = n + 1
+    }
+    return n
+}
+
+@io
+fn is_ws(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 13
+}
+
+@io
+fn is_any_ws(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 13 || b == 10
+}
+
+@io
+fn to_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+@io
+fn is_alnum(b: u8) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+@io
+fn trim_span(src: usize, mut s: usize, mut e: usize) -> (usize, usize) {
+    while s < e && is_ws(load_u8(src, s)) { s = s + 1 }
+    while e > s && is_ws(load_u8(src, e - 1)) { e = e - 1 }
+    return (s, e)
+}
+
+@io
+fn trim_doc_span(src: usize, mut s: usize, mut e: usize) -> (usize, usize) {
+    while s < e && is_any_ws(load_u8(src, s)) { s = s + 1 }
+    while e > s && is_any_ws(load_u8(src, e - 1)) { e = e - 1 }
+    return (s, e)
+}
+
+@io
+fn unquote_span(src: usize, s: usize, e: usize) -> (usize, usize) {
+    let (ts, te) = trim_span(src, s, e)
+    if te - ts >= 2 {
+        let first = load_u8(src, ts)
+        let last = load_u8(src, te - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return (ts + 1, te - 1)
+        }
+    }
+    return (ts, te)
+}
+
+// ============================================================================
+// Environment Variable Name Writers (100% standalone, zero runtime String calls)
+// ============================================================================
+
+@io
+fn put_env_manifest_path(buf: usize) -> void {
+    // "TERRIM_CONTAINERS_MANIFEST_PATH"
+    let bytes: [u8; 32] = [
+        84, 69, 82, 82, 73, 77, 95, 67, 79, 78, 84, 65, 73, 78, 69, 82,
+        83, 95, 77, 65, 78, 73, 70, 69, 83, 84, 95, 80, 65, 84, 72, 0,
+    ]
+    let mut i: i64 = 0
+    while i < 32 {
+        store_u8(buf, builtin.bitcast[usize](i), bytes[i])
+        i = i + 1
+    }
+}
+
+@io
+fn put_env_devcontainer_path(buf: usize) -> void {
+    // "TERRIM_DEVCONTAINER_CONFIG_PATH"
+    let bytes: [u8; 32] = [
+        84, 69, 82, 82, 73, 77, 95, 68, 69, 86, 67, 79, 78, 84, 65, 73,
+        78, 69, 82, 95, 67, 79, 78, 70, 73, 71, 95, 80, 65, 84, 72, 0,
+    ]
+    let mut i: i64 = 0
+    while i < 32 {
+        store_u8(buf, builtin.bitcast[usize](i), bytes[i])
+        i = i + 1
+    }
+}
+
+@io
+fn put_env_pending_polls(buf: usize) -> void {
+    // "TERRIM_CONTAINERS_PENDING_POLLS"
+    let bytes: [u8; 32] = [
+        84, 69, 82, 82, 73, 77, 95, 67, 79, 78, 84, 65, 73, 78, 69, 82,
+        83, 95, 80, 69, 78, 68, 73, 78, 71, 95, 80, 79, 76, 76, 83, 0,
+    ]
+    let mut i: i64 = 0
+    while i < 32 {
+        store_u8(buf, builtin.bitcast[usize](i), bytes[i])
+        i = i + 1
+    }
+}
+
+// ============================================================================
+// Security Whitelists & Forbidden Secret-File Guardrails
+// ============================================================================
+
+@io
+fn span_contains_ci(src: usize, s: usize, e: usize, pat0: u8, pat1: u8, pat2: u8, pat3: u8) -> bool {
+    if e - s < 4 { return false }
+    let mut i = s
+    while i + 4 <= e {
+        if to_lower(load_u8(src, i)) == pat0 &&
+           to_lower(load_u8(src, i + 1)) == pat1 &&
+           to_lower(load_u8(src, i + 2)) == pat2 &&
+           to_lower(load_u8(src, i + 3)) == pat3 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Refuses to ever open `.env*`, `~/.docker/config.json`, or `auth.json` files even if a path points to them.
+@io
+fn is_forbidden_secret_path(path_ptr: usize, n: usize) -> bool {
+    if path_ptr == 0 || n == 0 { return true }
+    if n >= 4 {
+        let mut i: usize = 0
+        while i + 4 <= n {
+            if load_u8(path_ptr, i) == 46 &&
+               to_lower(load_u8(path_ptr, i + 1)) == 101 &&
+               to_lower(load_u8(path_ptr, i + 2)) == 110 &&
+               to_lower(load_u8(path_ptr, i + 3)) == 118 {
+                let prev_sep = i == 0 || load_u8(path_ptr, i - 1) == 47 || load_u8(path_ptr, i - 1) == 92
+                let next_end = i + 4 == n || load_u8(path_ptr, i + 4) == 46
+                if prev_sep && next_end {
+                    return true
+                }
+            }
+            i = i + 1
+        }
+    }
+    // Block `.docker/config.json` (".doc" + "conf") and `auth.json` ("auth" + "json")
+    if span_contains_ci(path_ptr, 0, n, 46, 100, 111, 99) &&
+       span_contains_ci(path_ptr, 0, n, 99, 111, 110, 102) {
+        return true
+    }
+    if span_contains_ci(path_ptr, 0, n, 97, 117, 116, 104) &&
+       span_contains_ci(path_ptr, 0, n, 106, 115, 111, 110) {
+        return true
+    }
+    return false
+}
+
+/// Strict runtime whitelist: ONLY `"docker"` or `"podman"`.
+@io
+fn parse_runtime_whitelist(src: usize, s: usize, e: usize) -> u8 {
+    if e - s != 6 { return RT_INVALID }
+    if load_u8(src, s) == 100 && load_u8(src, s + 1) == 111 && load_u8(src, s + 2) == 99 &&
+       load_u8(src, s + 3) == 107 && load_u8(src, s + 4) == 101 && load_u8(src, s + 5) == 114 {
+        return RT_DOCKER
+    }
+    if load_u8(src, s) == 112 && load_u8(src, s + 1) == 111 && load_u8(src, s + 2) == 100 &&
+       load_u8(src, s + 3) == 109 && load_u8(src, s + 4) == 97 && load_u8(src, s + 5) == 110 {
+        return RT_PODMAN
+    }
+    return RT_INVALID
+}
+
+/// Strict container ID / name whitelist: `[A-Za-z0-9][A-Za-z0-9_.-]*`, rejecting leading `-`
+/// (`--privileged`, `-v`), `..` path traversal, whitespace, quotes, and shell metacharacters.
+@io
+fn is_safe_container_token(src: usize, s: usize, e: usize) -> bool {
+    let n = e - s
+    if n == 0 || n >= 120 { return false }
+    if !is_alnum(load_u8(src, s)) { return false }
+    let mut i = s
+    while i < e {
+        let b = load_u8(src, i)
+        let ok = is_alnum(b) || b == 95 || b == 46 || b == 45
+        if !ok { return false }
+        if i > s && b == 46 && load_u8(src, i - 1) == 46 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Optional leading `/` strip for Docker inspect/ps names like `"/web-app"` (never `"/../..."` or `"/a/b"`).
+@io
+fn normalize_container_name_span(src: usize, s: usize, e: usize) -> (usize, usize) {
+    if e > s + 1 && load_u8(src, s) == 47 {
+        let mut has_second_slash = false
+        let mut i = s + 1
+        while i < e {
+            if load_u8(src, i) == 47 {
+                has_second_slash = true
+                break
+            }
+            i = i + 1
+        }
+        if !has_second_slash {
+            return (s + 1, e)
+        }
+    }
+    return (s, e)
+}
+
+/// Safe POSIX absolute `workdir` validation (empty allowed; non-empty must start with `/`,
+/// contain only `[A-Za-z0-9_./-]`, and contain zero `..` segments).
+@io
+fn is_safe_workdir(src: usize, s: usize, e: usize) -> bool {
+    if e == s { return true }
+    let n = e - s
+    if n >= 256 { return false }
+    if load_u8(src, s) != 47 { return false }
+    let mut i = s
+    while i < e {
+        let b = load_u8(src, i)
+        let ok = is_alnum(b) || b == 95 || b == 46 || b == 47 || b == 45
+        if !ok { return false }
+        if i > s && b == 46 && load_u8(src, i - 1) == 46 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Strict shell whitelist: `/bin/bash`, `/bin/sh`, `/bin/zsh`, `sh`, `bash`, `zsh` (empty -> `/bin/sh`).
+@io
+fn parse_shell_whitelist(src: usize, s: usize, e: usize) -> u8 {
+    let n = e - s
+    if n == 0 { return SH_BIN_SH }
+    if n == 2 && load_u8(src, s) == 115 && load_u8(src, s + 1) == 104 {
+        return SH_SH
+    }
+    if n == 3 && load_u8(src, s) == 122 && load_u8(src, s + 1) == 115 && load_u8(src, s + 2) == 104 {
+        return SH_ZSH
+    }
+    if n == 4 && load_u8(src, s) == 98 && load_u8(src, s + 1) == 97 &&
+       load_u8(src, s + 2) == 115 && load_u8(src, s + 3) == 104 {
+        return SH_BASH
+    }
+    if n == 7 && load_u8(src, s) == 47 && load_u8(src, s + 1) == 98 && load_u8(src, s + 2) == 105 &&
+       load_u8(src, s + 3) == 110 && load_u8(src, s + 4) == 47 && load_u8(src, s + 5) == 115 &&
+       load_u8(src, s + 6) == 104 {
+        return SH_BIN_SH
+    }
+    if n == 8 && load_u8(src, s) == 47 && load_u8(src, s + 1) == 98 && load_u8(src, s + 2) == 105 &&
+       load_u8(src, s + 3) == 110 && load_u8(src, s + 4) == 47 && load_u8(src, s + 5) == 122 &&
+       load_u8(src, s + 6) == 115 && load_u8(src, s + 7) == 104 {
+        return SH_BIN_ZSH
+    }
+    if n == 9 && load_u8(src, s) == 47 && load_u8(src, s + 1) == 98 && load_u8(src, s + 2) == 105 &&
+       load_u8(src, s + 3) == 110 && load_u8(src, s + 4) == 47 && load_u8(src, s + 5) == 98 &&
+       load_u8(src, s + 6) == 97 && load_u8(src, s + 7) == 115 && load_u8(src, s + 8) == 104 {
+        return SH_BIN_BASH
+    }
+    return SH_INVALID
+}
+
+/// Validates display-only `image` and `status` spans: printable ASCII without quotes, backslashes,
+/// shell substitution (`$`, `` ` ``), or embedded `user:token@registry` URL credentials.
+@io
+fn is_safe_display_meta(src: usize, s: usize, e: usize, check_registry_auth: bool) -> bool {
+    let n = e - s
+    if n > 192 { return false }
+    let mut saw_colon_before_slash = false
+    let mut saw_slash = false
+    let mut i = s
+    while i < e {
+        let b = load_u8(src, i)
+        if b < 32 || b >= 127 || b == 34 || b == 39 || b == 92 || b == 96 || b == 36 ||
+           b == 59 || b == 124 || b == 38 || b == 60 || b == 62 {
+            return false
+        }
+        if check_registry_auth {
+            if b == 47 { saw_slash = true }
+            if b == 58 && !saw_slash { saw_colon_before_slash = true }
+            if b == 64 && saw_colon_before_slash {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ============================================================================
+// Deduplication & JSON Output Writers (Zero Backslashes, Host-Loader Compatible)
+// ============================================================================
+
+@io
+fn append_bytes_from_arr(out: usize, out_len: usize, cap: usize, arr_ptr: usize, n: usize) -> usize {
+    if out_len + n >= cap { return out_len }
+    unsafe { let _ = cntplug_memcpy(out.wrapping_add(out_len), arr_ptr, n) }
+    return out_len + n
+}
+
+@io
+fn append_span_clean(out: usize, mut out_len: usize, cap: usize, src: usize, s: usize, e: usize) -> usize {
+    let mut i = s
+    while i < e && out_len + 4 < cap {
+        let b = load_u8(src, i)
+        if b >= 32 && b < 127 && b != 34 && b != 92 {
+            store_u8(out, out_len, b)
+            out_len = out_len + 1
+        }
+        i = i + 1
+    }
+    return out_len
+}
+
+@io
+fn append_runtime_str(out: usize, out_len: usize, cap: usize, rt: u8) -> usize {
+    if out_len + 8 >= cap { return out_len }
+    if rt == RT_PODMAN {
+        store_u8(out, out_len + 0, 112)
+        store_u8(out, out_len + 1, 111)
+        store_u8(out, out_len + 2, 100)
+        store_u8(out, out_len + 3, 109)
+        store_u8(out, out_len + 4, 97)
+        store_u8(out, out_len + 5, 110)
+        return out_len + 6
+    }
+    store_u8(out, out_len + 0, 100)
+    store_u8(out, out_len + 1, 111)
+    store_u8(out, out_len + 2, 99)
+    store_u8(out, out_len + 3, 107)
+    store_u8(out, out_len + 4, 101)
+    store_u8(out, out_len + 5, 114)
+    return out_len + 6
+}
+
+@io
+fn append_shell_str(out: usize, out_len: usize, cap: usize, sh: u8) -> usize {
+    if out_len + 12 >= cap { return out_len }
+    if sh == SH_SH {
+        store_u8(out, out_len + 0, 115)
+        store_u8(out, out_len + 1, 104)
+        return out_len + 2
+    }
+    if sh == SH_ZSH {
+        store_u8(out, out_len + 0, 122)
+        store_u8(out, out_len + 1, 115)
+        store_u8(out, out_len + 2, 104)
+        return out_len + 3
+    }
+    if sh == SH_BASH {
+        store_u8(out, out_len + 0, 98)
+        store_u8(out, out_len + 1, 97)
+        store_u8(out, out_len + 2, 115)
+        store_u8(out, out_len + 3, 104)
+        return out_len + 4
+    }
+    if sh == SH_BIN_ZSH {
+        let b: [u8; 8] = [47, 98, 105, 110, 47, 122, 115, 104]
+        let mut i: i64 = 0
+        while i < 8 { store_u8(out, out_len + builtin.bitcast[usize](i), b[i]); i = i + 1 }
+        return out_len + 8
+    }
+    if sh == SH_BIN_BASH {
+        let b: [u8; 9] = [47, 98, 105, 110, 47, 98, 97, 115, 104]
+        let mut i: i64 = 0
+        while i < 9 { store_u8(out, out_len + builtin.bitcast[usize](i), b[i]); i = i + 1 }
+        return out_len + 9
+    }
+    let b: [u8; 7] = [47, 98, 105, 110, 47, 115, 104]
+    let mut i: i64 = 0
+    while i < 7 { store_u8(out, out_len + builtin.bitcast[usize](i), b[i]); i = i + 1 }
+    return out_len + 7
+}
+
+@io
+fn append_source_str(out: usize, out_len: usize, cap: usize, src_kind: u8) -> usize {
+    if out_len + 16 >= cap { return out_len }
+    if src_kind == SRC_DEVCONTAINER {
+        let b: [u8; 12] = [100, 101, 118, 99, 111, 110, 116, 97, 105, 110, 101, 114]
+        let mut i: i64 = 0
+        while i < 12 { store_u8(out, out_len + builtin.bitcast[usize](i), b[i]); i = i + 1 }
+        return out_len + 12
+    }
+    if src_kind == SRC_COMPOSE {
+        let b: [u8; 7] = [99, 111, 109, 112, 111, 115, 101]
+        let mut i: i64 = 0
+        while i < 7 { store_u8(out, out_len + builtin.bitcast[usize](i), b[i]); i = i + 1 }
+        return out_len + 7
+    }
+    let b: [u8; 8] = [109, 97, 110, 105, 102, 101, 115, 116]
+    let mut i: i64 = 0
+    while i < 8 { store_u8(out, out_len + builtin.bitcast[usize](i), b[i]); i = i + 1 }
+    return out_len + 8
+}
+
+@io
+fn append_json_key_open(out: usize, mut out_len: usize, cap: usize, comma: bool, k0: u8, k1: u8, k2: u8, k3: u8, k4: u8, k5: u8, k6: u8, klen: usize) -> usize {
+    if out_len + klen + 6 >= cap { return out_len }
+    if comma {
+        store_u8(out, out_len, 44)
+        out_len = out_len + 1
+    }
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+    let ks: [u8; 7] = [k0, k1, k2, k3, k4, k5, k6]
+    let klen_i64 = builtin.bitcast[i64](klen)
+    let mut i: i64 = 0
+    while i < klen_i64 {
+        store_u8(out, out_len + builtin.bitcast[usize](i), ks[i])
+        i = i + 1
+    }
+    out_len = out_len + klen
+    store_u8(out, out_len, 34)
+    store_u8(out, out_len + 1, 58)
+    store_u8(out, out_len + 2, 34)
+    return out_len + 3
+}
+
+@io
+fn build_alias_key(tmp: usize, rt: u8, src: usize, name_s: usize, name_e: usize) -> usize {
+    let mut len = append_runtime_str(tmp, 0, ALIAS_SLOT_CAP, rt)
+    store_u8(tmp, len, 58)
+    len = len + 1
+    let n = name_e - name_s
+    if len + n + 1 < ALIAS_SLOT_CAP {
+        unsafe { let _ = cntplug_memcpy(tmp.wrapping_add(len), src.wrapping_add(name_s), n) }
+        len = len + n
+    }
+    store_u8(tmp, len, 0)
+    return len
+}
+
+@io
+fn seen_contains(seen_buf: usize, seen_count: usize, key_ptr: usize, key_len: usize) -> bool {
+    let mut idx: usize = 0
+    while idx < seen_count {
+        let slot = seen_buf.wrapping_add(idx * ALIAS_SLOT_CAP)
+        if cstr_len_raw(slot) == key_len {
+            let mut same = true
+            let mut k: usize = 0
+            while k < key_len {
+                if load_u8(slot, k) != load_u8(key_ptr, k) {
+                    same = false
+                    break
+                }
+                k = k + 1
+            }
+            if same { return true }
+        }
+        idx = idx + 1
+    }
+    return false
+}
+
+@io
+fn record_seen(seen_buf: usize, seen_count: usize, key_ptr: usize, key_len: usize) -> usize {
+    if seen_count >= MAX_SEEN_ALIASES { return seen_count }
+    let slot = seen_buf.wrapping_add(seen_count * ALIAS_SLOT_CAP)
+    unsafe { let _ = cntplug_memcpy(slot, key_ptr, key_len) }
+    store_u8(slot, key_len, 0)
+    return seen_count + 1
+}
+
+/// Validates all fields against strict security whitelists and emits one flat JSON object
+/// compatible with both `PluginLoaderRegistry` (`alias` + `label`) and `ContainerDirectoryController`.
+@io
+fn try_validate_and_emit_container(
+    out: usize,
+    mut out_len: usize,
+    cap: usize,
+    emitted: usize,
+    seen_buf: usize,
+    seen_count: usize,
+    rt: u8,
+    src: usize,
+    id_s: usize,
+    id_e: usize,
+    raw_name_s: usize,
+    raw_name_e: usize,
+    img_s: usize,
+    img_e: usize,
+    st_s: usize,
+    st_e: usize,
+    wd_s: usize,
+    wd_e: usize,
+    sh: u8,
+    src_kind: u8,
+    prefix_id_kind: u8,
+) -> (usize, usize, bool) {
+    if rt == RT_INVALID || sh == SH_INVALID {
+        return (out_len, seen_count, false)
+    }
+    let (name_s, name_e) = normalize_container_name_span(src, raw_name_s, raw_name_e)
+    if !is_safe_container_token(src, name_s, name_e) {
+        return (out_len, seen_count, false)
+    }
+    if prefix_id_kind == 0 {
+        if !is_safe_container_token(src, id_s, id_e) {
+            return (out_len, seen_count, false)
+        }
+    }
+    if !is_safe_workdir(src, wd_s, wd_e) {
+        return (out_len, seen_count, false)
+    }
+    if !is_safe_display_meta(src, img_s, img_e, true) || !is_safe_display_meta(src, st_s, st_e, false) {
+        return (out_len, seen_count, false)
+    }
+    if out_len + 640 >= cap {
+        return (out_len, seen_count, false)
+    }
+
+    let key_tmp = unsafe { calloc(ALIAS_SLOT_CAP, 1) }
+    if key_tmp == 0 { return (out_len, seen_count, false) }
+    let key_len = build_alias_key(key_tmp, rt, src, name_s, name_e)
+    if seen_contains(seen_buf, seen_count, key_tmp, key_len) {
+        unsafe { free(key_tmp) }
+        return (out_len, seen_count, false)
+    }
+    let next_seen = record_seen(seen_buf, seen_count, key_tmp, key_len)
+
+    if emitted > 0 {
+        store_u8(out, out_len, 44)
+        out_len = out_len + 1
+    }
+    store_u8(out, out_len, 123)
+    out_len = out_len + 1
+
+    out_len = append_json_key_open(out, out_len, cap, false, 97, 108, 105, 97, 115, 0, 0, 5)
+    out_len = append_bytes_from_arr(out, out_len, cap, key_tmp, key_len)
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+    unsafe { free(key_tmp) }
+
+    out_len = append_json_key_open(out, out_len, cap, true, 108, 97, 98, 101, 108, 0, 0, 5)
+    out_len = append_runtime_str(out, out_len, cap, rt)
+    store_u8(out, out_len, 32); store_u8(out, out_len + 1, 47); store_u8(out, out_len + 2, 32)
+    out_len = out_len + 3
+    out_len = append_span_clean(out, out_len, cap, src, name_s, name_e)
+    if img_e > img_s {
+        store_u8(out, out_len, 32); store_u8(out, out_len + 1, 40)
+        out_len = out_len + 2
+        out_len = append_span_clean(out, out_len, cap, src, img_s, img_e)
+        store_u8(out, out_len, 41)
+        out_len = out_len + 1
+    }
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+
+    out_len = append_json_key_open(out, out_len, cap, true, 111, 112, 0, 0, 0, 0, 0, 2)
+    let op_lit: [u8; 15] = [108, 105, 115, 116, 95, 99, 111, 110, 116, 97, 105, 110, 101, 114, 115]
+    let mut oi: i64 = 0
+    while oi < 15 { store_u8(out, out_len + builtin.bitcast[usize](oi), op_lit[oi]); oi = oi + 1 }
+    out_len = out_len + 15
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+
+    out_len = append_json_key_open(out, out_len, cap, true, 114, 117, 110, 116, 105, 109, 101, 7)
+    out_len = append_runtime_str(out, out_len, cap, rt)
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+
+    out_len = append_json_key_open(out, out_len, cap, true, 105, 100, 0, 0, 0, 0, 0, 2)
+    if prefix_id_kind == 1 {
+        store_u8(out, out_len, 100); store_u8(out, out_len + 1, 99); store_u8(out, out_len + 2, 45)
+        out_len = out_len + 3
+        out_len = append_span_clean(out, out_len, cap, src, name_s, name_e)
+    } else if prefix_id_kind == 2 {
+        let cp: [u8; 8] = [99, 111, 109, 112, 111, 115, 101, 45]
+        let mut ci: i64 = 0
+        while ci < 8 { store_u8(out, out_len + builtin.bitcast[usize](ci), cp[ci]); ci = ci + 1 }
+        out_len = out_len + 8
+        out_len = append_span_clean(out, out_len, cap, src, name_s, name_e)
+    } else {
+        out_len = append_span_clean(out, out_len, cap, src, id_s, id_e)
+    }
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+
+    out_len = append_json_key_open(out, out_len, cap, true, 110, 97, 109, 101, 0, 0, 0, 4)
+    out_len = append_span_clean(out, out_len, cap, src, name_s, name_e)
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+
+    out_len = append_json_key_open(out, out_len, cap, true, 105, 109, 97, 103, 101, 0, 0, 5)
+    if img_e > img_s {
+        out_len = append_span_clean(out, out_len, cap, src, img_s, img_e)
+    } else if src_kind == SRC_DEVCONTAINER {
+        let di: [u8; 18] = [100, 101, 118, 99, 111, 110, 116, 97, 105, 110, 101, 114, 58, 108, 111, 99, 97, 108]
+        let mut k: i64 = 0
+        while k < 18 { store_u8(out, out_len + builtin.bitcast[usize](k), di[k]); k = k + 1 }
+        out_len = out_len + 18
+    } else {
+        let ci: [u8; 13] = [99, 111, 109, 112, 111, 115, 101, 58, 108, 111, 99, 97, 108]
+        let mut k: i64 = 0
+        while k < 13 { store_u8(out, out_len + builtin.bitcast[usize](k), ci[k]); k = k + 1 }
+        out_len = out_len + 13
+    }
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+
+    out_len = append_json_key_open(out, out_len, cap, true, 115, 116, 97, 116, 117, 115, 0, 6)
+    if st_e > st_s {
+        out_len = append_span_clean(out, out_len, cap, src, st_s, st_e)
+    } else if src_kind == SRC_DEVCONTAINER {
+        let ds: [u8; 12] = [68, 101, 118, 67, 111, 110, 116, 97, 105, 110, 101, 114]
+        let mut k: i64 = 0
+        while k < 12 { store_u8(out, out_len + builtin.bitcast[usize](k), ds[k]); k = k + 1 }
+        out_len = out_len + 12
+    } else if src_kind == SRC_COMPOSE {
+        let cs: [u8; 7] = [67, 111, 109, 112, 111, 115, 101]
+        let mut k: i64 = 0
+        while k < 7 { store_u8(out, out_len + builtin.bitcast[usize](k), cs[k]); k = k + 1 }
+        out_len = out_len + 7
+    } else {
+        let rs: [u8; 7] = [82, 117, 110, 110, 105, 110, 103]
+        let mut k: i64 = 0
+        while k < 7 { store_u8(out, out_len + builtin.bitcast[usize](k), rs[k]); k = k + 1 }
+        out_len = out_len + 7
+    }
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+
+    out_len = append_json_key_open(out, out_len, cap, true, 119, 111, 114, 107, 100, 105, 114, 7)
+    out_len = append_span_clean(out, out_len, cap, src, wd_s, wd_e)
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+
+    out_len = append_json_key_open(out, out_len, cap, true, 115, 104, 101, 108, 108, 0, 0, 5)
+    out_len = append_shell_str(out, out_len, cap, sh)
+    store_u8(out, out_len, 34)
+    out_len = out_len + 1
+
+    out_len = append_json_key_open(out, out_len, cap, true, 115, 111, 117, 114, 99, 101, 0, 6)
+    out_len = append_source_str(out, out_len, cap, src_kind)
+    store_u8(out, out_len, 34)
+    store_u8(out, out_len + 1, 125)
+    return (out_len + 2, next_seen, true)
+}
+
+// ============================================================================
+// Top-Level Depth-1 JSON Field Extractor (Ignores Nested `remoteEnv`/`containerEnv`!)
+// ============================================================================
+
+@io
+fn key_matches_ci(src: usize, ks: usize, ke: usize, pat: [u8; 16], plen: usize) -> bool {
+    if ke - ks != plen { return false }
+    let plen_i64 = builtin.bitcast[i64](plen)
+    let mut i: i64 = 0
+    while i < plen_i64 {
+        if to_lower(load_u8(src, ks + builtin.bitcast[usize](i))) != pat[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+@io
+fn extract_depth1_json_str(
+    src: usize,
+    obj_s: usize,
+    obj_e: usize,
+    pat: [u8; 16],
+    plen: usize,
+) -> (usize, usize, bool) {
+    let mut depth: i32 = 0
+    let mut i = obj_s
+    while i < obj_e {
+        let b = load_u8(src, i)
+        if b == 34 {
+            let str_s = i + 1
+            i = i + 1
+            while i < obj_e {
+                let sb = load_u8(src, i)
+                if sb == 92 {
+                    i = i + 2
+                    continue
+                }
+                if sb == 34 { break }
+                i = i + 1
+            }
+            let str_e = i
+            if i < obj_e { i = i + 1 }
+
+            if depth == 1 {
+                let mut k = i
+                while k < obj_e && (load_u8(src, k) <= 32) { k = k + 1 }
+                if k < obj_e && load_u8(src, k) == 58 {
+                    k = k + 1
+                    while k < obj_e && (load_u8(src, k) <= 32) { k = k + 1 }
+                    if key_matches_ci(src, str_s, str_e, pat, plen) {
+                        if k < obj_e && load_u8(src, k) == 34 {
+                            let vs = k + 1
+                            let mut ve = vs
+                            while ve < obj_e {
+                                let vb = load_u8(src, ve)
+                                if vb == 92 {
+                                    return (0, 0, false)
+                                }
+                                if vb == 34 {
+                                    return (vs, ve, true)
+                                }
+                                ve = ve + 1
+                            }
+                            return (0, 0, false)
+                        } else if k < obj_e && load_u8(src, k) == 91 {
+                            let mut ak = k + 1
+                            while ak < obj_e && load_u8(src, ak) <= 32 { ak = ak + 1 }
+                            if ak < obj_e && load_u8(src, ak) == 34 {
+                                let vs = ak + 1
+                                let mut ve = vs
+                                while ve < obj_e && load_u8(src, ve) != 34 && load_u8(src, ve) != 92 {
+                                    ve = ve + 1
+                                }
+                                if ve < obj_e && load_u8(src, ve) == 34 {
+                                    return (vs, ve, true)
+                                }
+                            }
+                            return (0, 0, false)
+                        }
+                    }
+                    i = k
+                    continue
+                }
+            }
+            continue
+        }
+        if b == 123 { depth = depth + 1 }
+        else if b == 125 { depth = depth - 1 }
+        i = i + 1
+    }
+    return (0, 0, false)
+}
+
+@io
+fn make_pat7(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8) -> [u8; 16] {
+    return [a, b, c, d, e, f, g, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+@io
+fn parse_json_container_object(
+    src: usize,
+    obj_s: usize,
+    obj_e: usize,
+    is_devcontainer: bool,
+    out: usize,
+    out_len: usize,
+    cap: usize,
+    emitted: usize,
+    seen_buf: usize,
+    seen_count: usize,
+) -> (usize, usize, bool) {
+    let (rt_s, rt_e, has_rt) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(114, 117, 110, 116, 105, 109, 101), 7)
+    let mut rt: u8 = RT_DOCKER
+    if has_rt {
+        rt = parse_runtime_whitelist(src, rt_s, rt_e)
+    } else {
+        let (eng_s, eng_e, has_eng) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(101, 110, 103, 105, 110, 101, 0), 6)
+        if has_eng {
+            rt = parse_runtime_whitelist(src, eng_s, eng_e)
+        }
+    }
+
+    let mut name_s: usize = 0
+    let mut name_e: usize = 0
+    let mut has_name = false
+    if is_devcontainer {
+        let (sv_s, sv_e, has_sv) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(115, 101, 114, 118, 105, 99, 101), 7)
+        if has_sv {
+            name_s = sv_s; name_e = sv_e; has_name = true
+        }
+    }
+    if !has_name {
+        let (n_s, n_e, ok_n) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(110, 97, 109, 101, 0, 0, 0), 4)
+        if ok_n {
+            name_s = n_s; name_e = n_e; has_name = true
+        } else {
+            let (ns_s, ns_e, ok_ns) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(110, 97, 109, 101, 115, 0, 0), 5)
+            if ok_ns {
+                name_s = ns_s; name_e = ns_e; has_name = true
+            }
+        }
+    }
+    if !has_name { return (out_len, seen_count, false) }
+    let mut ci = name_s
+    while ci < name_e {
+        if load_u8(src, ci) == 44 {
+            name_e = ci
+            break
+        }
+        ci = ci + 1
+    }
+
+    let mut id_s: usize = 0
+    let mut id_e: usize = 0
+    let prefix_id_kind: u8 = if is_devcontainer { 1 } else { 0 }
+    if !is_devcontainer {
+        let p_cid: [u8; 16] = [99, 111, 110, 116, 97, 105, 110, 101, 114, 95, 105, 100, 0, 0, 0, 0]
+        let (c_s, c_e, ok_c) = extract_depth1_json_str(src, obj_s, obj_e, p_cid, 12)
+        if ok_c {
+            id_s = c_s; id_e = c_e
+        } else {
+            let (i_s, i_e, ok_i) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(105, 100, 0, 0, 0, 0, 0), 2)
+            if ok_i {
+                id_s = i_s; id_e = i_e
+            } else {
+                id_s = name_s; id_e = name_e
+            }
+        }
+    }
+
+    let (img_s, img_e, _) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(105, 109, 97, 103, 101, 0, 0), 5)
+
+    let mut st_s: usize = 0
+    let mut st_e: usize = 0
+    let (s1_s, s1_e, ok_s1) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(115, 116, 97, 116, 117, 115, 0), 6)
+    if ok_s1 {
+        st_s = s1_s; st_e = s1_e
+    } else {
+        let (s2_s, s2_e, ok_s2) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(115, 116, 97, 116, 101, 0, 0), 5)
+        if ok_s2 { st_s = s2_s; st_e = s2_e }
+    }
+
+    let mut wd_s: usize = 0
+    let mut wd_e: usize = 0
+    let (w1_s, w1_e, ok_w1) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(119, 111, 114, 107, 100, 105, 114), 7)
+    if ok_w1 {
+        wd_s = w1_s; wd_e = w1_e
+    } else {
+        let p_wdir: [u8; 16] = [119, 111, 114, 107, 105, 110, 103, 100, 105, 114, 0, 0, 0, 0, 0, 0]
+        let (w2_s, w2_e, ok_w2) = extract_depth1_json_str(src, obj_s, obj_e, p_wdir, 10)
+        if ok_w2 {
+            wd_s = w2_s; wd_e = w2_e
+        } else if is_devcontainer {
+            let p_wsf: [u8; 16] = [119, 111, 114, 107, 115, 112, 97, 99, 101, 102, 111, 108, 100, 101, 114, 0]
+            let (w3_s, w3_e, ok_w3) = extract_depth1_json_str(src, obj_s, obj_e, p_wsf, 15)
+            if ok_w3 { wd_s = w3_s; wd_e = w3_e }
+        }
+    }
+
+    let (sh_s, sh_e, has_sh) = extract_depth1_json_str(src, obj_s, obj_e, make_pat7(115, 104, 101, 108, 108, 0, 0), 5)
+    let sh = if has_sh {
+        parse_shell_whitelist(src, sh_s, sh_e)
+    } else if is_devcontainer {
+        SH_BIN_BASH
+    } else {
+        SH_BIN_SH
+    }
+
+    return try_validate_and_emit_container(
+        out, out_len, cap, emitted, seen_buf, seen_count,
+        rt, src, id_s, id_e, name_s, name_e, img_s, img_e, st_s, st_e, wd_s, wd_e,
+        sh, if is_devcontainer { SRC_DEVCONTAINER } else { SRC_MANIFEST }, prefix_id_kind,
+    )
+}
+
+// ============================================================================
+// Manifest File Parser (Pipe-delimited, Tab-delimited `ps --format`, & JSONL)
+// ============================================================================
+
+@io
+fn read_safe_file_alloc(path_ptr: usize, path_len: usize) -> (usize, usize) {
+    if is_forbidden_secret_path(path_ptr, path_len) {
+        return (0, 0)
+    }
+    let cpath = unsafe { calloc(path_len + 2, 1) }
+    let mode = unsafe { calloc(4, 1) }
+    if cpath == 0 || mode == 0 {
+        if cpath != 0 { unsafe { free(cpath) } }
+        if mode != 0 { unsafe { free(mode) } }
+        return (0, 0)
+    }
+    unsafe { let _ = cntplug_memcpy(cpath, path_ptr, path_len) }
+    store_u8(cpath, path_len, 0)
+    store_u8(mode, 0, 114)
+    store_u8(mode, 1, 98)
+    store_u8(mode, 2, 0)
+    let fp = unsafe { fopen(cpath, mode) }
+    unsafe { free(mode); free(cpath) }
+    if fp == 0 {
+        return (0, 0)
+    }
+    let raw = unsafe { calloc(MAX_SRC_BYTES + 1, 1) }
+    if raw == 0 {
+        let _ = unsafe { fclose(fp) }
+        return (0, 0)
+    }
+    let nread = unsafe { fread(raw, 1, MAX_SRC_BYTES, fp) }
+    let _ = unsafe { fclose(fp) }
+    return (raw, nread)
+}
+
+@io
+fn parse_delimited_line(
+    raw: usize,
+    ls: usize,
+    le: usize,
+    delim: u8,
+    out: usize,
+    out_len: usize,
+    cap: usize,
+    emitted: usize,
+    seen_buf: usize,
+    seen_count: usize,
+) -> (usize, usize, bool) {
+    let mut fs: [usize; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut fe: [usize; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut fcount: i64 = 0
+    let mut p = ls
+    while p <= le && fcount < 8 {
+        let mut q = p
+        while q < le && load_u8(raw, q) != delim { q = q + 1 }
+        let (ts, te) = trim_span(raw, p, q)
+        fs[fcount] = ts
+        fe[fcount] = te
+        fcount = fcount + 1
+        if q >= le { break }
+        p = q + 1
+    }
+
+    if fcount >= 5 && delim == 124 {
+        let rt = parse_runtime_whitelist(raw, fs[0], fe[0])
+        let wd_s = if fcount >= 6 { fs[5] } else { 0 }
+        let wd_e = if fcount >= 6 { fe[5] } else { 0 }
+        let sh = if fcount >= 7 { parse_shell_whitelist(raw, fs[6], fe[6]) } else { SH_BIN_SH }
+        return try_validate_and_emit_container(
+            out, out_len, cap, emitted, seen_buf, seen_count,
+            rt, raw, fs[1], fe[1], fs[2], fe[2], fs[3], fe[3], fs[4], fe[4],
+            wd_s, wd_e, sh, SRC_MANIFEST, 0,
+        )
+    }
+
+    if fcount == 4 {
+        return try_validate_and_emit_container(
+            out, out_len, cap, emitted, seen_buf, seen_count,
+            RT_DOCKER, raw, fs[0], fe[0], fs[1], fe[1], fs[2], fe[2], fs[3], fe[3],
+            0, 0, SH_BIN_SH, SRC_MANIFEST, 0,
+        )
+    }
+
+    return (out_len, seen_count, false)
+}
+
+@io
+fn parse_manifest_file(
+    path_ptr: usize,
+    path_len: usize,
+    out: usize,
+    mut out_len: usize,
+    cap: usize,
+    mut emitted: usize,
+    seen_buf: usize,
+    mut seen_count: usize,
+) -> (usize, usize, usize) {
+    let (raw, nread) = read_safe_file_alloc(path_ptr, path_len)
+    if raw == 0 { return (out_len, emitted, seen_count) }
+
+    let mut pos: usize = 0
+    while pos < nread {
+        let mut line_end = pos
+        while line_end < nread && load_u8(raw, line_end) != 10 {
+            line_end = line_end + 1
+        }
+        let (ls, le) = trim_span(raw, pos, line_end)
+        if le > ls && load_u8(raw, ls) != 35 {
+            if load_u8(raw, ls) == 123 && load_u8(raw, le - 1) == 125 {
+                let (next_len, next_seen, ok) = parse_json_container_object(
+                    raw, ls, le, false, out, out_len, cap, emitted, seen_buf, seen_count,
+                )
+                out_len = next_len
+                seen_count = next_seen
+                if ok { emitted = emitted + 1 }
+            } else {
+                let mut has_pipe = false
+                let mut has_tab = false
+                let mut i = ls
+                while i < le {
+                    let b = load_u8(raw, i)
+                    if b == 124 { has_pipe = true; break }
+                    if b == 9 { has_tab = true }
+                    i = i + 1
+                }
+                if has_pipe {
+                    let (next_len, next_seen, ok) = parse_delimited_line(
+                        raw, ls, le, 124, out, out_len, cap, emitted, seen_buf, seen_count,
+                    )
+                    out_len = next_len
+                    seen_count = next_seen
+                    if ok { emitted = emitted + 1 }
+                } else if has_tab {
+                    let (next_len, next_seen, ok) = parse_delimited_line(
+                        raw, ls, le, 9, out, out_len, cap, emitted, seen_buf, seen_count,
+                    )
+                    out_len = next_len
+                    seen_count = next_seen
+                    if ok { emitted = emitted + 1 }
+                }
+            }
+        }
+        pos = line_end + 1
+    }
+    unsafe { free(raw) }
+    return (out_len, emitted, seen_count)
+}
+
+// ============================================================================
+// DevContainer JSONC (`.devcontainer/devcontainer.json`) & Compose (`compose.yaml`)
+// ============================================================================
+
+@io
+fn strip_jsonc_comments_alloc(raw: usize, nread: usize) -> (usize, usize) {
+    let clean = unsafe { calloc(nread + 2, 1) }
+    if clean == 0 { return (0, 0) }
+    let mut clen: usize = 0
+    let mut in_str = false
+    let mut i: usize = 0
+    while i < nread {
+        let b = load_u8(raw, i)
+        if in_str {
+            store_u8(clean, clen, b)
+            clen = clen + 1
+            if b == 92 && i + 1 < nread {
+                store_u8(clean, clen, load_u8(raw, i + 1))
+                clen = clen + 1
+                i = i + 2
+                continue
+            }
+            if b == 34 { in_str = false }
+            i = i + 1
+            continue
+        }
+        if b == 34 {
+            in_str = true
+            store_u8(clean, clen, b)
+            clen = clen + 1
+            i = i + 1
+            continue
+        }
+        if b == 47 && i + 1 < nread && load_u8(raw, i + 1) == 47 {
+            i = i + 2
+            while i < nread && load_u8(raw, i) != 10 { i = i + 1 }
+            continue
+        }
+        if b == 47 && i + 1 < nread && load_u8(raw, i + 1) == 42 {
+            i = i + 2
+            while i + 1 < nread && !(load_u8(raw, i) == 42 && load_u8(raw, i + 1) == 47) {
+                i = i + 1
+            }
+            i = i + 2
+            continue
+        }
+        store_u8(clean, clen, b)
+        clen = clen + 1
+        i = i + 1
+    }
+    return (clean, clen)
+}
+
+@io
+fn parse_compose_yaml_services(
+    raw: usize,
+    nread: usize,
+    out: usize,
+    mut out_len: usize,
+    cap: usize,
+    mut emitted: usize,
+    seen_buf: usize,
+    mut seen_count: usize,
+) -> (usize, usize, usize) {
+    let mut in_services = false
+    let mut svc_indent: usize = 0
+    let mut cur_svc_s: usize = 0
+    let mut cur_svc_e: usize = 0
+    let mut cur_cname_s: usize = 0
+    let mut cur_cname_e: usize = 0
+    let mut cur_img_s: usize = 0
+    let mut cur_img_e: usize = 0
+    let mut cur_wd_s: usize = 0
+    let mut cur_wd_e: usize = 0
+
+    let mut pos: usize = 0
+    while pos < nread {
+        let mut line_end = pos
+        while line_end < nread && load_u8(raw, line_end) != 10 { line_end = line_end + 1 }
+
+        let mut eff_end = pos
+        let mut in_q: u8 = 0
+        while eff_end < line_end {
+            let b = load_u8(raw, eff_end)
+            if in_q != 0 {
+                if b == in_q { in_q = 0 }
+            } else if b == 34 || b == 39 {
+                in_q = b
+            } else if b == 35 && (eff_end == pos || is_ws(load_u8(raw, eff_end - 1))) {
+                break
+            }
+            eff_end = eff_end + 1
+        }
+
+        let mut p = pos
+        let mut indent: usize = 0
+        while p < eff_end && load_u8(raw, p) == 32 {
+            indent = indent + 1
+            p = p + 1
+        }
+        let (ls, le) = trim_span(raw, p, eff_end)
+        let is_yaml_list_item = le > ls && load_u8(raw, ls) == 45 && (ls + 1 >= le || is_ws(load_u8(raw, ls + 1)))
+        if le > ls && !is_yaml_list_item {
+            let mut colon = ls
+            while colon < le && load_u8(raw, colon) != 58 { colon = colon + 1 }
+            if colon < le {
+                let (ks, ke) = trim_span(raw, ls, colon)
+                let (vs, ve) = unquote_span(raw, colon + 1, le)
+
+                if indent == 0 {
+                    if cur_svc_e > cur_svc_s {
+                        let ns = if cur_cname_e > cur_cname_s { cur_cname_s } else { cur_svc_s }
+                        let ne = if cur_cname_e > cur_cname_s { cur_cname_e } else { cur_svc_e }
+                        let (nl, nseen, ok) = try_validate_and_emit_container(
+                            out, out_len, cap, emitted, seen_buf, seen_count,
+                            RT_DOCKER, raw, 0, 0, ns, ne, cur_img_s, cur_img_e, 0, 0,
+                            cur_wd_s, cur_wd_e, SH_BIN_SH, SRC_COMPOSE, 2,
+                        )
+                        out_len = nl; seen_count = nseen
+                        if ok { emitted = emitted + 1 }
+                        cur_svc_s = 0; cur_svc_e = 0
+                    }
+                    in_services = key_matches_ci(raw, ks, ke, [115, 101, 114, 118, 105, 99, 101, 115, 0, 0, 0, 0, 0, 0, 0, 0], 8) && ve == vs
+                    svc_indent = 0
+                } else if in_services {
+                    if svc_indent == 0 && ve == vs {
+                        svc_indent = indent
+                    }
+                    if indent == svc_indent && ve == vs {
+                        if cur_svc_e > cur_svc_s {
+                            let ns = if cur_cname_e > cur_cname_s { cur_cname_s } else { cur_svc_s }
+                            let ne = if cur_cname_e > cur_cname_s { cur_cname_e } else { cur_svc_e }
+                            let (nl, nseen, ok) = try_validate_and_emit_container(
+                                out, out_len, cap, emitted, seen_buf, seen_count,
+                                RT_DOCKER, raw, 0, 0, ns, ne, cur_img_s, cur_img_e, 0, 0,
+                                cur_wd_s, cur_wd_e, SH_BIN_SH, SRC_COMPOSE, 2,
+                            )
+                            out_len = nl; seen_count = nseen
+                            if ok { emitted = emitted + 1 }
+                        }
+                        cur_svc_s = ks; cur_svc_e = ke
+                        cur_cname_s = 0; cur_cname_e = 0
+                        cur_img_s = 0; cur_img_e = 0
+                        cur_wd_s = 0; cur_wd_e = 0
+                    } else if cur_svc_e > cur_svc_s && indent > svc_indent && ve > vs {
+                        let p_cn: [u8; 16] = [99, 111, 110, 116, 97, 105, 110, 101, 114, 95, 110, 97, 109, 101, 0, 0]
+                        let p_wd: [u8; 16] = [119, 111, 114, 107, 105, 110, 103, 95, 100, 105, 114, 0, 0, 0, 0, 0]
+                        if key_matches_ci(raw, ks, ke, p_cn, 14) {
+                            cur_cname_s = vs; cur_cname_e = ve
+                        } else if key_matches_ci(raw, ks, ke, make_pat7(105, 109, 97, 103, 101, 0, 0), 5) {
+                            cur_img_s = vs; cur_img_e = ve
+                        } else if key_matches_ci(raw, ks, ke, p_wd, 11) {
+                            cur_wd_s = vs; cur_wd_e = ve
+                        }
+                    }
+                }
+            }
+        }
+        pos = line_end + 1
+    }
+
+    if cur_svc_e > cur_svc_s {
+        let ns = if cur_cname_e > cur_cname_s { cur_cname_s } else { cur_svc_s }
+        let ne = if cur_cname_e > cur_cname_s { cur_cname_e } else { cur_svc_e }
+        let (nl, nseen, ok) = try_validate_and_emit_container(
+            out, out_len, cap, emitted, seen_buf, seen_count,
+            RT_DOCKER, raw, 0, 0, ns, ne, cur_img_s, cur_img_e, 0, 0,
+            cur_wd_s, cur_wd_e, SH_BIN_SH, SRC_COMPOSE, 2,
+        )
+        out_len = nl; seen_count = nseen
+        if ok { emitted = emitted + 1 }
+    }
+    return (out_len, emitted, seen_count)
+}
+
+@io
+fn parse_devcontainer_or_compose_file(
+    path_ptr: usize,
+    path_len: usize,
+    out: usize,
+    mut out_len: usize,
+    cap: usize,
+    mut emitted: usize,
+    seen_buf: usize,
+    mut seen_count: usize,
+) -> (usize, usize, usize) {
+    let (raw, nread) = read_safe_file_alloc(path_ptr, path_len)
+    if raw == 0 { return (out_len, emitted, seen_count) }
+
+    let (clean, clen) = strip_jsonc_comments_alloc(raw, nread)
+    if clean != 0 {
+        let (ts, te) = trim_doc_span(clean, 0, clen)
+        if te > ts && load_u8(clean, ts) == 123 {
+            let (nl, nseen, ok) = parse_json_container_object(
+                clean, ts, te, true, out, out_len, cap, emitted, seen_buf, seen_count,
+            )
+            out_len = nl
+            seen_count = nseen
+            if ok { emitted = emitted + 1 }
+            unsafe { free(clean); free(raw) }
+            return (out_len, emitted, seen_count)
+        }
+        unsafe { free(clean) }
+    }
+
+    let (nl, nem, nseen) = parse_compose_yaml_services(
+        raw, nread, out, out_len, cap, emitted, seen_buf, seen_count,
+    )
+    unsafe { free(raw) }
+    return (nl, nem, nseen)
+}
+
+@io
+fn build_containers_json_into(out: usize, cap: usize) -> (u32, i32) {
+    let env_name = unsafe { calloc(40, 1) }
+    let seen = unsafe { calloc(MAX_SEEN_ALIASES, ALIAS_SLOT_CAP) }
+    if env_name == 0 || seen == 0 {
+        if env_name != 0 { unsafe { free(env_name) } }
+        if seen != 0 { unsafe { free(seen) } }
+        return (0, TERRIM_FAILED)
+    }
+
+    store_u8(out, 0, 91)
+    let mut out_len: usize = 1
+    let mut emitted: usize = 0
+    let mut seen_count: usize = 0
+
+    put_env_manifest_path(env_name)
+    let mpath = unsafe { getenv(env_name) }
+    if mpath != 0 {
+        let mlen = cstr_len_raw(mpath)
+        if mlen > 0 {
+            let (nl, nem, nseen) = parse_manifest_file(
+                mpath, mlen, out, out_len, cap, emitted, seen, seen_count,
+            )
+            out_len = nl; emitted = nem; seen_count = nseen
+        }
+    }
+
+    put_env_devcontainer_path(env_name)
+    let dpath = unsafe { getenv(env_name) }
+    if dpath != 0 {
+        let dlen = cstr_len_raw(dpath)
+        let mut p: usize = 0
+        while p < dlen {
+            let mut q = p
+            while q < dlen {
+                if load_u8(dpath, q) == 58 && !(q == p + 1 && q + 1 < dlen && load_u8(dpath, q + 1) == 92) {
+                    break
+                }
+                q = q + 1
+            }
+            if q > p {
+                let (nl, nem, nseen) = parse_devcontainer_or_compose_file(
+                    dpath.wrapping_add(p), q - p, out, out_len, cap, emitted, seen, seen_count,
+                )
+                out_len = nl; emitted = nem; seen_count = nseen
+            }
+            p = q + 1
+        }
+    }
+
+    store_u8(out, out_len, 93)
+    out_len = out_len + 1
+
+    unsafe { free(seen); free(env_name) }
+    return (builtin.truncate[u32](out_len), TERRIM_OK)
+}
+
+@io
+fn read_pending_polls_env() -> u32 {
+    let name_buf = unsafe { calloc(40, 1) }
+    if name_buf == 0 { return 0 }
+    put_env_pending_polls(name_buf)
+    let v = unsafe { getenv(name_buf) }
+    unsafe { free(name_buf) }
+    if v == 0 { return 0 }
+    let b = load_u8(v, 0)
+    if b >= 49 && b <= 57 {
+        return (b - 48) as u32
+    }
+    return 0
+}
+
+@io
+fn request_payload_is_list_containers(bytes_ptr: usize, length: u32) -> bool {
+    if length == 0 { return true }
+    if bytes_ptr == 0 || length > 4096 { return false }
+    let n = length as usize
+    if n < 15 { return false }
+    let pat: [u8; 15] = [108, 105, 115, 116, 95, 99, 111, 110, 116, 97, 105, 110, 101, 114, 115]
+    let mut i: usize = 0
+    while i < n {
+        let b = load_u8(bytes_ptr, i)
+        if b < 9 || b == 127 { return false }
+        i = i + 1
+    }
+    let mut p: usize = 0
+    while p + 15 <= n {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < 15 {
+            if load_u8(bytes_ptr, p + builtin.bitcast[usize](k)) != pat[k] {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if ok { return true }
+        p = p + 1
+    }
+    return false
+}
+
+// ============================================================================
+// Frozen C11 ABI v1 Callbacks (`include/terrim/plugin_v1.h`)
+// ============================================================================
+
+@io
+fn decode_instance(handle: u64) -> usize {
+    if handle == 0 { return 0 }
+    let ptr = builtin.bitcast[usize](handle ^ HANDLE_OBFUSCATE)
+    if ptr == 0 { return 0 }
+    let inst = unsafe { ptr_load[ContainerInstanceC](builtin.bitcast[i64](ptr), 0) }
+    if inst.magic != INSTANCE_MAGIC { return 0 }
+    return ptr
+}
+
+@io
+fn containers_open(generation: u64, granted: u64, out_handle_ptr: usize) -> i32 {
+    if generation == 0 || out_handle_ptr == 0 { return TERRIM_INVALID }
+    if granted != TERRIM_CAP_HOST_DIRECTORY { return TERRIM_DENIED }
+    let ptr = unsafe { calloc(1, builtin.bitcast[usize](sizeof[ContainerInstanceC]())) }
+    if ptr == 0 { return TERRIM_FAILED }
+    let jbuf = unsafe { calloc(MAX_JSON_BYTES, 1) }
+    if jbuf == 0 {
+        unsafe { free(ptr) }
+        return TERRIM_FAILED
+    }
+    unsafe {
+        ptr_store[ContainerInstanceC](builtin.bitcast[i64](ptr), 0, ContainerInstanceC {
+            magic: INSTANCE_MAGIC,
+            generation: generation,
+            active_req_id: 0,
+            pending_polls_left: 0,
+            ready_status: TERRIM_OK,
+            json_buf: jbuf,
+            json_len: 0,
+        })
+        let h = builtin.bitcast[u64](ptr) ^ HANDLE_OBFUSCATE
+        ptr_store[u64](builtin.bitcast[i64](out_handle_ptr), 0, h)
+    }
+    return TERRIM_OK
+}
+
+@io
+fn containers_begin(handle: u64, req_ptr: usize) -> i32 {
+    let ptr = decode_instance(handle)
+    if ptr == 0 || req_ptr == 0 { return TERRIM_INVALID }
+    let mut inst = unsafe { ptr_load[ContainerInstanceC](builtin.bitcast[i64](ptr), 0) }
+    let req_sz = unsafe { ptr_load[u32](builtin.bitcast[i64](req_ptr), 0) }
+    if req_sz < 40 { return TERRIM_INVALID }
+    let req = unsafe { ptr_load[TerrimRequestV1C](builtin.bitcast[i64](req_ptr), 0) }
+    if req.generation != inst.generation { return TERRIM_STALE }
+    if req.request_id == 0 || req.timeout_ms == 0 { return TERRIM_INVALID }
+    if req.operation != TERRIM_LIST_HOSTS { return TERRIM_DENIED }
+    if !request_payload_is_list_containers(req.bytes, req.length) { return TERRIM_INVALID }
+    if inst.active_req_id != 0 { return TERRIM_BUSY }
+
+    let (jlen, st) = build_containers_json_into(inst.json_buf, MAX_JSON_BYTES)
+    inst.active_req_id = req.request_id
+    inst.pending_polls_left = read_pending_polls_env()
+    inst.json_len = jlen
+    inst.ready_status = st
+    unsafe { ptr_store[ContainerInstanceC](builtin.bitcast[i64](ptr), 0, inst) }
+    return TERRIM_OK
+}
+
+@io
+fn containers_poll(handle: u64, reply_ptr: usize, out_ptr: usize, capacity: u32) -> i32 {
+    let ptr = decode_instance(handle)
+    if ptr == 0 { return TERRIM_STALE }
+    let mut inst = unsafe { ptr_load[ContainerInstanceC](builtin.bitcast[i64](ptr), 0) }
+    if inst.active_req_id == 0 { return TERRIM_STALE }
+    if inst.pending_polls_left > 0 {
+        inst.pending_polls_left = inst.pending_polls_left - 1
+        unsafe { ptr_store[ContainerInstanceC](builtin.bitcast[i64](ptr), 0, inst) }
+        return TERRIM_PENDING
+    }
+    let req_id = inst.active_req_id
+    inst.active_req_id = 0
+    unsafe { ptr_store[ContainerInstanceC](builtin.bitcast[i64](ptr), 0, inst) }
+
+    if reply_ptr == 0 || out_ptr == 0 { return TERRIM_INVALID }
+    let rep_sz = unsafe { ptr_load[u32](builtin.bitcast[i64](reply_ptr), 0) }
+    if rep_sz < 24 { return TERRIM_INVALID }
+    if inst.ready_status != TERRIM_OK { return inst.ready_status }
+    if inst.json_len > capacity || inst.json_len > TERRIM_MAX_BYTES {
+        return TERRIM_TOO_LARGE
+    }
+    if inst.json_len > 0 {
+        unsafe { let _ = cntplug_memcpy(out_ptr, inst.json_buf, inst.json_len as usize) }
+    }
+    unsafe {
+        ptr_store[TerrimReplyV1C](builtin.bitcast[i64](reply_ptr), 0, TerrimReplyV1C {
+            size: 24,
+            length: inst.json_len,
+            generation: inst.generation,
+            request_id: req_id,
+        })
+    }
+    return TERRIM_OK
+}
+
+@io
+fn containers_cancel(handle: u64, request_id: u64) -> i32 {
+    let ptr = decode_instance(handle)
+    if ptr == 0 { return TERRIM_STALE }
+    let mut inst = unsafe { ptr_load[ContainerInstanceC](builtin.bitcast[i64](ptr), 0) }
+    if inst.active_req_id == 0 || inst.active_req_id != request_id {
+        return TERRIM_STALE
+    }
+    inst.active_req_id = 0
+    inst.pending_polls_left = 0
+    unsafe { ptr_store[ContainerInstanceC](builtin.bitcast[i64](ptr), 0, inst) }
+    return TERRIM_OK
+}
+
+@io
+fn containers_close(handle: u64) -> i32 {
+    let ptr = decode_instance(handle)
+    if ptr == 0 { return TERRIM_STALE }
+    let mut inst = unsafe { ptr_load[ContainerInstanceC](builtin.bitcast[i64](ptr), 0) }
+    if inst.active_req_id != 0 { return TERRIM_BUSY }
+    inst.magic = 0
+    unsafe { ptr_store[ContainerInstanceC](builtin.bitcast[i64](ptr), 0, inst) }
+    if inst.json_buf != 0 {
+        unsafe { free(inst.json_buf) }
+    }
+    unsafe { free(ptr) }
+    return TERRIM_OK
+}
+
+@export
+@io
+pub fn terrim_plugin_query(requested_abi: u32) -> usize {
+    if requested_abi != TERRIM_ABI_V1 {
+        return 0
+    }
+    let tbl = unsafe { calloc(1, builtin.bitcast[usize](sizeof[TerrimPluginV1TableC]())) }
+    if tbl == 0 { return 0 }
+    unsafe {
+        ptr_store[TerrimPluginV1TableC](builtin.bitcast[i64](tbl), 0, TerrimPluginV1TableC {
+            size: 56,
+            abi: TERRIM_ABI_V1,
+            capabilities: TERRIM_CAP_HOST_DIRECTORY,
+            open_fn: containers_open,
+            begin_fn: containers_begin,
+            poll_fn: containers_poll,
+            cancel_fn: containers_cancel,
+            close_fn: containers_close,
+        })
+    }
+    return tbl
+}
