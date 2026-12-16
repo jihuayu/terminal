@@ -318,6 +318,41 @@ add_custom_command(
 )
 add_custom_target(kova_terminal_visual_report ALL DEPENDS "${KOVA_TERMINAL_VISUAL_REPORT_EXE}")
 
+# 3e. First Production Dynamic Shared-Library Plugin (`terrim.hosts` — SSH Host Directory, TERMINA-44 / H07).
+# Built as a standalone shared library exporting frozen C11 ABI v1 `terrim_plugin_query` with zero link
+# dependency on `kova_terminal` or `kova_ui`.
+set(TERRIM_SSH_HOSTS_OBJ "${CMAKE_CURRENT_BINARY_DIR}/terrim_ssh_hosts_plugin${CMAKE_C_OUTPUT_EXTENSION}")
+add_custom_command(
+    OUTPUT "${TERRIM_SSH_HOSTS_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-plugin-ssh-hosts"
+        "${KOVA_TERMINAL_KOVA_BIN}" build
+        "${CMAKE_CURRENT_SOURCE_DIR}/plugins/terrim_ssh_hosts/main.kova"
+        --emit-obj --export-only --release
+        -o "${TERRIM_SSH_HOSTS_OBJ}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/plugins/terrim_ssh_hosts/main.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/terrim/plugin_v1.h"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    VERBATIM
+)
+set_source_files_properties("${TERRIM_SSH_HOSTS_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+get_filename_component(_KOVA_SDK_ROOT "${KOVA_TERMINAL_KOVA_BIN}" DIRECTORY)
+get_filename_component(_KOVA_SDK_ROOT "${_KOVA_SDK_ROOT}" DIRECTORY)
+add_library(terrim_ssh_hosts SHARED "${TERRIM_SSH_HOSTS_OBJ}")
+set_target_properties(terrim_ssh_hosts PROPERTIES LINKER_LANGUAGE C POSITION_INDEPENDENT_CODE ON)
+if(EXISTS "${_KOVA_SDK_ROOT}/lib/libkeel_rt.a")
+    target_link_libraries(terrim_ssh_hosts PRIVATE
+        "${_KOVA_SDK_ROOT}/lib/libkova_rt_core.a"
+        "${_KOVA_SDK_ROOT}/lib/libkeel_rt.a"
+        "${_KOVA_SDK_ROOT}/lib/libkeel_rt_obs_stub.a"
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_options(terrim_ssh_hosts PRIVATE "-Wl,--gc-sections" "-Wl,--exclude-libs,ALL")
+        target_link_libraries(terrim_ssh_hosts PRIVATE Threads::Threads dl m)
+    endif()
+endif()
+
+
 option(
     KOVA_TERMINAL_ENABLE_DOCKER_TUI_TESTS
     "Register manual Docker Linux TUI visual tests in CTest (requires running Docker daemon)"
@@ -547,6 +582,8 @@ if(BUILD_TESTING)
 
     add_test(NAME kova_terminal_cli_smoke COMMAND "${KOVA_TERMINAL_EXE}" --version)
     add_test(NAME kova_terminal_cli_headless_smoke COMMAND "${KOVA_TERMINAL_EXE}" --smoke)
+    kova_add_pure_kova_test(kova_terminal_ssh_host_list_plugin_tests tests/plugin/test_ssh_host_list_plugin.kova)
+    add_dependencies(kova_terminal_ssh_host_list_plugin_tests_bin terrim_ssh_hosts)
     add_test(
         NAME kova_terminal_visual_report_tests
         COMMAND "${KOVA_TERMINAL_VISUAL_REPORT_EXE}"

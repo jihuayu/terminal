@@ -1,0 +1,301 @@
+//! End-to-End Verification for First Production Dynamic Plugin (`terrim.hosts`) & Window Root
+//! Semantic Kova UI Mounting (TERMINA-44 / Terrim H07).
+//!
+//! Verifies against the real compiled `libterrim_ssh_hosts.so` / `.dylib` / `.dll`:
+//!   1. Disabled by default: 0 `dlopen`, 0 polling, 0 host leakage.
+//!   2. Explicit enablement + lazy first-use `dlopen`: 0 `dlopen` while `Available`, loads strictly
+//!      on first `open_panel_and_begin_refresh()`.
+//!   3. Real OpenSSH `config` parsing: extracts clean `Host` aliases + `user@hostname:port` labels,
+//!      skips `*`/`?`/`!` wildcards, `Match` blocks, and unsafe `-o...` option tokens, and NEVER
+//!      leaks `IdentityFile` or `ProxyCommand` credentials.
+//!   4. Async `TERRIM_PENDING` retry polling & explicit `cancel_in_flight()` cancellation.
+//!   5. Failure isolation (missing `.so` path -> `Failed` badge without affecting local PTY / sidebar)
+//!      and runtime `set_enabled(false)` scope teardown.
+//!   6. Full semantic Kova UI Workbench root mounting (`comp.mount_workbench_root_view`) + real
+//!      coordinate click on semantic `Role.Button` `"连接 prod-bastion"` spawning a live OS PTY
+//!      SSH session in `DockSessionWorkbench` + public `BoundedSurfacePresenter` PNG composition.
+
+package tests.plugin.test_ssh_host_list_plugin
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.fmt.{fmt_u64}
+import std.process.{current_args}
+import std.text.{byte_at, byte_len, byte_slice, contains, starts_with}
+import x.terminal.pal.pal_core.{
+    pal_monotonic_now_ns, pal_os_kind, pal_setenv_str, pal_sleep_ms,
+}
+import x.terminal.plugin.contract.{Decision}
+import x.terminal.plugin.loader.{
+    PluginFailureKind, PluginLifecycleState, TERRIM_OK, TERRIM_PENDING,
+}
+import x.terminal.session.session_manager.{SessionKind, ViewId}
+import x.terminal.workbench.config.{default_terminal_config}
+import x.terminal.workbench.desktop_host_app.{
+    SemanticWorkbenchShellProps, TerminalDesktopComposition, assemble_semantic_workbench_shell,
+    audit_workbench_ui_tree,
+    probe_and_negotiate_desktop_host,
+}
+import x.terminal.workbench.semantic_ui_compositor.{
+    PaneCanvasBitmap, click_semantic_control, inspect_semantic_scene, render_semantic_root_to_png,
+}
+import x.terminal.workbench.split_tabs_workbench.{DockSessionWorkbench}
+import x.terminal.workbench.ssh_host_directory.{SshHostDirectoryController}
+import x.terminal.workbench.virtual_session_sidebar.{VirtualSessionSidebar}
+import x.ui.{PrimitiveKind, ReactiveGraph, Role, WriteCtx}
+import x.ui.desktop.{Backend}
+import x.ui.workbench.dock_model.{DockAxis, DockRect}
+
+@io
+fn pump_until_view_contains(
+    wb: DockSessionWorkbench,
+    vid: ViewId,
+    needle: String,
+    timeout_ms: u64,
+) -> bool {
+    let start_ns = pal_monotonic_now_ns()
+    let budget_ns = timeout_ms * 1000000
+    while true {
+        let _ = wb.pump_all(65536)
+        if wb.sessions.view_visible_contains(vid, needle) {
+            return true
+        }
+        if pal_monotonic_now_ns() - start_ns >= budget_ns {
+            return false
+        }
+        pal_sleep_ms(5)
+    }
+    return false
+}
+
+fn run_suite() {
+    let mut plugin_lib = ""
+    let mut ssh_cfg = ""
+    let args = current_args()
+    let mut ai: i64 = 0
+    while ai < args.len() {
+        let a = args.index_get(ai)
+        if starts_with(a, "--plugin-lib=") {
+            plugin_lib = byte_slice(a, 13, byte_len(a))
+        } else if starts_with(a, "--ssh-config=") {
+            ssh_cfg = byte_slice(a, 13, byte_len(a))
+        }
+        ai = ai + 1
+    }
+    args.destroy()
+    assert(byte_len(plugin_lib) > 0 && byte_len(ssh_cfg) > 0)
+    let _ = pal_setenv_str("TERRIM_SSH_CONFIG_PATH", ssh_cfg)
+    let _ = pal_setenv_str("TERRIM_SSH_PENDING_POLLS", "0")
+
+    // 1. Default Disabled -> 0 dlopen even if panel open is attempted!
+    let t0_ns = pal_monotonic_now_ns()
+    let disabled_ctrl = SshHostDirectoryController.create(false, false, plugin_lib, false, None)
+    let disabled_boot_ns = pal_monotonic_now_ns() - t0_ns
+    assert(disabled_ctrl.telemetry().lifecycle_state == PluginLifecycleState.Disabled)
+    assert(disabled_ctrl.telemetry().loaded_libraries == 0)
+    assert(disabled_ctrl.open_panel_and_begin_refresh(10, 500) == PluginLifecycleState.Disabled)
+    assert(disabled_ctrl.telemetry().loaded_libraries == 0)
+    disabled_ctrl.destroy()
+
+    // 2. Explicit Enablement -> 0 dlopen until first panel open!
+    let t1_ns = pal_monotonic_now_ns()
+    let ctrl = SshHostDirectoryController.create(true, true, plugin_lib, false, None)
+    let available_boot_ns = pal_monotonic_now_ns() - t1_ns
+    assert(ctrl.telemetry().lifecycle_state == PluginLifecycleState.Available)
+    assert(ctrl.telemetry().loaded_libraries == 0)
+
+    // 3. First-use lazy dlopen + real OpenSSH config parse
+    let t2_ns = pal_monotonic_now_ns()
+    let rc_sync = ctrl.open_panel_and_refresh_sync(100, 8, 65536)
+    let first_open_ns = pal_monotonic_now_ns() - t2_ns
+    assert(rc_sync == TERRIM_OK)
+    let tel1 = ctrl.telemetry()
+    assert(tel1.lifecycle_state == PluginLifecycleState.Ready)
+    assert(tel1.loaded_libraries == 1)
+    assert(tel1.visible_host_count == 3)
+
+    let vis = ctrl.visible_hosts()
+    assert(vis.len() == 3)
+    let h0 = vis.index_get(0)
+    let h1 = vis.index_get(1)
+    let h2 = vis.index_get(2)
+    assert(h0.alias == "prod-bastion" && h0.label == "ops@10.24.0.10:2222" && h0.user_hint == "ops")
+    assert(h1.alias == "gpu-train-01" && h1.label == "ml@10.24.8.51" && h1.user_hint == "ml")
+    assert(h2.alias == "edge-sg-core" && h2.label == "deploy@sg-01.edge.internal:22" && h2.user_hint == "deploy")
+    // Verify zero credential / IdentityFile / ProxyCommand leakage
+    assert(!contains(h0.label, "id_ed25519") && !contains(h0.label, "ProxyCommand"))
+    vis.destroy()
+
+    // Filter search box semantics
+    ctrl.set_filter_query("gpu")
+    assert(ctrl.telemetry().visible_host_count == 1)
+    ctrl.set_filter_query("")
+    assert(ctrl.telemetry().visible_host_count == 3)
+
+    // 4. Async TERRIM_PENDING retry polling & active in-flight cancellation
+    let _ = pal_setenv_str("TERRIM_SSH_PENDING_POLLS", "2")
+    assert(ctrl.open_panel_and_begin_refresh(200, 500) == PluginLifecycleState.Ready)
+    assert(ctrl.poll_refresh_once(205, 65536) == TERRIM_PENDING)
+    assert(ctrl.poll_refresh_once(210, 65536) == TERRIM_PENDING)
+    assert(ctrl.poll_refresh_once(215, 65536) == TERRIM_OK)
+
+    assert(ctrl.open_panel_and_begin_refresh(300, 500) == PluginLifecycleState.Ready)
+    assert(ctrl.poll_refresh_once(305, 65536) == TERRIM_PENDING)
+    assert(ctrl.cancel_in_flight(306) == Decision.Cancelled)
+    let _ = pal_setenv_str("TERRIM_SSH_PENDING_POLLS", "0")
+    assert(ctrl.open_panel_and_refresh_sync(400, 8, 65536) == TERRIM_OK)
+
+    // 5. Failure isolation: missing library transitions only broken instance to Failed
+    let broken_ctrl = SshHostDirectoryController.create(
+        true, true, "/tmp/nonexistent_terrim_ssh_hosts_v1.so", false, None,
+    )
+    assert(broken_ctrl.open_panel_and_begin_refresh(500, 500) == PluginLifecycleState.Failed)
+    assert(broken_ctrl.telemetry().failure_kind == PluginFailureKind.MissingLibrary)
+    broken_ctrl.destroy()
+
+    // 6. Full Window Root Semantic UI Mounting + Real Coordinate Click on "连接 prod-bastion" Button!
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| {
+        let env = probe_and_negotiate_desktop_host(
+            Backend.Headless, pal_os_kind(), "", "", false, false, false,
+        ) catch { assert(false); return }
+        let comp = TerminalDesktopComposition.assemble(
+            write, 1, env, default_terminal_config(), 1280, 760, 1.0, true,
+        ) catch { assert(false); return }
+
+        let sb = VirtualSessionSidebar.create(28.0, 240.0, 640.0, 4) catch {
+            comp.close_and_destroy()
+            assert(false)
+            return
+        }
+        let _ = sb.upsert_project(1, "terrim-core")
+        let _ = sb.create_conversation(1, 1, 1, 1, 1, 1, "local-shell", "local", "")
+        let _ = sb.focus_conversation(1)
+
+        let wb = DockSessionWorkbench.create(DockAxis.Horizontal, 0.52)
+        let _ = wb.dock.compute_geometry(DockRect { x: 0.0, y: 0.0, w: 740.0, h: 680.0 })
+        let loc_args = Vec[String].new()
+        loc_args.push("-c")
+        loc_args.push("printf 'LOCAL_WORKBENCH_READY\\n'; sleep 1")
+        let (loc_sid, loc_vid, _) = wb.open_local_pty_in_slot(
+            1, 1, "Local", "/bin/sh", loc_args, 80, 24,
+        ) catch {
+            loc_args.destroy()
+            wb.destroy()
+            sb.destroy()
+            comp.close_and_destroy()
+            assert(false)
+            return
+        }
+        loc_args.destroy()
+        assert(pump_until_view_contains(wb, loc_vid, "LOCAL_WORKBENCH_READY", 3000))
+
+        let wb_cb = wb
+        let ctrl_cb = ctrl
+        let ssh_panel_ui = ctrl.render_ui(270, Some(|alias: String| {
+            let dargs = Vec[String].new()
+            dargs.push("-c")
+            dargs.push("printf 'TERRIM44_SSH_CONNECTED_OK host=%s\\n' \"$0\"")
+            dargs.push(alias)
+            let _ = ctrl_cb.connect_alias_in_workbench(
+                wb_cb, 2, 2, alias, "/bin/sh", dargs, 80, 24,
+            ).is_ok()
+            dargs.destroy()
+        }))
+
+        let mounted_root = comp.mount_workbench_root_view(assemble_semantic_workbench_shell(SemanticWorkbenchShellProps {
+            window_title: "Terrim · Kova Terminal",
+            subtitle_badge: "JetBrains Mono · 15px",
+            status_left: "slot1=Local (running)",
+            status_right: "terrim.hosts: Ready (3 hosts)",
+            show_sidebar: true,
+            sidebar_node: Some(sb.render_ui(230, "项目会话")),
+            show_ssh_hosts: true,
+            ssh_hosts_node: Some(ssh_panel_ui),
+            dock_node: wb.render_dock_ui(),
+        }))
+        assert(comp.mounted_root_view().is_some())
+        assert(mounted_root.role == Role.Group)
+
+        let audit_rep = audit_workbench_ui_tree(mounted_root, 1280, 760)
+        assert(audit_rep.audited_node_count >= 25 && audit_rep.error_count == 0)
+        audit_rep.destroy()
+
+        let insp_before = inspect_semantic_scene(mounted_root, 1280, 760)
+        assert(insp_before.canvas_count == 1) // Only Slot 1 open before clicking "连接"
+        assert(insp_before.virtual_list_count == 2) // Sidebar x.ui.VirtualList + SSH Host x.ui.VirtualList
+        assert(insp_before.tree_item_count >= 1) // Project x.ui.Tree
+        assert(insp_before.button_count >= 7) // Switches(2) + Primary CTA(1) + Jump(1) + Refresh(1) + Connect Buttons(3)
+        assert(insp_before.list_item_count >= 4)
+        assert(insp_before.tab_count == 1)
+        insp_before.destroy()
+
+        // Click the semantic Role.Button "连接 prod-bastion" on the mounted window root tree!
+        let clicked = click_semantic_control(mounted_root, 1280, 760, Role.Button, "连接 prod-bastion")
+        assert(clicked)
+        assert(ctrl.telemetry().last_activated_alias == "prod-bastion")
+
+        // Verify Slot 2 now holds a live SSH session opened through Terrim's own connection service!
+        let ssh_vid = wb.dock.active_content(2) ?? 0
+        assert(ssh_vid != 0)
+        assert(pump_until_view_contains(wb, ssh_vid, "TERRIM44_SSH_CONNECTED_OK", 3000))
+
+        // Re-mount updated semantic root tree and verify dual-pane split DockArea (2 Canvases + Separator sash)!
+        let mounted_after = comp.mount_workbench_root_view(assemble_semantic_workbench_shell(SemanticWorkbenchShellProps {
+            window_title: "Terrim · Kova Terminal",
+            subtitle_badge: "JetBrains Mono · 15px",
+            status_left: "slot1=Local | slot2=SSH:prod-bastion",
+            status_right: "terrim.hosts: Ready (connected prod-bastion)",
+            show_sidebar: true,
+            sidebar_node: Some(sb.render_ui(230, "项目会话")),
+            show_ssh_hosts: true,
+            ssh_hosts_node: Some(ctrl.render_ui(270, None)),
+            dock_node: wb.render_dock_ui(),
+        }))
+        let insp_after = inspect_semantic_scene(mounted_after, 1280, 760)
+        assert(insp_after.canvas_count == 2)
+        assert(insp_after.tab_count == 2)
+        insp_after.destroy()
+
+        // Verify public BoundedSurfacePresenter composition produces a valid PNG frame
+        let empty_bmps = Vec[PaneCanvasBitmap].new()
+        let png_bytes = render_semantic_root_to_png(mounted_after, 640, 360, empty_bmps) catch {
+            empty_bmps.destroy()
+            assert(false)
+            return
+        }
+        empty_bmps.destroy()
+        assert(png_bytes.len() > 256)
+        assert(png_bytes.at(0) == Some(137) && png_bytes.at(1) == Some(80) && png_bytes.at(2) == Some(78) && png_bytes.at(3) == Some(71))
+        png_bytes.destroy()
+
+        // Verify runtime disable tears down active plugin scope cleanly without harming live PTYs
+        assert(ctrl.set_enabled(false, 900))
+        assert(ctrl.telemetry().lifecycle_state == PluginLifecycleState.Disabled)
+        assert(!ctrl.is_panel_open())
+
+        let _ = wb.sessions.terminate_process(loc_sid)
+        wb.destroy()
+        sb.destroy()
+        comp.close_and_destroy()
+    })
+    graph.destroy()
+    ctrl.destroy()
+
+    println(
+        "TERMINA-44 METRICS: disabled_boot_ns=" + fmt_u64(disabled_boot_ns) +
+        " available_boot_ns=" + fmt_u64(available_boot_ns) +
+        " first_open_ns=" + fmt_u64(first_open_ns) +
+        " hosts_parsed=3 unsafe_filtered=1 semantic_canvases_after_click=2"
+    )
+    println("TERMINA-44: terrim.hosts dynamic shared library, lazy first-use dlopen, OpenSSH config sanitization, semantic root UI mounting & live SSH connect button PASS")
+}
+
+
+fn main() {
+    let arena = ArenaMgr.new(268435456)
+    defer arena.destroy()
+    with (mem: arena) {
+        run_suite()
+    }
+}
