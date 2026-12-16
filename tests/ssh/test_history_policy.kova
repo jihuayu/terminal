@@ -1,0 +1,173 @@
+package tests.ssh.test_history_policy
+
+import std.bytes.{Bytes}
+import x.terminal.history.contract.{
+    HistoryCapture, HistoryMetadata, HistoryPrivacyTier, HistoryRecordId, HistoryRecordKind, HostHistoryPolicy, HostId,
+}
+import x.terminal.ssh.history_policy.{HistoryEventOrigin, SshHistoryPolicy}
+
+const HOST: HostId = 41
+const OTHER_HOST: HostId = 42
+
+fn metadata_for(host: HostId, kind: HistoryRecordKind) -> HistoryMetadata {
+    return HistoryMetadata {
+        id: HistoryRecordId { host_id: host, session_id: 8, generation: 3, seq: 11 },
+        kind: kind,
+        timestamp_ms: 1500,
+    }
+}
+
+fn assert_capture(
+    policy: SshHistoryPolicy,
+    kind: HistoryRecordKind,
+    payload: Bytes,
+    expected: HistoryCapture,
+) {
+    let event = metadata_for(HOST, kind)
+    let pending = policy.prepare_for_enqueue(event, HistoryEventOrigin.Session, Some(payload)) catch {
+        assert(false)
+        return
+    }
+    let record = pending ?? {
+        assert(expected == HistoryCapture.Skip)
+        return
+    }
+    assert(expected != HistoryCapture.Skip)
+    assert(record.metadata.kind == kind)
+    assert_eq(record.metadata.id.host_id, event.id.host_id)
+    assert_eq(record.metadata.id.session_id, event.id.session_id)
+    assert_eq(record.metadata.id.generation, event.id.generation)
+    assert_eq(record.metadata.id.seq, event.id.seq)
+    assert_eq(record.metadata.timestamp_ms, event.timestamp_ms)
+    let body = record.body ?? {
+        assert(expected == HistoryCapture.Metadata)
+        return
+    }
+    defer body.destroy()
+    assert(expected == HistoryCapture.Body)
+    assert(body.eq(payload))
+    assert(body.runtime_handle() != payload.runtime_handle())
+}
+
+fn assert_tier(
+    tier: HistoryPrivacyTier,
+    command: HistoryCapture,
+    output: HistoryCapture,
+    replay: HistoryCapture,
+    gap: HistoryCapture,
+) {
+    let policy = SshHistoryPolicy.new(HOST, HostHistoryPolicy { tier: tier })
+    let payload = Bytes.from_str("terminal event") catch { assert(false); return }
+    defer payload.destroy()
+    assert_capture(policy, HistoryRecordKind.Command, payload, command)
+    assert_capture(policy, HistoryRecordKind.Output, payload, output)
+    assert_capture(policy, HistoryRecordKind.ReplayFrame, payload, replay)
+    assert_capture(policy, HistoryRecordKind.DisconnectGap, payload, gap)
+}
+
+@test("SSH history admits only the records and bodies allowed by each tier")
+fn test_privacy_tiers() {
+    let skip = HistoryCapture.Skip
+    let meta = HistoryCapture.Metadata
+    let body = HistoryCapture.Body
+    assert_tier(HistoryPrivacyTier.Unselected, skip, skip, skip, skip)
+    assert_tier(HistoryPrivacyTier.Disabled, skip, skip, skip, skip)
+    assert_tier(HistoryPrivacyTier.MetadataOnly, meta, meta, meta, meta)
+    assert_tier(HistoryPrivacyTier.CommandsOnly, body, meta, meta, meta)
+    assert_tier(HistoryPrivacyTier.FullOutput, body, body, meta, meta)
+    assert_tier(HistoryPrivacyTier.Replay, body, body, body, meta)
+}
+
+@test("SSH history requires a first choice and keeps it scoped to one local host")
+fn test_first_selection_and_host_override() {
+    let mut policy = SshHistoryPolicy.new(HOST, HostHistoryPolicy {})
+    let other = SshHistoryPolicy.new(OTHER_HOST, HostHistoryPolicy {})
+    let payload = Bytes.from_str("echo ok") catch { assert(false); return }
+    defer payload.destroy()
+    policy.resume()
+    assert(!policy.select_tier(HistoryPrivacyTier.Unselected))
+    assert_capture(policy, HistoryRecordKind.Command, payload, HistoryCapture.Skip)
+    assert(policy.select_tier(HistoryPrivacyTier.CommandsOnly))
+    assert_capture(policy, HistoryRecordKind.Command, payload, HistoryCapture.Body)
+    assert_capture(policy, HistoryRecordKind.Output, payload, HistoryCapture.Metadata)
+
+    let other_event = metadata_for(OTHER_HOST, HistoryRecordKind.Command)
+    let wrong_host = policy.prepare_for_enqueue(other_event, HistoryEventOrigin.Session, Some(payload)) catch {
+        assert(false)
+        return
+    }
+    assert(wrong_host.is_none())
+    let other_pending = other.prepare_for_enqueue(other_event, HistoryEventOrigin.Session, Some(payload)) catch {
+        assert(false)
+        return
+    }
+    assert(other_pending.is_none())
+    assert(other.snapshot().tier == HistoryPrivacyTier.Unselected)
+
+    assert(policy.select_tier(HistoryPrivacyTier.Disabled))
+    assert(!policy.select_tier(HistoryPrivacyTier.Unselected))
+    assert(policy.snapshot().tier == HistoryPrivacyTier.Disabled)
+    assert_capture(policy, HistoryRecordKind.Command, payload, HistoryCapture.Skip)
+}
+
+@test("SSH history preserves a host's pause and retention across policy changes and reload")
+fn test_pause_resume_and_saved_policy() {
+    let mut policy = SshHistoryPolicy.new(HOST, HostHistoryPolicy {
+        tier: HistoryPrivacyTier.Replay,
+        retention_ms: Some(2000),
+    })
+    let payload = Bytes.from_str("remote output") catch { assert(false); return }
+    defer payload.destroy()
+    assert_capture(policy, HistoryRecordKind.ReplayFrame, payload, HistoryCapture.Body)
+
+    policy.pause()
+    assert_capture(policy, HistoryRecordKind.Command, payload, HistoryCapture.Skip)
+    assert_capture(policy, HistoryRecordKind.Output, payload, HistoryCapture.Skip)
+    assert_capture(policy, HistoryRecordKind.ReplayFrame, payload, HistoryCapture.Skip)
+    assert_capture(policy, HistoryRecordKind.DisconnectGap, payload, HistoryCapture.Skip)
+    assert(policy.select_tier(HistoryPrivacyTier.FullOutput))
+    let saved = policy.snapshot()
+    assert(saved.paused)
+    assert_eq(saved.retention_ms ?? 0, 2000)
+
+    let mut restored = SshHistoryPolicy.new(HOST, saved)
+    assert_capture(restored, HistoryRecordKind.Output, payload, HistoryCapture.Skip)
+    restored.resume()
+    assert(!restored.snapshot().paused)
+    assert_capture(restored, HistoryRecordKind.Output, payload, HistoryCapture.Body)
+    assert_capture(restored, HistoryRecordKind.ReplayFrame, payload, HistoryCapture.Metadata)
+    assert_capture(restored, HistoryRecordKind.DisconnectGap, payload, HistoryCapture.Metadata)
+
+    let output = metadata_for(HOST, HistoryRecordKind.Output)
+    let pending = restored.prepare_for_enqueue(output, HistoryEventOrigin.Session, None) catch {
+        assert(false)
+        return
+    }
+    let record = pending ?? { assert(false); return }
+    assert(record.body.is_none())
+}
+
+fn assert_origin_filtered(policy: SshHistoryPolicy, kind: HistoryRecordKind, payload: Bytes) {
+    let event = metadata_for(HOST, kind)
+    let auth = policy.prepare_for_enqueue(event, HistoryEventOrigin.Authentication, Some(payload)) catch {
+        assert(false)
+        return
+    }
+    assert(auth.is_none())
+    let unknown = policy.prepare_for_enqueue(event, HistoryEventOrigin.Unclassified, Some(payload)) catch {
+        assert(false)
+        return
+    }
+    assert(unknown.is_none())
+}
+
+@test("SSH history drops authentication and unclassified events before queueing, including in Replay")
+fn test_authentication_filter() {
+    let policy = SshHistoryPolicy.new(HOST, HostHistoryPolicy { tier: HistoryPrivacyTier.Replay })
+    let credential = Bytes.from_str("synthetic-credential") catch { assert(false); return }
+    defer credential.destroy()
+    assert_origin_filtered(policy, HistoryRecordKind.Command, credential)
+    assert_origin_filtered(policy, HistoryRecordKind.Output, credential)
+    assert_origin_filtered(policy, HistoryRecordKind.ReplayFrame, credential)
+    assert_origin_filtered(policy, HistoryRecordKind.DisconnectGap, credential)
+}
