@@ -1,0 +1,157 @@
+//! Portable contracts for opt-in SSH history. Storage and encryption callbacks run
+//! on a history worker so their latency and failures stay off the session path.
+
+package x.terminal.history.contract
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+
+// Local profile identity, independent of the remote hostname or credentials.
+pub type HostId = u64
+// Uses the same representation as the terminal session manager.
+pub type SessionId = u64
+
+pub struct HistoryRecordId {
+    pub host_id: HostId,
+    pub session_id: SessionId,
+    // The durable history generation reserved for this session incarnation.
+    pub generation: u64,
+    // Increases within a generation. The full ID remains unique across restarts.
+    pub seq: u64,
+}
+
+pub enum HistoryPrivacyTier {
+    Unselected,
+    Disabled,
+    MetadataOnly,
+    CommandsOnly,
+    FullOutput,
+    Replay,
+}
+
+pub enum HistoryRecordKind {
+    Command,
+    Output,
+    ReplayFrame,
+    // A visible, bodyless marker timestamped when the disconnect was observed.
+    DisconnectGap,
+}
+
+pub enum HistoryCapture {
+    Skip,
+    Metadata,
+    // Capture metadata and the permitted body together.
+    Body,
+}
+
+pub struct HostHistoryPolicy {
+    pub tier: HistoryPrivacyTier = HistoryPrivacyTier.Unselected,
+    pub paused: bool = false,
+    // None means no age-based expiry.
+    pub retention_ms: Option[u64] = None,
+}
+
+impl HostHistoryPolicy {
+    // Apply before enqueueing. Producers must exclude auth and password input
+    // even in Replay. Command text and remote output can still contain secrets.
+    pub fn capture_for(self, kind: HistoryRecordKind) -> HistoryCapture {
+        if self.paused { return HistoryCapture.Skip }
+        return match self.tier {
+            HistoryPrivacyTier.Unselected => HistoryCapture.Skip,
+            HistoryPrivacyTier.Disabled => HistoryCapture.Skip,
+            HistoryPrivacyTier.MetadataOnly => HistoryCapture.Metadata,
+            HistoryPrivacyTier.CommandsOnly => {
+                if kind == HistoryRecordKind.Command { HistoryCapture.Body } else { HistoryCapture.Metadata }
+            },
+            HistoryPrivacyTier.FullOutput => {
+                if kind == HistoryRecordKind.Command || kind == HistoryRecordKind.Output {
+                    HistoryCapture.Body
+                } else {
+                    HistoryCapture.Metadata
+                }
+            },
+            HistoryPrivacyTier.Replay => match kind {
+                HistoryRecordKind.Command => HistoryCapture.Body,
+                HistoryRecordKind.Output => HistoryCapture.Body,
+                HistoryRecordKind.ReplayFrame => HistoryCapture.Body,
+                HistoryRecordKind.DisconnectGap => HistoryCapture.Metadata,
+            },
+        }
+    }
+}
+
+pub struct HistoryMetadata {
+    pub id: HistoryRecordId,
+    pub kind: HistoryRecordKind,
+    pub timestamp_ms: u64, // Unix time, used for age-based expiry.
+}
+
+pub struct HistoryMetadataPage {
+    // The caller owns the returned vector.
+    pub records: Vec[HistoryMetadata],
+    // The last returned ID when more records remain. None marks the end.
+    pub next_after: Option[HistoryRecordId],
+}
+
+pub struct EncryptedHistoryBody {
+    pub algorithm: String,
+    pub key_id: String,
+    // The algorithm defines the framing for nonce and authentication data.
+    pub envelope: Bytes,
+}
+
+pub enum StoredHistoryBody {
+    Plain(Bytes),
+    Encrypted(EncryptedHistoryBody),
+}
+
+pub enum HistoryError {
+    StorageUnavailable,
+    InvalidRecord,
+    EncryptionFailed,
+}
+
+// Callbacks borrow input buffers for the duration of the call. The caller owns
+// returned buffers. When encryption is configured, a seal error drops the body.
+pub struct HistoryEncryptionHooks {
+    pub context: usize,
+    pub seal: fn(usize, HistoryRecordId, Bytes) -> Result[EncryptedHistoryBody, HistoryError],
+    pub open: fn(usize, HistoryRecordId, EncryptedHistoryBody) -> Result[Bytes, HistoryError],
+}
+
+// The worker serializes policy changes and storage operations for each host.
+// Recheck policy and expiry before writing queued work. Discard pending writes
+// for the host when applying a pause or deletion, before acknowledging it.
+pub struct HistoryStorageHooks {
+    pub context: usize,
+    // A host without a saved policy resolves to HostHistoryPolicy {}.
+    pub load_policy: fn(usize, HostId) -> Result[HostHistoryPolicy, HistoryError],
+    // Persists the host's explicit tier selection, pause state and retention.
+    pub save_policy: fn(usize, HostId, HostHistoryPolicy) -> Result[void, HistoryError],
+    // Atomically reserve and persist a generation greater than any previously
+    // reserved or stored for this host. Preserve that high-water mark across
+    // restarts, purges, deletion and index rebuilds. Fail on exhaustion.
+    // History writers must reserve once per session incarnation and use the
+    // result for every record ID, including retries. Defer history writes
+    // until reservation succeeds and keep the foreground session running.
+    pub reserve_generation: fn(usize, HostId) -> Result[u64, HistoryError],
+    // Publish metadata, optional body and index consistently under one ID.
+    // Retries for that ID must not duplicate records. Inputs are borrowed.
+    pub append: fn(usize, HistoryMetadata, Option[StoredHistoryBody]) -> Result[void, HistoryError],
+    pub read_metadata: fn(usize, HistoryRecordId) -> Result[Option[HistoryMetadata], HistoryError],
+    // Page through retained metadata for the host, including after restart.
+    // Pass None for the first page or the prior page's next_after to continue.
+    // Return up to the positive limit in ascending (generation, session_id, seq)
+    // order, strictly after the cursor even if its record has been removed.
+    // A cursor from another host or a zero limit is invalid. Bodies are excluded.
+    pub list_metadata: fn(usize, HostId, Option[HistoryRecordId], u32) -> Result[HistoryMetadataPage, HistoryError],
+    // The caller owns the returned body buffer, when present.
+    pub read_body: fn(usize, HistoryRecordId) -> Result[Option[StoredHistoryBody], HistoryError],
+    // Applies to metadata, bodies and indexes for timestamps before the cutoff.
+    pub purge_before: fn(usize, HostId, u64) -> Result[void, HistoryError],
+    // Removes all history and index entries for the host, retaining its policy
+    // and generation high-water mark.
+    pub delete_host: fn(usize, HostId) -> Result[void, HistoryError],
+    // Derives a fresh index from retained records for this host.
+    pub rebuild_index: fn(usize, HostId) -> Result[void, HistoryError],
+}

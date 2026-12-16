@@ -1,0 +1,1088 @@
+//! TERMINA-54 archive regression suite. Run with `kova test tests/history/test_archive_index_replay.kova`.
+
+package tests.history.test_archive_index_replay
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.fs.{OsFs}
+import std.fs.capability.{FileKind, OpenOptions, ReadDir}
+import std.io.{eprintln}
+import std.mem.{ArenaMgr}
+import std.os.{env_get}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Instant}
+extern "C" fn kova_pty_pal_free(ptr: usize) -> void
+import x.terminal.core.vt_engine.{vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast}
+import x.terminal.history.archive_index_replay.{
+    ArchiveAdmission, ArchiveChunkHeader, ArchiveError, ArchiveFilter, ArchiveIndexPage,
+    ArchiveLimits, ArchiveProducer, ArchiveRecord, ArchiveReplayRequest, ArchiveReplayResize,
+    ArchiveTimeRange, ArchiveWorker,
+}
+import x.terminal.history.contract.{
+    EncryptedHistoryBody, HistoryEncryptionHooks, HistoryError, HistoryMetadata, HistoryPrivacyTier,
+    HistoryRecordId, HistoryRecordKind, HistoryStorageHooks, HostHistoryPolicy, StoredHistoryBody,
+}
+import x.terminal.session.session.{Transport, session_attach, session_detach, session_flush_vt_replies}
+import x.terminal.ssh.history_policy.{HistoryEventOrigin}
+import x.terminal.ssh.ssh_history_storage.{SshHistoryStorage}
+
+const HOST: u64 = 541
+const OTHER: u64 = 542
+const NOW: u64 = 20_000
+const FILE_LIMIT: i64 = 8 * 1024 * 1024
+
+extern "C" fn keel_rt_audit_oom_arm(after: i64)
+extern "C" fn keel_rt_audit_oom_disarm()
+extern "C" fn keel_rt_audit_oom_hits() -> i64
+extern "C" fn system(command: String) -> i32
+@cfg(target_os: "linux")
+extern "C" fn setenv(name: String, value: String, replace: i32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn unsetenv(name: String) -> i32
+@cfg(target_os: "macos")
+extern "C" fn setenv(name: String, value: String, replace: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn unsetenv(name: String) -> i32
+
+fn storage_error() -> ArchiveError { return ArchiveError.History(HistoryError.StorageUnavailable) }
+
+fn limits() -> ArchiveLimits {
+    return ArchiveLimits {
+        max_queued_records: 256, max_queued_bytes: 256 * 1024,
+        max_chunk_bytes: 64 * 1024, slow_write_ms: 10_000,
+    }
+}
+
+fn id(host: u64, generation: u64, session: u64, seq: u64) -> HistoryRecordId {
+    return HistoryRecordId { host_id: host, generation: generation, session_id: session, seq: seq }
+}
+
+fn assert_id(actual: HistoryRecordId, expected: HistoryRecordId) {
+    assert_eq(actual.host_id, expected.host_id)
+    assert_eq(actual.generation, expected.generation)
+    assert_eq(actual.session_id, expected.session_id)
+    assert_eq(actual.seq, expected.seq)
+}
+
+fn entry(page: ArchiveIndexPage, index: i64) -> HistoryMetadata {
+    match page.entries.index_get(index) {
+        .Record(found) => { return found.metadata },
+        .Gap(_) => { assert(false); return HistoryMetadata { id: id(0, 0, 0, 0), kind: .Output, timestamp_ms: 0 } },
+    }
+}
+
+fn enqueue(producer: ArchiveProducer, key: HistoryRecordId, kind: HistoryRecordKind, body: Bytes,
+    exit_code: Option[i32],
+) -> Result[ArchiveAdmission, ArchiveError] {
+    return producer.try_enqueue(HistoryEventOrigin.Session, ArchiveRecord {
+        metadata: HistoryMetadata { id: key, kind: kind, timestamp_ms: key.seq },
+        project: Some("build"), exit_code: exit_code, body: Some(body),
+    })
+}
+
+fn queue_text(producer: ArchiveProducer, key: HistoryRecordId, kind: HistoryRecordKind, text: String,
+    exit_code: Option[i32],
+) -> Result[void, ArchiveError] {
+    let body = Bytes.from_str(text) catch { return Err(storage_error()) }
+    defer body.destroy()
+    assert(enqueue(producer, key, kind, body, exit_code)? == .Queued)
+    return Ok(void)
+}
+
+fn reserve(hooks: HistoryStorageHooks, host: u64) -> Result[u64, ArchiveError] {
+    let generation = hooks.reserve_generation(hooks.context, host) catch err { return Err(ArchiveError.History(err)) }
+    return Ok(generation)
+}
+
+@io
+fn open_fs() -> Result[OsFs, ArchiveError] {
+    let fs = OsFs.open(".") catch { return Err(storage_error()) }
+    return Ok(fs)
+}
+
+@io
+fn temp_dir(fs: OsFs) -> Result[String, ArchiveError] {
+    let dir = fs.temp_dir() catch { return Err(storage_error()) }
+    return Ok(dir)
+}
+
+@io
+fn open_store(dir: String) -> Result[SshHistoryStorage, ArchiveError] {
+    let store = SshHistoryStorage.open(dir) catch err { return Err(ArchiveError.History(err)) }
+    return Ok(move store)
+}
+
+@io
+fn close_worker(move owned: ArchiveWorker) {
+    let mut worker = move owned
+    worker.close(NOW) catch {}
+    let ArchiveWorker { .. } = move worker
+}
+
+@io
+fn read_dir(fs: OsFs, path: String) -> Result[ReadDir, ArchiveError] {
+    let handle = fs.open_file(path, OpenOptions.read_only()) catch { return Err(storage_error()) }
+    defer handle.destroy()
+    let contents = handle.readdir(2147483647) catch { return Err(storage_error()) }
+    return Ok(move contents)
+}
+
+@io
+fn clean_tree(fs: OsFs, path: String) {
+    if fs.is_dir(path) {
+        let mut contents = read_dir(fs, path) catch { return }
+        defer contents.destroy()
+        while let Some(child) = contents.next() catch { return } {
+            clean_tree(fs, path + "/" + child.name)
+        }
+    }
+    fs.remove(path) catch {}
+}
+
+struct FileImage {
+    path: String,
+    contents: Option[Bytes], // None represents a directory.
+}
+
+@io
+fn capture_tree(fs: OsFs, root: String, relative: String, images: Vec[FileImage]) -> Result[void, ArchiveError] {
+    let mut contents = read_dir(fs, root + relative)?
+    defer contents.destroy()
+    while let Some(child) = contents.next() catch { return Err(storage_error()) } {
+        let path = relative + "/" + child.name
+        if child.kind == FileKind.Directory {
+            images.push(FileImage { path: path, contents: None })
+            capture_tree(fs, root, path, images)?
+        } else {
+            assert(child.kind == FileKind.File)
+            let bytes = fs.read_bytes(root + path, FILE_LIMIT) catch { return Err(storage_error()) }
+            images.push(FileImage { path: path, contents: Some(bytes) })
+        }
+    }
+    return Ok(void)
+}
+
+fn release_images(images: Vec[FileImage]) {
+    for index in 0..images.len() {
+        if let Some(bytes) = images.index_get(index).contents { bytes.destroy() }
+    }
+    images.destroy()
+}
+
+fn image_at(images: Vec[FileImage], path: String) -> Option[Bytes] {
+    for index in 0..images.len() {
+        let candidate = images.index_get(index)
+        if candidate.path == path { return candidate.contents }
+    }
+    return None
+}
+
+@io
+fn assert_tree_unchanged(fs: OsFs, root: String, before: Vec[FileImage]) -> Result[void, ArchiveError] {
+    let after = Vec[FileImage].new()
+    defer release_images(after)
+    capture_tree(fs, root, "", after)?
+    assert_eq(after.len(), before.len())
+    for index in 0..before.len() {
+        let file = before.index_get(index)
+        if let Some(old) = file.contents {
+            let current = image_at(after, file.path) ?? { assert(false); return Err(storage_error()) }
+            assert(old.eq(current))
+        } else {
+            assert(fs.is_dir(root + file.path))
+        }
+    }
+    return Ok(void)
+}
+
+@io
+fn truncate_last_chunk(fs: OsFs, root: String, before: Vec[FileImage], header: ArchiveChunkHeader)
+    -> Result[void, ArchiveError] {
+    let after = Vec[FileImage].new()
+    defer release_images(after)
+    capture_tree(fs, root, "", after)?
+    let mut found: Option[FileImage] = None
+    let encoded = builtin.lossy_to[i64](header.encoded_bytes)
+    assert(encoded > 1)
+    for index in 0..after.len() {
+        let file = after.index_get(index)
+        let Some(bytes) = file.contents else { continue }
+        let previous = image_at(before, file.path)
+        let previous_len = if let Some(old) = previous { old.len() } else { 0 }
+        if bytes.len() - previous_len != encoded { continue }
+        if let Some(old) = previous {
+            let prefix = bytes.slice(0, previous_len) catch { return Err(storage_error()) }
+            defer prefix.destroy()
+            if !prefix.eq(old) { continue }
+        }
+        assert_msg(found.is_none(), "More than one archive file grew by the committed chunk length")
+        found = Some(file)
+    }
+    // Use the actual committed length reported by flush. This works for both a
+    // new chunk file and an append to a file containing earlier chunks.
+    let file = found ?? {
+        assert_msg(false, "No archive file grew by the committed chunk length")
+        return Err(storage_error())
+    }
+    let bytes = file.contents ?? { return Err(storage_error()) }
+    let truncated = bytes.slice(0, bytes.len() - 1) catch { return Err(storage_error()) }
+    defer truncated.destroy()
+    fs.write_bytes_atomic(root + file.path, truncated) catch { return Err(storage_error()) }
+    return Ok(void)
+}
+
+@io
+@test("Archive excludes a torn final chunk and retains the preceding commit")
+fn test_torn_write() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    let dir = temp_dir(fs)?
+    defer clean_tree(fs, dir)
+    let archive = dir + "/archive"
+    fs.mkdir_all(archive) catch { return Err(storage_error()) }
+    let before = Vec[FileImage].new()
+    defer release_images(before)
+    let mut generation: u64 = 0
+    {
+        let store = open_store(dir)?
+        defer store.close()
+        let hooks = store.hooks()
+        let mut writer = ArchiveWorker.open(archive, HOST, hooks, None, limits(), NOW)?
+        defer close_worker(move writer)
+        writer.set_policy(HostHistoryPolicy { tier: .Replay }, NOW)?
+        generation = reserve(hooks, HOST)?
+        let producer = writer.producer()?
+        queue_text(producer, id(HOST, generation, 1, 1), .Output, "first commit", None)?
+        assert((writer.flush(NOW)?).is_some())
+        capture_tree(fs, archive, "", before)?
+        queue_text(producer, id(HOST, generation, 1, 2), .Output, "torn commit", None)?
+        let last = writer.flush(NOW)? ?? { assert(false); return Err(storage_error()) }
+        assert_id(last.range.first, id(HOST, generation, 1, 2))
+        assert_id(last.range.last, last.range.first)
+        writer.close(NOW)?
+        truncate_last_chunk(fs, archive, before, last)?
+    }
+    let store = open_store(dir)?
+    defer store.close()
+    let mut recovered = ArchiveWorker.open(archive, HOST, store.hooks(), None, limits(), NOW)?
+    defer close_worker(move recovered)
+    let token = recovered.begin_query(ArchiveFilter { host_id: HOST })?
+    let page = recovered.query_index(token, None, 10, NOW)?
+    defer page.entries.destroy()
+    assert_eq(page.entries.len(), 1)
+    assert_id(entry(page, 0).id, id(HOST, generation, 1, 1))
+    assert(page.next_after.is_none())
+    return Ok(void)
+}
+
+@io
+@test("Archive rebuilds filtered search from committed chunks alone")
+fn test_missing_index() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    let dir = temp_dir(fs)?
+    defer clean_tree(fs, dir)
+    let mut generation: u64 = 0
+    {
+        let store = open_store(dir)?
+        defer store.close()
+        let hooks = store.hooks()
+        let mut worker = ArchiveWorker.open(dir, HOST, hooks, None, limits(), NOW)?
+        defer close_worker(move worker)
+        worker.set_policy(HostHistoryPolicy { tier: .FullOutput }, NOW)?
+        generation = reserve(hooks, HOST)?
+        queue_text(worker.producer()?, id(HOST, generation, 3, 1), .Command, "make test", Some(7))?
+        worker.close(NOW)?
+    }
+    // Reopen a fresh root containing only the committed archive chunk.
+    let rebuilt = dir + "/rebuilt"
+    let host = "/archive-v1-541"
+    let chunk = host + "/chunk-" + fmt_u64(generation) + "-3-1"
+    fs.mkdir_all(rebuilt + host) catch { return Err(storage_error()) }
+    fs.copy(dir + chunk, rebuilt + chunk, FILE_LIMIT) catch { return Err(storage_error()) }
+    let store = open_store(dir)?
+    defer store.close()
+    let mut worker = ArchiveWorker.open(rebuilt, HOST, store.hooks(), None, limits(), NOW)?
+    defer close_worker(move worker)
+    for pass in 0..2 {
+        if pass == 1 { worker.rebuild_index(NOW)? }
+        let token = worker.begin_query(ArchiveFilter {
+            host_id: HOST, text: Some("make"), project: Some("build"), exit_code: Some(7),
+        })?
+        let page = worker.query_index(token, None, 10, NOW)?
+        defer page.entries.destroy()
+        assert_eq(page.entries.len(), 1)
+        let item = entry(page, 0)
+        assert_id(item.id, id(HOST, generation, 3, 1))
+        assert(item.kind == .Command)
+        assert_eq(item.timestamp_ms, 1)
+        assert(page.next_after.is_none())
+    }
+    return Ok(void)
+}
+
+@io
+@test("Archive restarts preserve pagination order and durable deletion")
+fn test_restart() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    let dir = temp_dir(fs)?
+    defer clean_tree(fs, dir)
+    let mut first: u64 = 0
+    let mut second: u64 = 0
+    for restart in 0..5 {
+        let store = open_store(dir)?
+        defer store.close()
+        let hooks = store.hooks()
+        let mut worker = ArchiveWorker.open(dir, HOST, hooks, None, limits(), NOW)?
+        defer close_worker(move worker)
+        if restart == 0 {
+            worker.set_policy(HostHistoryPolicy { tier: .Replay }, NOW)?
+            first = reserve(hooks, HOST)?
+            second = reserve(hooks, HOST)?
+            let producer = worker.producer()?
+            queue_text(producer, id(HOST, first, 2, 1), .Output, "first generation", None)?
+            assert((worker.flush(NOW)?).is_some())
+            queue_text(producer, id(HOST, second, 1, 1), .Output, "second generation", None)?
+        } else {
+            let token = worker.begin_query(ArchiveFilter { host_id: HOST })?
+            let page = worker.query_index(token, None, 1, NOW)?
+            defer page.entries.destroy()
+            if restart >= 3 {
+                assert_eq(page.entries.len(), 0)
+                assert(reserve(hooks, HOST)? > second)
+            } else {
+                assert_eq(page.entries.len(), 1)
+                assert_id(entry(page, 0).id, id(HOST, first, 2, 1))
+                let cursor = page.next_after ?? { assert(false); return Err(ArchiveError.InvalidRequest) }
+                assert_id(cursor, entry(page, 0).id)
+                let next = worker.query_index(token, Some(cursor), 1, NOW)?
+                defer next.entries.destroy()
+                assert_eq(next.entries.len(), 1)
+                assert_id(entry(next, 0).id, id(HOST, second, 1, 1))
+                assert(next.next_after.is_none())
+                if restart == 2 { worker.delete_history()? }
+            }
+        }
+        worker.close(NOW)?
+    }
+    return Ok(void)
+}
+
+fn replay_request(key: HistoryRecordId) -> ArchiveReplayRequest {
+    return ArchiveReplayRequest { through: key, initial_cols: 8, initial_rows: 4 }
+}
+
+@io
+@test("Archive deletion fences a producer that runs while the deletion hook is active")
+fn test_concurrent_delete() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    let dir = temp_dir(fs)?
+    defer clean_tree(fs, dir)
+    let store = open_store(dir)?
+    defer store.close()
+    let start = Channel[bool].new(1)
+    defer start.destroy()
+    let done = Channel[bool].new(1)
+    defer done.destroy()
+    let observed = Channel[bool].new(1)
+    defer observed.destroy()
+    let mut hooks = store.hooks()
+    let delete_host = hooks.delete_host
+    hooks.delete_host = move |ctx: usize, host: u64| -> Result[void, HistoryError] {
+        start.send(true) catch { return Err(HistoryError.StorageUnavailable) }
+        let rejected = done.recv() catch { return Err(HistoryError.StorageUnavailable) }
+        assert(rejected)
+        observed.send(true) catch { return Err(HistoryError.StorageUnavailable) }
+        return delete_host(ctx, host)
+    }
+    let mut worker = ArchiveWorker.open(dir, HOST, hooks, None, limits(), NOW)?
+    defer close_worker(move worker)
+    worker.set_policy(HostHistoryPolicy { tier: .Replay }, NOW)?
+    let generation = reserve(hooks, HOST)?
+    let key = id(HOST, generation, 1, 1)
+    let producer = worker.producer()?
+    queue_text(producer, key, .Output, "retained until delete", None)?
+    assert((worker.flush(NOW)?).is_some())
+    let token = worker.begin_query(ArchiveFilter { host_id: HOST })?
+    let published = worker.query_index(token, None, 1, NOW)?
+    defer published.entries.destroy()
+    let request = replay_request(key)
+    let snapshot = worker.replay(request, NOW)?
+    defer snapshot.release()
+    queue_text(producer, id(HOST, generation, 1, 2), .Output, "pending at delete", None)?
+
+    // The worker stays serialized. Its active query and the caller's page and
+    // replay snapshot span deletion, while the session producer runs in parallel.
+    let body = Bytes.from_str("arrived during delete") catch { return Err(storage_error()) }
+    defer body.destroy()
+    let tasks = TaskMgr.new(1)
+    defer tasks.destroy()
+    defer start.close()
+    tasks.spawn(move || {
+        start.recv() catch { return }
+        let rejected = enqueue(producer, id(HOST, generation, 1, 3), .Output, body, None).is_err()
+        done.send(rejected) catch {}
+    }) catch { return Err(storage_error()) }
+    worker.delete_history()?
+    start.close()
+    assert(tasks.join(monotonic_now_ns() + 5_000_000_000))
+    assert(observed.try_recv() == Some(true))
+    assert((worker.flush(NOW)?).is_none())
+    match worker.query_index(token, None, 10, NOW) {
+        Err(ArchiveError.Cancelled) => {},
+        Ok(page) => { page.entries.destroy(); assert(false) },
+        Err(_) => assert(false),
+    }
+    let replay_after = worker.replay(request, NOW)
+    match move replay_after {
+        Err(ArchiveError.ReplayUnavailable) => {},
+        Ok(move again) => { again.release(); assert(false) },
+        Err(_) => assert(false),
+    }
+    assert_id(entry(published, 0).id, key)
+    assert_eq(snapshot.cell_text_at(0, 0)?, "r")
+    let fresh = worker.begin_query(ArchiveFilter { host_id: HOST })?
+    let empty = worker.query_index(fresh, None, 10, NOW)?
+    defer empty.entries.destroy()
+    assert_eq(empty.entries.len(), 0)
+    return Ok(void)
+}
+
+@io
+@test("Archive resumes admission and keeps deleted entries hidden during cleanup retries")
+fn test_delete_failure() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    let dir = temp_dir(fs)?
+    defer clean_tree(fs, dir)
+    let store = open_store(dir)?
+    defer store.close()
+    let fail = Channel[bool].new(1)
+    defer fail.destroy()
+    fail.send(true) catch { return Err(storage_error()) }
+    let delete_calls = Vec[bool].new()
+    defer delete_calls.destroy()
+    let mut hooks = store.hooks()
+    let delete_host = hooks.delete_host
+    hooks.delete_host = move |ctx: usize, host: u64| -> Result[void, HistoryError] {
+        let should_fail = fail.try_recv().is_some()
+        delete_calls.push(should_fail)
+        if should_fail { return Err(HistoryError.StorageUnavailable) }
+        return delete_host(ctx, host)
+    }
+    let mut worker = ArchiveWorker.open(dir, HOST, hooks, None, limits(), NOW)?
+    defer close_worker(move worker)
+    worker.set_policy(HostHistoryPolicy { tier: .Replay }, NOW)?
+    let generation = reserve(hooks, HOST)?
+    let key = id(HOST, generation, 1, 1)
+    let metadata = HistoryMetadata { id: key, kind: .Output, timestamp_ms: 1 }
+    hooks.append(hooks.context, metadata, None) catch { return Err(storage_error()) }
+    let stale = worker.producer()?
+    queue_text(stale, key, .Output, "retained after hook failure", None)?
+    assert((worker.flush(NOW)?).is_some())
+    let filter = ArchiveFilter { host_id: HOST }
+    let cancelled = worker.begin_query(filter)?
+    assert(worker.delete_history().is_err())
+    match worker.query_index(cancelled, None, 10, NOW) {
+        Err(ArchiveError.Cancelled) => {},
+        Ok(page) => { page.entries.destroy(); assert(false) },
+        Err(_) => assert(false),
+    }
+    let token = worker.begin_query(filter)?
+    let retained = worker.query_index(token, None, 10, NOW)?
+    defer retained.entries.destroy()
+    assert_eq(retained.entries.len(), 1)
+    assert_id(entry(retained, 0).id, key)
+    assert((hooks.read_metadata(hooks.context, key) catch { return Err(storage_error()) }).is_some())
+    let body = Bytes.from_str("fresh output") catch { return Err(storage_error()) }
+    defer body.destroy()
+    let second = id(HOST, generation, 1, 2)
+    assert(enqueue(stale, second, .Output, body, None).is_err())
+    assert(enqueue(worker.producer()?, second, .Output, body, None)? == .Queued)
+    assert((worker.flush(NOW)?).is_some())
+
+    // Replace the latest committed chunk with a path the filesystem cannot
+    // unlink, leaving its entry in the live index at the time of deletion.
+    let host_path = dir + "/archive-v1-" + fmt_u64(HOST)
+    let obstacle = host_path + "/chunk-" + fmt_u64(generation) + "-1-2"
+    fs.remove(obstacle) catch { return Err(storage_error()) }
+    fs.mkdir_all(obstacle + "/child") catch { return Err(storage_error()) }
+    assert(worker.delete_history().is_err())
+    assert_eq(delete_calls.len(), 2)
+    assert((hooks.read_metadata(hooks.context, key) catch { return Err(storage_error()) }).is_none())
+    let after_remove = worker.begin_query(filter)?
+    for pass in 0..2 {
+        if pass == 1 { worker.rebuild_index(NOW)? }
+        let empty = worker.query_index(after_remove, None, 10, NOW)?
+        defer empty.entries.destroy()
+        assert_msg(empty.entries.len() == 0, "Failed chunk removal exposed deleted archive entries")
+    }
+    let deleted = worker.replay(replay_request(second), NOW)
+    match move deleted {
+        Err(ArchiveError.ReplayUnavailable) => {},
+        Ok(move snapshot) => { snapshot.release(); assert(false) },
+        Err(_) => assert(false),
+    }
+    let third = id(HOST, generation, 1, 3)
+    assert(enqueue(worker.producer()?, third, .Output, body, None)? == .Queued)
+    assert_msg(worker.flush(NOW).is_err(), "Flush wrote a new chunk before finishing deletion")
+    assert_eq(delete_calls.len(), 2)
+    clean_tree(fs, obstacle)
+    assert((worker.flush(NOW)?).is_some())
+    assert_eq(delete_calls.len(), 2)
+    worker.close(NOW)?
+    let mut reopened = ArchiveWorker.open(dir, HOST, hooks, None, limits(), NOW)?
+    defer close_worker(move reopened)
+    let after_reopen = reopened.begin_query(filter)?
+    let rebuilt = reopened.query_index(after_reopen, None, 10, NOW)?
+    defer rebuilt.entries.destroy()
+    assert_eq(rebuilt.entries.len(), 1)
+    assert_id(entry(rebuilt, 0).id, third)
+    return Ok(void)
+}
+
+@io
+@test("Archive keeps admission fenced and retains replay when deletion abort cannot unlink its marker")
+fn test_delete_abort_marker_failure() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    let dir = temp_dir(fs)?
+    defer clean_tree(fs, dir)
+    let store = open_store(dir)?
+    defer store.close()
+    let marker = dir + "/archive-v1-" + fmt_u64(HOST) + ".delete"
+    let fail = Channel[bool].new(1)
+    defer fail.destroy()
+    let mut hooks = store.hooks()
+    let delete_host = hooks.delete_host
+    hooks.delete_host = move |ctx: usize, host: u64| -> Result[void, HistoryError] {
+        if fail.try_recv().is_some() {
+            fs.remove(marker) catch { return Err(.InvalidRecord) }
+            fs.mkdir_all(marker + "/child") catch { return Err(.InvalidRecord) }
+            return Err(.StorageUnavailable)
+        }
+        return delete_host(ctx, host)
+    }
+    let mut worker = ArchiveWorker.open(dir, HOST, hooks, None, limits(), NOW)?
+    defer close_worker(move worker)
+    worker.set_policy(HostHistoryPolicy { tier: .Replay }, NOW)?
+    let generation = reserve(hooks, HOST)?
+    let key = id(HOST, generation, 1, 1)
+    let metadata = HistoryMetadata { id: key, kind: .Output, timestamp_ms: 1 }
+    hooks.append(hooks.context, metadata, None) catch { return Err(storage_error()) }
+    queue_text(worker.producer()?, key, .Output, "retained", None)?
+    assert((worker.flush(NOW)?).is_some())
+
+    fail.send(true) catch { return Err(storage_error()) }
+    match worker.delete_history() {
+        Err(ArchiveError.History(HistoryError.StorageUnavailable)) => {},
+        _ => assert(false),
+    }
+    assert(fs.exists(marker + "/child"))
+    let next = id(HOST, generation, 1, 2)
+    let body = Bytes.from_str("fresh") catch { return Err(storage_error()) }
+    defer body.destroy()
+    for attempt in 0..2 {
+        if attempt == 1 { assert(worker.flush(NOW).is_err()) }
+        let blocked = worker.producer()?
+        assert_msg(enqueue(blocked, next, .Output, body, None).is_err(),
+            "Admission reopened while the pending marker could still trigger deletion")
+        assert_msg(worker.begin_query(ArchiveFilter { host_id: HOST }).is_err(),
+            "Query admission reopened before the deletion marker was resolved")
+        assert((hooks.read_metadata(hooks.context, key) catch { return Err(storage_error()) }).is_some())
+        let retained = worker.replay(replay_request(key), NOW)?
+        defer retained.release()
+        assert_eq(retained.cell_text_at(0, 0)?, "r")
+    }
+
+    clean_tree(fs, marker)
+    assert((worker.flush(NOW)?).is_none())
+    assert(!fs.exists(marker))
+    assert((hooks.read_metadata(hooks.context, key) catch { return Err(storage_error()) }).is_none())
+    assert(enqueue(worker.producer()?, next, .Output, body, None)? == .Queued)
+    assert((worker.flush(NOW)?).is_some())
+    let token = worker.begin_query(ArchiveFilter { host_id: HOST })?
+    let page = worker.query_index(token, None, 10, NOW)?
+    defer page.entries.destroy()
+    assert_eq(page.entries.len(), 1)
+    assert_id(entry(page, 0).id, next)
+    return Ok(void)
+}
+
+@io
+@test("Archive fences pending deletion on restart and resumes admission after recovery")
+fn test_restart_delete() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    for phase in 0..2 {
+        let dir = temp_dir(fs)?
+        defer clean_tree(fs, dir)
+        let store = open_store(dir)?
+        defer store.close()
+        let hooks = store.hooks()
+        let mut worker = ArchiveWorker.open(dir, HOST, hooks, None, limits(), NOW)?
+        defer close_worker(move worker)
+        worker.set_policy(HostHistoryPolicy { tier: .Replay }, NOW)?
+        let generation = reserve(hooks, HOST)?
+        let key = id(HOST, generation, 1, 1)
+        queue_text(worker.producer()?, key, .Output, "interrupted deletion", None)?
+        worker.close(NOW)?
+
+        // Simulate a stop before or after the hook-completion marker is
+        // published, while the archive still contains the old chunk.
+        let marker = dir + "/archive-v1-" + fmt_u64(HOST) + ".delete"
+        let metadata = HistoryMetadata { id: key, kind: .Output, timestamp_ms: 1 }
+        hooks.append(hooks.context, metadata, None) catch { return Err(storage_error()) }
+        fs.write_atomic(marker, if phase == 0 { "pending" } else { "committed" }) catch { return Err(storage_error()) }
+        let mut recovered = ArchiveWorker.open(dir, HOST, hooks, None, limits(), NOW)?
+        defer close_worker(move recovered)
+        let next = id(HOST, generation, 1, 2)
+        let producer = recovered.producer()?
+        let filter = ArchiveFilter { host_id: HOST }
+        if phase == 0 {
+            let body = Bytes.from_str("new output") catch { return Err(storage_error()) }
+            defer body.destroy()
+            assert_msg(enqueue(producer, next, .Output, body, None).is_err(),
+                "Restart admitted output before finishing the pending deletion")
+            assert(recovered.begin_query(filter).is_err())
+        } else {
+            let token = recovered.begin_query(filter)?
+            let page = recovered.query_index(token, None, 10, NOW)?
+            defer page.entries.destroy()
+            assert_msg(page.entries.len() == 0, "Restart rebuilt chunks covered by a deletion marker")
+        }
+        assert((recovered.flush(NOW)?).is_none())
+        assert(!fs.exists(marker))
+        assert(!fs.exists(dir + "/archive-v1-" + fmt_u64(HOST)))
+        let saved = hooks.read_metadata(hooks.context, key) catch { return Err(storage_error()) }
+        assert(saved.is_some() == (phase == 1))
+        queue_text(producer, next, .Output, "new output", None)?
+        let header = recovered.flush(NOW)? ?? { return Err(storage_error()) }
+        assert_id(header.range.first, next)
+    }
+    return Ok(void)
+}
+
+@io
+@test("Archive reports index allocation failure and retries the earlier record in order")
+fn test_index_insert_failure() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    let dir = temp_dir(fs)?
+    defer clean_tree(fs, dir)
+    let store = open_store(dir)?
+    defer store.close()
+    let fail = Channel[bool].new(1)
+    defer fail.destroy()
+    let encryption = HistoryEncryptionHooks {
+        context: 0,
+        seal: move |ctx: usize, key: HistoryRecordId, body: Bytes| -> Result[EncryptedHistoryBody, HistoryError] {
+            let envelope = Bytes.from_str("sealed") catch { return Err(HistoryError.StorageUnavailable) }
+            // The short envelope fits the allocated chunk buffer. The replay
+            // frame needs no text snapshot, so the next allocation grows the index.
+            if fail.try_recv().is_some() { unsafe { keel_rt_audit_oom_arm(0) } }
+            return Ok(EncryptedHistoryBody { algorithm: "test", key_id: "key", envelope: envelope })
+        },
+        open: |ctx: usize, key: HistoryRecordId, sealed: EncryptedHistoryBody| -> Result[Bytes, HistoryError] {
+            return Err(HistoryError.StorageUnavailable)
+        },
+    }
+    let hooks = store.hooks()
+    let mut worker = ArchiveWorker.open(dir, HOST, hooks, Some(encryption), limits(), NOW)?
+    defer close_worker(move worker)
+    worker.set_policy(HostHistoryPolicy { tier: .Replay }, NOW)?
+    let generation = reserve(hooks, HOST)?
+    let producer = worker.producer()?
+    for seq in 2..10 {
+        let key = id(HOST, generation, 1, builtin.lossy_to[u64](seq))
+        assert(producer.try_enqueue(HistoryEventOrigin.Session, ArchiveRecord {
+            metadata: HistoryMetadata { id: key, kind: .Command, timestamp_ms: key.seq },
+        })? == .Queued)
+        assert((worker.flush(NOW)?).is_some())
+    }
+    let earlier = id(HOST, generation, 1, 1)
+    queue_text(producer, earlier, .ReplayFrame, "long enough for the test encryption envelope", None)?
+    fail.send(true) catch { return Err(storage_error()) }
+    let failed = worker.flush(NOW)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert(failed.is_err())
+    let chunk = dir + "/archive-v1-" + fmt_u64(HOST) + "/chunk-" + fmt_u64(generation) + "-1-1"
+    assert(!fs.exists(chunk))
+    let header = worker.flush(NOW)? ?? { return Err(storage_error()) }
+    assert_id(header.range.first, earlier)
+    assert(fs.is_file(chunk))
+    assert((worker.flush(NOW)?).is_none())
+    let token = worker.begin_query(ArchiveFilter { host_id: HOST })?
+    let page = worker.query_index(token, None, 10, NOW)?
+    defer page.entries.destroy()
+    assert_eq(page.entries.len(), 9)
+    assert_id(entry(page, 0).id, earlier)
+    return Ok(void)
+}
+
+@io
+@test("Archive isolates query, replay and deletion for identical IDs on different hosts")
+fn test_host_isolation() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    let dir = temp_dir(fs)?
+    defer clean_tree(fs, dir)
+    let store = open_store(dir)?
+    defer store.close()
+    let hooks = store.hooks()
+    let mut a = ArchiveWorker.open(dir, HOST, hooks, None, limits(), NOW)?
+    defer close_worker(move a)
+    let mut b = ArchiveWorker.open(dir, OTHER, hooks, None, limits(), NOW)?
+    defer close_worker(move b)
+    a.set_policy(HostHistoryPolicy { tier: .Replay }, NOW)?
+    b.set_policy(HostHistoryPolicy { tier: .Replay }, NOW)?
+    let ga = reserve(hooks, HOST)?
+    let gb = reserve(hooks, OTHER)?
+    assert_eq(ga, gb)
+    let key_a = id(HOST, ga, 1, 1)
+    let key_b = id(OTHER, gb, 1, 1)
+    queue_text(a.producer()?, key_a, .Output, "A-local", None)?
+    queue_text(b.producer()?, key_b, .Output, "B-local", None)?
+    assert((a.flush(NOW)?).is_some())
+    assert((b.flush(NOW)?).is_some())
+    assert(a.begin_query(ArchiveFilter { host_id: OTHER }).is_err())
+    let foreign_text = a.begin_query(ArchiveFilter { host_id: HOST, text: Some("B-local") })?
+    let empty = a.query_index(foreign_text, None, 10, NOW)?
+    defer empty.entries.destroy()
+    assert_eq(empty.entries.len(), 0)
+    let own = a.begin_query(ArchiveFilter { host_id: HOST, text: Some("A-local") })?
+    let local = a.query_index(own, None, 10, NOW)?
+    defer local.entries.destroy()
+    assert_eq(local.entries.len(), 1)
+    assert_id(entry(local, 0).id, key_a)
+    match b.query_index(own, None, 10, NOW) {
+        Ok(page) => { page.entries.destroy(); assert(false) },
+        Err(_) => {},
+    }
+    match a.query_index(own, Some(key_b), 10, NOW) {
+        Ok(page) => { page.entries.destroy(); assert(false) },
+        Err(_) => {},
+    }
+    let foreign_replay = a.replay(replay_request(key_b), NOW)
+    match move foreign_replay {
+        Ok(move snapshot) => { snapshot.release(); assert(false) },
+        Err(_) => {},
+    }
+    let snapshot_a = a.replay(replay_request(key_a), NOW)?
+    defer snapshot_a.release()
+    assert_eq(snapshot_a.cell_text_at(0, 0)?, "A")
+    a.delete_history()?
+    let token = b.begin_query(ArchiveFilter { host_id: OTHER })?
+    let page = b.query_index(token, None, 10, NOW)?
+    defer page.entries.destroy()
+    assert_eq(page.entries.len(), 1)
+    assert_id(entry(page, 0).id, key_b)
+    let snapshot_b = b.replay(replay_request(key_b), NOW)?
+    defer snapshot_b.release()
+    assert_eq(snapshot_b.cell_text_at(0, 0)?, "B")
+    return Ok(void)
+}
+
+fn guard_writes(base: HistoryStorageHooks, read_only: Channel[bool]) -> HistoryStorageHooks {
+    let mut hooks = base
+    hooks.save_policy = move |ctx: usize, host: u64, policy: HostHistoryPolicy| -> Result[void, HistoryError] {
+        assert(read_only.try_recv().is_none())
+        return base.save_policy(ctx, host, policy)
+    }
+    hooks.reserve_generation = move |ctx: usize, host: u64| -> Result[u64, HistoryError] {
+        assert(read_only.try_recv().is_none())
+        return base.reserve_generation(ctx, host)
+    }
+    hooks.append = move |ctx: usize, metadata: HistoryMetadata, body: Option[StoredHistoryBody]| -> Result[void, HistoryError] {
+        assert(read_only.try_recv().is_none())
+        return base.append(ctx, metadata, body)
+    }
+    hooks.purge_before = move |ctx: usize, host: u64, cutoff: u64| -> Result[void, HistoryError] {
+        assert(read_only.try_recv().is_none())
+        return base.purge_before(ctx, host, cutoff)
+    }
+    hooks.delete_host = move |ctx: usize, host: u64| -> Result[void, HistoryError] {
+        assert(read_only.try_recv().is_none())
+        return base.delete_host(ctx, host)
+    }
+    hooks.rebuild_index = move |ctx: usize, host: u64| -> Result[void, HistoryError] {
+        assert(read_only.try_recv().is_none())
+        return base.rebuild_index(ctx, host)
+    }
+    return hooks
+}
+
+@cfg(target_os: "linux")
+@io
+fn set_clipboard_probe_env(name: String, value: Option[String]) -> Option[bool] {
+    let status = if let Some(text) = value { unsafe { setenv(name, text, 1) } } else { unsafe { unsetenv(name) } }
+    return Some(status == 0)
+}
+
+@cfg(target_os: "macos")
+@io
+fn set_clipboard_probe_env(name: String, value: Option[String]) -> Option[bool] {
+    let status = if let Some(text) = value { unsafe { setenv(name, text, 1) } } else { unsafe { unsetenv(name) } }
+    return Some(status == 0)
+}
+
+@cfg(target_os: "windows")
+@io
+fn set_clipboard_probe_env(name: String, value: Option[String]) -> Option[bool] { return None }
+
+@io
+fn observe_replay_clipboard(fs: OsFs, dir: String) -> Result[Option[fn() -> void], ArchiveError] {
+    let path = env_get("PATH")
+    let wayland = env_get("WAYLAND_DISPLAY")
+    let memory = env_get("KOVA_CLIPBOARD_MEMORY_ONLY")
+    let probe = env_get("KOVA_REPLAY_CLIPBOARD_PROBE")
+    // Windows has no command-based clipboard backend.
+    let Some(setup) = set_clipboard_probe_env("KOVA_REPLAY_CLIPBOARD_PROBE", Some(dir)) else { return Ok(None) }
+    if !setup { return Err(storage_error()) }
+    let restore = move || {
+        assert(set_clipboard_probe_env("PATH", path) == Some(true))
+        assert(set_clipboard_probe_env("WAYLAND_DISPLAY", wayland) == Some(true))
+        assert(set_clipboard_probe_env("KOVA_CLIPBOARD_MEMORY_ONLY", memory) == Some(true))
+        assert(set_clipboard_probe_env("KOVA_REPLAY_CLIPBOARD_PROBE", probe) == Some(true))
+    }
+    let mut ready = false
+    defer { if !ready { restore() } }
+    for executable in ["pbpaste", "wl-paste"] {
+        fs.write_atomic(dir + "/" + executable,
+            "#!/bin/sh\nprintf r >> \"$KOVA_REPLAY_CLIPBOARD_PROBE/clipboard-reads\"\n") catch { return Err(storage_error()) }
+    }
+    for executable in ["pbcopy", "wl-copy"] {
+        fs.write_atomic(dir + "/" + executable,
+            "#!/bin/sh\n/bin/cat >/dev/null\nprintf w >> \"$KOVA_REPLAY_CLIPBOARD_PROBE/clipboard-writes\"\n") catch { return Err(storage_error()) }
+    }
+    if set_clipboard_probe_env("PATH", Some(dir)) != Some(true) ||
+        set_clipboard_probe_env("WAYLAND_DISPLAY", Some("archive-replay-test")) != Some(true) ||
+        set_clipboard_probe_env("KOVA_CLIPBOARD_MEMORY_ONLY", None) != Some(true) { return Err(storage_error()) }
+    // Check that both command pairs record calls before observing replay.
+    if unsafe { system("/bin/chmod +x \"$KOVA_REPLAY_CLIPBOARD_PROBE\"/pb* \"$KOVA_REPLAY_CLIPBOARD_PROBE\"/wl-*") } != 0 ||
+        unsafe { system("pbpaste && wl-paste -n && pbcopy </dev/null && wl-copy </dev/null") } != 0 { return Err(storage_error()) }
+    for log in ["clipboard-reads", "clipboard-writes"] {
+        let calls = fs.read_to_string(dir + "/" + log, 3) catch { return Err(storage_error()) }
+        assert_eq(calls, if log == "clipboard-reads" { "rr" } else { "ww" })
+        fs.remove(dir + "/" + log) catch { return Err(storage_error()) }
+    }
+    ready = true
+    return Ok(Some(restore))
+}
+
+@io
+@test("Archive replay renders detached cells and leaves disk unchanged on success and failure")
+fn test_read_only_replay() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    let dir = temp_dir(fs)?
+    defer clean_tree(fs, dir)
+    let probe = temp_dir(fs)?
+    defer clean_tree(fs, probe)
+    let restore = observe_replay_clipboard(fs, probe)?
+    defer { if let Some(end) = restore { end() } }
+    let observe_clipboard = move || {
+        if restore.is_some() {
+            assert_msg(!fs.exists(probe + "/clipboard-reads"), "Replay read from the clipboard")
+            assert_msg(!fs.exists(probe + "/clipboard-writes"), "Replay wrote to the clipboard")
+        }
+    }
+    let store = open_store(dir)?
+    defer store.close()
+    let read_only = Channel[bool].new(1)
+    defer read_only.destroy()
+    let hooks = guard_writes(store.hooks(), read_only)
+    let mut worker = ArchiveWorker.open(dir, HOST, hooks, None, limits(), NOW)?
+    defer close_worker(move worker)
+    defer { let _ = read_only.try_recv() }
+    worker.set_policy(HostHistoryPolicy { tier: .Replay }, NOW)?
+    let generation = reserve(hooks, HOST)?
+    let producer = worker.producer()?
+    let marker = dir + "/executed"
+    queue_text(producer, id(HOST, generation, 1, 1), .Command, "touch '" + marker + "'", None)?
+    let resize = ArchiveReplayResize { cols: 12, rows: 6 }.encode()?
+    defer resize.destroy()
+    assert(enqueue(producer, id(HOST, generation, 1, 2), .ReplayFrame, resize, None)? == .Queued)
+    let dsr = id(HOST, generation, 1, 3)
+    let dsr_output = "X\x1b[6n"
+    queue_text(producer, dsr, .Output, dsr_output, None)?
+    let valid = id(HOST, generation, 1, 4)
+    queue_text(producer, valid, .Output, "\x1b]52;c;?\x07\x1b]52;c;d3JpdGU=\x07", None)?
+    let malformed = id(HOST, generation, 1, 5)
+    queue_text(producer, malformed, .ReplayFrame, "bad frame", None)?
+    while (worker.flush(NOW)?).is_some() {}
+
+    // The live session emits the same DSR through its transport as a control.
+    let writes = Vec[usize].new()
+    defer writes.destroy()
+    let transport = Transport {
+        read_bytes: |h: usize, dst: usize, cap: usize| -> i64 { return 0 },
+        write_bytes: move |h: usize, src: usize, len: usize| -> i64 {
+            writes.push(len)
+            return builtin.lossy_to[i64](len)
+        },
+        resize: |h: usize, cols: u16, rows: u16| -> bool { return true },
+        poll_exit: |h: usize, out: usize| -> bool { return false },
+        close: |h: usize| {},
+    }
+    let live = vt_session_create_obj(12, 6)
+    assert(live != 0)
+    defer vt_session_destroy_obj(live)
+    let actor = session_attach(1, live, 64, 1)
+    assert(actor != 0)
+    defer {
+        let _ = session_detach(actor, 1, transport)
+        kova_pty_pal_free(actor)
+    }
+    let input = Bytes.from_str(dsr_output) catch { return Err(storage_error()) }
+    defer input.destroy()
+    assert(vt_session_feed_fast(live, builtin.addr(input.as_mut_ptr()), builtin.lossy_to[usize](input.len())))
+    assert_eq(session_flush_vt_replies(actor, 1, transport), 6)
+    assert_eq(writes.len(), 1)
+    assert_eq(writes.index_get(0), 6)
+    writes.clear()
+
+    let before = Vec[FileImage].new()
+    defer release_images(before)
+    capture_tree(fs, dir, "", before)?
+    assert(before.len() > 0)
+    read_only.send(true) catch { return Err(storage_error()) }
+    let calls = Vec[bool].new()
+    defer calls.destroy()
+    // Establish the DSR reply and denial count before the clipboard query.
+    // Only OSC 52 can increase that count in the rest of the fixture.
+    let observe_dsr = move |reply_bytes: usize, denied: u32, can_dispatch: bool| {
+        assert_eq(reply_bytes, 6)
+        assert_eq(denied, 0)
+        assert_eq(writes.len(), 0)
+        observe_clipboard()
+        calls.push(can_dispatch)
+    }
+    let dsr_snapshot = worker.replay_detached(replay_request(dsr), NOW, Some(observe_dsr))?
+    dsr_snapshot.release()
+    let observe = move |reply_bytes: usize, denied: u32, can_dispatch: bool| {
+        assert_eq(reply_bytes, 6) // The complete DSR reply remains in the detached VT queue.
+        assert_eq(denied, 2)
+        assert_eq(writes.len(), 0)
+        observe_clipboard()
+        calls.push(can_dispatch)
+    }
+    let snapshot = worker.replay_detached(replay_request(valid), NOW, Some(observe))?
+    defer snapshot.release()
+    assert_id(snapshot.through, valid)
+    assert_eq(snapshot.cols, 12)
+    assert_eq(snapshot.rows, 6)
+    assert_eq(snapshot.cell_text_at(0, 0)?, "X")
+    assert_eq(snapshot.cell_text_at(1, 0)?, " ")
+    assert(!fs.exists(marker))
+    assert_tree_unchanged(fs, dir, before)?
+    let bad_replay = worker.replay_detached(replay_request(malformed), NOW, Some(observe))
+    match move bad_replay {
+        Err(ArchiveError.ReplayUnavailable) => {},
+        Ok(move bad) => { bad.release(); assert(false) },
+        Err(_) => assert(false),
+    }
+    assert(!fs.exists(marker))
+    assert_tree_unchanged(fs, dir, before)?
+    assert_eq(calls.len(), 3)
+    for i in 0..calls.len() { assert(!calls.index_get(i)) }
+    assert(read_only.try_recv() == Some(true))
+    return Ok(void)
+}
+
+@io
+@test("Archive query P95 is at most 50 ms across 100 samples of 10000 records")
+fn test_query_latency() -> Result[void, ArchiveError] {
+    let arena = ArenaMgr.new(128 * 1024 * 1024)
+    defer arena.destroy()
+    return with (mem: arena) { measure_query_latency() }
+}
+
+@io
+fn measure_query_latency() -> Result[void, ArchiveError] {
+    let fs = open_fs()?
+    defer fs.destroy()
+    let dir = temp_dir(fs)?
+    defer clean_tree(fs, dir)
+    let store = open_store(dir)?
+    defer store.close()
+    let hooks = store.hooks()
+    let mut worker = ArchiveWorker.open_in_memory(HOST, hooks, None, limits(), NOW)?
+    defer close_worker(move worker)
+    worker.set_policy(HostHistoryPolicy { tier: .FullOutput }, NOW)?
+    let generation = reserve(hooks, HOST)?
+    let producer = worker.producer()?
+    let mut seq: u64 = 1
+    while seq <= 10_000 {
+        let match_text = seq % 10 == 0
+        let body = if match_text { "build failed: archive test needle" } else { "build completed" }
+        queue_text(producer, id(HOST, generation, 1, seq), .Output, body, Some(if match_text { 7 } else { 0 }))?
+        if seq % 200 == 0 { while (worker.flush(NOW)?).is_some() {} }
+        seq = seq + 1
+    }
+
+    let all = worker.begin_query(ArchiveFilter { host_id: HOST })?
+    let complete = worker.query_index(all, None, 10_001, NOW)?
+    defer complete.entries.destroy()
+    assert_eq(complete.entries.len(), 10_000)
+    assert_id(entry(complete, 9999).id, id(HOST, generation, 1, 10_000))
+    assert(complete.next_after.is_none())
+
+    let samples = Vec[i64].new()
+    defer samples.destroy()
+    for sample in 0..100 {
+        let workload = sample % 4
+        let filter = match workload {
+            0 => ArchiveFilter { host_id: HOST, text: Some("build") },
+            1 => ArchiveFilter { host_id: HOST, text: Some("needle"), project: Some("build"),
+                time: Some(ArchiveTimeRange { first_ms: 9001, last_ms: 10_000 }), exit_code: Some(7) },
+            2 => ArchiveFilter { host_id: HOST, text: Some("never present") },
+            _ => ArchiveFilter { host_id: HOST },
+        }
+        let mut start = Instant.now()
+        let token = worker.begin_query(filter)?
+        let mut after: Option[HistoryRecordId] = None
+        if workload == 3 {
+            let earlier = worker.query_index(token, None, 9900, NOW)?
+            defer earlier.entries.destroy()
+            assert_eq(earlier.entries.len(), 9900)
+            after = earlier.next_after
+            assert(after.is_some())
+            start = Instant.now()
+        }
+        let page = worker.query_index(token, after, 100, NOW)?
+        let elapsed = start.elapsed_ns()
+        defer page.entries.destroy()
+        assert(elapsed >= 0)
+        if workload == 2 {
+            assert_eq(page.entries.len(), 0)
+            assert(page.next_after.is_none())
+        } else {
+            let first: u64 = if workload == 0 { 1 } else if workload == 1 { 9010 } else { 9901 }
+            let last: u64 = if workload == 0 { 100 } else { 10_000 }
+            assert_eq(page.entries.len(), 100)
+            assert_id(entry(page, 0).id, id(HOST, generation, 1, first))
+            assert_id(entry(page, 99).id, id(HOST, generation, 1, last))
+            assert(page.next_after.is_some() == (workload == 0))
+        }
+        samples.push(elapsed)
+    }
+    for index in 1..samples.len() {
+        let value = samples.index_get(index)
+        let mut pos = index
+        while pos > 0 && samples.index_get(pos - 1) > value {
+            samples.set(pos, samples.index_get(pos - 1))
+            pos = pos - 1
+        }
+        samples.set(pos, value)
+    }
+    let p95 = samples.index_get((95 * samples.len() + 99) / 100 - 1)
+    eprintln("Archive query samples=" + fmt_i64(samples.len()) + " P95=" + fmt_i64(p95) + " ns")
+    assert(p95 <= 50_000_000)
+    return Ok(void)
+}
