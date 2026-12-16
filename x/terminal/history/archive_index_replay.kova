@@ -1,0 +1,1052 @@
+//! Host-scoped, offline SSH history archive contracts. Only the history worker
+//! accesses storage. The session hands off records through a bounded producer.
+//! Every operation validates record IDs, ranges and query tokens against the
+//! worker's local host profile. Storage and index lookups stay within that host.
+
+package x.terminal.history.archive_index_replay
+
+import std.bytes.{Bytes, BytesErr}
+import std.fmt.{fmt_u64}
+import std.fs.{FsErr, OsFs}
+import std.fs.capability.{FileKind, OpenOptions, ReadDir}
+import std.task.{monotonic_now_ns}
+import std.text.{byte_len, contains, starts_with}
+import x.terminal.core.grapheme_table.{append_cell_utf8, decode_utf8_one}
+import x.terminal.core.raw_mem.{
+    ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE, ATTR_WIDE_CONT,
+    RawBuf, VtCellC, crc32_bytes_raw, kova_pty_pal_calloc, kova_pty_pal_free,
+}
+import x.terminal.core.vt_engine.{
+    VtSessionObj, plane_phys_row, vt_session_create_obj, vt_session_destroy_obj,
+    vt_session_feed_fast, vt_session_resize_obj,
+}
+import std.collections.{Vec}
+import x.terminal.core.vt_session.{VtCell, VtCellAttrs, VtColor, VtScreenKind}
+import x.terminal.history.contract.{
+    EncryptedHistoryBody, HistoryCapture, HistoryEncryptionHooks, HistoryError,
+    HistoryMetadata, HistoryRecordId, HistoryRecordKind, HistoryPrivacyTier,
+    HistoryStorageHooks, HostHistoryPolicy, HostId,
+}
+import x.terminal.ssh.history_policy.{HistoryEventOrigin}
+
+pub struct ArchiveLimits {
+    pub max_queued_records: u32,
+    pub max_queued_bytes: u32,
+    pub max_chunk_bytes: u32, // Entire encoded chunk, including its header.
+    pub slow_write_ms: u64, // Worker-side threshold for dropping stalled work.
+}
+
+pub struct ArchiveTimeRange {
+    // Inclusive Unix millisecond bounds. First must be <= last.
+    pub first_ms: u64,
+    pub last_ms: u64,
+}
+
+pub struct ArchiveRecordRange {
+    // Inclusive sequence bounds within one I01 host, session and generation.
+    pub first: HistoryRecordId,
+    pub last: HistoryRecordId,
+    // Minimum and maximum timestamps across the range, even after clock changes.
+    pub time: ArchiveTimeRange,
+}
+
+pub struct ArchiveChunkHeader {
+    pub range: ArchiveRecordRange,
+    // Total stored bytes, including the header, bounded by max_chunk_bytes.
+    pub encoded_bytes: u32,
+    // CRC-32 of the stored header and payload, excluding the checksum field.
+    pub checksum_crc32: u32,
+}
+
+pub enum ArchiveGapReason {
+    DiskFull,
+    SlowDisk,
+    QueueExhausted,
+    RecordTooLarge,
+}
+
+pub struct ArchiveGap {
+    pub range: ArchiveRecordRange,
+    pub reason: ArchiveGapReason,
+}
+
+// Resize payload for I01 HistoryRecordKind.ReplayFrame. Its sequence stamp is
+// the enclosing HistoryMetadata.id. Stamp each successful live VT resize in
+// the same session and generation sequence as output, in VT application order.
+pub struct ArchiveReplayResize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl ArchiveReplayResize {
+    // Produces the ReplayFrame body as five bytes: tag 0x01, then cols and rows
+    // as unsigned 16-bit little-endian integers. Zero dimensions are invalid.
+    pub fn encode(self) -> Result[Bytes, ArchiveError] {
+        if self.cols == 0 || self.rows == 0 { return Err(.InvalidRequest) }
+        let bytes = Bytes.owned_with_capacity(5) catch { return Err(archive_storage_error()) }
+        put(bytes, 1, 1) catch { bytes.destroy(); return Err(archive_storage_error()) }
+        put(bytes, self.cols as u64, 2) catch { bytes.destroy(); return Err(archive_storage_error()) }
+        put(bytes, self.rows as u64, 2) catch { bytes.destroy(); return Err(archive_storage_error()) }
+        return Ok(bytes)
+    }
+}
+
+pub struct ArchiveRecord {
+    pub metadata: HistoryMetadata,
+    pub project: Option[String] = None,
+    pub exit_code: Option[i32] = None,
+    // A ReplayFrame resize body uses ArchiveReplayResize's encoding. I01 policy
+    // may retain the metadata without its body.
+    pub body: Option[Bytes] = None,
+}
+
+pub enum ArchiveAdmission {
+    Queued,
+    SkippedByPolicy,
+    // The loss was recorded for the worker to persist as a bodyless marker.
+    Dropped(ArchiveGap),
+}
+
+pub struct ArchiveFilter {
+    pub host_id: HostId,
+    pub project: Option[String] = None, // Exact match.
+    pub time: Option[ArchiveTimeRange] = None,
+    pub exit_code: Option[i32] = None, // Exact match.
+    pub text: Option[String] = None, // Case-sensitive substring in admitted command/output text.
+}
+
+pub struct ArchiveQueryToken {
+    host_id: HostId,
+    archive: usize,
+    opened_at: i64,
+    // Independent of I01 record generations.
+    query_generation: u64,
+}
+
+pub struct ArchiveIndexRecord {
+    pub metadata: HistoryMetadata,
+    pub project: Option[String],
+    pub exit_code: Option[i32],
+}
+
+pub enum ArchiveIndexEntry {
+    Record(ArchiveIndexRecord),
+    Gap(ArchiveGap),
+}
+
+pub struct ArchiveIndexPage {
+    // Caller owns this bodyless vector. Within the host, entries are ordered
+    // by (generation, session_id, seq), using each gap's first missing ID.
+    pub entries: Vec[ArchiveIndexEntry],
+    // The last returned entry's ID when more matches remain. None marks the end.
+    pub next_after: Option[HistoryRecordId],
+}
+
+pub struct ArchiveReplayRequest {
+    pub through: HistoryRecordId, // Inclusive end of one session generation.
+    // Starting grid size before any event in this generation is applied.
+    pub initial_cols: u32,
+    pub initial_rows: u32,
+}
+
+pub enum ArchiveError {
+    Unimplemented,
+    InvalidRequest,
+    History(HistoryError),
+    Cancelled,
+    // The producer could not retain this marker. The caller receives the loss
+    // range explicitly and can retry it independently of the payload queue.
+    GapNotQueued(ArchiveGap),
+    ReplayUnavailable,
+    ReplayGap(ArchiveGap),
+}
+
+struct ArchiveReplayCell {
+    cell: VtCell,
+    text: String,
+}
+
+@unique
+pub struct ArchiveReplaySnapshot {
+    pub through: HistoryRecordId,
+    pub cols: u32,
+    pub rows: u32,
+    pub cursor_col: u32,
+    pub cursor_row: u32,
+    pub cursor_visible: bool,
+    pub active_screen: VtScreenKind,
+    cells: Vec[ArchiveReplayCell],
+}
+
+impl ArchiveReplaySnapshot {
+    // Returns a copy of one cell. codepoint is the first scalar of its text,
+    // or zero for a wide continuation. Use cell_text_at for the full grapheme.
+    // Out-of-bounds coordinates return InvalidRequest.
+    pub fn cell_at(self, col: u32, row: u32) -> Result[VtCell, ArchiveError] {
+        if col >= self.cols || row >= self.rows { return Err(.InvalidRequest) }
+        return Ok(self.cells.index_get((row * self.cols + col) as i64).cell)
+    }
+
+    // Returns the snapshot's UTF-8 text for one cell, preserving every scalar
+    // in a grapheme in order. A wide continuation returns the empty string.
+    // A blank cell returns a space. Out-of-bounds coordinates return InvalidRequest.
+    pub fn cell_text_at(self, col: u32, row: u32) -> Result[String, ArchiveError] {
+        if col >= self.cols || row >= self.rows { return Err(.InvalidRequest) }
+        return Ok(self.cells.index_get((row * self.cols + col) as i64).text)
+    }
+
+    pub fn release(move self) {
+        let ArchiveReplaySnapshot { cells: cells, .. } = move self
+        cells.destroy()
+    }
+}
+
+pub struct ArchiveProducer {
+    handle: usize,
+    epoch: u64,
+}
+
+impl ArchiveProducer {
+    // Borrows the input. Copy only session-origin, policy-admitted records into
+    // reserved queue storage. Never wait on the worker, disk or hooks. Reserve
+    // gap capacity independently so a full payload queue can still report loss.
+    @io
+    pub fn try_enqueue(self, origin: HistoryEventOrigin, record: ArchiveRecord) -> Result[ArchiveAdmission, ArchiveError] {
+        if !try_handoff(self.handle) { return Err(.InvalidRequest) }
+        defer unlock_handoff(self.handle)
+        let mut state = handoff(self.handle)
+        let key = record.metadata.id
+        if !state.accepting || state.epoch != self.epoch || !valid_id(key, state.host) { return Err(.InvalidRequest) }
+        let capture = state.policy.capture_for(record.metadata.kind)
+        if origin != .Session || capture == .Skip { return Ok(.SkippedByPolicy) }
+        let body: Option[Bytes] = if capture == .Body { record.body } else { None }
+        let size = CHUNK_OVERHEAD + optional_bytes(body) + optional_text(record.project)
+        let range = ArchiveRecordRange { first: key, last: key,
+            time: ArchiveTimeRange { first_ms: record.metadata.timestamp_ms, last_ms: record.metadata.timestamp_ms } }
+        let loss: Option[ArchiveGapReason] = if size > state.limits.max_chunk_bytes as i64 { Some(.RecordTooLarge) }
+            else if state.records.len() >= state.limits.max_queued_records as i64 ||
+                size > (state.limits.max_queued_bytes as i64) - state.queued_bytes { Some(.QueueExhausted) }
+            else { None }
+        if let Some(reason) = loss {
+            let gap = ArchiveGap { range: range, reason: reason }
+            queue_gap(state, gap)?
+            return Ok(.Dropped(gap))
+        }
+        let owned: Option[Bytes] = if let Some(b) = body {
+            Some(b.slice_owned(0, b.len()) catch { return Err(archive_storage_error()) })
+        } else { None }
+        let item = ChunkItem { range: range, tag: archive_kind_tag(record.metadata.kind),
+            project: record.project, exit_code: record.exit_code, body: owned }
+        state.records.insert_reserved(lower_bound(state.records, key, false), item) catch {
+            release_item(item)
+            return Err(archive_storage_error())
+        }
+        state.queued_bytes = state.queued_bytes + size
+        put_handoff(self.handle, state)
+        return Ok(.Queued)
+    }
+
+    // Non-blocking retry of a bodyless loss marker. Merge only contiguous
+    // ranges with matching host, session, generation and reason.
+    @io
+    @no_suspend
+    pub fn try_record_gap(self, gap: ArchiveGap) -> Result[void, ArchiveError] {
+        if !try_handoff(self.handle) { return Err(.GapNotQueued(gap)) }
+        defer unlock_handoff(self.handle)
+        let state = handoff(self.handle)
+        if !state.accepting || state.epoch != self.epoch || !valid_range(gap.range, state.host) { return Err(.InvalidRequest) }
+        return queue_gap(state, gap)
+    }
+
+    // A successful cancellation invalidates the token and suppresses any page
+    // still being produced. Already returned pages are caller-owned.
+    @no_suspend
+    @io
+    pub fn cancel_query(self, token: ArchiveQueryToken) -> Result[void, ArchiveError] {
+        if !try_handoff(self.handle) { return Err(.InvalidRequest) }
+        defer unlock_handoff(self.handle)
+        let mut state = handoff(self.handle)
+        if token.host_id != state.host || token.archive != self.handle || token.opened_at != state.opened_at {
+            return Err(.InvalidRequest)
+        }
+        if token.query_generation != state.active_query || !state.accepting { return Err(.Cancelled) }
+        state.active_query = 0
+        put_handoff(self.handle, state)
+        return Ok(void)
+    }
+}
+
+@unique
+pub struct ArchiveWorker {
+    handle: usize,
+    opened_at: i64,
+    host: HostId,
+    fs: Option[OsFs],
+    root_handle: i64,
+    hooks: HistoryStorageHooks,
+    encryption: Option[HistoryEncryptionHooks],
+    limits: ArchiveLimits,
+    policy: HostHistoryPolicy,
+    index: Vec[ChunkItem],
+    deletion: ArchiveDeletion = .Idle,
+    retry: Option[ChunkItem] = None,
+    filter: Option[ArchiveFilter] = None,
+    generation: u64 = 0,
+}
+
+impl ArchiveWorker {
+    // Open a file-backed archive with one serialized worker per local host.
+    // Borrow I01 hooks until close and use I01 policies and reserved record
+    // generations. All limits are positive. Recover committed chunks on open
+    // and rebuild a missing or stale index.
+    @io
+    pub fn open(root: String, host_id: HostId, storage: HistoryStorageHooks,
+        encryption: Option[HistoryEncryptionHooks], limits: ArchiveLimits, now_ms: u64,
+    ) -> Result[ArchiveWorker, ArchiveError] {
+        let fs = OsFs.open(root) catch { return Err(archive_storage_error()) }
+        let root_handle = unsafe { keel_fs_os_open(root) }
+        if root_handle == 0 { fs.destroy(); return Err(archive_storage_error()) }
+        return new_worker(host_id, storage, encryption, limits, Some(fs), root_handle)
+    }
+
+    // Keep chunks and the derived index in memory for this worker's lifetime.
+    // Use the same limits, host isolation and borrowed I01 hooks as open.
+    @io
+    pub fn open_in_memory(host_id: HostId, storage: HistoryStorageHooks,
+        encryption: Option[HistoryEncryptionHooks], limits: ArchiveLimits, now_ms: u64,
+    ) -> Result[ArchiveWorker, ArchiveError] {
+        return new_worker(host_id, storage, encryption, limits, None, 0)
+    }
+
+    // Borrow the handoff for one producer. Stop it before closing the worker.
+    @io
+    pub fn producer(self) -> Result[ArchiveProducer, ArchiveError] {
+        if self.handle == 0 { return Err(.InvalidRequest) }
+        lock_handoff(self.handle)
+        defer unlock_handoff(self.handle)
+        return Ok(ArchiveProducer { handle: self.handle, epoch: handoff(self.handle).epoch })
+    }
+
+    // Run on the history worker. Discard pending writes on policy changes that
+    // affect capture or retention. Recheck both at commit and before reads.
+    @io
+    pub fn set_policy(mut self, policy: HostHistoryPolicy, now_ms: u64) -> Result[void, ArchiveError] {
+        if self.handle == 0 { return Err(.InvalidRequest) }
+        self.hooks.save_policy(self.hooks.context, self.host, policy) catch err { return Err(.History(err)) }
+        lock_handoff(self.handle)
+        defer unlock_handoff(self.handle)
+        let mut state = handoff(self.handle)
+        if policy.tier != state.policy.tier || policy.paused != state.policy.paused ||
+            policy.retention_ms != state.policy.retention_ms {
+            discard_queue(state)
+            state.queued_bytes = 0
+            state.active_query = 0
+            self.clear_retry()
+        }
+        state.policy = policy
+        put_handoff(self.handle, state)
+        self.policy = policy
+        return Ok(void)
+    }
+
+    // Commit the next bounded, sequence-ordered chunk of records or gaps.
+    // None means nothing pending. Retries cannot duplicate IDs. Publish only
+    // completed, checksum-valid commits. Keep loss markers from full or slow
+    // disk drops pending for persistence once storage recovers.
+    @io
+    pub fn flush(mut self, now_ms: u64) -> Result[Option[ArchiveChunkHeader], ArchiveError] {
+        if self.handle == 0 { return Err(.InvalidRequest) }
+        if self.deletion != .Idle {
+            let fs = self.fs ?? { return Err(.InvalidRequest) }
+            let was_prepared = self.deletion == .Prepared
+            defer { if was_prepared && self.deletion != .Prepared { self.resume_admission() } }
+            self.finish_file_delete(fs)?
+        }
+        while true {
+            let item = self.retry ?? { self.take_pending() ?? { return Ok(None) } }
+            self.retry = Some(item)
+            let position = lower_bound(self.index, item.range.first, false)
+            if !retained(self.policy, item, now_ms) ||
+                (position < self.index.len() && !archive_id_less(item.range.first, self.index.index_get(position).range.first)) {
+                self.clear_retry()
+                continue
+            }
+            let bytes = Bytes.owned_with_capacity(CHUNK_OVERHEAD + optional_bytes(item.body) + optional_text(item.project))
+                catch { return Err(archive_storage_error()) }
+            defer bytes.destroy()
+            encode_into(bytes, item, self.encryption)?
+            if bytes.len() > self.limits.max_chunk_bytes as i64 {
+                if item.tag >= GAP_TAG { return Err(.InvalidRequest) }
+                self.replace_with_gap(item, .RecordTooLarge)
+                continue
+            }
+            // This worker is serialized. Stage the index entry before the disk
+            // write so a failed insertion leaves the item pending and unwritten.
+            index_insert(self.index, position, item)?
+            let mut committed = false
+            defer { if !committed { let _ = self.index.remove(position) } }
+            if let Some(fs) = self.fs {
+                let started = monotonic_now_ns()
+                fs.mkdir_all(archive_host_path(self.host)) catch { return Err(archive_storage_error()) }
+                fs.write_bytes_atomic(chunk_path(item.range.first), bytes) catch {
+                    if item.tag < GAP_TAG {
+                        self.replace_with_gap(item, if (monotonic_now_ns() - started) / 1_000_000 >=
+                            builtin.lossy_to[i64](self.limits.slow_write_ms) { .SlowDisk } else { .DiskFull })
+                    }
+                    return Err(archive_storage_error())
+                }
+            }
+            committed = true
+            self.retry = None
+            return Ok(Some(ArchiveChunkHeader { range: item.range, encoded_bytes: builtin.lossy_to[u32](bytes.len()),
+                checksum_crc32: builtin.lossy_to[u32](get(bytes, bytes.len() - 4, 4)) }))
+        }
+        return Ok(None)
+    }
+
+    // Rebuild from retained committed chunks, excluding partial/corrupt writes.
+    // With I01 encryption enabled, protect bodies at rest and derive searchable
+    // text only in memory from bodies admitted by the policy.
+    @io
+    pub fn rebuild_index(mut self, now_ms: u64) -> Result[void, ArchiveError] {
+        if self.handle == 0 { return Err(.InvalidRequest) }
+        if self.deletion != .Idle { return Ok(void) }
+        let Some(fs) = self.fs else { return Ok(void) }
+        let recovered = read_chunks(fs, self.host, self.limits, self.encryption)?
+        let old = self.index
+        self.index = recovered
+        clear_index(old)
+        old.destroy()
+        return Ok(void)
+    }
+
+    // Fix the filters for the lifetime of this query and supersede the previous
+    // token. Reject another host's filter before opening a query.
+    @io
+    pub fn begin_query(mut self, filter: ArchiveFilter) -> Result[ArchiveQueryToken, ArchiveError] {
+        if self.handle == 0 || filter.host_id != self.host ||
+            (if let Some(time) = filter.time { time.first_ms > time.last_ms } else { false }) {
+            return Err(.InvalidRequest)
+        }
+        lock_handoff(self.handle)
+        defer unlock_handoff(self.handle)
+        let mut state = handoff(self.handle)
+        if !state.accepting || self.generation == 0xffffffffffffffff { return Err(.InvalidRequest) }
+        self.generation = self.generation + 1
+        self.filter = Some(filter)
+        state.active_query = self.generation
+        put_handoff(self.handle, state)
+        return Ok(ArchiveQueryToken { archive: self.handle, opened_at: self.opened_at,
+            host_id: self.host, query_generation: self.generation })
+    }
+
+    // Use None for the first page or next_after from this query to continue.
+    // Require a positive limit and validate host and token before reading and
+    // publishing. Order strictly after the cursor even if its entry has expired.
+    // Bodyless gaps match the host and any overlapping time range independently
+    // of project, exit code and text, which are unknown for dropped records.
+    @io
+    pub fn query_index(mut self, token: ArchiveQueryToken, after: Option[HistoryRecordId], limit: u32,
+        now_ms: u64,
+    ) -> Result[ArchiveIndexPage, ArchiveError] {
+        if self.handle == 0 || limit == 0 || token.host_id != self.host ||
+            token.archive != self.handle || token.opened_at != self.opened_at { return Err(.InvalidRequest) }
+        if let Some(key) = after { if !valid_id(key, self.host) { return Err(.InvalidRequest) } }
+        if !query_active(self.handle, token.query_generation) { return Err(.Cancelled) }
+        let filter = self.filter ?? { return Err(.Cancelled) }
+        let entries = Vec[ArchiveIndexEntry].new()
+        let mut next: Option[HistoryRecordId] = None
+        let mut last: Option[HistoryRecordId] = None
+        let start = if let Some(key) = after { lower_bound(self.index, key, true) } else { 0 }
+        for i in start..self.index.len() {
+            let item = self.index.index_get(i)
+            if !retained(self.policy, item, now_ms) || !matches_filter(item, filter, self.policy) { continue }
+            if entries.len() == limit as i64 { next = last; break }
+            entries.push(index_entry(item))
+            last = Some(item.range.first)
+        }
+        if !query_active(self.handle, token.query_generation) {
+            entries.destroy()
+            return Err(.Cancelled)
+        }
+        return Ok(ArchiveIndexPage { entries: entries, next_after: next })
+    }
+
+    // Invalidate queries and queued writes before deleting this host's I01
+    // records, chunks, gaps and index. Reject handoffs from before the deletion
+    // boundary. Preserve the I01 policy and generation watermark.
+    @io
+    pub fn delete_history(mut self) -> Result[void, ArchiveError] {
+        if self.handle == 0 { return Err(.InvalidRequest) }
+        self.fence_delete()
+        // A pending marker can cause a later retry to run the deletion hook.
+        defer { if self.deletion != .Prepared { self.resume_admission() } }
+        self.clear_retry()
+        if let Some(fs) = self.fs {
+            if self.deletion == .Idle {
+                // A restart must see the intent before the I01 hook can delete
+                // records. The marker stays outside the directory being purged.
+                self.prepare_file_delete(fs) catch err {
+                    if self.deletion == .Prepared { self.abort_file_delete(fs) }
+                    return Err(err)
+                }
+            }
+            self.finish_file_delete(fs)?
+        } else {
+            self.hooks.delete_host(self.hooks.context, self.host) catch err { return Err(.History(err)) }
+            clear_index(self.index)
+        }
+        return Ok(void)
+    }
+
+    // Require the host's Replay tier and a complete VT event sequence from the
+    // initial grid or a valid checkpoint that restores the grid size and state.
+    // Feed output and apply ReplayFrame resizes in ID sequence order through
+    // request.through. Use the live VT grid resize semantics on the detached
+    // replay state, without calling the transport. Report recorded gaps as
+    // ReplayGap and fail with ReplayUnavailable if a required body is missing,
+    // malformed or unsupported. Resolve grapheme handles into snapshot-owned
+    // UTF-8 text before releasing the replay VT state. Suppress VT
+    // effects, including replies, clipboard actions and process execution, and
+    // leave storage and live sessions untouched.
+    @io
+    pub fn replay(self, request: ArchiveReplayRequest, now_ms: u64) -> Result[ArchiveReplaySnapshot, ArchiveError] {
+        return self.replay_detached(request, now_ms, None)
+    }
+
+    // Stop the producer before calling on the history worker. Drain retained
+    // records and pending gaps using flush semantics, then release resources.
+    // On a drain error, return it and keep the worker open with undrained work
+    // and pending loss markers available for retry. Keep completed commits.
+    // After success, further close calls succeed and other operations fail
+    // with InvalidRequest.
+    @io
+    pub fn close(mut self, now_ms: u64) -> Result[void, ArchiveError] {
+        if self.handle == 0 { return Ok(void) }
+        while (self.flush(now_ms)?).is_some() {}
+        self.release_resources()
+        return Ok(void)
+    }
+}
+const GAP_TAG: u64 = 4
+const CHUNK_OVERHEAD: i64 = 93
+const CHUNK_MAGIC: u64 = 0x31435241564f4b
+enum ArchiveDeletion { Idle, Prepared, HookApplied, Committed }
+// A chunk contains one record or contiguous gap. Its derived search text is
+// rebuilt in memory on open, including when the persisted body is encrypted.
+struct ChunkItem {
+    range: ArchiveRecordRange,
+    tag: u64,
+    project: Option[String] = None,
+    exit_code: Option[i32] = None,
+    body: Option[Bytes] = None,
+    text: Option[String] = None,
+}
+struct Handoff {
+    host: HostId,
+    opened_at: i64,
+    limits: ArchiveLimits,
+    policy: HostHistoryPolicy,
+    records: Vec[ChunkItem],
+    gaps: Vec[ChunkItem],
+    queued_bytes: i64 = 0,
+    epoch: u64 = 1,
+    active_query: u64 = 0,
+    accepting: bool = true,
+}
+
+// Only handoff memory is locked. Disk and I01 callbacks run outside this gate.
+@no_suspend
+extern "C" fn keel_atomic_i64_fetch_add(addr: usize, delta: i64, order: i32) -> i64
+// As in I01 storage, use the pinned runtime ABI to sync the directory entry.
+extern "C" fn keel_fs_os_open(root: String) -> i64
+extern "C" fn keel_fs_os_destroy(fs: i64)
+extern "C" fn keel_fs_os_cache_sync_parent(fs: i64, path: String) -> i64
+fn handoff(h: usize) -> Handoff { return unsafe { ptr_load[Handoff](builtin.bitcast[i64](h + 8), 0) } }
+fn put_handoff(h: usize, state: Handoff) { unsafe { ptr_store[Handoff](builtin.bitcast[i64](h + 8), 0, state) } }
+fn try_handoff(h: usize) -> bool {
+    if unsafe { keel_atomic_i64_fetch_add(h, 1, 4) } == 0 { return true }
+    unlock_handoff(h)
+    return false
+}
+fn unlock_handoff(h: usize) { let _ = unsafe { keel_atomic_i64_fetch_add(h, -1, 4) } }
+fn lock_handoff(h: usize) { while !try_handoff(h) {} }
+fn archive_storage_error() -> ArchiveError { return .History(HistoryError.StorageUnavailable) }
+@io
+fn new_worker(host: HostId, hooks: HistoryStorageHooks, encryption: Option[HistoryEncryptionHooks],
+    limits: ArchiveLimits, fs: Option[OsFs], root_handle: i64,
+) -> Result[ArchiveWorker, ArchiveError] {
+    let mut opened = false
+    defer {
+        if !opened {
+            if let Some(disk) = fs { disk.destroy() }
+            if root_handle != 0 { unsafe { keel_fs_os_destroy(root_handle) } }
+        }
+    }
+    if limits.max_queued_records == 0 || limits.max_queued_bytes == 0 ||
+        limits.max_chunk_bytes < builtin.lossy_to[u32](CHUNK_OVERHEAD) || limits.slow_write_ms == 0 { return Err(.InvalidRequest) }
+    let policy = hooks.load_policy(hooks.context, host) catch err { return Err(.History(err)) }
+    let deletion = if let Some(disk) = fs { read_delete_marker(disk, host)? } else { ArchiveDeletion.Idle }
+    let handle = kova_pty_pal_calloc(1, builtin.lossy_to[usize](8 + sizeof[Handoff]()))
+    if handle == 0 { return Err(archive_storage_error()) }
+    let index = if let Some(disk) = fs {
+        if deletion == .Idle {
+            read_chunks(disk, host, limits, encryption) catch err {
+                kova_pty_pal_free(handle)
+                return Err(err)
+            }
+        } else { Vec[ChunkItem].new() }
+    } else { Vec[ChunkItem].new() }
+    opened = true
+    let opened_at = monotonic_now_ns()
+    put_handoff(handle, Handoff { host: host, opened_at: opened_at, limits: limits, policy: policy,
+        records: Vec[ChunkItem].with_capacity(limits.max_queued_records as i64),
+        gaps: Vec[ChunkItem].with_capacity(limits.max_queued_records as i64), accepting: deletion != .Prepared })
+    return Ok(ArchiveWorker { handle: handle, opened_at: opened_at, host: host, policy: policy, fs: fs,
+        root_handle: root_handle, hooks: hooks, encryption: encryption, limits: limits, index: index, deletion: deletion })
+}
+fn valid_id(id: HistoryRecordId, host: HostId) -> bool {
+    return id.host_id == host && id.generation > 0 && id.seq > 0
+}
+fn same_session(a: HistoryRecordId, b: HistoryRecordId) -> bool {
+    return a.host_id == b.host_id && a.generation == b.generation && a.session_id == b.session_id
+}
+fn valid_range(r: ArchiveRecordRange, host: HostId) -> bool {
+    return valid_id(r.first, host) && same_session(r.first, r.last) &&
+        r.first.seq <= r.last.seq && r.time.first_ms <= r.time.last_ms
+}
+fn archive_id_less(a: HistoryRecordId, b: HistoryRecordId) -> bool {
+    if a.generation != b.generation { return a.generation < b.generation }
+    if a.session_id != b.session_id { return a.session_id < b.session_id }
+    return a.seq < b.seq
+}
+fn archive_kind_tag(k: HistoryRecordKind) -> u64 {
+    return match k { .Command => 0, .Output => 1, .ReplayFrame => 2, .DisconnectGap => 3 }
+}
+fn tag_kind(t: u64) -> HistoryRecordKind {
+    return match t { 0 => .Command, 1 => .Output, 2 => .ReplayFrame, _ => .DisconnectGap }
+}
+fn gap_tag(r: ArchiveGapReason) -> u64 {
+    return GAP_TAG + match r { .DiskFull => 0, .SlowDisk => 1, .QueueExhausted => 2, .RecordTooLarge => 3 }
+}
+fn gap_at(item: ChunkItem) -> ArchiveGap {
+    let reason: ArchiveGapReason = match item.tag { 4 => .DiskFull, 5 => .SlowDisk, 6 => .QueueExhausted, _ => .RecordTooLarge }
+    return ArchiveGap { range: item.range, reason: reason }
+}
+fn optional_bytes(body: Option[Bytes]) -> i64 { return if let Some(b) = body { b.len() } else { 0 } }
+fn optional_text(text: Option[String]) -> i64 { return if let Some(s) = text { byte_len(s) } else { 0 } }
+fn release_item(item: ChunkItem) { if let Some(body) = item.body { body.destroy() } }
+fn clear_index(items: Vec[ChunkItem]) { items.clear_with(release_item) }
+fn discard_queue(s: Handoff) { clear_index(s.records); s.gaps.clear() }
+fn queue_gap(state: Handoff, gap: ArchiveGap) -> Result[void, ArchiveError] {
+    let tag = gap_tag(gap.reason)
+    if let Some(last) = state.gaps.get(state.gaps.len() - 1) {
+        let a = last.range
+        let b = gap.range
+        if last.tag == tag && same_session(a.last, b.first) && b.first.seq - 1 == a.last.seq {
+            state.gaps.set(state.gaps.len() - 1, ChunkItem { tag: tag, range: ArchiveRecordRange {
+                first: a.first, last: b.last, time: ArchiveTimeRange {
+                    first_ms: if a.time.first_ms < b.time.first_ms { a.time.first_ms } else { b.time.first_ms },
+                    last_ms: if a.time.last_ms > b.time.last_ms { a.time.last_ms } else { b.time.last_ms },
+                },
+            } })
+            return Ok(void)
+        }
+    }
+    if state.gaps.len() >= state.limits.max_queued_records as i64 { return Err(.GapNotQueued(gap)) }
+    state.gaps.push(ChunkItem { range: gap.range, tag: tag })
+    return Ok(void)
+}
+fn query_active(handle: usize, generation: u64) -> bool {
+    lock_handoff(handle)
+    defer unlock_handoff(handle)
+    let state = handoff(handle)
+    return state.accepting && state.active_query == generation
+}
+fn lower_bound(items: Vec[ChunkItem], key: HistoryRecordId, strict: bool) -> i64 {
+    let mut lo: i64 = 0
+    let mut hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let other = items.index_get(mid).range.first
+        if (if strict { !archive_id_less(key, other) } else { archive_id_less(other, key) }) { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+fn index_insert(items: Vec[ChunkItem], position: i64, mut item: ChunkItem) -> Result[void, ArchiveError] {
+    if item.tag <= 1 {
+        if let Some(body) = item.body {
+            item.text = match body.to_str() {
+                Ok(text) => Some(text),
+                Err(BytesErr.InvalidText) => None,
+                Err(_) => { return Err(archive_storage_error()) },
+            }
+        }
+    }
+    items.insert(position, item) catch { return Err(archive_storage_error()) }
+    return Ok(void)
+}
+fn retained(policy: HostHistoryPolicy, item: ChunkItem, now: u64) -> bool {
+    if policy.tier == .Disabled || policy.tier == .Unselected { return false }
+    return if let Some(age) = policy.retention_ms {
+        now <= item.range.time.last_ms || now - item.range.time.last_ms <= age
+    } else { true }
+}
+fn matches_filter(item: ChunkItem, filter: ArchiveFilter, policy: HostHistoryPolicy) -> bool {
+    if let Some(time) = filter.time {
+        if item.range.time.last_ms < time.first_ms || item.range.time.first_ms > time.last_ms { return false }
+    }
+    if item.tag >= GAP_TAG { return true }
+    if filter.project.is_some() && item.project != filter.project { return false }
+    if filter.exit_code.is_some() && item.exit_code != filter.exit_code { return false }
+    if let Some(text) = filter.text {
+        if policy.capture_for(tag_kind(item.tag)) != .Body { return false }
+        let searchable = item.text ?? { return false }
+        return contains(searchable, text)
+    }
+    return true
+}
+fn index_entry(item: ChunkItem) -> ArchiveIndexEntry {
+    if item.tag >= GAP_TAG { return .Gap(gap_at(item)) }
+    return .Record(ArchiveIndexRecord { metadata: HistoryMetadata {
+        id: item.range.first, timestamp_ms: item.range.time.first_ms, kind: tag_kind(item.tag),
+    }, project: item.project, exit_code: item.exit_code })
+}
+fn archive_host_path(host: HostId) -> String { return "archive-v1-" + fmt_u64(host) }
+fn archive_delete_path(host: HostId) -> String { return archive_host_path(host) + ".delete" }
+fn chunk_path(id: HistoryRecordId) -> String {
+    return archive_host_path(id.host_id) + "/chunk-" + fmt_u64(id.generation) + "-" + fmt_u64(id.session_id) + "-" + fmt_u64(id.seq)
+}
+fn put(bytes: Bytes, val: u64, width: i64) -> Result[void, ArchiveError] {
+    for i in 0..width { bytes.push_byte(builtin.truncate[u8](val >> builtin.lossy_to[u64](8 * i))) catch { return Err(archive_storage_error()) } }
+    return Ok(void)
+}
+fn get(bytes: Bytes, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for i in 0..width { value = value | ((bytes.at(offset + i) ?? { 0 }) as u64) << builtin.lossy_to[u64](8 * i) }
+    return value
+}
+fn bytes_ptr(bytes: Bytes) -> usize { return builtin.addr(bytes.as_mut_ptr()) }
+fn checksum(bytes: Bytes, end: i64) -> u32 { return crc32_bytes_raw(bytes_ptr(bytes), builtin.lossy_to[usize](end)) }
+fn put_text(bytes: Bytes, value: Option[String]) -> Result[void, ArchiveError] {
+    put(bytes, if let Some(s) = value { builtin.lossy_to[u64](byte_len(s)) + 1 } else { 0 }, 4)?
+    if let Some(s) = value { bytes.append_str(s) catch { return Err(archive_storage_error()) } }
+    return Ok(void)
+}
+fn get_text(bytes: Bytes, at: i64) -> Result[(Option[String], i64), ArchiveError] {
+    let end = bytes.len() - 8
+    if at + 4 > end { return Err(.InvalidRequest) }
+    let n = builtin.lossy_to[i64](get(bytes, at, 4))
+    if n == 0 { return Ok((None, at + 4)) }
+    let next = at + n + 3
+    if next > end { return Err(.InvalidRequest) }
+    let slice = bytes.slice(at + 4, next) catch { return Err(.InvalidRequest) }
+    defer slice.destroy()
+    let s = slice.to_str() catch { return Err(.InvalidRequest) }
+    return Ok((Some(s), next))
+}
+fn encode_into(bytes: Bytes, item: ChunkItem, encryption: Option[HistoryEncryptionHooks]) -> Result[void, ArchiveError] {
+    let r = item.range
+    let key = r.first
+    let exit = if let Some(code) = item.exit_code { builtin.bitcast[u32](code) as u64 + 1 } else { 0 }
+    let words = [CHUNK_MAGIC, key.host_id, key.generation, key.session_id, key.seq, r.last.seq,
+        r.time.first_ms, r.time.last_ms, item.tag, exit]
+    for i in 0..10 { put(bytes, words[i], 8)? }
+    put_text(bytes, item.project)?
+    if let Some(body) = item.body {
+        if let Some(hooks) = encryption {
+            let sealed = hooks.seal(hooks.context, key, body) catch err { return Err(.History(err)) }
+            defer sealed.envelope.destroy()
+            put(bytes, 2, 1)?
+            put_text(bytes, Some(sealed.algorithm))?
+            put_text(bytes, Some(sealed.key_id))?
+            bytes.append_bytes(sealed.envelope) catch { return Err(archive_storage_error()) }
+        } else {
+            put(bytes, 1, 1)?
+            bytes.append_bytes(body) catch { return Err(archive_storage_error()) }
+        }
+    } else { put(bytes, 0, 1)? }
+    put(bytes, builtin.lossy_to[u64](bytes.len()) + 8, 4)?
+    return put(bytes, checksum(bytes, bytes.len()) as u64, 4)
+}
+fn decode_chunk(bytes: Bytes, host: HostId, encryption: Option[HistoryEncryptionHooks]) -> Result[ChunkItem, ArchiveError] {
+    let end = bytes.len() - 8
+    if bytes.len() < CHUNK_OVERHEAD || get(bytes, 0, 8) != CHUNK_MAGIC || get(bytes, end, 4) != builtin.lossy_to[u64](bytes.len()) ||
+        get(bytes, end + 4, 4) != checksum(bytes, end + 4) as u64 { return Err(.InvalidRequest) }
+    let first = HistoryRecordId { host_id: get(bytes, 8, 8), generation: get(bytes, 16, 8),
+        session_id: get(bytes, 24, 8), seq: get(bytes, 32, 8) }
+    let mut last = first
+    last.seq = get(bytes, 40, 8)
+    let range = ArchiveRecordRange { first: first, last: last,
+        time: ArchiveTimeRange { first_ms: get(bytes, 48, 8), last_ms: get(bytes, 56, 8) } }
+    let tag = get(bytes, 64, 8)
+    let exit = get(bytes, 72, 8)
+    if !valid_range(range, host) || tag > 7 || exit > 0x100000000 ||
+        (tag < GAP_TAG && (first.seq != last.seq || range.time.first_ms != range.time.last_ms)) { return Err(.InvalidRequest) }
+    let (project, offset) = get_text(bytes, 80)?
+    if offset >= end { return Err(.InvalidRequest) }
+    let mode = get(bytes, offset, 1)
+    let mut item = ChunkItem { range: range, tag: tag, project: project,
+        exit_code: if exit == 0 { None } else { Some(builtin.bitcast[i32](builtin.lossy_to[u32](exit - 1))) } }
+    if mode == 0 && offset + 1 == end { return Ok(item) }
+    if tag >= GAP_TAG { return Err(.InvalidRequest) }
+    if mode == 1 && encryption.is_none() {
+        item.body = Some(bytes.slice_owned(offset + 1, end) catch { return Err(archive_storage_error()) })
+    } else if mode == 2 {
+        let hooks = encryption ?? { return Ok(item) }
+        let (algorithm, next) = get_text(bytes, offset + 1)?
+        let (key, payload) = get_text(bytes, next)?
+        let alg = algorithm ?? { return Err(.InvalidRequest) }
+        let key_id = key ?? { return Err(.InvalidRequest) }
+        let envelope = bytes.slice(payload, end) catch { return Err(.InvalidRequest) }
+        defer envelope.destroy()
+        let body = hooks.open(hooks.context, first, EncryptedHistoryBody { algorithm: alg, key_id: key_id, envelope: envelope })
+            catch { return Ok(item) }
+        item.body = Some(body)
+    } else { return Err(.InvalidRequest) }
+    return Ok(item)
+}
+impl ArchiveWorker {
+    fn take_pending(self) -> Option[ChunkItem] {
+        lock_handoff(self.handle)
+        defer unlock_handoff(self.handle)
+        let mut s = handoff(self.handle)
+        s.gaps.sort_by_no_suspend(|a, b| { archive_id_less(a.range.first, b.range.first) })
+        if let Some(gap) = s.gaps.get(0) {
+            if s.records.len() == 0 || archive_id_less(gap.range.first, s.records.index_get(0).range.first) {
+                return s.gaps.remove(0)
+            }
+        }
+        let item = s.records.remove(0) ?? { return None }
+        s.queued_bytes = s.queued_bytes - CHUNK_OVERHEAD - optional_bytes(item.body) - optional_text(item.project)
+        put_handoff(self.handle, s)
+        return Some(item)
+    }
+    fn clear_retry(mut self) {
+        if let Some(item) = self.retry { release_item(item) }
+        self.retry = None
+    }
+    fn replace_with_gap(mut self, item: ChunkItem, reason: ArchiveGapReason) {
+        self.clear_retry()
+        self.retry = Some(ChunkItem { range: item.range, tag: gap_tag(reason) })
+    }
+    fn fence_delete(self) {
+        lock_handoff(self.handle)
+        defer unlock_handoff(self.handle)
+        let mut s = handoff(self.handle)
+        s.accepting = false
+        s.epoch = s.epoch + 1
+        s.active_query = 0
+        discard_queue(s)
+        s.queued_bytes = 0
+        put_handoff(self.handle, s)
+    }
+    fn resume_admission(self) {
+        lock_handoff(self.handle)
+        defer unlock_handoff(self.handle)
+        let mut state = handoff(self.handle)
+        state.accepting = true
+        put_handoff(self.handle, state)
+    }
+    @io
+    fn sync_delete_directory(self, path: String) -> Result[void, ArchiveError] {
+        if unsafe { keel_fs_os_cache_sync_parent(self.root_handle, path) } != 0 { return Err(archive_storage_error()) }
+        return Ok(void)
+    }
+    @io
+    fn prepare_file_delete(mut self, fs: OsFs) -> Result[void, ArchiveError] {
+        let marker = archive_delete_path(self.host)
+        fs.write_atomic(marker, "pending") catch { return Err(archive_storage_error()) }
+        self.deletion = .Prepared
+        self.sync_delete_directory(marker)?
+        self.hooks.delete_host(self.hooks.context, self.host) catch err { return Err(.History(err)) }
+        clear_index(self.index)
+        self.deletion = .HookApplied
+        return Ok(void)
+    }
+    @io
+    fn abort_file_delete(mut self, fs: OsFs) {
+        let marker = archive_delete_path(self.host)
+        // Keep the index and the admission fence until the abort is durable.
+        if remove_archive_file(fs, marker).is_ok() && self.sync_delete_directory(marker).is_ok() {
+            self.deletion = .Idle
+        }
+    }
+    @io
+    fn finish_file_delete(mut self, fs: OsFs) -> Result[void, ArchiveError] {
+        let marker = archive_delete_path(self.host)
+        if self.deletion == .Prepared { self.prepare_file_delete(fs)? }
+        if self.deletion == .HookApplied {
+            fs.write_atomic(marker, "committed") catch { return Err(archive_storage_error()) }
+            self.sync_delete_directory(marker)?
+            self.deletion = .Committed
+        }
+        // Cleanup can be retried while the archive stays logically deleted.
+        // Flush finishes cleanup before it assigns a path to any new record.
+        let path = archive_host_path(self.host)
+        let found = archive_dir_if_present(fs, path)?
+        if let Some(move snapshot) = move found {
+            let mut children = move snapshot
+            defer children.destroy()
+            while let Some(child) = children.next() catch { return Err(archive_storage_error()) } {
+                remove_archive_file(fs, path + "/" + child.name)?
+            }
+        }
+        remove_archive_file(fs, path)?
+        self.sync_delete_directory(marker)?
+        remove_archive_file(fs, marker)?
+        self.sync_delete_directory(marker)?
+        self.deletion = .Idle
+        return Ok(void)
+    }
+    @io
+    fn release_resources(mut self) {
+        let s = handoff(self.handle)
+        discard_queue(s)
+        let records = s.records
+        let gaps = s.gaps
+        records.destroy()
+        gaps.destroy()
+        kova_pty_pal_free(self.handle)
+        if let Some(fs) = self.fs { fs.destroy() }
+        if self.root_handle != 0 { unsafe { keel_fs_os_destroy(self.root_handle) } }
+        let index = self.index
+        clear_index(index)
+        index.destroy()
+        self.handle = 0
+    }
+    @io
+    pub fn replay_detached(self, request: ArchiveReplayRequest, now: u64,
+        observer: Option[fn(usize, u32, bool)], // Queued reply bytes, denied effects, external effect paths.
+    ) -> Result[ArchiveReplaySnapshot, ArchiveError] {
+        let target = request.through
+        if self.handle == 0 || !valid_id(target, self.host) || request.initial_cols == 0 ||
+            request.initial_rows == 0 || request.initial_cols > 1024 || request.initial_rows > 512 { return Err(.InvalidRequest) }
+        if self.policy.tier != HistoryPrivacyTier.Replay || self.policy.paused { return Err(.ReplayUnavailable) }
+        let vt = vt_session_create_obj(request.initial_cols, request.initial_rows)
+        if vt == 0 { return Err(.ReplayUnavailable) }
+        defer vt_session_destroy_obj(vt)
+        defer {
+            if let Some(observe) = observer {
+                let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt), 0) }
+                observe(s.pty_reply_queue.len, s.blocked_effects_count, s.protocol_ports != 0 ||
+                    s.osc_policy.allow_osc52_read || s.authorized_clipboard.len != 0)
+            }
+        }
+        let mut first = target
+        first.seq = 1
+        let mut through: u64 = 0
+        for i in lower_bound(self.index, first, false)..self.index.len() {
+            let item = self.index.index_get(i)
+            let id = item.range.first
+            if !same_session(id, target) || id.seq > target.seq { break }
+            if item.tag >= GAP_TAG { return Err(.ReplayGap(gap_at(item))) }
+            if id.seq - 1 != through || !retained(self.policy, item, now) || item.tag == 3 { return Err(.ReplayUnavailable) }
+            if item.tag != 0 {
+                let body = item.body ?? { return Err(.ReplayUnavailable) }
+                let applied = if item.tag == 1 { vt_session_feed_fast(vt, bytes_ptr(body), builtin.lossy_to[usize](body.len())) }
+                    else { body.len() == 5 && get(body, 0, 1) == 1 &&
+                        vt_session_resize_obj(vt, builtin.lossy_to[u32](get(body, 1, 2)), builtin.lossy_to[u32](get(body, 3, 2))) }
+                if !applied { return Err(.ReplayUnavailable) }
+            }
+            through = id.seq
+        }
+        if through != target.seq { return Err(.ReplayUnavailable) }
+        return snapshot(vt, target)
+    }
+}
+@io
+fn read_delete_marker(fs: OsFs, host: HostId) -> Result[ArchiveDeletion, ArchiveError] {
+    let phase = fs.read_to_string(archive_delete_path(host), 9) catch err {
+        if err == FsErr.NotFound { return Ok(.Idle) }
+        return Err(archive_storage_error())
+    }
+    if phase == "pending" { return Ok(.Prepared) }
+    if phase == "committed" { return Ok(.Committed) }
+    return Err(archive_storage_error())
+}
+@io
+fn remove_archive_file(fs: OsFs, path: String) -> Result[void, ArchiveError] {
+    fs.remove(path) catch err { if err != FsErr.NotFound { return Err(archive_storage_error()) } }
+    return Ok(void)
+}
+@io
+fn archive_dir_if_present(fs: OsFs, path: String) -> Result[Option[ReadDir], ArchiveError] {
+    let file = fs.open_file(path, OpenOptions.read_only()) catch err {
+        if err == FsErr.NotFound { return Ok(None) }
+        return Err(archive_storage_error())
+    }
+    defer file.destroy()
+    let children = file.readdir(2147483647) catch { return Err(archive_storage_error()) }
+    return Ok(Some(move children))
+}
+@io
+fn read_chunks(fs: OsFs, host: HostId, limits: ArchiveLimits, encryption: Option[HistoryEncryptionHooks]) -> Result[Vec[ChunkItem], ArchiveError] {
+    let path = archive_host_path(host)
+    let found = archive_dir_if_present(fs, path)?
+    let snapshot = move found ?? { return Ok(Vec[ChunkItem].new()) }
+    let mut children = move snapshot
+    defer children.destroy()
+    let recovered = Vec[ChunkItem].new()
+    let mut complete = false
+    defer { if !complete { clear_index(recovered); recovered.destroy() } }
+    while let Some(child) = children.next() catch { return Err(archive_storage_error()) } {
+        if child.kind != FileKind.File || !starts_with(child.name, "chunk-") { continue }
+        let full = path + "/" + child.name
+        let bytes = fs.read_bytes(full, limits.max_chunk_bytes as i64) catch err {
+            if err == FsErr.LimitExceeded { continue }
+            return Err(archive_storage_error())
+        }
+        defer bytes.destroy()
+        let item = decode_chunk(bytes, host, encryption) catch err {
+            if let ArchiveError.InvalidRequest = err { continue }
+            return Err(err)
+        }
+        if chunk_path(item.range.first) == full {
+            index_insert(recovered, lower_bound(recovered, item.range.first, false), item) catch err {
+                release_item(item)
+                return Err(err)
+            }
+        } else {
+            release_item(item)
+        }
+    }
+    complete = true
+    return Ok(recovered)
+}
+@io
+fn snapshot(vt: usize, target: HistoryRecordId) -> Result[ArchiveReplaySnapshot, ArchiveError] {
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](vt), 0) }
+    let p = if s.use_alternate { s.alternate } else { s.primary }
+    let cells = Vec[ArchiveReplayCell].with_capacity((s.cols * s.rows) as i64)
+    for row in 0..(s.rows as i64) {
+        let base = plane_phys_row(p, builtin.lossy_to[u32](row)) * s.cols
+        for col in 0..(s.cols as i64) {
+            let raw = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), (base as i64) + col) }
+            let wide = (raw.attrs & ATTR_WIDE_CONT) != 0
+            let mut text = ""
+            let mut cp: u32 = 0
+            if !wide {
+                let mut tmp = append_cell_utf8(s.grapheme_table_ptr, raw.codepoint, RawBuf.empty())
+                defer tmp.destroy()
+                let (first, _) = decode_utf8_one(tmp.ptr, 0, tmp.len)
+                cp = first
+                let b = Bytes.with_capacity(builtin.lossy_to[i64](tmp.len)) catch { cells.destroy(); return Err(archive_storage_error()) }
+                defer b.destroy()
+                for i in 0..builtin.lossy_to[i64](tmp.len) {
+                    b.push_byte(unsafe { ptr_load[u8](builtin.bitcast[i64](tmp.ptr), i) }) catch { cells.destroy(); return Err(archive_storage_error()) }
+                }
+                text = b.to_str() catch { cells.destroy(); return Err(.ReplayUnavailable) }
+            }
+            cells.push(ArchiveReplayCell { text: text, cell: VtCell { codepoint: cp, cell_width: raw.width,
+                fg: VtColor.Rgb(raw.fg_rgb), bg: VtColor.Rgb(raw.bg_rgb), is_wide_continuation: wide,
+                attrs: VtCellAttrs { bold: (raw.attrs & ATTR_BOLD) != 0, dim: (raw.attrs & ATTR_DIM) != 0,
+                    italic: (raw.attrs & ATTR_ITALIC) != 0, underline: (raw.attrs & ATTR_UNDERLINE) != 0,
+                    reverse: (raw.attrs & ATTR_REVERSE) != 0 },
+            } })
+        }
+    }
+    return Ok(ArchiveReplaySnapshot { through: target, cols: s.cols, rows: s.rows,
+        cursor_col: p.cursor_col, cursor_row: p.cursor_row, cursor_visible: s.cursor_visible,
+        active_screen: if s.use_alternate { .Alternate } else { .Primary }, cells: cells })
+}
