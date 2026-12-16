@@ -1,0 +1,168 @@
+//! Deterministic in-memory provider for exercising the public protocol.
+//! The owner must keep the adapter alive until all operation tables are discarded.
+package x.terminal.remote.fake_provider_adapter
+
+import std.collections.{Vec}
+import x.terminal.hosts.host_catalog.{HostId}
+import x.terminal.remote.provider_protocol.{
+    ProviderId, RemoteIdentity, RemoteSession, ProviderEvent, EventPosition,
+    ProviderError, ListResult, EventsResult, ProviderOperations, ProviderProtocol,
+    NegotiatedProtocol,
+}
+
+fn valid(id: RemoteIdentity) -> bool {
+    return id.host_id.value != 0 && id.provider_id.value != "" && id.session_id.value != "" && id.run_id.value != ""
+}
+
+fn same(a: RemoteIdentity, b: RemoteIdentity) -> bool {
+    return a.host_id.value == b.host_id.value && a.provider_id.value == b.provider_id.value &&
+        a.session_id.value == b.session_id.value && a.run_id.value == b.run_id.value
+}
+
+// Events are recorded in provider order. Cursors are opaque and unique within
+// an identity/generation. Delivery order can differ from recording order.
+pub struct FakeProviderAdapter {
+    sessions: Vec[RemoteSession],
+    history: Vec[ProviderEvent],
+    pending: Vec[ProviderEvent],
+    state: Vec[bool], // connected, history enabled
+}
+
+impl FakeProviderAdapter {
+    pub fn create(history_enabled: bool) -> FakeProviderAdapter {
+        let state = Vec[bool].new()
+        state.push(true)
+        state.push(history_enabled)
+        return FakeProviderAdapter { sessions: Vec[RemoteSession].new(), history: Vec[ProviderEvent].new(), pending: Vec[ProviderEvent].new(), state: state }
+    }
+
+    pub fn destroy(self) -> void {
+        let sessions = self.sessions
+        let history = self.history
+        let pending = self.pending
+        let state = self.state
+        sessions.destroy()
+        history.destroy()
+        pending.destroy()
+        state.destroy()
+    }
+
+    pub fn set_connected(mut self, connected: bool) -> void { self.state.index_set(0, connected) }
+
+    pub fn add_session(self, session: RemoteSession) -> ProviderError {
+        if !valid(session.identity) { return ProviderError.InvalidIdentity }
+        for existing in self.sessions {
+            if same(existing.identity, session.identity) { return ProviderError.InternalError }
+        }
+        self.sessions.push(session)
+        return ProviderError.Ok
+    }
+
+    // Recording is independent of connection; pending controls live delivery.
+    // Duplicate positions are rejected even when events arrive out of order.
+    pub fn record(self, event: ProviderEvent, deliver_live: bool) -> ProviderError {
+        if !valid(event.identity) { return ProviderError.InvalidIdentity }
+        if !self.exists(event.identity) { return ProviderError.NotFound }
+        if event.position.cursor == "" { return ProviderError.InvalidCursor }
+        for old in self.history {
+            if same(old.identity, event.identity) {
+                if old.position.generation > event.position.generation { return ProviderError.InvalidCursor }
+                if old.position.generation == event.position.generation && old.position.cursor == event.position.cursor {
+                    return ProviderError.InvalidCursor
+                }
+            }
+        }
+        self.history.push(event)
+        if deliver_live { self.pending.push(event) }
+        return ProviderError.Ok
+    }
+
+    // Queue an existing event without changing provider history order.
+    pub fn queue_live(self, id: RemoteIdentity, position: EventPosition) -> ProviderError {
+        if !valid(id) { return ProviderError.InvalidIdentity }
+        if !self.exists(id) { return ProviderError.NotFound }
+        if position.cursor == "" { return ProviderError.InvalidCursor }
+        for event in self.history {
+            if same(event.identity, id) && event.position.generation == position.generation &&
+                event.position.cursor == position.cursor {
+                self.pending.push(event)
+                return ProviderError.Ok
+            }
+        }
+        return ProviderError.InvalidCursor
+    }
+
+    fn exists(self, id: RemoteIdentity) -> bool {
+        for session in self.sessions { if same(session.identity, id) { return true } }
+        return false
+    }
+
+    fn identity_error(self, id: RemoteIdentity) -> ProviderError {
+        if !valid(id) { return ProviderError.InvalidIdentity }
+        if !self.state[0] { return ProviderError.Disconnected }
+        if !self.exists(id) { return ProviderError.NotFound }
+        return ProviderError.Ok
+    }
+
+    pub fn list(self, host: HostId, provider: ProviderId) -> ListResult {
+        if host.value == 0 || provider.value == "" { return ListResult { error: ProviderError.InvalidIdentity } }
+        if !self.state[0] { return ListResult { error: ProviderError.Disconnected } }
+        let result = Vec[RemoteSession].new()
+        for session in self.sessions {
+            if session.identity.host_id.value == host.value && session.identity.provider_id.value == provider.value { result.push(session) }
+        }
+        return ListResult { error: ProviderError.Ok, sessions: Some(result) }
+    }
+
+    pub fn attach(self, id: RemoteIdentity) -> ProviderError { return self.identity_error(id) }
+    pub fn detach(self, id: RemoteIdentity) -> ProviderError { return self.identity_error(id) }
+
+    // A live observation drains only this identity's queued events. Other
+    // identities retain their pending events and ordering.
+    pub fn observe(self, id: RemoteIdentity) -> EventsResult {
+        let error = self.identity_error(id)
+        if error != ProviderError.Ok { return EventsResult { error: error } }
+        let result = Vec[ProviderEvent].new()
+        let keep = Vec[ProviderEvent].new()
+        for event in self.pending {
+            if same(event.identity, id) { result.push(event) } else { keep.push(event) }
+        }
+        self.pending.clear()
+        for event in keep { self.pending.push(event) }
+        keep.destroy()
+        return EventsResult { error: ProviderError.Ok, events: Some(result) }
+    }
+
+    pub fn catchup(self, id: RemoteIdentity, after: EventPosition) -> EventsResult {
+        let error = self.identity_error(id)
+        if error != ProviderError.Ok { return EventsResult { error: error } }
+        if !self.state[1] { return EventsResult { error: ProviderError.HistoryUnavailable } }
+        // Only the latest recorded generation is current for this identity.
+        let mut generation: u64 = 0
+        for event in self.history { if same(event.identity, id) { generation = event.position.generation } }
+        if after.cursor == "" || generation != after.generation { return EventsResult { error: ProviderError.InvalidCursor } }
+        let result = Vec[ProviderEvent].new()
+        let mut found = false
+        for event in self.history {
+            if same(event.identity, id) && event.position.generation == generation {
+                if found { result.push(event) }
+                if event.position.cursor == after.cursor { found = true }
+            }
+        }
+        if !found { result.destroy(); return EventsResult { error: ProviderError.InvalidCursor } }
+        return EventsResult { error: ProviderError.Ok, events: Some(result) }
+    }
+
+    // Closures retain the adapter's shared vector handles; context remains
+    // adapter-owned and must not outlive destroy().
+    pub fn protocol(self) -> ProviderProtocol {
+        let adapter = self
+        return ProviderProtocol { operations: ProviderOperations {
+            list: Some(move |ctx: usize, p: NegotiatedProtocol, host: HostId, provider: ProviderId| { return adapter.list(host, provider) }),
+            attach: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity| { return adapter.attach(id) }),
+            detach: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity| { return adapter.detach(id) }),
+            observe: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity| { return adapter.observe(id) }),
+            catchup: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity, pos: EventPosition| { return adapter.catchup(id, pos) }),
+        } }
+    }
+}
