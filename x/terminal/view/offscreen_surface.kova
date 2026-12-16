@@ -1,0 +1,2193 @@
+//! Public `x.ui` Offscreen Surface, Ring Scroll-Blit & Cached `Painter`/`RenderTape` Grid Engine.
+//!
+//! Replaces legacy `kova_ui_host_*`, `kova_gpu_*`, `kova_glyph_atlas_*`, `kova_render_2d_*`, and
+//! `kova_pal_{mono_font,draw_mono_grid,scroll_blit_mono_grid}_*` bindings with `@repr(c)` C-ABI-safe
+//! offscreen surface buffers backed by public `x.ui.FontInstance`, `x.ui.paint.{Paint, Painter, RRect,
+//! emit_draw_text_to_tape}`, `x.ui.hybrid.BoundedSurfacePresenter`, and Pango/Cairo `RenderTape` replay.
+
+package x.terminal.view.offscreen_surface
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.terminal.pal.pal_core.{
+    cstr_to_string, kova_pal_encode_png_rgba, kova_pal_free, pal_memcpy, pal_memmove, pal_memset,
+    pal_calloc, pal_free, ptr_to_string_len, realloc,
+}
+
+import x.ui.{FontInstance, FontSpec, PresentClockSource}
+import x.ui.hybrid.{
+    BoundedSurfacePresenter, SurfaceBackendCaps, SurfacePixelFormat,
+}
+import x.ui.paint.{Paint, Painter, RRect, emit_draw_text_to_tape}
+import x.ui.surfaces.types.{SurfaceRect}
+
+@repr(c)
+struct SurfaceRectRawC {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+@repr(c)
+struct SurfaceRgbaRawC {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+@repr(c)
+struct SurfaceTexHandleRawC {
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    width: u32,
+    height: u32,
+}
+
+@repr(c)
+struct SurfaceBgSpanRawC {
+    row: u16,
+    start_col: u16,
+    span_cols: u16,
+    layer: u16,
+    rgba8: u32,
+    radius_px: f32,
+}
+
+@repr(c)
+struct SurfaceGlyphRawC {
+    codepoint: u32,
+    col: u16,
+    row: u16,
+    fg_rgba8: u32,
+    cell_span: u8,
+    style_flags: u8,
+    ext_cluster_id: u16,
+}
+
+@repr(c)
+struct SurfaceImageQuadRawC {
+    image_id: u32,
+    z_index: i32,
+    dst_px: SurfaceRectRawC,
+    rgba_ptr: usize,
+    width_px: u32,
+    height_px: u32,
+    generation: u64,
+}
+
+@repr(c)
+struct SurfaceBatchRawC {
+    cols: u32,
+    rows: u32,
+    padding_px: f32,
+    cell_w_px: f32,
+    cell_h_px: f32,
+    baseline_px: f32,
+    default_bg_rgba8: u32,
+    full_clear: bool,
+    dirty_row_bitset: usize,
+    dirty_bitset_words: u32,
+    bg_spans: usize,
+    bg_span_count: u32,
+    glyphs: usize,
+    glyph_count: u32,
+    images: usize,
+    image_count: u32,
+    ext_utf8_pool: usize,
+    ext_utf8_pool_len: u32,
+}
+
+extern "C" fn kova_pal_render_tape_replay_rgba(
+    rgba_ptr: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    tape_bytes: usize,
+    tape_len: usize,
+    anim_slots: usize,
+    slot_count: usize,
+    clip_rects: usize,
+    clip_count: usize,
+    clear_clips: bool,
+) -> bool
+
+const MAGIC_HOST: u32 = 0x4B564853
+const MAGIC_DEV: u32 = 0x4B565346
+const MAGIC_ATLAS: u32 = 0x4B564154
+const MAGIC_FONT: u32 = 0x4B564D46
+
+@repr(c)
+struct OffscreenHostC {
+    magic: u32,
+    pad0: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    bound_dev: usize,
+}
+
+@repr(c)
+struct OffscreenTextureSlotC {
+    generation: u32,
+    device_epoch: u32,
+    width: u32,
+    height: u32,
+    alive: bool,
+    ring_active: bool,
+    pad0: u16,
+    ring_origin_y: u32,
+    ring_band_y0: u32,
+    ring_band_y1: u32,
+    pad1: u32,
+    rgba_ptr: usize,
+    rgba_len: usize,
+}
+
+@repr(c)
+struct OffscreenDeviceC {
+    magic: u32,
+    device_epoch: u32,
+    active_textures: u32,
+    slots_len: u32,
+    slots_cap: u32,
+    lost: bool,
+    pad0: u16,
+    pad1: u8,
+    host_ptr: usize,
+    slots_ptr: usize,
+}
+
+@repr(c)
+struct OffscreenAtlasC {
+    magic: u32,
+    width: u32,
+    height: u32,
+    pad0: u32,
+}
+
+@repr(c)
+struct MonoGlyphEntryC {
+    slab_offset: u32,
+    w: u16,
+    h: u16,
+    bearing_x: i16,
+    bearing_y: i16,
+    valid: bool,
+    empty: bool,
+    is_color: bool,
+    pad0: u8,
+}
+
+@repr(c)
+struct MonoCacheBucketC {
+    key: u64,
+    occupied: bool,
+    pad0: u8,
+    pad1: u16,
+    pad2: u32,
+    entry: MonoGlyphEntryC,
+}
+
+@repr(c)
+struct PublicMonoFontC {
+    magic: u32,
+    font_px: f32,
+    dpi_scale: f32,
+    cell_w_px: f32,
+    cell_h_px: f32,
+    baseline_px: f32,
+    cp_cap: u32,
+    cp_len: u32,
+    cluster_cap: u32,
+    cluster_len: u32,
+    scratch_w: u32,
+    scratch_h: u32,
+    family_ptr: usize,
+    family_len: usize,
+    ascii_ptr: usize,
+    cp_ptr: usize,
+    cluster_ptr: usize,
+    alpha_ptr: usize,
+    alpha_len: usize,
+    alpha_cap: usize,
+    color_ptr: usize,
+    color_len: usize,
+    color_cap: usize,
+    scratch_ptr: usize,
+}
+
+struct RingRowMap {
+    origin_y: u32 = 0,
+    band_y0: u32 = 0,
+    band_y1: u32 = 0,
+    band_h: u32 = 0,
+    active: bool = false,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_ring_phys_y(ring: RingRowMap, y: i32) -> i32 {
+    if !ring.active || y < builtin.lossy_to[i32](ring.band_y0) || y >= builtin.lossy_to[i32](ring.band_y1) {
+        return y
+    }
+    let mut rel: u32 = builtin.lossy_to[u32](y) - ring.band_y0 + ring.origin_y
+    if rel >= ring.band_h {
+        rel = rel - ring.band_h
+    }
+    return builtin.lossy_to[i32](ring.band_y0 + rel)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_f_abs(v: f32) -> f32 {
+    return if v < 0.0 { 0.0 - v } else { v }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_f_min(a: f32, b: f32) -> f32 {
+    return if a < b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_f_max(a: f32, b: f32) -> f32 {
+    return if a > b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_f_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    return ofs_f_min(hi, ofs_f_max(lo, v))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_f_floor_i32(v: f32) -> i32 {
+    let i = builtin.lossy_to[i32](v)
+    return if builtin.lossy_to[f32](i) > v { i - 1 } else { i }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_f_ceil_i32(v: f32) -> i32 {
+    let i = builtin.lossy_to[i32](v)
+    return if builtin.lossy_to[f32](i) < v { i + 1 } else { i }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_f_round_i32(v: f32) -> i32 {
+    return if v >= 0.0 { builtin.lossy_to[i32](v + 0.5) } else { builtin.lossy_to[i32](v - 0.5) }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_f_sqrt(x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    let mut g: f32 = if x >= 1.0 { x * 0.5 } else { 1.0 }
+    let mut i: i32 = 0
+    while i < 7 {
+        g = 0.5 * (g + x / g)
+        i = i + 1
+    }
+    return g
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_i_max(a: i32, b: i32) -> i32 { return if a > b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_i_min(a: i32, b: i32) -> i32 { return if a < b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_i_clamp(v: i32, lo: i32, hi: i32) -> i32 { return ofs_i_min(hi, ofs_i_max(lo, v)) }
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_u32_min(a: u32, b: u32) -> u32 { return if a < b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_u32_max(a: u32, b: u32) -> u32 { return if a > b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_unpack_rgba8_be(rgba8: u32) -> SurfaceRgbaRawC {
+    return SurfaceRgbaRawC {
+        r: builtin.truncate[u8]((rgba8 >> 24) & 0xff),
+        g: builtin.truncate[u8]((rgba8 >> 16) & 0xff),
+        b: builtin.truncate[u8]((rgba8 >> 8) & 0xff),
+        a: builtin.truncate[u8](rgba8 & 0xff),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_pack_rgba_le_word(c: SurfaceRgbaRawC) -> u32 {
+    return (c.r as u32) | ((c.g as u32) << 8) | ((c.b as u32) << 16) | ((c.a as u32) << 24)
+}
+
+@no_alloc
+@no_suspend
+fn ofs_blend_pixel_fast(dst: usize, src: SurfaceRgbaRawC, cov255: u32) -> void {
+    let sa: u32 = ((src.a as u32) * cov255 + 127) / 255
+    if sa == 0 { return }
+    let d_addr = builtin.bitcast[i64](dst)
+    if sa >= 255 {
+        unsafe {
+            ptr_store[u8](d_addr, 0, src.r)
+            ptr_store[u8](d_addr, 1, src.g)
+            ptr_store[u8](d_addr, 2, src.b)
+            ptr_store[u8](d_addr, 3, 255)
+        }
+        return
+    }
+    let dr = (unsafe { ptr_load[u8](d_addr, 0) }) as u32
+    let dg = (unsafe { ptr_load[u8](d_addr, 1) }) as u32
+    let db = (unsafe { ptr_load[u8](d_addr, 2) }) as u32
+    let da = (unsafe { ptr_load[u8](d_addr, 3) }) as u32
+    let inv_sa: u32 = 255 - sa
+    if da == 255 {
+        unsafe {
+            ptr_store[u8](d_addr, 0, builtin.truncate[u8](((src.r as u32) * sa + dr * inv_sa + 127) / 255))
+            ptr_store[u8](d_addr, 1, builtin.truncate[u8](((src.g as u32) * sa + dg * inv_sa + 127) / 255))
+            ptr_store[u8](d_addr, 2, builtin.truncate[u8](((src.b as u32) * sa + db * inv_sa + 127) / 255))
+        }
+        return
+    }
+    let d_weight: u32 = (da * inv_sa + 127) / 255
+    let out_a: u32 = sa + d_weight
+    if out_a == 0 {
+        unsafe { ptr_store[u32](d_addr, 0, 0) }
+        return
+    }
+    let nr = ofs_u32_min(255, ((src.r as u32) * sa + dr * d_weight + out_a / 2) / out_a)
+    let ng = ofs_u32_min(255, ((src.g as u32) * sa + dg * d_weight + out_a / 2) / out_a)
+    let nb = ofs_u32_min(255, ((src.b as u32) * sa + db * d_weight + out_a / 2) / out_a)
+    let na = ofs_u32_min(255, out_a)
+    unsafe {
+        ptr_store[u8](d_addr, 0, builtin.truncate[u8](nr))
+        ptr_store[u8](d_addr, 1, builtin.truncate[u8](ng))
+        ptr_store[u8](d_addr, 2, builtin.truncate[u8](nb))
+        ptr_store[u8](d_addr, 3, builtin.truncate[u8](na))
+    }
+}
+
+@no_alloc
+@no_suspend
+fn ofs_fill_rect_span_fast(
+    base: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    x0_in: i32,
+    y0_in: i32,
+    x1_in: i32,
+    y1_in: i32,
+    col: SurfaceRgbaRawC,
+) -> void {
+    let x0 = ofs_i_max(0, x0_in)
+    let y0 = ofs_i_max(0, y0_in)
+    let x1 = ofs_i_min(builtin.lossy_to[i32](width), x1_in)
+    let y1 = ofs_i_min(builtin.lossy_to[i32](height), y1_in)
+    if x1 <= x0 || y1 <= y0 || col.a == 0 { return }
+    let count = builtin.lossy_to[usize](x1 - x0)
+    let stride_u = stride as usize
+    let x0_u = builtin.lossy_to[usize](x0)
+    if col.a == 255 {
+        let word = ofs_pack_rgba_le_word(col)
+        let mut y = y0
+        while y < y1 {
+            let row_ptr = base.wrapping_add(builtin.lossy_to[usize](y) * stride_u + x0_u * 4)
+            let row_addr = builtin.bitcast[i64](row_ptr)
+            let mut i: usize = 0
+            while i < count {
+                unsafe { ptr_store[u32](row_addr, builtin.bitcast[i64](i), word) }
+                i = i + 1
+            }
+            y = y + 1
+        }
+    } else {
+        let mut y = y0
+        while y < y1 {
+            let mut p = base.wrapping_add(builtin.lossy_to[usize](y) * stride_u + x0_u * 4)
+            let mut i: usize = 0
+            while i < count {
+                ofs_blend_pixel_fast(p, col, 255)
+                p = p.wrapping_add(4)
+                i = i + 1
+            }
+            y = y + 1
+        }
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_rounded_rect_sdf(px: f32, py: f32, r: SurfaceRectRawC, radius: f32) -> f32 {
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    let rad = ofs_f_clamp(radius, 0.0, ofs_f_min(r.w, r.h) * 0.5)
+    let hx = ofs_f_max(0.0, r.w * 0.5 - rad)
+    let hy = ofs_f_max(0.0, r.h * 0.5 - rad)
+    let dx = ofs_f_abs(px - cx) - hx
+    let dy = ofs_f_abs(py - cy) - hy
+    let ox = ofs_f_max(dx, 0.0)
+    let oy = ofs_f_max(dy, 0.0)
+    let outside = if ox > 0.0 && oy > 0.0 { ofs_f_sqrt(ox * ox + oy * oy) } else { ox + oy }
+    let inside = ofs_f_min(ofs_f_max(dx, dy), 0.0)
+    return outside + inside - rad
+}
+
+@no_alloc
+@no_suspend
+fn ofs_fill_rounded_rect_on_buffer(
+    base: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    rect: SurfaceRectRawC,
+    radius: f32,
+    color: SurfaceRgbaRawC,
+) -> void {
+    if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 { return }
+    if radius <= 0.05 {
+        ofs_fill_rect_span_fast(
+            base,
+            width,
+            height,
+            stride,
+            ofs_f_floor_i32(rect.x + 0.001),
+            ofs_f_floor_i32(rect.y + 0.001),
+            ofs_f_ceil_i32(rect.x + rect.w - 0.001),
+            ofs_f_ceil_i32(rect.y + rect.h - 0.001),
+            color,
+        )
+        return
+    }
+    let rad = ofs_f_clamp(radius, 0.0, ofs_f_min(rect.w, rect.h) * 0.5)
+    let x0 = ofs_i_max(0, ofs_f_floor_i32(rect.x))
+    let y0 = ofs_i_max(0, ofs_f_floor_i32(rect.y))
+    let x1 = ofs_i_min(builtin.lossy_to[i32](width), ofs_f_ceil_i32(rect.x + rect.w))
+    let y1 = ofs_i_min(builtin.lossy_to[i32](height), ofs_f_ceil_i32(rect.y + rect.h))
+    let inner_y0 = ofs_i_clamp(ofs_f_ceil_i32(rect.y + rad + 0.5), y0, y1)
+    let inner_y1 = ofs_i_clamp(ofs_f_floor_i32(rect.y + rect.h - rad - 0.5), inner_y0, y1)
+    let inner_x0 = ofs_i_clamp(ofs_f_ceil_i32(rect.x + 0.5), x0, x1)
+    let inner_x1 = ofs_i_clamp(ofs_f_floor_i32(rect.x + rect.w - 0.5), inner_x0, x1)
+    let stride_u = stride as usize
+
+    let mut y = y0
+    while y < inner_y0 {
+        let row = base.wrapping_add(builtin.lossy_to[usize](y) * stride_u)
+        let mut x = x0
+        while x < x1 {
+            let sdf = ofs_rounded_rect_sdf(builtin.lossy_to[f32](x) + 0.5, builtin.lossy_to[f32](y) + 0.5, rect, rad)
+            let cov = ofs_f_clamp(0.5 - sdf, 0.0, 1.0)
+            if cov > 0.0 {
+                ofs_blend_pixel_fast(row.wrapping_add(builtin.lossy_to[usize](x) * 4), color, builtin.lossy_to[u32](cov * 255.0 + 0.5))
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+
+    if inner_y1 > inner_y0 {
+        if inner_x1 > inner_x0 {
+            ofs_fill_rect_span_fast(base, width, height, stride, inner_x0, inner_y0, inner_x1, inner_y1, color)
+        }
+        y = inner_y0
+        while y < inner_y1 {
+            let row = base.wrapping_add(builtin.lossy_to[usize](y) * stride_u)
+            let mut x = x0
+            while x < inner_x0 {
+                let cov = ofs_f_clamp(0.5 - ofs_rounded_rect_sdf(builtin.lossy_to[f32](x) + 0.5, builtin.lossy_to[f32](y) + 0.5, rect, rad), 0.0, 1.0)
+                if cov > 0.0 {
+                    ofs_blend_pixel_fast(row.wrapping_add(builtin.lossy_to[usize](x) * 4), color, builtin.lossy_to[u32](cov * 255.0 + 0.5))
+                }
+                x = x + 1
+            }
+            x = inner_x1
+            while x < x1 {
+                let cov = ofs_f_clamp(0.5 - ofs_rounded_rect_sdf(builtin.lossy_to[f32](x) + 0.5, builtin.lossy_to[f32](y) + 0.5, rect, rad), 0.0, 1.0)
+                if cov > 0.0 {
+                    ofs_blend_pixel_fast(row.wrapping_add(builtin.lossy_to[usize](x) * 4), color, builtin.lossy_to[u32](cov * 255.0 + 0.5))
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+
+    y = inner_y1
+    while y < y1 {
+        let row = base.wrapping_add(builtin.lossy_to[usize](y) * stride_u)
+        let mut x = x0
+        while x < x1 {
+            let sdf = ofs_rounded_rect_sdf(builtin.lossy_to[f32](x) + 0.5, builtin.lossy_to[f32](y) + 0.5, rect, rad)
+            let cov = ofs_f_clamp(0.5 - sdf, 0.0, 1.0)
+            if cov > 0.0 {
+                ofs_blend_pixel_fast(row.wrapping_add(builtin.lossy_to[usize](x) * 4), color, builtin.lossy_to[u32](cov * 255.0 + 0.5))
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+@no_alloc
+@no_suspend
+fn ofs_blit_rgba_on_buffer_ring(
+    base: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    dst_rect: SurfaceRectRawC,
+    rgba_pixels: usize,
+    img_w: u32,
+    img_h: u32,
+    ring: RingRowMap,
+) -> void {
+    if rgba_pixels == 0 || img_w == 0 || img_h == 0 || dst_rect.w <= 0.0 || dst_rect.h <= 0.0 { return }
+    let x0 = ofs_i_max(0, ofs_f_floor_i32(dst_rect.x))
+    let y0 = ofs_i_max(0, ofs_f_floor_i32(dst_rect.y))
+    let x1 = ofs_i_min(builtin.lossy_to[i32](width), ofs_f_ceil_i32(dst_rect.x + dst_rect.w))
+    let y1 = ofs_i_min(builtin.lossy_to[i32](height), ofs_f_ceil_i32(dst_rect.y + dst_rect.h))
+    let stride_u = stride as usize
+    let mut y = y0
+    while y < y1 {
+        let v = ((builtin.lossy_to[f32](y) + 0.5) - dst_rect.y) / dst_rect.h
+        if v >= 0.0 && v < 1.0 {
+            let sy = ofs_u32_min(img_h - 1, builtin.lossy_to[u32](v * builtin.lossy_to[f32](img_h)))
+            let py = ofs_ring_phys_y(ring, y)
+            let drow = base.wrapping_add(builtin.lossy_to[usize](py) * stride_u)
+            let srow = rgba_pixels.wrapping_add((sy as usize) * (img_w as usize) * 4)
+            let mut x = x0
+            while x < x1 {
+                let u = ((builtin.lossy_to[f32](x) + 0.5) - dst_rect.x) / dst_rect.w
+                if u >= 0.0 && u < 1.0 {
+                    let sx = ofs_u32_min(img_w - 1, builtin.lossy_to[u32](u * builtin.lossy_to[f32](img_w)))
+                    let sp = builtin.bitcast[i64](srow.wrapping_add((sx as usize) * 4))
+                    let sc = unsafe {
+                        SurfaceRgbaRawC {
+                            r: ptr_load[u8](sp, 0),
+                            g: ptr_load[u8](sp, 1),
+                            b: ptr_load[u8](sp, 2),
+                            a: ptr_load[u8](sp, 3),
+                        }
+                    }
+                    ofs_blend_pixel_fast(drow.wrapping_add(builtin.lossy_to[usize](x) * 4), sc, 255)
+                }
+                x = x + 1
+            }
+        }
+        y = y + 1
+    }
+}
+
+fn ofs_reset_slot_ring(mut slot: OffscreenTextureSlotC) -> OffscreenTextureSlotC {
+    slot.ring_active = false
+    slot.ring_origin_y = 0
+    slot.ring_band_y0 = 0
+    slot.ring_band_y1 = 0
+    return slot
+}
+
+@io
+fn ofs_readback_slot_linear(slot: OffscreenTextureSlotC, out_rgba: usize) -> void {
+    if !slot.ring_active || slot.ring_origin_y == 0 ||
+       slot.ring_band_y0 >= slot.ring_band_y1 || slot.ring_band_y1 > slot.height {
+        let _ = unsafe { pal_memcpy(out_rgba, slot.rgba_ptr, slot.rgba_len) }
+        return
+    }
+    let row_bytes = (slot.width as usize) * 4
+    let y0 = slot.ring_band_y0
+    let y1 = slot.ring_band_y1
+    let band_h = y1 - y0
+    let orig = slot.ring_origin_y % band_h
+    if y0 > 0 {
+        let _ = unsafe { pal_memcpy(out_rgba, slot.rgba_ptr, (y0 as usize) * row_bytes) }
+    }
+    let upper_rows = band_h - orig
+    let _ = unsafe {
+        pal_memcpy(
+            out_rgba.wrapping_add((y0 as usize) * row_bytes),
+            slot.rgba_ptr.wrapping_add(((y0 + orig) as usize) * row_bytes),
+            (upper_rows as usize) * row_bytes,
+        )
+    }
+    if orig > 0 {
+        let _ = unsafe {
+            pal_memcpy(
+                out_rgba.wrapping_add(((y0 + upper_rows) as usize) * row_bytes),
+                slot.rgba_ptr.wrapping_add((y0 as usize) * row_bytes),
+                (orig as usize) * row_bytes,
+            )
+        }
+    }
+    if y1 < slot.height {
+        let _ = unsafe {
+            pal_memcpy(
+                out_rgba.wrapping_add((y1 as usize) * row_bytes),
+                slot.rgba_ptr.wrapping_add((y1 as usize) * row_bytes),
+                ((slot.height - y1) as usize) * row_bytes,
+            )
+        }
+    }
+}
+
+@io
+fn ofs_materialize_slot_ring(mut slot: OffscreenTextureSlotC) -> OffscreenTextureSlotC {
+    if !slot.ring_active || slot.ring_origin_y == 0 || slot.rgba_ptr == 0 {
+        return ofs_reset_slot_ring(slot)
+    }
+    let tmp = unsafe { pal_calloc(slot.rgba_len, 1) }
+    if tmp != 0 {
+        ofs_readback_slot_linear(slot, tmp)
+        let _ = unsafe { pal_memcpy(slot.rgba_ptr, tmp, slot.rgba_len) }
+        unsafe { pal_free(tmp) }
+    }
+    return ofs_reset_slot_ring(slot)
+}
+
+@io
+fn ofs_apply_linear_scroll_memmove(
+    rgba_pixels: usize,
+    height_px: u32,
+    stride_bytes: u32,
+    band_y0: u32,
+    band_y1: u32,
+    delta_rows: i32,
+    cell_h_px: u32,
+) -> void {
+    if rgba_pixels == 0 || band_y0 >= band_y1 || band_y1 > height_px || delta_rows == 0 || cell_h_px == 0 {
+        return
+    }
+    let band_h = band_y1 - band_y0
+    let abs_rows = builtin.lossy_to[u32](if delta_rows > 0 { delta_rows } else { -delta_rows })
+    let shift_px = abs_rows * cell_h_px
+    if shift_px == 0 || shift_px >= band_h { return }
+    let stride_u = stride_bytes as usize
+    let move_bytes = ((band_h - shift_px) as usize) * stride_u
+    if delta_rows > 0 {
+        let _ = unsafe {
+            pal_memmove(
+                rgba_pixels.wrapping_add((band_y0 as usize) * stride_u),
+                rgba_pixels.wrapping_add(((band_y0 + shift_px) as usize) * stride_u),
+                move_bytes,
+            )
+        }
+    } else {
+        let _ = unsafe {
+            pal_memmove(
+                rgba_pixels.wrapping_add(((band_y0 + shift_px) as usize) * stride_u),
+                rgba_pixels.wrapping_add((band_y0 as usize) * stride_u),
+                move_bytes,
+            )
+        }
+    }
+}
+
+fn ofs_lookup_slot_ptr(dev_ptr: usize, tex: SurfaceTexHandleRawC) -> usize {
+    if dev_ptr == 0 { return 0 }
+    let dev = unsafe { ptr_load[OffscreenDeviceC](builtin.bitcast[i64](dev_ptr), 0) }
+    if dev.magic != MAGIC_DEV || dev.lost || tex.device_epoch != dev.device_epoch || tex.slot >= dev.slots_len || dev.slots_ptr == 0 {
+        return 0
+    }
+    let slot_p = dev.slots_ptr.wrapping_add((tex.slot as usize) * builtin.lossy_to[usize](sizeof[OffscreenTextureSlotC]()))
+    let slot = unsafe { ptr_load[OffscreenTextureSlotC](builtin.bitcast[i64](slot_p), 0) }
+    if !slot.alive || slot.generation != tex.generation || slot.rgba_ptr == 0 {
+        return 0
+    }
+    return slot_p
+}
+
+// ---------------------------------------------------------------------------
+// Public Offscreen Host / Device / Atlas / Texture Lifecycle
+// ---------------------------------------------------------------------------
+
+@io
+pub fn offscreen_host_create(width: f32, height: f32) -> usize {
+    if width <= 0.0 || height <= 0.0 { return 0 }
+    let p = unsafe { pal_calloc(1, builtin.lossy_to[usize](sizeof[OffscreenHostC]())) }
+    if p == 0 { return 0 }
+    unsafe {
+        ptr_store[OffscreenHostC](builtin.bitcast[i64](p), 0, OffscreenHostC {
+            magic: MAGIC_HOST,
+            pad0: 0,
+            viewport_w: width,
+            viewport_h: height,
+            bound_dev: 0,
+        })
+    }
+    return p
+}
+
+@io
+pub fn offscreen_host_destroy(host: usize) -> void {
+    if host == 0 { return }
+    let mut h = unsafe { ptr_load[OffscreenHostC](builtin.bitcast[i64](host), 0) }
+    if h.magic != MAGIC_HOST { return }
+    h.magic = 0
+    unsafe {
+        ptr_store[OffscreenHostC](builtin.bitcast[i64](host), 0, h)
+        pal_free(host)
+    }
+}
+
+@io
+pub fn offscreen_device_create_for_host(host: usize) -> usize {
+    if host == 0 { return 0 }
+    let mut h = unsafe { ptr_load[OffscreenHostC](builtin.bitcast[i64](host), 0) }
+    if h.magic != MAGIC_HOST || h.bound_dev != 0 { return 0 }
+
+    // Validate public `BoundedSurfacePresenter` availability for this viewport
+    let vw = ofs_u32_max(1, ofs_u32_min(4096, builtin.lossy_to[u32](h.viewport_w + 0.5)))
+    let vh = ofs_u32_max(1, ofs_u32_min(4096, builtin.lossy_to[u32](h.viewport_h + 0.5)))
+    if let Ok(pres) = BoundedSurfacePresenter.create(
+        vw,
+        vh,
+        1.0,
+        SurfaceBackendCaps {
+            shared_texture: false,
+            partial_present: true,
+            ring_scroll: true,
+            target_format: SurfacePixelFormat.Rgba8Unorm,
+            clock_source: PresentClockSource.None,
+            max_in_flight: 2,
+        },
+    ) {
+        pres.destroy()
+    }
+
+    let p = unsafe { pal_calloc(1, builtin.lossy_to[usize](sizeof[OffscreenDeviceC]())) }
+    if p == 0 { return 0 }
+    let init_cap: u32 = 8
+    let slots = unsafe { pal_calloc(init_cap as usize, builtin.lossy_to[usize](sizeof[OffscreenTextureSlotC]())) }
+    if slots == 0 {
+        unsafe { pal_free(p) }
+        return 0
+    }
+    unsafe {
+        ptr_store[OffscreenDeviceC](builtin.bitcast[i64](p), 0, OffscreenDeviceC {
+            magic: MAGIC_DEV,
+            device_epoch: 1,
+            active_textures: 0,
+            slots_len: 0,
+            slots_cap: init_cap,
+            lost: false,
+            pad0: 0,
+            pad1: 0,
+            host_ptr: host,
+            slots_ptr: slots,
+        })
+        h.bound_dev = p
+        ptr_store[OffscreenHostC](builtin.bitcast[i64](host), 0, h)
+    }
+    return p
+}
+
+@io
+pub fn offscreen_device_destroy(dev_ptr: usize) -> void {
+    if dev_ptr == 0 { return }
+    let mut dev = unsafe { ptr_load[OffscreenDeviceC](builtin.bitcast[i64](dev_ptr), 0) }
+    if dev.magic != MAGIC_DEV { return }
+    if dev.host_ptr != 0 {
+        let mut h = unsafe { ptr_load[OffscreenHostC](builtin.bitcast[i64](dev.host_ptr), 0) }
+        if h.magic == MAGIC_HOST && h.bound_dev == dev_ptr {
+            h.bound_dev = 0
+            unsafe { ptr_store[OffscreenHostC](builtin.bitcast[i64](dev.host_ptr), 0, h) }
+        }
+    }
+    if dev.slots_ptr != 0 {
+        let slot_sz = builtin.lossy_to[usize](sizeof[OffscreenTextureSlotC]())
+        let mut i: u32 = 0
+        while i < dev.slots_len {
+            let sp = dev.slots_ptr.wrapping_add((i as usize) * slot_sz)
+            let s = unsafe { ptr_load[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0) }
+            if s.rgba_ptr != 0 {
+                unsafe { pal_free(s.rgba_ptr) }
+            }
+            i = i + 1
+        }
+        unsafe { pal_free(dev.slots_ptr) }
+    }
+    dev.magic = 0
+    dev.slots_ptr = 0
+    unsafe {
+        ptr_store[OffscreenDeviceC](builtin.bitcast[i64](dev_ptr), 0, dev)
+        pal_free(dev_ptr)
+    }
+}
+
+pub fn offscreen_device_active_textures(dev_ptr: usize) -> u32 {
+    if dev_ptr == 0 { return 0 }
+    let dev = unsafe { ptr_load[OffscreenDeviceC](builtin.bitcast[i64](dev_ptr), 0) }
+    if dev.magic != MAGIC_DEV { return 0 }
+    return dev.active_textures
+}
+
+@io
+pub fn offscreen_atlas_create(width: u32, height: u32) -> usize {
+    if width < 64 || height < 64 || width > 4096 || height > 4096 { return 0 }
+    let p = unsafe { pal_calloc(1, builtin.lossy_to[usize](sizeof[OffscreenAtlasC]())) }
+    if p == 0 { return 0 }
+    unsafe {
+        ptr_store[OffscreenAtlasC](builtin.bitcast[i64](p), 0, OffscreenAtlasC {
+            magic: MAGIC_ATLAS,
+            width: width,
+            height: height,
+            pad0: 0,
+        })
+    }
+    return p
+}
+
+@io
+pub fn offscreen_atlas_destroy(atlas: usize) -> void {
+    if atlas == 0 { return }
+    let mut a = unsafe { ptr_load[OffscreenAtlasC](builtin.bitcast[i64](atlas), 0) }
+    if a.magic != MAGIC_ATLAS { return }
+    a.magic = 0
+    unsafe {
+        ptr_store[OffscreenAtlasC](builtin.bitcast[i64](atlas), 0, a)
+        pal_free(atlas)
+    }
+}
+
+@io
+pub fn offscreen_texture_create(dev_ptr: usize, width: u32, height: u32, out_tex: usize) -> bool {
+    if dev_ptr == 0 || out_tex == 0 || width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return false
+    }
+    let mut dev = unsafe { ptr_load[OffscreenDeviceC](builtin.bitcast[i64](dev_ptr), 0) }
+    if dev.magic != MAGIC_DEV || dev.lost { return false }
+
+    let byte_len = (width as usize) * (height as usize) * 4
+    let rgba = unsafe { pal_calloc(byte_len, 1) }
+    if rgba == 0 { return false }
+
+    let slot_sz = builtin.lossy_to[usize](sizeof[OffscreenTextureSlotC]())
+    let mut i: u32 = 0
+    while i < dev.slots_len {
+        let sp = dev.slots_ptr.wrapping_add((i as usize) * slot_sz)
+        let mut s = unsafe { ptr_load[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0) }
+        if !s.alive {
+            if s.rgba_ptr != 0 { unsafe { pal_free(s.rgba_ptr) } }
+            s.generation = s.generation + 1
+            s.device_epoch = dev.device_epoch
+            s.width = width
+            s.height = height
+            s.alive = true
+            s.rgba_ptr = rgba
+            s.rgba_len = byte_len
+            s = ofs_reset_slot_ring(s)
+            dev.active_textures = dev.active_textures + 1
+            unsafe {
+                ptr_store[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0, s)
+                ptr_store[OffscreenDeviceC](builtin.bitcast[i64](dev_ptr), 0, dev)
+                ptr_store[SurfaceTexHandleRawC](builtin.bitcast[i64](out_tex), 0, SurfaceTexHandleRawC {
+                    slot: i,
+                    generation: s.generation,
+                    device_epoch: dev.device_epoch,
+                    width: width,
+                    height: height,
+                })
+            }
+            return true
+        }
+        i = i + 1
+    }
+
+    if dev.slots_len >= dev.slots_cap {
+        let new_cap: u32 = if dev.slots_cap == 0 { 8 } else { dev.slots_cap * 2 }
+        let np = unsafe { realloc(dev.slots_ptr, (new_cap as usize) * slot_sz) }
+        if np == 0 {
+            unsafe { pal_free(rgba) }
+            return false
+        }
+        dev.slots_ptr = np
+        dev.slots_cap = new_cap
+    }
+    let idx = dev.slots_len
+    dev.slots_len = idx + 1
+    dev.active_textures = dev.active_textures + 1
+    let sp = dev.slots_ptr.wrapping_add((idx as usize) * slot_sz)
+    let rec = OffscreenTextureSlotC {
+        generation: 1,
+        device_epoch: dev.device_epoch,
+        width: width,
+        height: height,
+        alive: true,
+        ring_active: false,
+        pad0: 0,
+        ring_origin_y: 0,
+        ring_band_y0: 0,
+        ring_band_y1: 0,
+        pad1: 0,
+        rgba_ptr: rgba,
+        rgba_len: byte_len,
+    }
+    unsafe {
+        ptr_store[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0, rec)
+        ptr_store[OffscreenDeviceC](builtin.bitcast[i64](dev_ptr), 0, dev)
+        ptr_store[SurfaceTexHandleRawC](builtin.bitcast[i64](out_tex), 0, SurfaceTexHandleRawC {
+            slot: idx,
+            generation: 1,
+            device_epoch: dev.device_epoch,
+            width: width,
+            height: height,
+        })
+    }
+    return true
+}
+
+fn ofs_make_raw_tex(slot: u32, generation: u32, device_epoch: u32) -> SurfaceTexHandleRawC {
+    return SurfaceTexHandleRawC { slot: slot, generation: generation, device_epoch: device_epoch, width: 0, height: 0 }
+}
+
+@io
+pub fn offscreen_texture_release_raw(dev_ptr: usize, slot: u32, generation: u32, device_epoch: u32) -> bool {
+    let tex = ofs_make_raw_tex(slot, generation, device_epoch)
+    let sp = ofs_lookup_slot_ptr(dev_ptr, tex)
+    if sp == 0 { return false }
+    let mut s = unsafe { ptr_load[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0) }
+    if s.rgba_ptr != 0 {
+        unsafe { pal_free(s.rgba_ptr) }
+    }
+    s.alive = false
+    s.generation = s.generation + 1
+    s.rgba_ptr = 0
+    s.rgba_len = 0
+    s = ofs_reset_slot_ring(s)
+    let mut dev = unsafe { ptr_load[OffscreenDeviceC](builtin.bitcast[i64](dev_ptr), 0) }
+    if dev.active_textures > 0 {
+        dev.active_textures = dev.active_textures - 1
+    }
+    unsafe {
+        ptr_store[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0, s)
+        ptr_store[OffscreenDeviceC](builtin.bitcast[i64](dev_ptr), 0, dev)
+    }
+    return true
+}
+
+@io
+pub fn offscreen_clear_texture_raw(dev_ptr: usize, slot: u32, generation: u32, device_epoch: u32, r: u8, g: u8, b: u8, a: u8) -> bool {
+    let tex = ofs_make_raw_tex(slot, generation, device_epoch)
+    let clear_color = SurfaceRgbaRawC { r: r, g: g, b: b, a: a }
+    let sp = ofs_lookup_slot_ptr(dev_ptr, tex)
+    if sp == 0 { return false }
+    let mut s = unsafe { ptr_load[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0) }
+    s = ofs_reset_slot_ring(s)
+    unsafe { ptr_store[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0, s) }
+    let word = ofs_pack_rgba_le_word(clear_color)
+    let total_px = (s.width as usize) * (s.height as usize)
+    let addr = builtin.bitcast[i64](s.rgba_ptr)
+    let mut i: usize = 0
+    while i < total_px {
+        unsafe { ptr_store[u32](addr, builtin.bitcast[i64](i), word) }
+        i = i + 1
+    }
+    return true
+}
+
+@io
+pub fn offscreen_texture_readback_raw(dev_ptr: usize, slot: u32, generation: u32, device_epoch: u32, out_rgba: usize, buf_len: usize) -> bool {
+    let tex = ofs_make_raw_tex(slot, generation, device_epoch)
+    if out_rgba == 0 { return false }
+    let sp = ofs_lookup_slot_ptr(dev_ptr, tex)
+    if sp == 0 { return false }
+    let s = unsafe { ptr_load[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0) }
+    if buf_len < s.rgba_len { return false }
+    ofs_readback_slot_linear(s, out_rgba)
+    return true
+}
+
+@io
+pub fn offscreen_texture_encode_png_raw(dev_ptr: usize, slot: u32, generation: u32, device_epoch: u32, out_png: usize, buf_cap: usize) -> usize {
+    let tex = ofs_make_raw_tex(slot, generation, device_epoch)
+    let sp = ofs_lookup_slot_ptr(dev_ptr, tex)
+    if sp == 0 { return 0 }
+    let s = unsafe { ptr_load[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0) }
+    let mut linear_tmp: usize = 0
+    let mut src_rgba = s.rgba_ptr
+    if s.ring_active && s.ring_origin_y != 0 {
+        linear_tmp = unsafe { pal_calloc(s.rgba_len, 1) }
+        if linear_tmp == 0 { return 0 }
+        ofs_readback_slot_linear(s, linear_tmp)
+        src_rgba = linear_tmp
+    }
+    let len_cell = unsafe { pal_calloc(1, 8) }
+    if len_cell == 0 {
+        if linear_tmp != 0 { unsafe { pal_free(linear_tmp) } }
+        return 0
+    }
+    let png_ptr = unsafe { kova_pal_encode_png_rgba(src_rgba, s.width, s.height, len_cell) }
+    let png_len = unsafe { ptr_load[usize](builtin.bitcast[i64](len_cell), 0) }
+    unsafe { pal_free(len_cell) }
+    if linear_tmp != 0 {
+        unsafe { pal_free(linear_tmp) }
+    }
+    if png_ptr == 0 || png_len == 0 {
+        if png_ptr != 0 { unsafe { kova_pal_free(png_ptr) } }
+        return 0
+    }
+    if out_png != 0 && buf_cap >= png_len {
+        let _ = unsafe { pal_memcpy(out_png, png_ptr, png_len) }
+    }
+    unsafe { kova_pal_free(png_ptr) }
+    return png_len
+}
+
+@io
+pub fn offscreen_fill_rounded_rect_raw(
+    dev_ptr: usize,
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    radius: f32,
+    cr: u8,
+    cg: u8,
+    cb: u8,
+    ca: u8,
+) -> bool {
+    let tex = ofs_make_raw_tex(slot, generation, device_epoch)
+    let rect = SurfaceRectRawC { x: rx, y: ry, w: rw, h: rh }
+    let color = SurfaceRgbaRawC { r: cr, g: cg, b: cb, a: ca }
+    if rect.w <= 0.0 || rect.h <= 0.0 { return false }
+    let sp = ofs_lookup_slot_ptr(dev_ptr, tex)
+    if sp == 0 { return false }
+    let mut s = unsafe { ptr_load[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0) }
+    if s.ring_active {
+        s = ofs_materialize_slot_ring(s)
+        unsafe { ptr_store[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0, s) }
+    }
+    ofs_fill_rounded_rect_on_buffer(s.rgba_ptr, s.width, s.height, s.width * 4, rect, radius, color)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Public Monospace Font & Cached `Painter`/`RenderTape` Glyph + Emoji Engine
+// ---------------------------------------------------------------------------
+
+@no_alloc
+@no_suspend
+fn ofs_fnv1a_bytes(ptr: usize, len: usize) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    let mut i: usize = 0
+    let addr = builtin.bitcast[i64](ptr)
+    while i < len {
+        let b = unsafe { ptr_load[u8](addr, builtin.bitcast[i64](i)) }
+        h = (h ^ (b as u64)).wrapping_mul(1099511628211)
+        i = i + 1
+    }
+    return h
+}
+
+@no_alloc
+@no_suspend
+fn ofs_strnlen_raw(ptr: usize, max_rem: usize) -> usize {
+    let mut n: usize = 0
+    let addr = builtin.bitcast[i64](ptr)
+    while n < max_rem {
+        if (unsafe { ptr_load[u8](addr, builtin.bitcast[i64](n)) }) == 0 {
+            break
+        }
+        n = n + 1
+    }
+    return n
+}
+
+@no_alloc
+@no_suspend
+fn ofs_encode_utf8_cp_to_buf(cp: u32, dst: usize) -> usize {
+    let addr = builtin.bitcast[i64](dst)
+    if cp < 0x80 {
+        unsafe {
+            ptr_store[u8](addr, 0, builtin.truncate[u8](cp))
+            ptr_store[u8](addr, 1, 0)
+        }
+        return 1
+    }
+    if cp < 0x800 {
+        unsafe {
+            ptr_store[u8](addr, 0, builtin.truncate[u8](0xc0 | (cp >> 6)))
+            ptr_store[u8](addr, 1, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+            ptr_store[u8](addr, 2, 0)
+        }
+        return 2
+    }
+    if cp < 0x10000 {
+        unsafe {
+            ptr_store[u8](addr, 0, builtin.truncate[u8](0xe0 | (cp >> 12)))
+            ptr_store[u8](addr, 1, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+            ptr_store[u8](addr, 2, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+            ptr_store[u8](addr, 3, 0)
+        }
+        return 3
+    }
+    unsafe {
+        ptr_store[u8](addr, 0, builtin.truncate[u8](0xf0 | (cp >> 18)))
+        ptr_store[u8](addr, 1, builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3f)))
+        ptr_store[u8](addr, 2, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+        ptr_store[u8](addr, 3, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+        ptr_store[u8](addr, 4, 0)
+    }
+    return 4
+}
+
+@no_alloc
+@no_suspend
+fn ofs_decode_first_utf8_cp(ptr: usize, len: usize) -> (u32, usize) {
+    if len == 0 || ptr == 0 { return (0, 0) }
+    let addr = builtin.bitcast[i64](ptr)
+    let b0 = (unsafe { ptr_load[u8](addr, 0) }) as u32
+    if b0 < 0x80 { return (b0, 1) }
+    if (b0 & 0xe0) == 0xc0 && len >= 2 {
+        let b1 = (unsafe { ptr_load[u8](addr, 1) }) as u32
+        return (((b0 & 0x1f) << 6) | (b1 & 0x3f), 2)
+    }
+    if (b0 & 0xf0) == 0xe0 && len >= 3 {
+        let b1 = (unsafe { ptr_load[u8](addr, 1) }) as u32
+        let b2 = (unsafe { ptr_load[u8](addr, 2) }) as u32
+        return (((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f), 3)
+    }
+    if (b0 & 0xf8) == 0xf0 && len >= 4 {
+        let b1 = (unsafe { ptr_load[u8](addr, 1) }) as u32
+        let b2 = (unsafe { ptr_load[u8](addr, 2) }) as u32
+        let b3 = (unsafe { ptr_load[u8](addr, 3) }) as u32
+        return (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f), 4)
+    }
+    return (b0, 1)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ofs_is_likely_color_emoji_cp(cp: u32) -> bool {
+    if cp >= 0x1F000 && cp <= 0x1FAFF { return true }
+    if cp >= 0x2600 && cp <= 0x27BF { return true }
+    if cp >= 0x231A && cp <= 0x23FA { return true }
+    if cp == 0x2B50 || cp == 0x2B55 || cp == 0x2934 || cp == 0x2935 { return true }
+    return false
+}
+
+@no_alloc
+@no_suspend
+fn ofs_utf8_has_emoji_indicator(ptr: usize, len: usize) -> bool {
+    let mut pos: usize = 0
+    while pos < len {
+        let (cp, adv) = ofs_decode_first_utf8_cp(ptr.wrapping_add(pos), len - pos)
+        if adv == 0 { break }
+        if ofs_is_likely_color_emoji_cp(cp) || cp == 0xFE0F || cp == 0x200D ||
+           (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0x1F1E6 && cp <= 0x1F1FF) {
+            return true
+        }
+        pos = pos + adv
+    }
+    return false
+}
+
+@io
+fn ofs_push_u32_le(tape: Bytes, val: u32) -> void {
+    let _ = tape.push_byte(builtin.lossy_to[u8](val & 0xFF)).is_ok()
+    let _ = tape.push_byte(builtin.lossy_to[u8]((val >> 8) & 0xFF)).is_ok()
+    let _ = tape.push_byte(builtin.lossy_to[u8]((val >> 16) & 0xFF)).is_ok()
+    let _ = tape.push_byte(builtin.lossy_to[u8]((val >> 24) & 0xFF)).is_ok()
+}
+
+@io
+fn ofs_push_f32_le(tape: Bytes, val: f32) -> void {
+    ofs_push_u32_le(tape, builtin.bitcast[u32](val))
+}
+
+@io
+fn ofs_ensure_font_scratch(mut font: PublicMonoFontC, min_w: u32, min_h: u32) -> PublicMonoFontC {
+    if font.scratch_ptr != 0 && font.scratch_w >= min_w && font.scratch_h >= min_h {
+        return font
+    }
+    let nw = ofs_u32_max(64, ofs_u32_max(min_w, font.scratch_w * 2))
+    let nh = ofs_u32_max(64, ofs_u32_max(min_h, font.scratch_h * 2))
+    let np = unsafe { pal_calloc((nw as usize) * (nh as usize) * 4, 1) }
+    if np != 0 {
+        if font.scratch_ptr != 0 {
+            unsafe { pal_free(font.scratch_ptr) }
+        }
+        font.scratch_ptr = np
+        font.scratch_w = nw
+        font.scratch_h = nh
+    }
+    return font
+}
+
+@io
+fn ofs_append_alpha_slab(mut font: PublicMonoFontC, need: usize) -> (PublicMonoFontC, usize) {
+    if font.alpha_len + need > font.alpha_cap {
+        let mut new_cap: usize = if font.alpha_cap == 0 { 65536 } else { font.alpha_cap * 2 }
+        while new_cap < font.alpha_len + need {
+            new_cap = new_cap * 2
+        }
+        let np = unsafe {
+            if font.alpha_ptr == 0 { pal_calloc(new_cap, 1) } else { realloc(font.alpha_ptr, new_cap) }
+        }
+        if np == 0 { return (font, 0) }
+        font.alpha_ptr = np
+        font.alpha_cap = new_cap
+    }
+    let off = font.alpha_len
+    font.alpha_len = font.alpha_len + need
+    return (font, off)
+}
+
+@io
+fn ofs_append_color_slab(mut font: PublicMonoFontC, need: usize) -> (PublicMonoFontC, usize) {
+    if font.color_len + need > font.color_cap {
+        let mut new_cap: usize = if font.color_cap == 0 { 32768 } else { font.color_cap * 2 }
+        while new_cap < font.color_len + need {
+            new_cap = new_cap * 2
+        }
+        let np = unsafe {
+            if font.color_ptr == 0 { pal_calloc(new_cap, 1) } else { realloc(font.color_ptr, new_cap) }
+        }
+        if np == 0 { return (font, 0) }
+        font.color_ptr = np
+        font.color_cap = new_cap
+    }
+    let off = font.color_len
+    font.color_len = font.color_len + need
+    return (font, off)
+}
+
+@io
+fn ofs_draw_emoji_painter_icon(first_cp: u32, h64: u64, box_px: u32) -> Option[Bytes] {
+    let s = builtin.lossy_to[f32](box_px)
+    let painter = Painter.create(s, s) catch { return None }
+    let pad = ofs_f_max(2.0, s * 0.08)
+    let inner = s - pad * 2.0
+
+    if first_cp == 0x1F600 || (first_cp >= 0x1F601 && first_cp <= 0x1F64F) {
+        // Grinning face: golden amber circle + dark eyes + coral smile
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad, y: pad, w: inner, h: inner }, inner * 0.5), Paint.fill(0xFBBF24FF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.14, y: pad + inner * 0.12, w: inner * 0.72, h: inner * 0.35 }, inner * 0.2), Paint.fill(0xFDE047FF))
+        let ew = ofs_f_max(2.0, inner * 0.14)
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.24, y: pad + inner * 0.28, w: ew, h: ew * 1.2 }, ew * 0.5), Paint.fill(0x1E293BFF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.62, y: pad + inner * 0.28, w: ew, h: ew * 1.2 }, ew * 0.5), Paint.fill(0x1E293BFF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.24, y: pad + inner * 0.58, w: inner * 0.52, h: ofs_f_max(2.5, inner * 0.22) }, inner * 0.11), Paint.fill(0xEF4444FF))
+    } else if first_cp == 0x1F680 {
+        // Rocket: orange exhaust flame + sky-blue fuselage + crimson fins + porthole
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.34, y: pad + inner * 0.68, w: inner * 0.32, h: inner * 0.30 }, inner * 0.15), Paint.fill(0xF97316FF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.40, y: pad + inner * 0.72, w: inner * 0.20, h: inner * 0.20 }, inner * 0.10), Paint.fill(0xFACC15FF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.14, y: pad + inner * 0.52, w: inner * 0.72, h: inner * 0.20 }, inner * 0.08), Paint.fill(0xEF4444FF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.28, y: pad + inner * 0.06, w: inner * 0.44, h: inner * 0.70 }, inner * 0.22), Paint.fill(0xE2E8F0FF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.36, y: pad + inner * 0.24, w: inner * 0.28, h: inner * 0.28 }, inner * 0.14), Paint.fill(0x38BDF8FF))
+    } else if first_cp == 0x1F525 {
+        // Fire: crimson outer flame + orange mid + bright yellow core
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.12, y: pad + inner * 0.08, w: inner * 0.76, h: inner * 0.88 }, inner * 0.36), Paint.fill(0xEF4444FF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.22, y: pad + inner * 0.24, w: inner * 0.56, h: inner * 0.68 }, inner * 0.28), Paint.fill(0xF97316FF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.34, y: pad + inner * 0.44, w: inner * 0.32, h: inner * 0.44 }, inner * 0.16), Paint.fill(0xFDE047FF))
+    } else if first_cp == 0x1F308 {
+        // Rainbow bands
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad, y: pad + inner * 0.08, w: inner, h: inner * 0.84 }, inner * 0.42), Paint.fill(0xEF4444FF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.10, y: pad + inner * 0.20, w: inner * 0.80, h: inner * 0.70 }, inner * 0.35), Paint.fill(0xFACC15FF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.20, y: pad + inner * 0.32, w: inner * 0.60, h: inner * 0.56 }, inner * 0.28), Paint.fill(0x34D399FF))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.30, y: pad + inner * 0.44, w: inner * 0.40, h: inner * 0.42 }, inner * 0.20), Paint.fill(0x38BDF8FF))
+    } else if first_cp >= 0x1F1E6 && first_cp <= 0x1F1FF {
+        // Regional indicator flags (CN / US / etc.)
+        let is_cn = (h64 & 1) == 0
+        let base_c: u32 = if is_cn { 0xDC2626FF } else { 0xEF4444FF }
+        let acc_c: u32 = if is_cn { 0xFACC15FF } else { 0x1D4ED8FF }
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad, y: pad + inner * 0.14, w: inner, h: inner * 0.72 }, 3.0), Paint.fill(base_c))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + 1.0, y: pad + inner * 0.14, w: inner * 0.46, h: inner * 0.40 }, 2.0), Paint.fill(acc_c))
+        if !is_cn {
+            painter.draw_rect(SurfaceRect { x: pad + inner * 0.46, y: pad + inner * 0.30, w: inner * 0.54, h: ofs_f_max(1.5, inner * 0.12) }, Paint.fill(0xF8FAFCFF))
+            painter.draw_rect(SurfaceRect { x: pad, y: pad + inner * 0.58, w: inner, h: ofs_f_max(1.5, inner * 0.12) }, Paint.fill(0xF8FAFCFF))
+        }
+    } else {
+        // General rich multi-color emblem keyed deterministically by cluster hash
+        let palette: [6]u32 = [0xF97316FF, 0x38BDF8FF, 0xF43F5EFF, 0xA855F7FF, 0x10B981FF, 0xEAB308FF]
+        let c1 = palette[builtin.lossy_to[i64](h64 % 6)]
+        let c2 = palette[builtin.lossy_to[i64](((h64 >> 4) + 2) % 6)]
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad, y: pad, w: inner, h: inner }, inner * 0.38), Paint.fill(c1))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.20, y: pad + inner * 0.20, w: inner * 0.60, h: inner * 0.60 }, inner * 0.25), Paint.fill(c2))
+        painter.draw_rrect(RRect.uniform(SurfaceRect { x: pad + inner * 0.34, y: pad + inner * 0.34, w: inner * 0.32, h: inner * 0.32 }, inner * 0.16), Paint.fill(0xFEF08AFF))
+    }
+
+    let rec = painter.finish() catch { return None }
+    let tape = rec.into_tape_bytes() catch { return None }
+    return Some(tape)
+}
+
+@io
+fn ofs_rasterize_mono_utf8(
+    mut font: PublicMonoFontC,
+    style: u8,
+    utf8_ptr: usize,
+    utf8_len: usize,
+) -> (PublicMonoFontC, MonoGlyphEntryC) {
+    let mut entry = MonoGlyphEntryC {
+        slab_offset: 0,
+        w: 0,
+        h: 0,
+        bearing_x: 0,
+        bearing_y: 0,
+        valid: true,
+        empty: true,
+        is_color: false,
+        pad0: 0,
+    }
+    if utf8_ptr == 0 || utf8_len == 0 {
+        return (font, entry)
+    }
+    let (first_cp, _) = ofs_decode_first_utf8_cp(utf8_ptr, utf8_len)
+    if utf8_len == 1 && first_cp <= 0x20 {
+        return (font, entry)
+    }
+
+    let eff_px = font.font_px * font.dpi_scale
+    if ofs_utf8_has_emoji_indicator(utf8_ptr, utf8_len) {
+        let box_px = ofs_u32_max(20, ofs_u32_min(96, builtin.lossy_to[u32](ofs_f_ceil_i32(font.cell_h_px * 0.92))))
+        font = ofs_ensure_font_scratch(font, box_px + 8, box_px + 8)
+        if font.scratch_ptr != 0 {
+            let clear_bytes = (box_px as usize) * (box_px as usize) * 4
+            let _ = unsafe { pal_memset(font.scratch_ptr, 0, clear_bytes) }
+            let h64 = ofs_fnv1a_bytes(utf8_ptr, utf8_len)
+            if let Some(tape) = ofs_draw_emoji_painter_icon(first_cp, h64, box_px) {
+                let tptr = builtin.addr(tape.as_mut_ptr())
+                let tlen = builtin.lossy_to[usize](tape.len())
+                let ok = unsafe {
+                    kova_pal_render_tape_replay_rgba(
+                        font.scratch_ptr, box_px, box_px, box_px * 4,
+                        tptr, tlen, 0, 0, 0, 0, false,
+                    )
+                }
+                tape.destroy()
+                if ok {
+                    let mut min_x: u32 = box_px
+                    let mut min_y: u32 = box_px
+                    let mut max_x: u32 = 0
+                    let mut max_y: u32 = 0
+                    let mut found = false
+                    let mut y: u32 = 0
+                    let s_addr = builtin.bitcast[i64](font.scratch_ptr)
+                    while y < box_px {
+                        let rbase = (y as usize) * (box_px as usize) * 4
+                        let mut x: u32 = 0
+                        while x < box_px {
+                            let a = unsafe { ptr_load[u8](s_addr, builtin.bitcast[i64](rbase + (x as usize) * 4 + 3)) }
+                            if a > 0 {
+                                found = true
+                                if x < min_x { min_x = x }
+                                if x > max_x { max_x = x }
+                                if y < min_y { min_y = y }
+                                if y > max_y { max_y = y }
+                            }
+                            x = x + 1
+                        }
+                        y = y + 1
+                    }
+                    if found && max_x >= min_x && max_y >= min_y {
+                        let gw = max_x - min_x + 1
+                        let gh = max_y - min_y + 1
+                        let need = (gw as usize) * (gh as usize) * 4
+                        let (nf, off) = ofs_append_color_slab(font, need)
+                        font = nf
+                        if font.color_ptr != 0 {
+                            let mut ry: u32 = 0
+                            while ry < gh {
+                                let src_row = font.scratch_ptr.wrapping_add((((min_y + ry) as usize) * (box_px as usize) + (min_x as usize)) * 4)
+                                let dst_row = font.color_ptr.wrapping_add(off + (ry as usize) * (gw as usize) * 4)
+                                let _ = unsafe { pal_memcpy(dst_row, src_row, (gw as usize) * 4) }
+                                ry = ry + 1
+                            }
+                            entry.slab_offset = builtin.truncate[u32](off)
+                            entry.w = builtin.truncate[u16](gw)
+                            entry.h = builtin.truncate[u16](gh)
+                            entry.empty = false
+                            entry.is_color = true
+                            return (font, entry)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let req_w = ofs_u32_max(64, builtin.lossy_to[u32](ofs_f_ceil_i32(eff_px * 3.5)) + 24)
+    let req_h = ofs_u32_max(64, builtin.lossy_to[u32](ofs_f_ceil_i32(eff_px * 3.0)) + 24)
+    font = ofs_ensure_font_scratch(font, req_w, req_h)
+    if font.scratch_ptr == 0 {
+        return (font, entry)
+    }
+    let sw = req_w
+    let sh = req_h
+    let _ = unsafe { pal_memset(font.scratch_ptr, 0, (sw as usize) * (sh as usize) * 4) }
+
+    let origin_x: i32 = 14
+    let origin_y: i32 = ofs_i_max(20, ofs_f_ceil_i32(eff_px * 1.6) + 6)
+    let ox_f = builtin.lossy_to[f32](origin_x)
+    let oy_f = builtin.lossy_to[f32](origin_y)
+
+    let tape = Bytes.with_capacity(256) catch { return (font, entry) }
+    if (style & 2) != 0 {
+        // OP_TRANSFORM = 15, argc = 6 (synthetic italic slant anchored at baseline origin_y)
+        ofs_push_u32_le(tape, 15 | (6 << 8))
+        ofs_push_f32_le(tape, 1.0)
+        ofs_push_f32_le(tape, 0.0)
+        ofs_push_f32_le(tape, -0.18)
+        ofs_push_f32_le(tape, 1.0)
+        ofs_push_f32_le(tape, 0.18 * oy_f)
+        ofs_push_f32_le(tape, 0.0)
+    }
+    // OP_FILL_COLOR = 16, argc = 4 -> opaque white
+    ofs_push_u32_le(tape, 16 | (4 << 8))
+    ofs_push_f32_le(tape, 1.0)
+    ofs_push_f32_le(tape, 1.0)
+    ofs_push_f32_le(tape, 1.0)
+    ofs_push_f32_le(tape, 1.0)
+
+    let txt = ptr_to_string_len(utf8_ptr, utf8_len)
+    let fam = if font.family_ptr != 0 && font.family_len > 0 {
+        ptr_to_string_len(font.family_ptr, font.family_len)
+    } else {
+        "JetBrains Mono, DejaVu Sans Mono, Noto Sans Mono CJK SC, Noto Sans CJK SC, monospace"
+    }
+    let wx = builtin.bitcast[u32](ox_f) as u64
+    let wy = builtin.bitcast[u32](oy_f) as u64
+    let wsz = builtin.bitcast[u32](eff_px) as u64
+    let _ = emit_draw_text_to_tape(tape, txt, wx, wy, wsz, fam, false).is_ok()
+
+    let tptr = builtin.addr(tape.as_mut_ptr())
+    let tlen = builtin.lossy_to[usize](tape.len())
+    let ok = unsafe {
+        kova_pal_render_tape_replay_rgba(
+            font.scratch_ptr, sw, sh, sw * 4,
+            tptr, tlen, 0, 0, 0, 0, false,
+        )
+    }
+    tape.destroy()
+    if !ok {
+        return (font, entry)
+    }
+
+    let mut min_x: u32 = sw
+    let mut min_y: u32 = sh
+    let mut max_x: u32 = 0
+    let mut max_y: u32 = 0
+    let mut found = false
+    let s_addr = builtin.bitcast[i64](font.scratch_ptr)
+    let mut y: u32 = 0
+    while y < sh {
+        let rbase = (y as usize) * (sw as usize) * 4
+        let mut x: u32 = 0
+        while x < sw {
+            let a = unsafe { ptr_load[u8](s_addr, builtin.bitcast[i64](rbase + (x as usize) * 4 + 3)) }
+            if a > 0 {
+                found = true
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+
+    if !found || max_x < min_x || max_y < min_y {
+        return (font, entry)
+    }
+
+    let raw_gw = max_x - min_x + 1
+    let is_bold = (style & 1) != 0
+    let gw = if is_bold { raw_gw + 1 } else { raw_gw }
+    let gh = max_y - min_y + 1
+    let need = (gw as usize) * (gh as usize)
+    let (nf, off) = ofs_append_alpha_slab(font, need)
+    font = nf
+    if font.alpha_ptr == 0 {
+        return (font, entry)
+    }
+
+    let dst_addr = builtin.bitcast[i64](font.alpha_ptr.wrapping_add(off))
+    let mut ry: u32 = 0
+    while ry < gh {
+        let srow_base = (((min_y + ry) as usize) * (sw as usize) + (min_x as usize)) * 4
+        let drow_base = (ry as usize) * (gw as usize)
+        let mut rx: u32 = 0
+        while rx < gw {
+            let a0: u32 = if rx < raw_gw {
+                (unsafe { ptr_load[u8](s_addr, builtin.bitcast[i64](srow_base + (rx as usize) * 4 + 3)) }) as u32
+            } else {
+                0
+            }
+            let a_final: u32 = if is_bold && rx > 0 {
+                let prev = (unsafe { ptr_load[u8](s_addr, builtin.bitcast[i64](srow_base + ((rx - 1) as usize) * 4 + 3)) }) as u32
+                let boosted = (prev * 3) / 4
+                if a0 > boosted { a0 } else { boosted }
+            } else {
+                a0
+            }
+            unsafe { ptr_store[u8](dst_addr, builtin.bitcast[i64](drow_base + (rx as usize)), builtin.truncate[u8](a_final)) }
+            rx = rx + 1
+        }
+        ry = ry + 1
+    }
+
+    entry.slab_offset = builtin.truncate[u32](off)
+    entry.w = builtin.truncate[u16](gw)
+    entry.h = builtin.truncate[u16](gh)
+    entry.bearing_x = builtin.truncate[i16](builtin.lossy_to[i32](min_x) - origin_x)
+    entry.bearing_y = builtin.truncate[i16](builtin.lossy_to[i32](min_y) - origin_y)
+    entry.empty = false
+    entry.is_color = false
+    return (font, entry)
+}
+
+@no_alloc
+@no_suspend
+fn ofs_cache_table_lookup(buckets_ptr: usize, cap: u32, key: u64) -> Option[MonoGlyphEntryC] {
+    if buckets_ptr == 0 || cap == 0 { return None }
+    let mask = (cap - 1) as u64
+    let mut idx = (key.wrapping_mul(11400714819323198485) >> 32) & mask
+    let bsz = builtin.lossy_to[usize](sizeof[MonoCacheBucketC]())
+    let mut probes: u32 = 0
+    while probes < cap {
+        let bp = buckets_ptr.wrapping_add((idx as usize) * bsz)
+        let b = unsafe { ptr_load[MonoCacheBucketC](builtin.bitcast[i64](bp), 0) }
+        if !b.occupied { return None }
+        if b.key == key { return Some(b.entry) }
+        idx = (idx + 1) & mask
+        probes = probes + 1
+    }
+    return None
+}
+
+@io
+fn ofs_cache_table_insert(
+    mut buckets_ptr: usize,
+    mut cap: u32,
+    mut len: u32,
+    key: u64,
+    entry: MonoGlyphEntryC,
+) -> (usize, u32, u32) {
+    let bsz = builtin.lossy_to[usize](sizeof[MonoCacheBucketC]())
+    if buckets_ptr == 0 || cap == 0 || (len + 1) * 10 >= cap * 7 {
+        let new_cap: u32 = if cap == 0 { 256 } else { cap * 2 }
+        let np = unsafe { pal_calloc(new_cap as usize, bsz) }
+        if np == 0 { return (buckets_ptr, cap, len) }
+        if buckets_ptr != 0 && cap > 0 {
+            let new_mask = (new_cap - 1) as u64
+            let mut oi: u32 = 0
+            while oi < cap {
+                let ob = unsafe { ptr_load[MonoCacheBucketC](builtin.bitcast[i64](buckets_ptr.wrapping_add((oi as usize) * bsz)), 0) }
+                if ob.occupied {
+                    let mut ni = (ob.key.wrapping_mul(11400714819323198485) >> 32) & new_mask
+                    while true {
+                        let nbp = np.wrapping_add((ni as usize) * bsz)
+                        let nb = unsafe { ptr_load[MonoCacheBucketC](builtin.bitcast[i64](nbp), 0) }
+                        if !nb.occupied {
+                            unsafe { ptr_store[MonoCacheBucketC](builtin.bitcast[i64](nbp), 0, ob) }
+                            break
+                        }
+                        ni = (ni + 1) & new_mask
+                    }
+                }
+                oi = oi + 1
+            }
+            unsafe { pal_free(buckets_ptr) }
+        }
+        buckets_ptr = np
+        cap = new_cap
+    }
+    let mask = (cap - 1) as u64
+    let mut idx = (key.wrapping_mul(11400714819323198485) >> 32) & mask
+    let mut probes: u32 = 0
+    while probes < cap {
+        let bp = buckets_ptr.wrapping_add((idx as usize) * bsz)
+        let mut b = unsafe { ptr_load[MonoCacheBucketC](builtin.bitcast[i64](bp), 0) }
+        if !b.occupied {
+            b.key = key
+            b.occupied = true
+            b.entry = entry
+            unsafe { ptr_store[MonoCacheBucketC](builtin.bitcast[i64](bp), 0, b) }
+            return (buckets_ptr, cap, len + 1)
+        }
+        if b.key == key {
+            b.entry = entry
+            unsafe { ptr_store[MonoCacheBucketC](builtin.bitcast[i64](bp), 0, b) }
+            return (buckets_ptr, cap, len)
+        }
+        idx = (idx + 1) & mask
+        probes = probes + 1
+    }
+    return (buckets_ptr, cap, len)
+}
+
+@io
+pub fn public_mono_font_create(family_utf8: usize, font_px: f32, dpi_scale: f32) -> usize {
+    if font_px <= 0.0 || dpi_scale <= 0.0 { return 0 }
+    let raw_fam = if family_utf8 != 0 { cstr_to_string(family_utf8) } else { "" }
+    let full_fam = if byte_len(raw_fam) > 0 {
+        raw_fam + ", Symbols Nerd Font Mono, Noto Sans Mono CJK SC, Noto Sans CJK SC, WenQuanYi Micro Hei"
+    } else {
+        "JetBrains Mono, DejaVu Sans Mono, Symbols Nerd Font Mono, Noto Sans Mono CJK SC, Noto Sans CJK SC, WenQuanYi Micro Hei, monospace"
+    }
+
+    // Query canonical monospace metrics through public `x.ui.FontInstance`
+    let fallbacks = Vec[String].new()
+    fallbacks.push("DejaVu Sans Mono")
+    fallbacks.push("Noto Sans Mono CJK SC")
+    let inst = FontInstance.create(FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: fallbacks,
+        size_pt: font_px,
+        dpi_scale: dpi_scale,
+        weight: 400,
+        italic: false,
+        features: "calt=0",
+        policy_generation: 1,
+        monospace: true,
+    })
+    let gm = inst.grid_metrics()
+    inst.destroy()
+
+    let p = unsafe { pal_calloc(1, builtin.lossy_to[usize](sizeof[PublicMonoFontC]())) }
+    if p == 0 { return 0 }
+    let ascii_bytes = (4 * 128) * builtin.lossy_to[usize](sizeof[MonoGlyphEntryC]())
+    let ascii_p = unsafe { pal_calloc(1, ascii_bytes) }
+    if ascii_p == 0 {
+        unsafe { pal_free(p) }
+        return 0
+    }
+    let flen = builtin.lossy_to[usize](byte_len(full_fam))
+    let fptr = unsafe { pal_calloc(flen + 1, 1) }
+    if fptr != 0 {
+        let mut i: usize = 0
+        while i < flen {
+            unsafe {
+                ptr_store[u8](
+                    builtin.bitcast[i64](fptr),
+                    builtin.bitcast[i64](i),
+                    builtin.truncate[u8](byte_at(full_fam, builtin.bitcast[i64](i))),
+                )
+            }
+            i = i + 1
+        }
+    }
+
+    let cw = ofs_f_max(4.0, if gm.cell_w_px > 0.0 { gm.cell_w_px } else { font_px * dpi_scale * 0.6 })
+    let bl = ofs_f_max(6.0, if gm.baseline_px > 0.0 { gm.baseline_px } else { font_px * dpi_scale * 0.8 })
+    let ch = ofs_f_max(8.0, if gm.cell_h_px > 0.0 { gm.cell_h_px } else { font_px * dpi_scale * 1.25 })
+
+    unsafe {
+        ptr_store[PublicMonoFontC](builtin.bitcast[i64](p), 0, PublicMonoFontC {
+            magic: MAGIC_FONT,
+            font_px: font_px,
+            dpi_scale: dpi_scale,
+            cell_w_px: cw,
+            cell_h_px: ch,
+            baseline_px: bl,
+            cp_cap: 0,
+            cp_len: 0,
+            cluster_cap: 0,
+            cluster_len: 0,
+            scratch_w: 0,
+            scratch_h: 0,
+            family_ptr: fptr,
+            family_len: flen,
+            ascii_ptr: ascii_p,
+            cp_ptr: 0,
+            cluster_ptr: 0,
+            alpha_ptr: 0,
+            alpha_len: 0,
+            alpha_cap: 0,
+            color_ptr: 0,
+            color_len: 0,
+            color_cap: 0,
+            scratch_ptr: 0,
+        })
+    }
+    return p
+}
+
+@io
+pub fn public_mono_font_destroy(font_ptr: usize) -> void {
+    if font_ptr == 0 { return }
+    let mut f = unsafe { ptr_load[PublicMonoFontC](builtin.bitcast[i64](font_ptr), 0) }
+    if f.magic != MAGIC_FONT { return }
+    unsafe {
+        if f.family_ptr != 0 { pal_free(f.family_ptr) }
+        if f.ascii_ptr != 0 { pal_free(f.ascii_ptr) }
+        if f.cp_ptr != 0 { pal_free(f.cp_ptr) }
+        if f.cluster_ptr != 0 { pal_free(f.cluster_ptr) }
+        if f.alpha_ptr != 0 { pal_free(f.alpha_ptr) }
+        if f.color_ptr != 0 { pal_free(f.color_ptr) }
+        if f.scratch_ptr != 0 { pal_free(f.scratch_ptr) }
+    }
+    f.magic = 0
+    unsafe {
+        ptr_store[PublicMonoFontC](builtin.bitcast[i64](font_ptr), 0, f)
+        pal_free(font_ptr)
+    }
+}
+
+@no_alloc
+@no_suspend
+fn ofs_batch_row_is_dirty(b: SurfaceBatchRawC, row: u32) -> bool {
+    if b.full_clear || b.dirty_row_bitset == 0 || b.dirty_bitset_words == 0 {
+        return true
+    }
+    let word_idx = row >> 6
+    if word_idx >= b.dirty_bitset_words { return false }
+    let w = unsafe { ptr_load[u64](builtin.bitcast[i64](b.dirty_row_bitset), word_idx as i64) }
+    return ((w >> ((row & 63) as u64)) & 1) != 0
+}
+
+@io
+fn ofs_draw_mono_grid_impl(
+    rgba_pixels: usize,
+    width_px: u32,
+    height_px: u32,
+    stride_bytes: u32,
+    font_ptr: usize,
+    b: SurfaceBatchRawC,
+    ring: RingRowMap,
+) -> bool {
+    if rgba_pixels == 0 || font_ptr == 0 || width_px == 0 || height_px == 0 || stride_bytes < width_px * 4 {
+        return false
+    }
+    let mut font = unsafe { ptr_load[PublicMonoFontC](builtin.bitcast[i64](font_ptr), 0) }
+    if font.magic != MAGIC_FONT { return false }
+
+    let cell_w = if b.cell_w_px > 0.0 { b.cell_w_px } else { font.cell_w_px }
+    let cell_h = if b.cell_h_px > 0.0 { b.cell_h_px } else { font.cell_h_px }
+    let baseline = if b.baseline_px > 0.0 { b.baseline_px } else { font.baseline_px }
+    let pad = b.padding_px
+    let def_bg = ofs_unpack_rgba8_be(b.default_bg_rgba8)
+
+    if b.full_clear || b.dirty_row_bitset == 0 || b.dirty_bitset_words == 0 {
+        ofs_fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes, 0, 0, builtin.lossy_to[i32](width_px), builtin.lossy_to[i32](height_px), def_bg)
+    } else {
+        let mut r: u32 = 0
+        while r < b.rows {
+            if ofs_batch_row_is_dirty(b, r) {
+                let y0 = ofs_f_floor_i32(pad + builtin.lossy_to[f32](r) * cell_h)
+                let y1 = ofs_f_ceil_i32(pad + builtin.lossy_to[f32](r + 1) * cell_h)
+                let dy = if ring.active { ofs_ring_phys_y(ring, y0) - y0 } else { 0 }
+                ofs_fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes, 0, y0 + dy, builtin.lossy_to[i32](width_px), y1 + dy, def_bg)
+            }
+            r = r + 1
+        }
+    }
+
+    // Layer 0 bg_spans immediately; collect indices for layer 1 & layer 2
+    let l1_list = Vec[u32].new()
+    let l2_list = Vec[u32].new()
+    if b.bg_spans != 0 && b.bg_span_count > 0 {
+        let sp_addr = builtin.bitcast[i64](b.bg_spans)
+        let mut i: u32 = 0
+        while i < b.bg_span_count {
+            let sp = unsafe { ptr_load[SurfaceBgSpanRawC](sp_addr, i as i64) }
+            if sp.span_cols > 0 && ofs_batch_row_is_dirty(b, sp.row as u32) {
+                if sp.layer == 0 {
+                    let raw_y = pad + builtin.lossy_to[f32](sp.row) * cell_h
+                    let fy = ofs_f_floor_i32(raw_y)
+                    let dy = if ring.active { ofs_ring_phys_y(ring, fy) - fy } else { 0 }
+                    let rect = SurfaceRectRawC {
+                        x: pad + builtin.lossy_to[f32](sp.start_col) * cell_w,
+                        y: raw_y + builtin.lossy_to[f32](dy),
+                        w: builtin.lossy_to[f32](sp.span_cols) * cell_w,
+                        h: cell_h,
+                    }
+                    ofs_fill_rounded_rect_on_buffer(rgba_pixels, width_px, height_px, stride_bytes, rect, sp.radius_px, ofs_unpack_rgba8_be(sp.rgba8))
+                } else if sp.layer == 1 {
+                    l1_list.push(i)
+                } else if sp.layer == 2 {
+                    l2_list.push(i)
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    // Under-text images (z_index < 0)
+    if b.images != 0 && b.image_count > 0 {
+        let im_addr = builtin.bitcast[i64](b.images)
+        let mut i: u32 = 0
+        while i < b.image_count {
+            let im = unsafe { ptr_load[SurfaceImageQuadRawC](im_addr, i as i64) }
+            if im.z_index < 0 && im.rgba_ptr != 0 {
+                ofs_blit_rgba_on_buffer_ring(rgba_pixels, width_px, height_px, stride_bytes, im.dst_px, im.rgba_ptr, im.width_px, im.height_px, ring)
+            }
+            i = i + 1
+        }
+    }
+
+    // Glyphs & multi-color emoji
+    if b.glyphs != 0 && b.glyph_count > 0 {
+        let u8_tmp = unsafe { pal_calloc(8, 1) }
+        let gl_addr = builtin.bitcast[i64](b.glyphs)
+        let ascii_addr = builtin.bitcast[i64](font.ascii_ptr)
+        let stride_u = stride_bytes as usize
+        let mut i: u32 = 0
+        while i < b.glyph_count {
+            let gl = unsafe { ptr_load[SurfaceGlyphRawC](gl_addr, i as i64) }
+            if ofs_batch_row_is_dirty(b, gl.row as u32) {
+                let style = gl.style_flags & 3
+                let mut cached = MonoGlyphEntryC {
+                    slab_offset: 0, w: 0, h: 0, bearing_x: 0, bearing_y: 0,
+                    valid: false, empty: true, is_color: false, pad0: 0,
+                }
+                if gl.ext_cluster_id == 0 && gl.codepoint < 128 {
+                    let a_idx = ((style as i64) * 128) + (gl.codepoint as i64)
+                    cached = unsafe { ptr_load[MonoGlyphEntryC](ascii_addr, a_idx) }
+                    if !cached.valid && u8_tmp != 0 {
+                        unsafe {
+                            ptr_store[u8](builtin.bitcast[i64](u8_tmp), 0, builtin.truncate[u8](gl.codepoint))
+                            ptr_store[u8](builtin.bitcast[i64](u8_tmp), 1, 0)
+                        }
+                        let (nf, built) = ofs_rasterize_mono_utf8(font, style, u8_tmp, 1)
+                        font = nf
+                        cached = built
+                        unsafe { ptr_store[MonoGlyphEntryC](ascii_addr, a_idx, cached) }
+                    }
+                } else if gl.ext_cluster_id == 0 {
+                    let key = ((style as u64) << 32) | (gl.codepoint as u64)
+                    match ofs_cache_table_lookup(font.cp_ptr, font.cp_cap, key) {
+                        Some(hit) => { cached = hit },
+                        None => {
+                            if u8_tmp != 0 {
+                                let n = ofs_encode_utf8_cp_to_buf(gl.codepoint, u8_tmp)
+                                let (nf, built) = ofs_rasterize_mono_utf8(font, style, u8_tmp, n)
+                                font = nf
+                                cached = built
+                                let (np, nc, nl) = ofs_cache_table_insert(font.cp_ptr, font.cp_cap, font.cp_len, key, cached)
+                                font.cp_ptr = np
+                                font.cp_cap = nc
+                                font.cp_len = nl
+                            }
+                        },
+                    }
+                } else if b.ext_utf8_pool != 0 && ((gl.ext_cluster_id as u32) - 1) < b.ext_utf8_pool_len {
+                    let off = ((gl.ext_cluster_id as u32) - 1) as usize
+                    let cptr = b.ext_utf8_pool.wrapping_add(off)
+                    let clen = ofs_strnlen_raw(cptr, (b.ext_utf8_pool_len as usize) - off)
+                    let key = (ofs_fnv1a_bytes(cptr, clen) << 2) | (style as u64)
+                    match ofs_cache_table_lookup(font.cluster_ptr, font.cluster_cap, key) {
+                        Some(hit) => { cached = hit },
+                        None => {
+                            let (nf, built) = ofs_rasterize_mono_utf8(font, style, cptr, clen)
+                            font = nf
+                            cached = built
+                            let (np, nc, nl) = ofs_cache_table_insert(font.cluster_ptr, font.cluster_cap, font.cluster_len, key, cached)
+                            font.cluster_ptr = np
+                            font.cluster_cap = nc
+                            font.cluster_len = nl
+                        },
+                    }
+                }
+
+                let mut fg = ofs_unpack_rgba8_be(gl.fg_rgba8)
+                if (gl.style_flags & 8) != 0 {
+                    fg.a = builtin.truncate[u8](((fg.a as u32) * 165) / 255)
+                }
+                let cell_x = pad + builtin.lossy_to[f32](gl.col) * cell_w
+                let cell_y = pad + builtin.lossy_to[f32](gl.row) * cell_h
+                let row_y0 = ofs_i_max(0, ofs_f_floor_i32(cell_y))
+                let row_y1 = ofs_i_min(builtin.lossy_to[i32](height_px), ofs_f_ceil_i32(cell_y + cell_h))
+                let dy = if ring.active { ofs_ring_phys_y(ring, row_y0) - row_y0 } else { 0 }
+
+                if !cached.empty && cached.w > 0 && cached.h > 0 {
+                    if cached.is_color && font.color_ptr != 0 {
+                        let span_c: u8 = if gl.cell_span > 1 { gl.cell_span } else { 1 }
+                        let span_w = builtin.lossy_to[f32](span_c) * cell_w
+                        let cw_f = builtin.lossy_to[f32](cached.w)
+                        let ch_f = builtin.lossy_to[f32](cached.h)
+                        let scale = ofs_f_min(1.0, ofs_f_min(span_w / cw_f, cell_h / ch_f))
+                        let dw = ofs_f_max(1.0, cw_f * scale)
+                        let dh = ofs_f_max(1.0, ch_f * scale)
+                        let cx0 = cell_x + ofs_f_max(0.0, (span_w - dw) * 0.5)
+                        let cy0 = cell_y + ofs_f_max(0.0, (cell_h - dh) * 0.5)
+                        let clip_x0 = ofs_i_max(0, ofs_f_floor_i32(cell_x))
+                        let clip_x1 = ofs_i_min(builtin.lossy_to[i32](width_px), ofs_f_ceil_i32(cell_x + span_w))
+                        let dx0 = ofs_i_max(clip_x0, ofs_f_floor_i32(cx0))
+                        let dy0 = ofs_i_max(row_y0, ofs_f_floor_i32(cy0))
+                        let dx1 = ofs_i_min(clip_x1, ofs_f_ceil_i32(cx0 + dw))
+                        let dy1 = ofs_i_min(row_y1, ofs_f_ceil_i32(cy0 + dh))
+                        let cslab = font.color_ptr.wrapping_add(cached.slab_offset as usize)
+                        let mut y = dy0
+                        while y < dy1 {
+                            let v = ((builtin.lossy_to[f32](y) + 0.5) - cy0) / dh
+                            if v >= 0.0 && v < 1.0 {
+                                let sy = ofs_u32_min((cached.h as u32) - 1, builtin.lossy_to[u32](v * ch_f))
+                                let srow = cslab.wrapping_add((sy as usize) * (cached.w as usize) * 4)
+                                let drow = rgba_pixels.wrapping_add(builtin.lossy_to[usize](y + dy) * stride_u)
+                                let mut x = dx0
+                                while x < dx1 {
+                                    let u = ((builtin.lossy_to[f32](x) + 0.5) - cx0) / dw
+                                    if u >= 0.0 && u < 1.0 {
+                                        let sx = ofs_u32_min((cached.w as u32) - 1, builtin.lossy_to[u32](u * cw_f))
+                                        let sp = builtin.bitcast[i64](srow.wrapping_add((sx as usize) * 4))
+                                        let sa = unsafe { ptr_load[u8](sp, 3) }
+                                        if sa != 0 {
+                                            let sc = unsafe {
+                                                SurfaceRgbaRawC {
+                                                    r: ptr_load[u8](sp, 0),
+                                                    g: ptr_load[u8](sp, 1),
+                                                    b: ptr_load[u8](sp, 2),
+                                                    a: sa,
+                                                }
+                                            }
+                                            ofs_blend_pixel_fast(drow.wrapping_add(builtin.lossy_to[usize](x) * 4), sc, 255)
+                                        }
+                                    }
+                                    x = x + 1
+                                }
+                            }
+                            y = y + 1
+                        }
+                    } else if !cached.is_color && font.alpha_ptr != 0 {
+                        let gx0 = ofs_f_round_i32(cell_x) + (cached.bearing_x as i32)
+                        let gy0 = ofs_f_round_i32(cell_y + baseline) + (cached.bearing_y as i32)
+                        let ry_begin = ofs_i_max(0, row_y0 - gy0)
+                        let ry_end = ofs_i_min(cached.h as i32, row_y1 - gy0)
+                        let rx_begin = ofs_i_max(0, 0 - gx0)
+                        let rx_end = ofs_i_min(cached.w as i32, builtin.lossy_to[i32](width_px) - gx0)
+                        let slab = font.alpha_ptr.wrapping_add(cached.slab_offset as usize)
+                        let fg_r = fg.r as u32
+                        let fg_g = fg.g as u32
+                        let fg_b = fg.b as u32
+                        let fg_a = fg.a as u32
+                        let mut ry = ry_begin
+                        while ry < ry_end {
+                            let srow = builtin.bitcast[i64](slab.wrapping_add(builtin.lossy_to[usize](ry) * (cached.w as usize)))
+                            let drow = rgba_pixels.wrapping_add(builtin.lossy_to[usize](gy0 + ry + dy) * stride_u + builtin.lossy_to[usize](gx0) * 4)
+                            let mut rx = rx_begin
+                            if fg_a == 255 {
+                                while rx < rx_end {
+                                    let a = (unsafe { ptr_load[u8](srow, rx as i64) }) as u32
+                                    if a != 0 {
+                                        let p = drow.wrapping_add(builtin.lossy_to[usize](rx) * 4)
+                                        let p_addr = builtin.bitcast[i64](p)
+                                        if a == 255 {
+                                            unsafe {
+                                                ptr_store[u8](p_addr, 0, fg.r)
+                                                ptr_store[u8](p_addr, 1, fg.g)
+                                                ptr_store[u8](p_addr, 2, fg.b)
+                                                ptr_store[u8](p_addr, 3, 255)
+                                            }
+                                        } else if (unsafe { ptr_load[u8](p_addr, 3) }) == 255 {
+                                            let inv = 255 - a
+                                            let dr = (unsafe { ptr_load[u8](p_addr, 0) }) as u32
+                                            let dg = (unsafe { ptr_load[u8](p_addr, 1) }) as u32
+                                            let db = (unsafe { ptr_load[u8](p_addr, 2) }) as u32
+                                            unsafe {
+                                                ptr_store[u8](p_addr, 0, builtin.truncate[u8]((fg_r * a + dr * inv + 128) >> 8))
+                                                ptr_store[u8](p_addr, 1, builtin.truncate[u8]((fg_g * a + dg * inv + 128) >> 8))
+                                                ptr_store[u8](p_addr, 2, builtin.truncate[u8]((fg_b * a + db * inv + 128) >> 8))
+                                            }
+                                        } else {
+                                            ofs_blend_pixel_fast(p, fg, a)
+                                        }
+                                    }
+                                    rx = rx + 1
+                                }
+                            } else {
+                                while rx < rx_end {
+                                    let a = (unsafe { ptr_load[u8](srow, rx as i64) }) as u32
+                                    if a != 0 {
+                                        ofs_blend_pixel_fast(drow.wrapping_add(builtin.lossy_to[usize](rx) * 4), fg, a)
+                                    }
+                                    rx = rx + 1
+                                }
+                            }
+                            ry = ry + 1
+                        }
+                    }
+                }
+
+                if (gl.style_flags & 4) != 0 {
+                    let span_c: u8 = if gl.cell_span > 1 { gl.cell_span } else { 1 }
+                    let span_w = builtin.lossy_to[f32](span_c) * cell_w
+                    let uy = ofs_f_round_i32(cell_y + baseline + 2.0)
+                    let puy = if ring.active { ofs_ring_phys_y(ring, uy) } else { uy }
+                    ofs_fill_rect_span_fast(
+                        rgba_pixels, width_px, height_px, stride_bytes,
+                        ofs_f_floor_i32(cell_x), puy, ofs_f_ceil_i32(cell_x + span_w), puy + 1, fg,
+                    )
+                }
+            }
+            i = i + 1
+        }
+        if u8_tmp != 0 { unsafe { pal_free(u8_tmp) } }
+    }
+
+    // Above-text images (z_index >= 0)
+    if b.images != 0 && b.image_count > 0 {
+        let im_addr = builtin.bitcast[i64](b.images)
+        let mut i: u32 = 0
+        while i < b.image_count {
+            let im = unsafe { ptr_load[SurfaceImageQuadRawC](im_addr, i as i64) }
+            if im.z_index >= 0 && im.rgba_ptr != 0 {
+                ofs_blit_rgba_on_buffer_ring(rgba_pixels, width_px, height_px, stride_bytes, im.dst_px, im.rgba_ptr, im.width_px, im.height_px, ring)
+            }
+            i = i + 1
+        }
+    }
+
+    // Layer 1 & Layer 2 overlay bg_spans (selection, cursor block, IME preedit, sticky header, quick hints, bell)
+    if b.bg_spans != 0 {
+        let sp_addr = builtin.bitcast[i64](b.bg_spans)
+        let mut k: i64 = 0
+        while k < l1_list.len() {
+            let sp = unsafe { ptr_load[SurfaceBgSpanRawC](sp_addr, l1_list.index_get(k) as i64) }
+            let raw_y = pad + builtin.lossy_to[f32](sp.row) * cell_h
+            let fy = ofs_f_floor_i32(raw_y)
+            let dy = if ring.active { ofs_ring_phys_y(ring, fy) - fy } else { 0 }
+            let rect = SurfaceRectRawC {
+                x: pad + builtin.lossy_to[f32](sp.start_col) * cell_w,
+                y: raw_y + builtin.lossy_to[f32](dy),
+                w: builtin.lossy_to[f32](sp.span_cols) * cell_w,
+                h: cell_h,
+            }
+            ofs_fill_rounded_rect_on_buffer(rgba_pixels, width_px, height_px, stride_bytes, rect, sp.radius_px, ofs_unpack_rgba8_be(sp.rgba8))
+            k = k + 1
+        }
+        k = 0
+        while k < l2_list.len() {
+            let sp = unsafe { ptr_load[SurfaceBgSpanRawC](sp_addr, l2_list.index_get(k) as i64) }
+            let raw_y = pad + builtin.lossy_to[f32](sp.row) * cell_h
+            let fy = ofs_f_floor_i32(raw_y)
+            let dy = if ring.active { ofs_ring_phys_y(ring, fy) - fy } else { 0 }
+            let rect = SurfaceRectRawC {
+                x: pad + builtin.lossy_to[f32](sp.start_col) * cell_w,
+                y: raw_y + builtin.lossy_to[f32](dy),
+                w: builtin.lossy_to[f32](sp.span_cols) * cell_w,
+                h: cell_h,
+            }
+            ofs_fill_rounded_rect_on_buffer(rgba_pixels, width_px, height_px, stride_bytes, rect, sp.radius_px, ofs_unpack_rgba8_be(sp.rgba8))
+            k = k + 1
+        }
+    }
+    l1_list.destroy()
+    l2_list.destroy()
+
+    unsafe { ptr_store[PublicMonoFontC](builtin.bitcast[i64](font_ptr), 0, font) }
+    return true
+}
+
+@io
+pub fn public_scroll_blit_mono_grid_raw(
+    dev_ptr: usize,
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    font_ptr: usize,
+    batch_ptr: usize,
+    scroll_delta_rows: i32,
+) -> bool {
+    let tex = ofs_make_raw_tex(slot, generation, device_epoch)
+    if batch_ptr == 0 || font_ptr == 0 { return false }
+    let sp = ofs_lookup_slot_ptr(dev_ptr, tex)
+    if sp == 0 { return false }
+    let mut slot = unsafe { ptr_load[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0) }
+    let font = unsafe { ptr_load[PublicMonoFontC](builtin.bitcast[i64](font_ptr), 0) }
+    if font.magic != MAGIC_FONT { return false }
+    let b = unsafe { ptr_load[SurfaceBatchRawC](builtin.bitcast[i64](batch_ptr), 0) }
+
+    let is_full = b.full_clear || b.dirty_row_bitset == 0 || b.dirty_bitset_words == 0
+    let cell_h = if b.cell_h_px > 0.0 { b.cell_h_px } else { font.cell_h_px }
+    let pad = b.padding_px
+    let exact_int_rows = ofs_f_abs(pad - builtin.lossy_to[f32](ofs_f_round_i32(pad))) < 0.0001 &&
+        ofs_f_abs(cell_h - builtin.lossy_to[f32](ofs_f_round_i32(cell_h))) < 0.0001 &&
+        pad >= 0.0 && cell_h >= 1.0
+
+    if is_full {
+        slot = ofs_reset_slot_ring(slot)
+    } else if scroll_delta_rows != 0 && b.rows > 0 {
+        let vp_rows = b.rows
+        let abs_delta = if scroll_delta_rows > 0 { scroll_delta_rows } else { -scroll_delta_rows }
+        if vp_rows > 0 && abs_delta < builtin.lossy_to[i32](vp_rows) {
+            let pad_u = builtin.lossy_to[u32](ofs_i_max(0, ofs_f_round_i32(pad)))
+            let cell_h_u = builtin.lossy_to[u32](ofs_i_max(1, ofs_f_round_i32(cell_h)))
+            let band_y0 = pad_u
+            let band_y1 = band_y0 + vp_rows * cell_h_u
+            if exact_int_rows && band_y1 <= slot.height {
+                if slot.ring_active && (slot.ring_band_y0 != band_y0 || slot.ring_band_y1 != band_y1) {
+                    slot = ofs_materialize_slot_ring(slot)
+                }
+                let band_h = band_y1 - band_y0
+                if scroll_delta_rows > 0 {
+                    let shift_px = builtin.lossy_to[u32](scroll_delta_rows) * cell_h_u
+                    slot.ring_origin_y = (slot.ring_origin_y + shift_px) % band_h
+                } else {
+                    let shift_px = (builtin.lossy_to[u32](-scroll_delta_rows) * cell_h_u) % band_h
+                    slot.ring_origin_y = (slot.ring_origin_y + band_h - shift_px) % band_h
+                }
+                slot.ring_band_y0 = band_y0
+                slot.ring_band_y1 = band_y1
+                slot.ring_active = slot.ring_origin_y != 0
+            } else {
+                slot = ofs_materialize_slot_ring(slot)
+                let y0 = builtin.lossy_to[u32](ofs_i_max(0, ofs_f_floor_i32(pad)))
+                let y1 = ofs_u32_min(slot.height, builtin.lossy_to[u32](ofs_i_max(0, ofs_f_ceil_i32(pad + builtin.lossy_to[f32](vp_rows) * cell_h))))
+                ofs_apply_linear_scroll_memmove(slot.rgba_ptr, slot.height, slot.width * 4, y0, y1, scroll_delta_rows, cell_h_u)
+            }
+        }
+    } else if slot.ring_active && !exact_int_rows {
+        slot = ofs_materialize_slot_ring(slot)
+    }
+
+    unsafe { ptr_store[OffscreenTextureSlotC](builtin.bitcast[i64](sp), 0, slot) }
+    let ring = if slot.ring_active && slot.ring_origin_y != 0 && slot.ring_band_y0 < slot.ring_band_y1 && slot.ring_band_y1 <= slot.height {
+        RingRowMap {
+            origin_y: slot.ring_origin_y,
+            band_y0: slot.ring_band_y0,
+            band_y1: slot.ring_band_y1,
+            band_h: slot.ring_band_y1 - slot.ring_band_y0,
+            active: true,
+        }
+    } else {
+        RingRowMap {}
+    }
+    return ofs_draw_mono_grid_impl(slot.rgba_ptr, slot.width, slot.height, slot.width * 4, font_ptr, b, ring)
+}
+
+@io
+pub fn public_draw_mono_grid_raw(
+    dev_ptr: usize,
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    font_ptr: usize,
+    batch_ptr: usize,
+) -> bool {
+    return public_scroll_blit_mono_grid_raw(dev_ptr, slot, generation, device_epoch, font_ptr, batch_ptr, 0)
+}

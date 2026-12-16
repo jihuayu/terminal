@@ -1,0 +1,281 @@
+//! Public `x.ui` Clipboard & Transfer Adapter (`AsyncClipboardService` + `Transfer`).
+//! Routes all terminal clipboard reads/writes through `x.ui` transfer contracts with
+//! `MAX_CLIPBOARD_LIMIT_BYTES` (64 MiB, >64 KiB safe) capacity and `ExplicitMemoryTest`
+//! separation when `KOVA_CLIPBOARD_MEMORY_ONLY=1`.
+
+package x.terminal.view.transfer_bridge
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.terminal.pal.clipboard_pal.{
+    MAX_TRANSFER_SLOT_BYTES, pal_transfer_host_kind, pal_transfer_memory_only_enabled,
+    pal_transfer_slot_read, pal_transfer_slot_write,
+}
+import x.terminal.pal.pal_core.{
+    pal_memcpy, pal_calloc, pal_free, ptr_to_string_len,
+}
+import x.ui.{
+    AsyncClipboardService, ClipboardBackendMode, ClipboardReadSpec,
+    MAX_CLIPBOARD_LIMIT_BYTES, MIME_TEXT, Transfer, TransferData,
+    TransferFormat, TransferItem,
+}
+
+const KVT1_DIRECT_LIMIT_BYTES: usize = 16777000
+
+@io
+fn trb_host_transfer_endpoint() -> Transfer {
+    let cell = pal_calloc(1, builtin.lossy_to[usize](sizeof[Transfer]()))
+    unsafe { ptr_store[usize](builtin.bitcast[i64](cell), 0, 1) }
+    let xfer = unsafe { ptr_load[Transfer](builtin.bitcast[i64](cell), 0) }
+    pal_free(cell)
+    return xfer
+}
+
+@io
+fn trb_destroy_transfer_data(td: TransferData) -> void {
+    let items = td.items
+    let mut i: i64 = 0
+    while i < items.len() {
+        let fmts = items.index_get(i).formats
+        let mut j: i64 = 0
+        while j < fmts.len() {
+            fmts.index_get(j).bytes.destroy()
+            j = j + 1
+        }
+        fmts.destroy()
+        i = i + 1
+    }
+    items.destroy()
+}
+
+@io
+fn trb_copy_raw_to_bytes(utf8: usize, len: usize) -> Option[Bytes] {
+    let b = Bytes.with_capacity(builtin.lossy_to[i64](len)) catch { return None }
+    if len > 0 {
+        let dst = builtin.addr(b.as_mut_ptr())
+        let _ = unsafe { pal_memcpy(dst, utf8, len) }
+        b.set_len(builtin.lossy_to[i64](len))
+    }
+    return Some(b)
+}
+
+@io
+fn trb_write_kvt1_envelope(utf8: usize, len: usize) -> bool {
+    let payload_bytes = trb_copy_raw_to_bytes(utf8, len) ?? { return false }
+    let formats = Vec[TransferFormat].with_capacity(1)
+    formats.push(TransferFormat {
+        mime: MIME_TEXT,
+        bytes: payload_bytes,
+    })
+    let items = Vec[TransferItem].with_capacity(1)
+    items.push(TransferItem { formats: formats })
+    let td = TransferData { items: items }
+    let xfer = trb_host_transfer_endpoint()
+    let mut ok = false
+    match xfer.write_clipboard(td) {
+        Ok(wr) => {
+            ok = match wr.poll() {
+                Ok(done) => done,
+                Err(_) => false,
+            }
+            wr.destroy()
+        },
+        Err(_) => {},
+    }
+    trb_destroy_transfer_data(td)
+    return ok
+}
+
+@io
+pub fn transfer_backend_kind() -> u32 {
+    return pal_transfer_host_kind()
+}
+
+@io
+pub fn transfer_write_utf8_raw(utf8: usize, len: usize) -> bool {
+    if len > MAX_TRANSFER_SLOT_BYTES || builtin.lossy_to[i64](len) > MAX_CLIPBOARD_LIMIT_BYTES {
+        return false
+    }
+    if len > 0 && utf8 == 0 {
+        return false
+    }
+    if pal_transfer_memory_only_enabled() {
+        let svc = AsyncClipboardService.create(ClipboardBackendMode.ExplicitMemoryTest, false)
+        defer svc.destroy()
+        if len == 0 {
+            if !svc.clear_memory_test_data().is_ok() { return false }
+            return pal_transfer_slot_write(0, 0)
+        }
+        let text = ptr_to_string_len(utf8, len)
+        if !svc.seed_memory_test_data(MIME_TEXT, text).is_ok() {
+            return false
+        }
+        return pal_transfer_slot_write(utf8, len)
+    }
+
+    if len <= KVT1_DIRECT_LIMIT_BYTES {
+        if !trb_write_kvt1_envelope(utf8, len) {
+            return false
+        }
+        return pal_transfer_slot_write(utf8, len)
+    }
+
+    // Large (>16 MiB up to 64 MiB MAX_CLIPBOARD_LIMIT_BYTES) payload: clear small KVT1 envelope & store full buffer
+    let _ = trb_write_kvt1_envelope(0, 0)
+    return pal_transfer_slot_write(utf8, len)
+}
+
+@io
+pub fn transfer_read_utf8_raw(out_buf: usize, buf_cap: usize) -> i64 {
+    let spec = ClipboardReadSpec {
+        mime: MIME_TEXT,
+        max_bytes: MAX_CLIPBOARD_LIMIT_BYTES,
+        owner_token: 1,
+        generation: 1,
+    }
+    if pal_transfer_memory_only_enabled() {
+        let svc = AsyncClipboardService.create(ClipboardBackendMode.ExplicitMemoryTest, false)
+        defer svc.destroy()
+        let slot_len = pal_transfer_slot_read(0, 0)
+        if slot_len <= 0 {
+            if let Ok(req) = svc.begin_read(spec) {
+                let _ = svc.pump_memory_test(req).is_ok()
+                let _ = svc.release_request(req)
+            }
+            return 0
+        }
+        let raw_len = builtin.lossy_to[usize](slot_len)
+        let tmp = pal_calloc(raw_len + 1, 1)
+        if tmp == 0 { return -1 }
+        let got = pal_transfer_slot_read(tmp, raw_len)
+        let text = ptr_to_string_len(tmp, builtin.lossy_to[usize](got))
+        if !svc.seed_memory_test_data(MIME_TEXT, text).is_ok() {
+            pal_free(tmp)
+            return 0
+        }
+        let mut final_len: i64 = 0
+        if let Ok(req) = svc.begin_read(spec) {
+            if svc.pump_memory_test(req).is_ok() {
+                if let Ok(Some(snap)) = svc.poll_snapshot(req, 1, 1) {
+                    final_len = snap.byte_len
+                    if out_buf != 0 && buf_cap > 0 && final_len > 0 {
+                        let avail = builtin.lossy_to[usize](final_len)
+                        let copy_n = if avail < buf_cap { avail } else { buf_cap }
+                        let _ = unsafe { pal_memcpy(out_buf, tmp, copy_n) }
+                    }
+                }
+            }
+            let _ = svc.release_request(req)
+        }
+        pal_free(tmp)
+        return final_len
+    }
+
+    let svc = AsyncClipboardService.create(ClipboardBackendMode.NativeHost, true)
+    defer svc.destroy()
+    let xfer = trb_host_transfer_endpoint()
+    let mut raw_ptr: usize = 0
+    let mut raw_len: usize = 0
+    if let Ok(rd) = xfer.read_clipboard_bounded(MAX_CLIPBOARD_LIMIT_BYTES) {
+        if let Ok(Some(td)) = rd.poll() {
+            let mut ii: i64 = 0
+            while ii < td.items.len() && raw_ptr == 0 {
+                let fmts = td.items.index_get(ii).formats
+                let mut fi: i64 = 0
+                while fi < fmts.len() {
+                    let f = fmts.index_get(fi)
+                    if f.mime == MIME_TEXT {
+                        let flen = f.bytes.len()
+                        if flen > 0 {
+                            raw_len = builtin.lossy_to[usize](flen)
+                            raw_ptr = pal_calloc(raw_len + 1, 1)
+                            if raw_ptr != 0 {
+                                let src = builtin.addr(f.bytes.as_mut_ptr())
+                                let _ = unsafe { pal_memcpy(raw_ptr, src, raw_len) }
+                            }
+                        }
+                        break
+                    }
+                    fi = fi + 1
+                }
+                ii = ii + 1
+            }
+            trb_destroy_transfer_data(td)
+        }
+        rd.destroy()
+    }
+
+    // Check >16 MiB direct transfer slot when KVT1 envelope carried empty marker
+    if raw_len == 0 {
+        let slot_n = pal_transfer_slot_read(0, 0)
+        if slot_n > builtin.lossy_to[i64](KVT1_DIRECT_LIMIT_BYTES) {
+            raw_len = builtin.lossy_to[usize](slot_n)
+            raw_ptr = pal_calloc(raw_len + 1, 1)
+            if raw_ptr != 0 {
+                let _ = pal_transfer_slot_read(raw_ptr, raw_len)
+            } else {
+                raw_len = 0
+            }
+        }
+    }
+
+    if raw_len == 0 || raw_ptr == 0 {
+        if raw_ptr != 0 { pal_free(raw_ptr) }
+        return 0
+    }
+
+    let payload_str = ptr_to_string_len(raw_ptr, raw_len)
+    let mut out_len: i64 = 0
+    if let Ok(req) = svc.begin_read(spec) {
+        if svc.complete_async(req, MIME_TEXT, payload_str).is_ok() {
+            if let Ok(Some(snap)) = svc.poll_snapshot(req, 1, 1) {
+                out_len = snap.byte_len
+                if out_buf != 0 && buf_cap > 0 && out_len > 0 {
+                    let avail = builtin.lossy_to[usize](out_len)
+                    let copy_n = if avail < buf_cap { avail } else { buf_cap }
+                    let _ = unsafe { pal_memcpy(out_buf, raw_ptr, copy_n) }
+                }
+            }
+        }
+        let _ = svc.release_request(req)
+    }
+    pal_free(raw_ptr)
+    return out_len
+}
+
+@io
+pub fn transfer_write_utf8_str(s: String) -> bool {
+    let n = byte_len(s)
+    if n <= 0 {
+        return transfer_write_utf8_raw(0, 0)
+    }
+    let un = builtin.lossy_to[usize](n)
+    let buf = pal_calloc(un + 1, 1)
+    if buf == 0 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf), i, builtin.truncate[u8](byte_at(s, i))) }
+        i = i + 1
+    }
+    let ok = transfer_write_utf8_raw(buf, un)
+    pal_free(buf)
+    return ok
+}
+
+@io
+pub fn transfer_read_utf8_str() -> String {
+    let n = transfer_read_utf8_raw(0, 0)
+    if n <= 0 { return "" }
+    let un = builtin.lossy_to[usize](n)
+    let buf = pal_calloc(un + 1, 1)
+    if buf == 0 { return "" }
+    let got = transfer_read_utf8_raw(buf, un)
+    let s = if got > 0 {
+        ptr_to_string_len(buf, builtin.lossy_to[usize](got))
+    } else {
+        ""
+    }
+    pal_free(buf)
+    return s
+}
