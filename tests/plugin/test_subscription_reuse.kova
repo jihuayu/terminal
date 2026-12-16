@@ -1,0 +1,104 @@
+package tests.plugin.test_subscription_reuse
+
+import std.text.{byte_at, byte_len}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.plugin.contract.{ABI_V1, CAP_HOST_DIRECTORY, Decision, PluginGate}
+import x.terminal.plugin.loader.{
+    PluginHostSettings, PluginLifecycleState, PluginLoaderRegistry, PluginManifestDescriptor,
+    REPLY_V1_SIZE, TERRIM_OK, TERRIM_OP_LIST_HOSTS, TERRIM_TOO_LARGE, TerrimReplyV1C,
+}
+
+const PLUGIN_ID: String = "terrim.reuse"
+const PAYLOAD: String = "[{\"alias\":\"test-host\"}]"
+
+@io
+fn callback_address[F](callback: F) -> usize {
+    let address = kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[usize]()))
+    assert(address != 0)
+    let raw = builtin.bitcast[i64](address)
+    unsafe { ptr_store[F](raw, 0, callback) }
+    let fn_address = unsafe { ptr_load[usize](raw, 0) }
+    kova_pty_pal_free(address)
+    return fn_address
+}
+
+@test("stopping clears delivered payloads and 64 scopes reuse one slot without reissuing IDs")
+@io
+fn test_subscription_reuse() -> void {
+    let begin: extern "C" fn(u64, usize) -> i32 = |_instance, _request| { return TERRIM_OK }
+    let poll: extern "C" fn(u64, usize, usize, u32) -> i32 = |generation, reply, output, capacity| {
+        let length = builtin.lossy_to[u32](byte_len(PAYLOAD))
+        if capacity < length { return TERRIM_TOO_LARGE }
+        let mut i: i64 = 0
+        while i < byte_len(PAYLOAD) {
+            let b = builtin.lossy_to[u8](byte_at(PAYLOAD, i))
+            unsafe { ptr_store[u8](builtin.bitcast[i64](output), i, b) }
+            i = i + 1
+        }
+        unsafe {
+            ptr_store[TerrimReplyV1C](builtin.bitcast[i64](reply), 0, TerrimReplyV1C {
+                size: REPLY_V1_SIZE, length: length, generation: generation, request_id: 1,
+            })
+        }
+        return TERRIM_OK
+    }
+    let close: extern "C" fn(u64) -> i32 = |_instance| { return TERRIM_OK }
+    let begin_address = callback_address(begin)
+    let poll_address = callback_address(poll)
+    let close_address = callback_address(close)
+
+    let mut reg = PluginLoaderRegistry.create(false)
+    let (registered, _) = reg.register_manifest(PluginManifestDescriptor {
+        id: PLUGIN_ID, abi: ABI_V1, mode: "in-process", required_mask: CAP_HOST_DIRECTORY,
+        entry_symbol: "terrim_plugin_query",
+    }, PluginHostSettings { trusted: true, allowed_capabilities: CAP_HOST_DIRECTORY }, None)
+    assert(registered)
+
+    let mut previous_id: u64 = 0
+    let mut round: i64 = 0
+    while round < 64 {
+        assert(reg.set_plugin_enabled(PLUGIN_ID, true))
+        let (state, generation, should_open) = reg.begin_lazy_open(PLUGIN_ID)
+        assert(state == PluginLifecycleState.Loading && generation != 0 && should_open)
+
+        // Install an in-process provider at the ABI boundary to exercise the real request and fan-out path.
+        let mut slot = reg.slots.get(0) ?? { assert(false); return }
+        slot.table.begin_fn = begin_address
+        slot.table.poll_fn = poll_address
+        slot.table.close_fn = close_address
+        slot.instance_handle = generation
+        slot.gate = PluginGate { generation: generation }
+        slot.next_request_id = 1
+        slot.state = PluginLifecycleState.Ready
+        assert(reg.slots.set(0, slot))
+
+        let id = reg.subscribe_results(PLUGIN_ID)
+        assert(id > previous_id)
+        assert_eq(reg.subscriptions.len(), 1)
+        if previous_id != 0 {
+            assert(reg.get_subscription(previous_id).is_none())
+        }
+
+        let (request_id, status, decision) = reg.submit_request(PLUGIN_ID, TERRIM_OP_LIST_HOSTS, 0, 0, 10, 100)
+        assert(request_id == 1 && status == TERRIM_OK && decision == Decision.Accepted)
+        let result = reg.poll_active_request(PLUGIN_ID, 11, 4096)
+        assert_eq(result.status, TERRIM_OK)
+        result.hosts.destroy()
+
+        let delivered = reg.get_subscription(id) ?? { assert(false); return }
+        assert(delivered.connected && delivered.scope_generation == generation)
+        assert_eq(delivered.delivered_count, 1)
+        assert_eq(delivered.last_payload_utf8, PAYLOAD)
+
+        let (stopped, _) = reg.stop_plugin_scope(PLUGIN_ID, false, None)
+        assert(stopped)
+        assert_eq(reg.subscriptions.len(), 1)
+        let disconnected = reg.get_subscription(id) ?? { assert(false); return }
+        assert(!disconnected.connected)
+        assert_eq(byte_len(disconnected.last_payload_utf8), 0)
+
+        previous_id = id
+        round = round + 1
+    }
+    reg.destroy()
+}

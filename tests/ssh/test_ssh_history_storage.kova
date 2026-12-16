@@ -1,0 +1,367 @@
+package tests.ssh.test_ssh_history_storage
+
+import std.bytes.{Bytes}
+import std.fs.{OsFs}
+import std.time.{Instant}
+import x.terminal.history.contract.{
+    EncryptedHistoryBody, HistoryEncryptionHooks, HistoryError, HistoryMetadata, HistoryPrivacyTier,
+    HistoryRecordId, HistoryRecordKind, HostHistoryPolicy, StoredHistoryBody,
+}
+import x.terminal.ssh.history_policy.{HistoryEventOrigin}
+import x.terminal.ssh.ssh_history_storage.{SshHistoryStorage, SshHistoryWorker}
+
+const HOST: u64 = 41
+const OTHER: u64 = 42
+
+fn event(generation: u64, session: u64, seq: u64, timestamp: u64, kind: HistoryRecordKind) -> HistoryMetadata {
+    return HistoryMetadata {
+        id: HistoryRecordId { host_id: HOST, session_id: session, generation: generation, seq: seq },
+        kind: kind, timestamp_ms: timestamp,
+    }
+}
+
+fn payload(text: String) -> Result[Bytes, HistoryError] {
+    return Ok(Bytes.from_str(text) catch { return Err(HistoryError.StorageUnavailable) })
+}
+
+fn seal(ctx: usize, id: HistoryRecordId, source: Bytes) -> Result[EncryptedHistoryBody, HistoryError] {
+    if ctx == 0 || id.seq == 9 { return Err(HistoryError.EncryptionFailed) }
+    assert(!source.is_empty())
+    let envelope = payload("opaque-test-envelope")?
+    envelope.push_byte(0) catch { envelope.destroy(); return Err(HistoryError.EncryptionFailed) }
+    return Ok(EncryptedHistoryBody { algorithm: "test-hook", key_id: "key-α", envelope: envelope })
+}
+
+fn unseal(ctx: usize, id: HistoryRecordId, sealed: EncryptedHistoryBody) -> Result[Bytes, HistoryError] {
+    if ctx == 0 || id.seq == 9 || sealed.algorithm != "test-hook" || sealed.key_id != "key-α" {
+        return Err(HistoryError.EncryptionFailed)
+    }
+    assert_eq(sealed.envelope.len(), 21)
+    assert_eq(sealed.envelope.at(20) ?? 255, 0)
+    return payload("recorded bytes")
+}
+
+fn encryption() -> HistoryEncryptionHooks {
+    return HistoryEncryptionHooks { context: 1, seal: seal, open: unseal }
+}
+
+@io
+fn cleanup(fs: OsFs, dir: String) {
+    fs.remove(dir + "/v1-41/state") catch {}
+    fs.remove(dir + "/v1-41") catch {}
+    fs.remove(dir + "/v1-42/state") catch {}
+    fs.remove(dir + "/v1-42") catch {}
+    fs.remove(dir) catch {}
+}
+
+@io
+@test("SSH history enforces per-host consent, tiers, filtering, pause and retention on disk")
+fn test_privacy() -> Result[void, HistoryError] {
+    let fs = OsFs.open(".") catch { return Err(HistoryError.StorageUnavailable) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(HistoryError.StorageUnavailable) }
+    defer cleanup(fs, dir)
+    let store = SshHistoryStorage.open(dir)?
+    defer store.close()
+    let hooks = store.hooks()
+    let mut worker = SshHistoryWorker.open(HOST, hooks, None, 10)?
+    defer worker.close()
+    let data = payload("recorded bytes")?
+    defer data.destroy()
+    let generation = worker.reserve_generation()?
+    let command = event(generation, 2, 1, 10, HistoryRecordKind.Command)
+    assert(!worker.enqueue(command, HistoryEventOrigin.Session, Some(data)))
+    hooks.append(hooks.context, command, Some(StoredHistoryBody.Plain(data)))?
+    assert(!fs.exists(dir + "/v1-41/b-1-2-1"))
+    let missing = hooks.read_metadata(hooks.context, command.id)?
+    assert(missing.is_none())
+    worker.set_policy(HostHistoryPolicy { tier: HistoryPrivacyTier.MetadataOnly }, 10)?
+    assert(worker.enqueue(command, HistoryEventOrigin.Session, Some(data)))
+    assert(worker.drain_one(10)?)
+    hooks.append(hooks.context, command, Some(StoredHistoryBody.Plain(data)))?
+    assert(!fs.exists(dir + "/v1-41/b-1-2-1"))
+    let other = hooks.load_policy(hooks.context, OTHER)?
+    assert(other.tier == HistoryPrivacyTier.Unselected)
+
+    worker.set_policy(HostHistoryPolicy { tier: HistoryPrivacyTier.CommandsOnly }, 10)?
+    let output = event(generation, 2, 2, 11, HistoryRecordKind.Output)
+    let next_command = event(generation, 2, 3, 11, HistoryRecordKind.Command)
+    assert(!worker.enqueue(next_command, HistoryEventOrigin.Authentication, Some(data)))
+    assert(!worker.enqueue(next_command, HistoryEventOrigin.Unclassified, Some(data)))
+    assert(worker.enqueue(output, HistoryEventOrigin.Session, Some(data)))
+    assert(worker.enqueue(next_command, HistoryEventOrigin.Session, Some(data)))
+    assert(worker.drain_one(11)?)
+    assert(worker.drain_one(11)?)
+    let output_body = worker.read_payload(output.id)?
+    assert(output_body.is_none())
+    let command_body = worker.read_payload(next_command.id)? ?? { return Err(HistoryError.InvalidRecord) }
+    defer command_body.destroy()
+    assert(command_body.eq(data))
+
+    let queued = event(generation, 2, 4, 12, HistoryRecordKind.Output)
+    worker.set_policy(HostHistoryPolicy { tier: HistoryPrivacyTier.FullOutput }, 12)?
+    assert(worker.enqueue(queued, HistoryEventOrigin.Session, Some(data)))
+    worker.set_policy(HostHistoryPolicy { tier: HistoryPrivacyTier.FullOutput, paused: true }, 12)?
+    assert(!worker.drain_one(12)?)
+    assert(!worker.enqueue(queued, HistoryEventOrigin.Session, Some(data)))
+    worker.set_policy(HostHistoryPolicy { tier: HistoryPrivacyTier.FullOutput, retention_ms: Some(5) }, 16)?
+    let pruned = hooks.read_metadata(hooks.context, command.id)?
+    assert(pruned.is_none())
+    assert(fs.exists(dir + "/v1-41/b-1-2-3"))
+    assert(worker.enqueue(queued, HistoryEventOrigin.Session, Some(data)))
+    assert(worker.drain_one(16)?)
+    assert(fs.exists(dir + "/v1-41/b-1-2-4"))
+    let expired = event(generation, 2, 5, 10, HistoryRecordKind.Command)
+    assert(worker.enqueue(expired, HistoryEventOrigin.Session, Some(data)))
+    assert(worker.drain_one(16)?)
+    hooks.save_policy(hooks.context, HOST, HostHistoryPolicy { tier: HistoryPrivacyTier.FullOutput })?
+    worker.expire(17)?
+    assert(fs.exists(dir + "/v1-41/b-1-2-3"))
+    assert(fs.exists(dir + "/v1-41/i-1-2-4"))
+    hooks.save_policy(hooks.context, HOST, HostHistoryPolicy { tier: HistoryPrivacyTier.FullOutput, retention_ms: Some(4) })?
+    worker.expire(17)?
+    let page = hooks.list_metadata(hooks.context, HOST, None, 10)?
+    defer page.records.destroy()
+    assert_eq(page.records.len(), 0)
+    assert(!fs.exists(dir + "/v1-41/b-1-2-3"))
+    assert(!fs.exists(dir + "/v1-41/i-1-2-4"))
+    return Ok(void)
+}
+
+@io
+fn write_history(dir: String) -> Result[HistoryRecordId, HistoryError] {
+    let store = SshHistoryStorage.open(dir)?
+    defer store.close()
+    let hooks = store.hooks()
+    let mut worker = SshHistoryWorker.open(HOST, hooks, Some(encryption()), 13)?
+    defer worker.close()
+    worker.set_policy(HostHistoryPolicy { tier: HistoryPrivacyTier.Replay }, 10)?
+    let generation = worker.reserve_generation()?
+    let data = payload("original capture")?
+    defer data.destroy()
+    let replay = event(generation, 2, 2, 11, HistoryRecordKind.ReplayFrame)
+    let gap = event(generation, 2, 10, 13, HistoryRecordKind.DisconnectGap)
+    let first = event(generation, 1, 2, 10, HistoryRecordKind.Command)
+    assert(worker.enqueue(gap, HistoryEventOrigin.Session, Some(data)))
+    assert(worker.enqueue(replay, HistoryEventOrigin.Session, Some(data)))
+    assert(worker.enqueue(first, HistoryEventOrigin.Session, Some(data)))
+    assert(worker.drain_one(13)?)
+    assert(worker.drain_one(13)?)
+    assert(worker.drain_one(13)?)
+    hooks.append(hooks.context, replay, Some(StoredHistoryBody.Plain(data)))?
+    assert(worker.enqueue(event(generation, 0, 1, 9, HistoryRecordKind.Command), HistoryEventOrigin.Session, Some(data)))
+    assert(worker.drain_one(13)?)
+    hooks.purge_before(hooks.context, HOST, 10)?
+    return Ok(replay.id)
+}
+
+@io
+@test("SSH history restart exports encrypted bytes and ordered pages, and rebuilds missing indexes")
+fn test_restart() -> Result[void, HistoryError] {
+    let fs = OsFs.open(".") catch { return Err(HistoryError.StorageUnavailable) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(HistoryError.StorageUnavailable) }
+    defer cleanup(fs, dir)
+    let replay = write_history(dir)?
+    let store = SshHistoryStorage.open(dir)?
+    defer store.close()
+    let hooks = store.hooks()
+    let mut worker = SshHistoryWorker.open(HOST, hooks, Some(encryption()), 13)?
+    defer worker.close()
+    defer worker.delete_history() catch {}
+    assert(worker.snapshot().tier == HistoryPrivacyTier.Replay)
+    let next_generation = worker.reserve_generation()?
+    assert_eq(next_generation, replay.generation + 1)
+    let body = worker.read_payload(replay)? ?? { return Err(HistoryError.InvalidRecord) }
+    defer body.destroy()
+    let exported = body.to_str() catch { return Err(HistoryError.InvalidRecord) }
+    assert_eq(exported, "recorded bytes")
+
+    let index_path = dir + "/v1-41/i-1-2-2"
+    fs.remove(index_path) catch { return Err(HistoryError.StorageUnavailable) }
+    let metadata = hooks.read_metadata(hooks.context, replay)? ?? { return Err(HistoryError.InvalidRecord) }
+    hooks.append(hooks.context, metadata, None)?
+    assert(fs.exists(index_path))
+    let recovered = worker.read_payload(replay)? ?? { return Err(HistoryError.InvalidRecord) }
+    defer recovered.destroy()
+    assert(recovered.eq(body))
+
+    // Re-create an older partial publication with only metadata surviving.
+    fs.remove(dir + "/v1-41/b-1-2-2") catch { return Err(HistoryError.StorageUnavailable) }
+    fs.remove(index_path) catch { return Err(HistoryError.StorageUnavailable) }
+    assert(worker.enqueue(metadata, HistoryEventOrigin.Session, Some(body)))
+    assert(worker.drain_one(13)?)
+    assert(fs.exists(index_path))
+    let repaired = worker.read_payload(replay)? ?? { return Err(HistoryError.InvalidRecord) }
+    defer repaired.destroy()
+    assert(repaired.eq(body))
+
+    fs.remove(index_path) catch { return Err(HistoryError.StorageUnavailable) }
+    fs.write_atomic(dir + "/v1-41/b-1-99-2", "orphan") catch { return Err(HistoryError.StorageUnavailable) }
+    fs.write_atomic(dir + "/v1-41/i-1-99-2", "") catch { return Err(HistoryError.StorageUnavailable) }
+    fs.write_atomic(dir + "/v1-41/.staged", "interrupted-write") catch { return Err(HistoryError.StorageUnavailable) }
+    hooks.rebuild_index(hooks.context, HOST)?
+    assert(!fs.exists(dir + "/v1-41/.staged"))
+    assert(!fs.exists(dir + "/v1-41/b-1-99-2"))
+    assert(!fs.exists(dir + "/v1-41/i-1-99-2"))
+    let first = hooks.list_metadata(hooks.context, HOST, None, 1)?
+    defer first.records.destroy()
+    assert_eq(first.records.len(), 1)
+    assert_eq(first.records.index_get(0).id.session_id, 1)
+    let cursor = first.next_after ?? { return Err(HistoryError.InvalidRecord) }
+    hooks.purge_before(hooks.context, HOST, 11)?
+    let rest = hooks.list_metadata(hooks.context, HOST, Some(cursor), 2)?
+    defer rest.records.destroy()
+    assert_eq(rest.records.len(), 2)
+    assert(rest.records.index_get(0).kind == HistoryRecordKind.ReplayFrame)
+    let gap = rest.records.index_get(1)
+    assert(gap.kind == HistoryRecordKind.DisconnectGap)
+    assert_eq(gap.id.seq, 10)
+    assert(rest.next_after.is_none())
+    let gap_body = worker.read_payload(gap.id)?
+    assert(gap_body.is_none())
+    hooks.save_policy(hooks.context, OTHER, HostHistoryPolicy { tier: HistoryPrivacyTier.MetadataOnly })?
+    let other_generation = hooks.reserve_generation(hooks.context, OTHER)?
+    let mut other_event = event(other_generation, 2, 2, 11, HistoryRecordKind.Output)
+    other_event.id.host_id = OTHER
+    hooks.append(hooks.context, other_event, None)?
+    defer hooks.delete_host(hooks.context, OTHER) catch {}
+    assert(worker.enqueue(event(next_generation, 2, 11, 14, HistoryRecordKind.Command), HistoryEventOrigin.Session, Some(body)))
+    worker.delete_history()?
+    assert(!worker.drain_one(14)?)
+    let empty = hooks.list_metadata(hooks.context, HOST, None, 5)?
+    defer empty.records.destroy()
+    assert_eq(empty.records.len(), 0)
+    assert(!fs.exists(dir + "/v1-41/b-1-2-2"))
+    assert(!fs.exists(dir + "/v1-41/m-1-2-2"))
+    assert(!fs.exists(dir + "/v1-41/i-1-2-2"))
+    let other = hooks.read_metadata(hooks.context, other_event.id)?
+    assert(other.is_some())
+    assert_eq(worker.reserve_generation()?, next_generation + 1)
+    assert(worker.snapshot().tier == HistoryPrivacyTier.Replay)
+    return Ok(void)
+}
+
+@io
+@test("SSH history retention repairs malformed metadata and reports cleanup failures after the scan")
+fn test_retention_with_corrupt_metadata() -> Result[void, HistoryError] {
+    let fs = OsFs.open(".") catch { return Err(HistoryError.StorageUnavailable) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(HistoryError.StorageUnavailable) }
+    defer cleanup(fs, dir)
+    let replay = write_history(dir)?
+    let store = SshHistoryStorage.open(dir)?
+    defer store.close()
+    let hooks = store.hooks()
+    defer hooks.delete_host(hooks.context, HOST) catch {}
+    hooks.save_policy(hooks.context, HOST, HostHistoryPolicy { tier: HistoryPrivacyTier.Replay, retention_ms: Some(2) })?
+
+    let host_dir = dir + "/v1-41"
+    let malformed = host_dir + "/m-1-2-2"
+    let blocked_index = host_dir + "/i-1-2-2"
+    fs.write_atomic(malformed, "bad meta") catch { return Err(HistoryError.StorageUnavailable) }
+    fs.remove(blocked_index) catch { return Err(HistoryError.StorageUnavailable) }
+    fs.mkdir_all(blocked_index + "/child") catch { return Err(HistoryError.StorageUnavailable) }
+    defer fs.remove(blocked_index + "/child") catch {}
+
+    let failed = hooks.purge_before(hooks.context, HOST, 12)
+    assert(failed.is_err())
+    assert(fs.exists(blocked_index))
+    assert(!fs.exists(malformed))
+    assert(!fs.exists(host_dir + "/b-1-2-2"))
+    assert(!fs.exists(host_dir + "/m-1-1-2"))
+    assert(!fs.exists(host_dir + "/b-1-1-2"))
+    assert(!fs.exists(host_dir + "/i-1-1-2"))
+
+    fs.remove(blocked_index + "/child") catch { return Err(HistoryError.StorageUnavailable) }
+    fs.write_atomic(malformed, "bad meta") catch { return Err(HistoryError.StorageUnavailable) }
+    let worker = SshHistoryWorker.open(HOST, hooks, None, 14)?
+    defer worker.close()
+    assert(!fs.exists(malformed))
+    assert(!fs.exists(blocked_index))
+    let body = worker.read_payload(replay)?
+    assert(body.is_none())
+    let page = hooks.list_metadata(hooks.context, HOST, None, 5)?
+    defer page.records.destroy()
+    assert_eq(page.records.len(), 1)
+    assert(page.records.index_get(0).kind == HistoryRecordKind.DisconnectGap)
+    return Ok(void)
+}
+
+@io
+@test("SSH history isolates worker I/O and seal failures from capture and drops failed bodies")
+fn test_faults() -> Result[void, HistoryError] {
+    let fs = OsFs.open(".") catch { return Err(HistoryError.StorageUnavailable) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(HistoryError.StorageUnavailable) }
+    defer cleanup(fs, dir)
+    let store = SshHistoryStorage.open(dir)?
+    defer store.close()
+    let hooks = store.hooks()
+    let mut worker = SshHistoryWorker.open(HOST, hooks, Some(encryption()), 13)?
+    defer worker.close()
+    defer worker.delete_history() catch {}
+    worker.set_policy(HostHistoryPolicy { tier: HistoryPrivacyTier.Replay }, 10)?
+    let generation = worker.reserve_generation()?
+    let data = payload("recorded bytes")?
+    defer data.destroy()
+
+    // A directory in place of the index file forces an atomic publication error.
+    let fault_path = dir + "/v1-41/i-1-2-8"
+    fs.mkdir_all(fault_path) catch { return Err(HistoryError.StorageUnavailable) }
+    let interrupted = event(generation, 2, 8, 10, HistoryRecordKind.Output)
+    assert(worker.enqueue(interrupted, HistoryEventOrigin.Session, Some(data)))
+    let failed = worker.drain_one(10)
+    assert(failed.is_err())
+    let absent = hooks.read_metadata(hooks.context, interrupted.id)?
+    assert(absent.is_none())
+    fs.remove(fault_path) catch { return Err(HistoryError.StorageUnavailable) }
+    assert(worker.enqueue(interrupted, HistoryEventOrigin.Session, Some(data)))
+    assert(worker.drain_one(10)?)
+
+    let rejected = event(generation, 2, 9, 11, HistoryRecordKind.Output)
+    assert(worker.enqueue(rejected, HistoryEventOrigin.Session, Some(data)))
+    let seal_error = worker.drain_one(11)
+    assert(seal_error.is_err())
+    let rejected_metadata = hooks.read_metadata(hooks.context, rejected.id)?
+    assert(rejected_metadata.is_some())
+    let rejected_body = worker.read_payload(rejected.id)?
+    assert(rejected_body.is_none())
+    let downgrade = event(generation, 2, 10, 12, HistoryRecordKind.Output)
+    assert(worker.enqueue(downgrade, HistoryEventOrigin.Session, Some(data)))
+    hooks.save_policy(hooks.context, HOST, HostHistoryPolicy { tier: HistoryPrivacyTier.MetadataOnly })?
+    assert(worker.drain_one(12)?)
+    assert(!fs.exists(dir + "/v1-41/b-1-2-10"))
+    return Ok(void)
+}
+
+@io
+@test("SSH history compares disabled and replay enqueue overhead and bounds queued work")
+fn test_enqueue_overhead() -> Result[void, HistoryError] {
+    let fs = OsFs.open(".") catch { return Err(HistoryError.StorageUnavailable) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(HistoryError.StorageUnavailable) }
+    defer cleanup(fs, dir)
+    let store = SshHistoryStorage.open(dir)?
+    defer store.close()
+    let mut worker = SshHistoryWorker.open(HOST, store.hooks(), None, 10)?
+    defer worker.close()
+    let data = payload("recorded bytes")?
+    defer data.destroy()
+    let metadata = event(worker.reserve_generation()?, 2, 1, 10, HistoryRecordKind.ReplayFrame)
+    worker.set_policy(HostHistoryPolicy { tier: HistoryPrivacyTier.Disabled }, 10)?
+    let disabled = Instant.now()
+    for _ in 0..64 { assert(!worker.enqueue(metadata, HistoryEventOrigin.Session, Some(data))) }
+    let disabled_ns = disabled.elapsed_ns()
+    assert(!worker.drain_one(10)?)
+
+    worker.set_policy(HostHistoryPolicy { tier: HistoryPrivacyTier.Replay }, 10)?
+    let enabled = Instant.now()
+    for _ in 0..64 { assert(worker.enqueue(metadata, HistoryEventOrigin.Session, Some(data))) }
+    let enabled_ns = enabled.elapsed_ns()
+    assert(!worker.enqueue(metadata, HistoryEventOrigin.Session, Some(data)))
+    assert(!fs.exists(dir + "/v1-41/m-1-2-1"))
+    // A broad bound catches blocking work without depending on timer resolution.
+    assert(enabled_ns < disabled_ns * 50 + 100000000)
+    return Ok(void)
+}

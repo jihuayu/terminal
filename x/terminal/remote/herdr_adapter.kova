@@ -1,0 +1,666 @@
+//! Herdr's newline-delimited Socket API over a private SSH channel.
+//! Call on one session owner and keep the transport alive until destroy().
+
+package x.terminal.remote.herdr_adapter
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.fs.{OsFs}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.net.{TcpStream, tcp_recv_line, tcp_send_line}
+import x.terminal.hosts.host_catalog.{HostId}
+import x.terminal.remote.provider_protocol.{
+    CAP_ATTACH, CAP_DETACH, CAP_LIST, CAP_OBSERVE, EventPosition, EventsResult,
+    ListResult, NegotiatedProtocol, ProtocolOffer, ProviderError, ProviderEvent,
+    ProviderEventKind, ProviderId, ProviderOperations, ProviderProtocol,
+    RemoteIdentity, RemoteSession, RemoteSessionId, RunId,
+}
+
+pub const HERDR_PROVIDER_ID: String = "herdr"
+const MAX_LINE_BYTES: i64 = 1024 * 1024
+const MAX_PENDING: i64 = 256
+const SNAPSHOT: String = "{\"id\":\"snapshot\",\"method\":\"session.snapshot\",\"params\":{}}"
+
+// Supply a client-owned SSH channel or a private Unix socket forward.
+// Requests are single-line exchanges. An events exchange keeps its channel
+// open for read_event. cancel_events closes only that generation's channel.
+pub struct HerdrSshTransport {
+    pub exchange: fn(u64, String, bool) -> Option[String],
+    pub read_event: fn(u64) -> Option[String],
+    pub cancel_events: fn(u64) -> void,
+}
+
+struct ForwardedStream {
+    generation: u64,
+    socket: TcpStream,
+}
+
+// POSIX OpenSSH stream-local forwarding. The caller starts SSH with
+// -L <socket_path()>:<remote Herdr socket> and owns the SSH process. Cancel
+// and join the adapter's I/O task and stop SSH before destroying the forward.
+// Only the per-subscription socket is retained.
+pub struct HerdrSshForward {
+    fs: OsFs,
+    root: String,
+    directory: String,
+    events: Vec[ForwardedStream],
+}
+
+impl HerdrSshForward {
+    @io
+    pub fn create() -> Option[HerdrSshForward] {
+        let root = forward_root()
+        if root == "" { return None }
+        let fs = OsFs.open(root) catch { return None }
+        // OsFs creates an owner-only directory atomically under the system
+        // temporary root. Give OpenSSH the socket path inside this directory.
+        let directory = fs.temp_dir() catch { fs.destroy(); return None }
+        return Some(HerdrSshForward { fs: fs, root: root, directory: directory, events: Vec[ForwardedStream].new() })
+    }
+
+    pub fn socket_path(self) -> String { return self.root + "/" + self.relative_socket() }
+
+    fn relative_socket(self) -> String { return self.directory + "/herdr.sock" }
+
+    @io
+    pub fn destroy(self) -> void {
+        let events = self.events
+        for stream in events {
+            let mut socket = stream.socket
+            socket.close()
+        }
+        events.destroy()
+        let fs = self.fs
+        // OsFs.remove only accepts regular files and directories.
+        let _ = unsafe { remove(self.socket_path()) }
+        fs.remove(self.directory) catch {}
+        fs.destroy()
+    }
+
+    @io
+    fn exchange(self, generation: u64, request: String, subscribe: bool) -> Option[String] {
+        if subscribe && self.events.len() != 0 { return None }
+        let Some(opened) = connect_forward_socket(self.socket_path()) else { return None }
+        let mut socket = opened
+        let mut retained = false
+        defer { if !retained { socket.close() } }
+        tcp_send_line(socket, request, MAX_LINE_BYTES) catch { return None }
+        let line = tcp_recv_line(socket, MAX_LINE_BYTES) catch { return None }
+        if subscribe {
+            if self.events.len() != 0 { return None }
+            self.events.push(ForwardedStream { generation: generation, socket: socket })
+            retained = true
+        }
+        return Some(line)
+    }
+
+    pub fn transport(self) -> HerdrSshTransport {
+        let forward = self
+        return HerdrSshTransport {
+            exchange: move |g: u64, request: String, subscribe: bool| { return forward.exchange(g, request, subscribe) },
+            read_event: move |g: u64| {
+                let Some(stream) = forward.events.first() else { return None }
+                if stream.generation != g { return None }
+                return Some(tcp_recv_line(stream.socket, MAX_LINE_BYTES) catch { return None })
+            },
+            cancel_events: move |g: u64| {
+                if let Some(stream) = forward.events.first() {
+                    if stream.generation == g {
+                        let _ = forward.events.pop()
+                        let mut socket = stream.socket
+                        socket.close()
+                    }
+                }
+            },
+        }
+    }
+}
+
+extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32
+extern "C" fn connect(fd: i32, addr: *mut u8, len: u32) -> i32
+extern "C" fn remove(path: String) -> i32
+
+@cfg(target_os: "linux")
+fn forward_root() -> String { return "/tmp" }
+@cfg(target_os: "macos")
+fn forward_root() -> String { return "/private/tmp" }
+@cfg(target_os: "windows")
+fn forward_root() -> String { return "" }
+
+@cfg(target_os: "linux")
+@io
+fn connect_forward_socket(path: String) -> Option[TcpStream] {
+    // AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    let fd = unsafe { socket(1, 1 | 0x800 | 0x80000, 0) }
+    return connect_unix(fd, path, false)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+extern "C" fn kova_darwin_fcntl_int(fd: i32, cmd: i32, arg: i32) -> i32
+@cfg(target_os: "macos", target_arch: "x86_64")
+extern "C" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn setsockopt(fd: i32, level: i32, option: i32, value: *mut u8, len: u32) -> i32
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn forward_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 { return unsafe { kova_darwin_fcntl_int(fd, cmd, arg) } }
+@cfg(target_os: "macos", target_arch: "x86_64")
+fn forward_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 { return unsafe { fcntl(fd, cmd, arg) } }
+
+@cfg(target_os: "macos")
+@io
+fn connect_forward_socket(path: String) -> Option[TcpStream] {
+    let enabled = Bytes.with_capacity(4) catch { return None }
+    defer enabled.destroy()
+    unsafe { ptr_store[i32](builtin.bitcast[i64](builtin.addr(enabled.as_mut_ptr())), 0, 1) }
+    let fd = unsafe { socket(1, 1, 0) }
+    if fd < 0 { return None }
+    let flags = forward_fcntl(fd, 3, 0) // F_GETFL
+    if flags < 0 || forward_fcntl(fd, 4, flags | 4) < 0 || // F_SETFL, O_NONBLOCK
+        forward_fcntl(fd, 2, 1) < 0 || // F_SETFD, FD_CLOEXEC
+        unsafe { setsockopt(fd, 0xffff, 0x1022, enabled.as_mut_ptr(), 4) } < 0 { // SOL_SOCKET, SO_NOSIGPIPE
+        let mut stream = TcpStream { fd: fd as i64 }
+        stream.close()
+        return None
+    }
+    return connect_unix(fd, path, true)
+}
+
+@cfg(target_os: "windows")
+fn connect_forward_socket(_path: String) -> Option[TcpStream] { return None }
+
+@io
+fn connect_unix(fd: i32, path: String, darwin: bool) -> Option[TcpStream] {
+    if fd < 0 { return None }
+    // TcpStream's fd-based I/O and line framing also work with AF_UNIX.
+    let mut stream = TcpStream { fd: fd as i64 }
+    let mut connected = false
+    defer { if !connected { stream.close() } }
+    let address = Bytes.new() catch { return None }
+    defer address.destroy()
+    let length = path.len() + 3 // two-byte sockaddr_un header and final NUL
+    if length > 106 { return None }
+    address.push_byte(if darwin { builtin.truncate[u8](length) } else { 1 }) catch { return None }
+    address.push_byte(if darwin { 1 } else { 0 }) catch { return None }
+    address.append_str(path) catch { return None }
+    address.push_byte(0) catch { return None }
+    if unsafe { connect(fd, address.as_mut_ptr(), builtin.truncate[u32](length)) } != 0 { return None }
+    connected = true
+    return Some(stream)
+}
+
+// Keep the fields used by the adapter strict and tolerate upstream extensions.
+fn field(json: String, name: String) -> Result[String, JsonDecodeErr] {
+    let cursor = JsonCursor.new(json)
+    let mut value: Option[String] = None
+    try cursor.expect_object_start()
+    while let Some(key) = try cursor.next_object_field() {
+        if key == name {
+            if value != None { return Err(JsonDecodeErr.InvalidSyntax) }
+            value = Some(try cursor.read_raw_value())
+        } else { try cursor.skip_value() }
+    }
+    try cursor.expect_eof()
+    return Ok(value ?? "null")
+}
+
+fn string_field(json: String, name: String) -> Result[String, JsonDecodeErr] {
+    let cursor = JsonCursor.new(try field(json, name))
+    if cursor.is_null() { return Ok("") }
+    return cursor.read_string()
+}
+
+fn response(line: String, id: String, kind: String) -> Result[String, JsonDecodeErr] {
+    let result = try field(line, "result")
+    if try string_field(line, "id") != id || try field(line, "error") != "null" ||
+        try string_field(result, "type") != kind {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    return Ok(result)
+}
+
+fn same_run(a: RemoteIdentity, b: RemoteIdentity) -> bool {
+    return a.host_id.value == b.host_id.value && a.provider_id.value == b.provider_id.value &&
+        a.session_id.value == b.session_id.value && a.run_id.value == b.run_id.value
+}
+
+struct Pane {
+    session: RemoteSession,
+    pane_id: String,
+    state: String,
+    attached: bool = false,
+}
+
+fn pane_from_json(raw: String, host: HostId) -> Result[Pane, JsonDecodeErr] {
+    let workspace = try string_field(raw, "workspace_id")
+    let pane = try string_field(raw, "pane_id")
+    let terminal = try string_field(raw, "terminal_id")
+    if workspace == "" || pane == "" || terminal == "" { return Err(JsonDecodeErr.InvalidSyntax) }
+    let label = try string_field(raw, "label")
+    let status = try string_field(raw, "agent_status")
+    let state = if status == "idle" { "Idle" }
+        else if status == "working" { "Working" }
+        else if status == "blocked" { "Blocked" }
+        else if status == "done" { "Completed" }
+        else { "Unknown" }
+    // The initial public pane ID anchors the J01 session. Herdr keeps the
+    // terminal ID when a move changes the public pane ID.
+    return Ok(Pane {
+        session: RemoteSession {
+            identity: RemoteIdentity {
+                host_id: host,
+                provider_id: ProviderId { value: HERDR_PROVIDER_ID },
+                session_id: RemoteSessionId { value: pane },
+                run_id: RunId { value: terminal },
+            },
+            display_name: if label == "" { pane } else { label },
+        },
+        pane_id: pane,
+        state: state,
+    })
+}
+
+fn snapshot_panes(snapshot: String, host: HostId, panes: Vec[Pane]) -> Result[void, JsonDecodeErr] {
+    let cursor = JsonCursor.new(try field(snapshot, "panes"))
+    try cursor.expect_array_start()
+    while try cursor.next_array_elem() {
+        let pane = try pane_from_json(try cursor.read_raw_value(), host)
+        for other in panes {
+            if other.pane_id == pane.pane_id ||
+                other.session.identity.run_id.value == pane.session.identity.run_id.value {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+        }
+        panes.push(pane)
+    }
+    return cursor.expect_eof()
+}
+
+fn subscription(panes: Vec[Pane]) -> String {
+    let mut json = JsonBuilder.new()
+    defer json.close()
+    json.begin_object()
+    json.field_str("id", "events")
+    json.field_str("method", "events.subscribe")
+    json.begin_field_object("params")
+    json.begin_field_array("subscriptions")
+    for kind in ["pane.created", "pane.updated", "pane.moved", "pane.closed", "pane.exited", "pane.agent_detected", "workspace.closed"] {
+        json.begin_object()
+        json.field_str("type", kind)
+        json.end_object()
+    }
+    for pane in panes {
+        json.begin_object()
+        json.field_str("type", "pane.agent_status_changed")
+        json.field_str("pane_id", pane.pane_id)
+        json.end_object()
+    }
+    json.end_array()
+    json.end_object()
+    json.end_object()
+    return json.finish()
+}
+
+struct Connection {
+    generation: u64 = 0,
+    error: ProviderError = ProviderError.Disconnected,
+    sequence: i64 = 0,
+    opening: bool = false,
+    previous_generation: u64 = 0,
+}
+
+pub struct HerdrAdapter {
+    host: HostId,
+    wire_version: i64,
+    ssh: HerdrSshTransport,
+    connection: Vec[Connection],
+    panes: Vec[Pane],
+    pending: Vec[ProviderEvent],
+}
+
+impl HerdrAdapter {
+    // wire_version is the supported Herdr snapshot protocol, independently
+    // of the version of the local J01 operation table.
+    pub fn create(host: HostId, wire_version: i64, ssh: HerdrSshTransport) -> HerdrAdapter {
+        let connection = Vec[Connection].new()
+        connection.push(Connection {})
+        return HerdrAdapter {
+            host: host, wire_version: wire_version, ssh: ssh, connection: connection,
+            panes: Vec[Pane].new(), pending: Vec[ProviderEvent].new(),
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        self.cancel(self.generation())
+        let connection = self.connection
+        let panes = self.panes
+        let pending = self.pending
+        connection.destroy()
+        panes.destroy()
+        pending.destroy()
+    }
+
+    pub fn generation(self) -> u64 { return self.connection[0].generation }
+
+    pub fn offer(self) -> ProtocolOffer {
+        if self.connection[0].error != ProviderError.Ok { return ProtocolOffer { version: 0 } }
+        return ProtocolOffer { capabilities: CAP_LIST | CAP_ATTACH | CAP_DETACH | CAP_OBSERVE }
+    }
+
+    fn stream_error(self, generation: u64, opening: bool) -> ProviderError {
+        let current = self.connection[0]
+        if generation != current.generation { return ProviderError.InvalidCursor }
+        if current.opening != opening {
+            return if current.error == ProviderError.Ok { ProviderError.InvalidCursor } else { current.error }
+        }
+        return if opening { ProviderError.Ok } else { current.error }
+    }
+
+    @io
+    fn lose_stream(self, generation: u64, error: ProviderError) -> ProviderError {
+        let mut connection = self.connection
+        connection.index_set(0, Connection { generation: generation, error: error })
+        self.pending.clear()
+        self.ssh.cancel_events(generation)
+        return error
+    }
+
+    // Cancel this client's stream and invalidate queued observations.
+    // The remote Herdr server continues to own its panes and their processes.
+    @io
+    pub fn cancel(self, generation: u64) -> void {
+        let current = self.connection[0]
+        if generation != current.generation &&
+            (current.previous_generation == 0 || generation != current.previous_generation) { return }
+        if !current.opening && current.error != ProviderError.Ok { return }
+        let _ = self.lose_stream(current.generation, ProviderError.Disconnected)
+    }
+
+    @io
+    pub fn connect(self) -> ProviderError {
+        if self.host.value == 0 { return ProviderError.InvalidIdentity }
+        let current = self.connection[0]
+        if current.opening || current.error == ProviderError.Ok { return current.error }
+        let generation = current.generation + 1
+        let panes = Vec[Pane].new()
+        defer panes.destroy()
+        let mut connection = self.connection
+        connection.index_set(0, Connection { generation: generation, opening: true })
+        let error = self.fetch_snapshot(generation, panes)
+        let active = self.stream_error(generation, true)
+        if active != ProviderError.Ok { return active }
+        if error != ProviderError.Ok { return self.lose_stream(generation, error) }
+        return self.subscribe(generation, panes, false)
+    }
+
+    @io
+    fn subscribe(self, generation: u64, known: Vec[Pane], live: bool) -> ProviderError {
+        let reply = self.ssh.exchange(generation, subscription(known), true)
+        let active = self.stream_error(generation, true)
+        if active != ProviderError.Ok {
+            // A transport can retain the socket after cancellation, as its
+            // subscription exchange returns. This generation is reserved.
+            self.ssh.cancel_events(generation)
+            return active
+        }
+        let Some(ack) = reply else {
+            return self.lose_stream(generation, ProviderError.Disconnected)
+        }
+        let _ = response(ack, "events", "subscription_started") catch {
+            // A pane disappearing before the subscription ack is a reconnect.
+            return self.lose_stream(generation, ProviderError.Disconnected)
+        }
+        let next = Vec[Pane].new()
+        defer next.destroy()
+        let error = self.fetch_snapshot(generation, next)
+        let active = self.stream_error(generation, true)
+        if active != ProviderError.Ok { return active }
+        if error != ProviderError.Ok { return self.lose_stream(generation, error) }
+        if !same_bindings(known, next) {
+            return self.lose_stream(generation, ProviderError.Disconnected)
+        }
+        if live {
+            // Both snapshots were verified. Preserve changes seen before the
+            // ack even when a subsequent change is in the post-ack snapshot.
+            self.rebind_pending(generation)
+            let error = self.reconcile(generation, known, true)
+            if error != ProviderError.Ok { return error }
+        }
+        return self.reconcile(generation, next, live)
+    }
+
+    @io
+    fn fetch_snapshot(self, generation: u64, next: Vec[Pane]) -> ProviderError {
+        let Some(line) = self.ssh.exchange(generation, SNAPSHOT, false) else {
+            return ProviderError.Disconnected
+        }
+        let result = response(line, "snapshot", "session_snapshot")
+            catch { return ProviderError.ProtocolMismatch }
+        let snapshot = field(result, "snapshot")
+            catch { return ProviderError.ProtocolMismatch }
+        let version_raw = field(snapshot, "protocol")
+            catch { return ProviderError.ProtocolMismatch }
+        let version = JsonCursor.new(version_raw).read_i64()
+            catch { return ProviderError.ProtocolMismatch }
+        if version <= 0 || version != self.wire_version { return ProviderError.ProtocolMismatch }
+        snapshot_panes(snapshot, self.host, next)
+            catch { return ProviderError.ProtocolMismatch }
+        return ProviderError.Ok
+    }
+
+    fn enqueue(self, generation: u64, serial: i64, id: RemoteIdentity, kind: ProviderEventKind, payload: String) -> bool {
+        if self.pending.len() >= MAX_PENDING { return false }
+        self.pending.push(ProviderEvent {
+            identity: id,
+            position: EventPosition { generation: generation, cursor: fmt_i64(serial) },
+            kind: kind,
+            payload: payload,
+        })
+        return true
+    }
+
+    @io
+    fn reconcile(self, generation: u64, mut next: Vec[Pane], live: bool) -> ProviderError {
+        let mut serial = if live { self.connection[0].sequence } else { 0 }
+        let mut i = 0
+        while i < next.len() {
+            let mut pane = next[i]
+            i += 1
+            let index = terminal_index(self.panes, pane.session.identity.run_id)
+            if index < 0 { continue }
+            let old = self.panes[index]
+            pane.session.identity = old.session.identity
+            pane.attached = old.attached
+            next.index_set(i - 1, pane)
+            if !old.attached || !live || old.state == pane.state { continue }
+            serial += 1
+            if !self.enqueue(generation, serial, pane.session.identity, ProviderEventKind.StateChanged, pane.state) {
+                return self.lose_stream(generation, ProviderError.Disconnected)
+            }
+        }
+        if live {
+            // A live snapshot can confirm a run's removal before its exit
+            // notification arrives. Moves keep the terminal ID in the snapshot.
+            for old in self.panes {
+                let id = old.session.identity
+                if !old.attached || terminal_index(next, id.run_id) >= 0 { continue }
+                serial += 1
+                if !self.enqueue(generation, serial, id, ProviderEventKind.Exited, "") {
+                    return self.lose_stream(generation, ProviderError.Disconnected)
+                }
+            }
+        }
+        let panes = self.panes
+        panes.clear()
+        panes.extend(next)
+        let mut connection = self.connection
+        connection.index_set(0, Connection { generation: generation, error: ProviderError.Ok, sequence: serial })
+        return ProviderError.Ok
+    }
+
+    // Call for the generation of the scheduled read. Stream loss (including
+    // events_lost) requires a new subscription and an authoritative snapshot.
+    // Treat events as invalidations and confirm changes against the snapshot.
+    @io
+    pub fn read_event(self, generation: u64) -> ProviderError {
+        let active = self.stream_error(generation, false)
+        if active != ProviderError.Ok { return active }
+        let event = self.ssh.read_event(generation)
+        let active = self.stream_error(generation, false)
+        if active != ProviderError.Ok { return active }
+        let Some(line) = event else {
+            return self.lose_stream(generation, ProviderError.Disconnected)
+        }
+        let error = field(line, "error")
+            catch { return self.lose_stream(generation, ProviderError.Disconnected) }
+        if error != "null" { return self.lose_stream(generation, ProviderError.Disconnected) }
+        let kind = string_field(line, "event")
+            catch { return self.lose_stream(generation, ProviderError.Disconnected) }
+        if kind == "" { return self.lose_stream(generation, ProviderError.Disconnected) }
+        let next = Vec[Pane].new()
+        defer next.destroy()
+        let refreshed = self.fetch_snapshot(generation, next)
+        let active = self.stream_error(generation, false)
+        if active != ProviderError.Ok { return active }
+        if refreshed != ProviderError.Ok { return self.lose_stream(generation, refreshed) }
+        if !same_bindings(self.panes, next) {
+            // Reserve the replacement generation before closing the old
+            // channel, and allow cancellation by the read that initiated it.
+            let next_generation = generation + 1
+            let mut connection = self.connection
+            connection.index_set(0, Connection {
+                generation: next_generation, error: ProviderError.Ok, sequence: connection[0].sequence,
+                opening: true, previous_generation: generation,
+            })
+            self.ssh.cancel_events(generation)
+            let active = self.stream_error(next_generation, true)
+            if active != ProviderError.Ok { return active }
+            return self.subscribe(next_generation, next, true)
+        }
+        return self.reconcile(generation, next, true)
+    }
+
+    fn index(self, id: RemoteIdentity) -> i64 {
+        let index = terminal_index(self.panes, id.run_id)
+        if index < 0 || !same_run(self.panes[index].session.identity, id) { return -1 }
+        return index
+    }
+
+    fn rebind_pending(self, generation: u64) -> void {
+        // Verified events remain drainable even if their pane was removed.
+        let mut pending = self.pending
+        let mut i = 0
+        while i < pending.len() {
+            let mut event = pending[i]
+            event.position.generation = generation
+            pending.index_set(i, event)
+            i += 1
+        }
+    }
+
+    fn scope_error(self, host: HostId, provider: ProviderId) -> ProviderError {
+        if host.value == 0 || provider.value == "" { return ProviderError.InvalidIdentity }
+        if host.value != self.host.value || provider.value != HERDR_PROVIDER_ID { return ProviderError.NotFound }
+        return self.connection[0].error
+    }
+
+    fn identity_error(self, id: RemoteIdentity) -> ProviderError {
+        if id.session_id.value == "" || id.run_id.value == "" { return ProviderError.InvalidIdentity }
+        let error = self.scope_error(id.host_id, id.provider_id)
+        if error != ProviderError.Ok { return error }
+        if self.index(id) < 0 { return ProviderError.NotFound }
+        return ProviderError.Ok
+    }
+
+    pub fn agent_state(self, id: RemoteIdentity) -> Option[String] {
+        if self.identity_error(id) != ProviderError.Ok { return None }
+        return Some(self.panes[self.index(id)].state)
+    }
+
+    fn list(self, host: HostId, provider: ProviderId) -> ListResult {
+        let error = self.scope_error(host, provider)
+        if error != ProviderError.Ok { return ListResult { error: error } }
+        let sessions = Vec[RemoteSession].new()
+        for pane in self.panes { sessions.push(pane.session) }
+        return ListResult { error: ProviderError.Ok, sessions: Some(sessions) }
+    }
+
+    fn set_attached(self, id: RemoteIdentity, attached: bool) -> ProviderError {
+        let error = self.identity_error(id)
+        if error != ProviderError.Ok {
+            if attached { return error }
+            if error == ProviderError.NotFound && self.has_pending(id) {
+                self.drain(id).destroy()
+                return ProviderError.Ok
+            }
+            if error != ProviderError.Disconnected { return error }
+        }
+        let index = self.index(id)
+        if index < 0 { return ProviderError.NotFound }
+        let mut panes = self.panes
+        let mut pane = panes[index]
+        pane.attached = attached
+        panes.index_set(index, pane)
+        if !attached {
+            let discarded = self.drain(id)
+            discarded.destroy()
+        }
+        return ProviderError.Ok
+    }
+
+    fn drain(self, id: RemoteIdentity) -> Vec[ProviderEvent] {
+        let events = Vec[ProviderEvent].new()
+        let mut i = 0
+        while i < self.pending.len() {
+            if same_run(self.pending[i].identity, id) {
+                if let Some(event) = self.pending.remove(i) { events.push(event) }
+            } else { i += 1 }
+        }
+        return events
+    }
+
+    fn has_pending(self, id: RemoteIdentity) -> bool {
+        for event in self.pending {
+            if same_run(event.identity, id) { return true }
+        }
+        return false
+    }
+
+    fn observe(self, id: RemoteIdentity) -> EventsResult {
+        let error = self.identity_error(id)
+        if error != ProviderError.Ok && (error != ProviderError.NotFound || !self.has_pending(id)) {
+            return EventsResult { error: error }
+        }
+        return EventsResult { error: ProviderError.Ok, events: Some(self.drain(id)) }
+    }
+
+    pub fn protocol(self) -> ProviderProtocol {
+        let adapter = self
+        return ProviderProtocol { operations: ProviderOperations {
+            list: Some(move |ctx: usize, p: NegotiatedProtocol, host: HostId, provider: ProviderId| { return adapter.list(host, provider) }),
+            attach: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity| { return adapter.set_attached(id, true) }),
+            detach: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity| { return adapter.set_attached(id, false) }),
+            observe: Some(move |ctx: usize, p: NegotiatedProtocol, id: RemoteIdentity| { return adapter.observe(id) }),
+        } }
+    }
+}
+
+fn same_bindings(a: Vec[Pane], b: Vec[Pane]) -> bool {
+    if a.len() != b.len() { return false }
+    for pane in a {
+        let index = terminal_index(b, pane.session.identity.run_id)
+        if index < 0 || b[index].pane_id != pane.pane_id { return false }
+    }
+    return true
+}
+
+fn terminal_index(panes: Vec[Pane], run: RunId) -> i64 {
+    let mut i = 0
+    while i < panes.len() {
+        if panes[i].session.identity.run_id.value == run.value { return i }
+        i += 1
+    }
+    return -1
+}

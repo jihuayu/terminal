@@ -1,0 +1,325 @@
+//! Cross-host Inbox contract tests. Identical labels and cursor strings are
+//! intentionally reused across hosts and streams to exercise identity scope.
+package tests.remote.test_cross_host_inbox
+
+import std.collections.{Vec}
+import x.terminal.hosts.host_catalog.{HostId}
+import x.terminal.remote.cross_host_inbox.{
+    CrossHostInbox, InboxBatch, InboxCheckpointAdvance, InboxError, InboxEvent,
+    InboxEventKey, InboxGapReason, InboxJump, InboxRecovery, InboxSource, InboxSourceKind,
+    InboxStatus, InboxStream,
+    InboxTarget, InboxView, InboxViewBinding,
+}
+import x.terminal.remote.provider_protocol.{
+    CAP_KNOWN, CAP_CATCHUP, EventPosition, ProviderEvent,
+    ProviderEventKind, ProviderId, ProtocolOffer, RemoteIdentity,
+    RemoteSessionId, RunId, negotiate,
+}
+import x.ui.workbench.dock_model.{DockContentId}
+
+fn identity(host: u64, provider: String, session: String, run: String) -> RemoteIdentity {
+    return RemoteIdentity {
+        host_id: HostId { value: host }, provider_id: ProviderId { value: provider },
+        session_id: RemoteSessionId { value: session }, run_id: RunId { value: run },
+    }
+}
+
+fn stream(id: RemoteIdentity, generation: u64, epoch: u64) -> InboxStream {
+    return InboxStream { target: InboxTarget { identity: id, generation: generation }, epoch: epoch }
+}
+
+fn source(id: RemoteIdentity, generation: u64, epoch: u64, kind: InboxSourceKind) -> InboxSource {
+    return InboxSource {
+        kind: kind, stream: stream(id, generation, epoch), display_name: "same-name",
+        protocol: negotiate(ProtocolOffer { capabilities: CAP_KNOWN }, ProtocolOffer { capabilities: CAP_KNOWN }),
+    }
+}
+
+fn event(id: RemoteIdentity, cursor: String, generation: u64, payload: String) -> InboxEvent {
+    return InboxEvent { event: ProviderEvent {
+        identity: id, position: EventPosition { cursor: cursor, generation: generation },
+        kind: ProviderEventKind.StateChanged, payload: payload,
+    } }
+}
+
+fn ingest_one(inbox: CrossHostInbox, s: InboxStream, row: InboxEvent, status: Option[InboxStatus]) -> void {
+    let rows = Vec[InboxEvent].new()
+    defer rows.destroy()
+    rows.push(row)
+    if let Err(_) = inbox.ingest_live(s, InboxBatch { events: Some(rows) }, status) { assert(false) }
+}
+
+fn replay_one(inbox: CrossHostInbox, s: InboxStream, row: InboxEvent) -> void {
+    let rows = Vec[InboxEvent].new()
+    defer rows.destroy()
+    rows.push(row)
+    if let Err(_) = inbox.replay(s, InboxBatch { events: Some(rows) }) { assert(false) }
+}
+
+fn key(id: RemoteIdentity, generation: u64, cursor: String) -> InboxEventKey {
+    return InboxEventKey { host_id: id.host_id, provider_id: id.provider_id, session_id: id.session_id, generation: generation, cursor: cursor }
+}
+
+fn expect_payload(inbox: CrossHostInbox, id: RemoteIdentity, generation: u64, cursor: String, payload: String) -> void {
+    if let Ok(found) = inbox.event(key(id, generation, cursor)) { assert(found.event.payload == payload) } else { assert(false) }
+}
+
+fn expect_error(result: Result[InboxJump, InboxError], expected: InboxError) -> void {
+    if let Err(error) = result { assert(error == expected) } else { assert(false) }
+}
+
+fn snapshot_events(inbox: CrossHostInbox) -> i64 {
+    let result = inbox.snapshot()
+    let Ok(snapshot) = result else { assert(false); return -1 }
+    let Some(rows) = snapshot.events else { assert(false); return -1 }
+    let count = rows.len()
+    rows.destroy()
+    if let Some(sources) = snapshot.sources { sources.destroy() }
+    if let Some(gaps) = snapshot.gaps { gaps.destroy() }
+    return count
+}
+
+@test("five-tuple dedup isolates each key field")
+fn host_isolation_and_five_tuple_dedup() -> void {
+    let inbox = CrossHostInbox.create()
+    defer inbox.destroy()
+    let base = identity(11, "rex", "same-session", "run")
+    let host = identity(12, "rex", "same-session", "run")
+    let provider = identity(11, "herdr", "same-session", "run")
+    let session = identity(11, "rex", "other-session", "run")
+    if let Err(_) = inbox.connect(source(base, 3, 1, InboxSourceKind.Rex)) { assert(false) }
+    if let Err(_) = inbox.connect(source(host, 3, 1, InboxSourceKind.Rex)) { assert(false) }
+    if let Err(_) = inbox.connect(source(provider, 3, 1, InboxSourceKind.Herdr)) { assert(false) }
+    if let Err(_) = inbox.connect(source(session, 3, 1, InboxSourceKind.Rex)) { assert(false) }
+    ingest_one(inbox, stream(base, 3, 1), event(base, "a", 3, "base"), None)
+    ingest_one(inbox, stream(host, 3, 1), event(host, "a", 3, "host"), None)
+    ingest_one(inbox, stream(provider, 3, 1), event(provider, "a", 3, "provider"), None)
+    ingest_one(inbox, stream(session, 3, 1), event(session, "a", 3, "session"), None)
+    ingest_one(inbox, stream(base, 3, 1), event(base, "b", 3, "cursor"), None)
+    ingest_one(inbox, stream(base, 3, 1), event(base, "a", 3, "duplicate"), None)
+    // A new generation is a new incarnation of the same source.
+    if let Err(_) = inbox.reconnect(stream(base, 3, 1), source(base, 4, 2, InboxSourceKind.Rex), None) { assert(false) }
+    ingest_one(inbox, stream(base, 4, 2), event(base, "a", 4, "generation"), None)
+    assert(snapshot_events(inbox) == 6)
+    expect_payload(inbox, base, 3, "a", "base")
+    expect_payload(inbox, host, 3, "a", "host")
+    expect_payload(inbox, provider, 3, "a", "provider")
+    expect_payload(inbox, session, 3, "a", "session")
+    expect_payload(inbox, base, 3, "b", "cursor")
+    expect_payload(inbox, base, 4, "a", "generation")
+}
+
+@test("checkpoints are independent across hosts and providers")
+fn independent_cursors() -> void {
+    let inbox = CrossHostInbox.create()
+    defer inbox.destroy()
+    let a = identity(21, "rex", "session", "run")
+    let b = identity(22, "rex", "session", "run")
+    let c = identity(21, "herdr", "session", "run")
+    if let Err(_) = inbox.connect(source(a, 1, 1, InboxSourceKind.Rex)) { assert(false) }
+    if let Err(_) = inbox.connect(source(b, 1, 1, InboxSourceKind.Rex)) { assert(false) }
+    if let Err(_) = inbox.connect(source(c, 1, 1, InboxSourceKind.Herdr)) { assert(false) }
+    if let Err(_) = inbox.ingest_live(stream(a, 1, 1), InboxBatch { advance: Some(InboxCheckpointAdvance { expected: None, confirmed: EventPosition { cursor: "a", generation: 1 } }) }, None) { assert(false) }
+    if let Err(_) = inbox.ingest_live(stream(b, 1, 1), InboxBatch { advance: Some(InboxCheckpointAdvance { expected: None, confirmed: EventPosition { cursor: "b", generation: 1 } }) }, None) { assert(false) }
+    if let Err(_) = inbox.ingest_live(stream(c, 1, 1), InboxBatch { advance: Some(InboxCheckpointAdvance { expected: None, confirmed: EventPosition { cursor: "c", generation: 1 } }) }, None) { assert(false) }
+    let Ok(snap) = inbox.snapshot() else { assert(false); return }
+    let Some(states) = snap.sources else { assert(false); return }
+    defer states.destroy()
+    if let Some(rows) = snap.events { rows.destroy() }
+    if let Some(gaps) = snap.gaps { gaps.destroy() }
+    assert(states.len() == 3)
+    let mut seen = 0
+    for state in states {
+        let id = state.source.stream.target.identity
+        let Some(checkpoint) = state.checkpoint else { assert(false); return }
+        assert(checkpoint.generation == 1)
+        if id.host_id.value == 21 && id.provider_id.value == "rex" { assert(checkpoint.cursor == "a"); seen = seen + 1 }
+        if id.host_id.value == 22 && id.provider_id.value == "rex" { assert(checkpoint.cursor == "b"); seen = seen + 1 }
+        if id.host_id.value == 21 && id.provider_id.value == "herdr" { assert(checkpoint.cursor == "c"); seen = seen + 1 }
+    }
+    assert(seen == 3)
+}
+
+@test("reverse delivery retains both rows and the confirmed checkpoint")
+fn reordered_event_does_not_advance() -> void {
+    let inbox = CrossHostInbox.create()
+    defer inbox.destroy()
+    let id = identity(31, "rex", "session", "run")
+    let s = stream(id, 7, 1)
+    if let Err(_) = inbox.connect(source(id, 7, 1, InboxSourceKind.Rex)) { assert(false) }
+    let confirmed = EventPosition { cursor: "c-1", generation: 7 }
+    if let Err(_) = inbox.ingest_live(s, InboxBatch { advance: Some(InboxCheckpointAdvance { expected: None, confirmed: confirmed }) }, None) { assert(false) }
+    ingest_one(inbox, s, event(id, "c-3", 7, "later"), None)
+    ingest_one(inbox, s, event(id, "c-2", 7, "earlier"), None)
+    expect_payload(inbox, id, 7, "c-3", "later")
+    expect_payload(inbox, id, 7, "c-2", "earlier")
+    let Ok(snap) = inbox.snapshot() else { assert(false); return }
+    let Some(states) = snap.sources else { assert(false); return }
+    defer states.destroy()
+    if let Some(rows) = snap.events { assert(rows.len() == 2); rows.destroy() } else { assert(false) }
+    if let Some(gaps) = snap.gaps { gaps.destroy() }
+    assert(states.len() == 1)
+    let Some(checkpoint) = states[0].checkpoint else { assert(false); return }
+    assert(checkpoint.cursor == confirmed.cursor)
+    assert(checkpoint.generation == confirmed.generation)
+}
+
+@test("disconnect is Unknown and reconnect catches up or records an explicit gap")
+fn reconnect_and_gap() -> void {
+    let mut inbox = CrossHostInbox.create()
+    defer inbox.destroy()
+    let old_id = identity(41, "rex", "session", "run-1")
+    let old = stream(old_id, 2, 1)
+    if let Err(_) = inbox.connect(source(old_id, 2, 1, InboxSourceKind.Rex)) { assert(false) }
+    let checkpoint = EventPosition { cursor: "seen", generation: 2 }
+    if let Err(_) = inbox.ingest_live(old, InboxBatch {
+        advance: Some(InboxCheckpointAdvance { expected: None, confirmed: checkpoint }),
+    }, Some(InboxStatus.Completed)) { assert(false) }
+    if let Err(_) = inbox.disconnect(old) { assert(false) }
+    let status = inbox.snapshot()
+    let Ok(disconnected) = status else { assert(false); return }
+    let Some(states) = disconnected.sources else { assert(false); return }
+    assert(states.len() == 1)
+    assert(states[0].status == InboxStatus.Unknown)
+    states.destroy()
+    if let Some(rows) = disconnected.events { rows.destroy() }
+    if let Some(gaps) = disconnected.gaps { gaps.destroy() }
+
+    let resumed = source(old_id, 2, 2, InboxSourceKind.Rex)
+    let recovery = inbox.reconnect(old, resumed, None)
+    if let Ok(InboxRecovery::Catchup(cursor)) = recovery { assert(cursor == checkpoint) } else { assert(false) }
+    let no_catchup_id = identity(43, "herdr", "session", "run")
+    let no_catchup_old = stream(no_catchup_id, 6, 1)
+    if let Err(_) = inbox.connect(source(no_catchup_id, 6, 1, InboxSourceKind.Herdr)) { assert(false) }
+    let last = EventPosition { cursor: "last-confirmed", generation: 6 }
+    let first = EventPosition { cursor: "first-live", generation: 6 }
+    if let Err(_) = inbox.ingest_live(no_catchup_old, InboxBatch { advance: Some(InboxCheckpointAdvance { expected: None, confirmed: last }) }, None) { assert(false) }
+    if let Err(_) = inbox.disconnect(no_catchup_old) { assert(false) }
+    let mut resumed_without = source(no_catchup_id, 6, 2, InboxSourceKind.Herdr)
+    resumed_without.protocol = negotiate(ProtocolOffer { capabilities: CAP_KNOWN - CAP_CATCHUP }, ProtocolOffer { capabilities: CAP_KNOWN - CAP_CATCHUP })
+    if let Ok(InboxRecovery::Gap(gap)) = inbox.reconnect(no_catchup_old, resumed_without, Some(first)) {
+        assert(gap.reason == InboxGapReason.HistoryUnavailable)
+        assert(gap.after == Some(last))
+        assert(gap.before == Some(first))
+    } else { assert(false) }
+    let Ok(gap_snapshot) = inbox.snapshot() else { assert(false); return }
+    if let Some(states) = gap_snapshot.sources { states.destroy() }
+    if let Some(rows) = gap_snapshot.events { rows.destroy() }
+    let Some(gaps) = gap_snapshot.gaps else { assert(false); return }
+    defer gaps.destroy()
+    assert(gaps.len() == 1)
+    assert(gaps[0].reason == InboxGapReason.HistoryUnavailable)
+    assert(gaps[0].target.identity.host_id.value == 43)
+    assert(gaps[0].resumed_target.identity.host_id.value == 43)
+    assert(gaps[0].after == Some(last))
+    assert(gaps[0].before == Some(first))
+    let second_old = stream(identity(42, "herdr", "session", "run-old"), 4, 1)
+    let second_new_id = identity(42, "herdr", "session", "run-new")
+    if let Err(_) = inbox.connect(source(second_old.target.identity, 4, 1, InboxSourceKind.Herdr)) { assert(false) }
+    let gap_recovery = inbox.reconnect(second_old, source(second_new_id, 5, 2, InboxSourceKind.Herdr), Some(EventPosition { cursor: "first-live", generation: 5 }))
+    if let Ok(InboxRecovery::Gap(gap)) = gap_recovery {
+        assert(gap.reason == InboxGapReason.IncarnationChanged)
+        assert(gap.target.identity.run_id.value == "run-old")
+        assert(gap.resumed_target.identity.run_id.value == "run-new")
+        assert(gap.after == None)
+        let Some(before) = gap.before else { assert(false); return }
+        assert(before.cursor == "first-live")
+        assert(before.generation == 5)
+    } else { assert(false) }
+}
+
+@test("replay deduplicates rows without changing live status")
+fn replay_is_side_effect_free() -> void {
+    let mut inbox = CrossHostInbox.create()
+    defer inbox.destroy()
+    let id = identity(51, "rex", "session", "run")
+    let s = stream(id, 1, 1)
+    if let Err(_) = inbox.connect(source(id, 1, 1, InboxSourceKind.Rex)) { assert(false) }
+    ingest_one(inbox, s, event(id, "history", 1, "recorded"), Some(InboxStatus.Online))
+    replay_one(inbox, s, event(id, "history", 1, "duplicate"))
+    expect_payload(inbox, id, 1, "history", "recorded")
+    assert(snapshot_events(inbox) == 1)
+    let result = inbox.snapshot()
+    let Ok(snap) = result else { assert(false); return }
+    let Some(states) = snap.sources else { assert(false); return }
+    assert(states[0].status == InboxStatus.Online)
+    states.destroy()
+    if let Some(rows) = snap.events { rows.destroy() }
+    if let Some(gaps) = snap.gaps { gaps.destroy() }
+}
+
+fn binding(s: InboxStream, terminal: u64, chat: Option[DockContentId], open: bool) -> InboxViewBinding {
+    return InboxViewBinding {
+        stream: s, open: open, terminal: Some(DockContentId { value: terminal }), chat: chat,
+    }
+}
+
+@test("closed and stale targets cannot jump; Chat falls back to the same Terminal binding")
+fn jump_guards_and_fallback() -> void {
+    let inbox = CrossHostInbox.create()
+    defer inbox.destroy()
+    let id = identity(61, "rex", "session", "run")
+    let target = InboxTarget { identity: id, generation: 8 }
+    let current = stream(id, 8, 2)
+    let terminal = DockContentId { value: 101 }
+    let chat = DockContentId { value: 202 }
+    if let Err(_) = inbox.connect(source(id, 8, 1, InboxSourceKind.Rex)) { assert(false) }
+    if let Err(_) = inbox.disconnect(stream(id, 8, 1)) { assert(false) }
+    if let Err(_) = inbox.reconnect(stream(id, 8, 1), source(id, 8, 2, InboxSourceKind.Rex), None) { assert(false) }
+    let selected = inbox.resolve_jump(target, InboxView.Chat, Some(binding(current, 101, Some(chat), true)))
+    if let Ok(jump) = selected {
+        assert(jump.view == InboxView.Chat)
+        assert(jump.content.value == chat.value)
+        assert(jump.stream.epoch == 2)
+    } else { assert(false) }
+    let plain = inbox.resolve_jump(target, InboxView.Terminal, Some(binding(current, 101, Some(chat), true)))
+    if let Ok(jump) = plain { assert(jump.view == InboxView.Terminal); assert(jump.content.value == terminal.value) } else { assert(false) }
+    let closed = inbox.resolve_jump(target, InboxView.Chat, Some(binding(current, 101, Some(chat), false)))
+    expect_error(closed, InboxError.ClosedTarget)
+    let stale_binding = binding(stream(id, 8, 1), 101, Some(chat), true)
+    expect_error(inbox.resolve_jump(target, InboxView.Chat, Some(stale_binding)), InboxError.StaleTarget)
+    let absent_chat = inbox.resolve_jump(target, InboxView.Chat, Some(binding(current, 101, None, true)))
+    if let Ok(jump) = absent_chat { assert(jump.view == InboxView.Terminal); assert(jump.content.value == 101) } else { assert(false) }
+}
+
+@test("approval jumps preserve the exact host identity and target generation")
+fn approval_jump_is_host_scoped() -> void {
+    let inbox = CrossHostInbox.create()
+    defer inbox.destroy()
+    let a = identity(71, "rex", "same", "approval-run")
+    let b = identity(72, "rex", "same", "approval-run")
+    let approval_a = InboxEvent { event: ProviderEvent { identity: a, position: EventPosition { cursor: "approve", generation: 4 }, payload: "approval" }, approval_id: Some("approval-a") }
+    let approval_b = InboxEvent { event: ProviderEvent { identity: b, position: EventPosition { cursor: "approve", generation: 4 }, payload: "approval" }, approval_id: Some("approval-b") }
+    if let Err(_) = inbox.connect(source(a, 4, 1, InboxSourceKind.Rex)) { assert(false) }
+    if let Err(_) = inbox.connect(source(b, 4, 1, InboxSourceKind.Rex)) { assert(false) }
+    replay_one(inbox, stream(a, 4, 1), approval_a)
+    replay_one(inbox, stream(b, 4, 1), approval_b)
+    let Ok(stored_a) = inbox.event(key(a, 4, "approve")) else { assert(false); return }
+    let Ok(stored_b) = inbox.event(key(b, 4, "approve")) else { assert(false); return }
+    assert(stored_a.approval_id == Some("approval-a"))
+    assert(stored_b.approval_id == Some("approval-b"))
+    let target_a = InboxTarget { identity: stored_a.event.identity, generation: stored_a.event.position.generation }
+    let target_b = InboxTarget { identity: stored_b.event.identity, generation: stored_b.event.position.generation }
+    let jump_a = inbox.resolve_jump(target_a, InboxView.Terminal, Some(binding(stream(a, 4, 1), 301, None, true)))
+    let jump_b = inbox.resolve_jump(target_b, InboxView.Terminal, Some(binding(stream(b, 4, 1), 302, None, true)))
+    if let Ok(jump) = jump_a { assert(jump.content.value == 301); assert(jump.stream.target.identity.host_id.value == 71) } else { assert(false) }
+    if let Ok(jump) = jump_b { assert(jump.content.value == 302); assert(jump.stream.target.identity.host_id.value == 72) } else { assert(false) }
+    expect_error(inbox.resolve_jump(target_a, InboxView.Terminal, Some(binding(stream(b, 4, 1), 302, None, true))), InboxError.StaleTarget)
+    expect_error(inbox.resolve_jump(target_b, InboxView.Terminal, Some(binding(stream(a, 4, 1), 301, None, true))), InboxError.StaleTarget)
+}
+
+@test("Terminal requests keep the plain terminal view when structured Chat exists")
+fn terminal_view_remains_available() -> void {
+    let inbox = CrossHostInbox.create()
+    defer inbox.destroy()
+    let id = identity(81, "rex", "session", "run")
+    let terminal = DockContentId { value: 401 }
+    let chat = DockContentId { value: 402 }
+    if let Err(_) = inbox.connect(source(id, 1, 5, InboxSourceKind.Rex)) { assert(false) }
+    let result = inbox.resolve_jump(InboxTarget { identity: id, generation: 1 }, InboxView.Terminal, Some(binding(stream(id, 1, 5), 401, Some(chat), true)))
+    if let Ok(jump) = result {
+        assert(jump.view == InboxView.Terminal)
+        assert(jump.content.value == terminal.value)
+        assert(jump.content.value != chat.value)
+    } else { assert(false) }
+}

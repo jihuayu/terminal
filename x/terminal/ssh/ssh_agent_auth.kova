@@ -1,0 +1,175 @@
+//! Coordinates 1Password or system SSH agent authorization for a single
+//! serialized response stream. The provider reports statuses only. OpenSSH
+//! handles authentication using the caller's original SSH configuration.
+
+package x.terminal.ssh.ssh_agent_auth
+
+import std.collections.{Vec}
+import x.terminal.core.remote_ssh_broker.{
+    SshLaunchSpec, TransportError, build_interactive_ssh_argv,
+}
+import x.terminal.ssh.ssh_agent_contract.{
+    SshAgentAuthorizationOutcome, SshAgentAuthorizationReply, SshAgentProvider,
+    SshAgentRequest, SshAgentState, ssh_agent_response_is_current,
+    ssh_agent_state_for_availability,
+}
+
+pub enum SshAgentLaunchRoute {
+    AuthorizedAgent,
+    SystemOpenSSH,
+}
+
+pub struct SshAgentLaunch {
+    pub route: SshAgentLaunchRoute,
+    // The caller owns the argv and runs it through the system SSH launch path.
+    // Credential entry belongs to the external agent or OpenSSH.
+    pub argv: Vec[String],
+}
+
+pub struct SshAgentAuth[P: SshAgentProvider] {
+    provider: P,
+    state: SshAgentState,
+    generation: u64,
+    active: Option[SshAgentRequest],
+    deadline_ms: u64,
+    launch: Option[SshAgentLaunchRoute],
+}
+
+impl[P: SshAgentProvider] SshAgentAuth[P] {
+    // Keep this coordinator for the provider's entire response stream,
+    // including reconnects. Serialize calls with the owner of that stream.
+    pub fn new(provider: P) -> SshAgentAuth[P] {
+        return SshAgentAuth[P] {
+            provider: provider,
+            state: SshAgentState.Unavailable,
+            generation: 0,
+            active: None,
+            deadline_ms: 0,
+            launch: None,
+        }
+    }
+
+    pub fn state(self) -> SshAgentState {
+        return self.state
+    }
+
+    // Times are absolute readings from the same monotonic clock. The deadline
+    // bounds each attempt, including the wait for consent and launch handoff.
+    pub fn start(mut self, now_ms: u64, deadline_ms: u64) -> Option[SshAgentRequest] {
+        if self.generation == 0xffff_ffff_ffff_ffff {
+            return None
+        }
+        self.stop(SshAgentState.Unavailable)
+        self.generation = self.generation + 1
+        let request = SshAgentRequest { generation: self.generation }
+        self.active = Some(request)
+        self.deadline_ms = deadline_ms
+        self.poll(request.generation, now_ms)
+        return Some(request)
+    }
+
+    // Called after consent for the same generation. A locked provider can be
+    // retried with a new generation after the user unlocks it externally.
+    pub fn begin_authorization(mut self, generation: u64, now_ms: u64) -> bool {
+        if !ssh_agent_response_is_current(self.active, generation) ||
+            self.state != SshAgentState.Available || self.launch.is_some() {
+            return false
+        }
+        if self.expire(now_ms) {
+            return false
+        }
+        self.state = SshAgentState.Authorizing
+        let result = self.provider.begin_authorization(SshAgentRequest {
+            generation: generation,
+        })
+        self.apply_authorization(result)
+        return true
+    }
+
+    pub fn poll(mut self, generation: u64, now_ms: u64) -> void {
+        if !ssh_agent_response_is_current(self.active, generation) || self.expire(now_ms) {
+            return
+        }
+        let request = SshAgentRequest { generation: generation }
+        if self.state == SshAgentState.Unavailable {
+            // A stale availability reply leaves the probe pending.
+            let reply = self.provider.availability(request)
+            if !ssh_agent_response_is_current(self.active, reply.generation) {
+                return
+            }
+            self.state = ssh_agent_state_for_availability(reply.availability)
+            match self.state {
+                SshAgentState.FallbackOpenSSH => {
+                    self.launch = Some(SshAgentLaunchRoute.SystemOpenSSH)
+                },
+                SshAgentState.Available => {},
+                _ => { self.active = None },
+            }
+        } else if self.state == SshAgentState.Authorizing {
+            let result = self.provider.poll_authorization(request)
+            self.apply_authorization(result)
+        }
+    }
+
+    pub fn cancel(mut self, generation: u64) -> void {
+        if ssh_agent_response_is_current(self.active, generation) {
+            self.stop(SshAgentState.Cancelled)
+        }
+    }
+
+    // Consume the launch once for the current request. Both routes use the
+    // existing OpenSSH argv builder, with no agent overrides or credentials
+    // added by the coordinator. Pass the spec associated with this generation.
+    pub fn take_launch(
+        mut self, generation: u64, now_ms: u64, spec: SshLaunchSpec,
+    ) -> Result[Option[SshAgentLaunch], TransportError] {
+        if !ssh_agent_response_is_current(self.active, generation) || self.expire(now_ms) {
+            return Ok(None)
+        }
+        let route = self.launch ?? { return Ok(None) }
+        self.active = None
+        self.launch = None
+        let argv = build_interactive_ssh_argv(spec) catch err { return Err(err) }
+        return Ok(Some(SshAgentLaunch { route: route, argv: argv }))
+    }
+
+    fn expire(mut self, now_ms: u64) -> bool {
+        if now_ms < self.deadline_ms {
+            return false
+        }
+        self.stop(SshAgentState.TimedOut)
+        return true
+    }
+
+    fn stop(mut self, state: SshAgentState) -> void {
+        let request = self.active
+        let authorizing = self.state == SshAgentState.Authorizing
+        self.active = None
+        self.launch = None
+        self.state = state
+        if authorizing {
+            let active = request ?? { return }
+            self.provider.cancel(active)
+        }
+    }
+
+    fn apply_authorization(mut self, result: Option[SshAgentAuthorizationReply]) -> void {
+        let reply = result ?? { return }
+        if !ssh_agent_response_is_current(self.active, reply.generation) {
+            return
+        }
+        if reply.outcome == SshAgentAuthorizationOutcome.Authorized {
+            self.state = SshAgentState.Available
+            self.launch = Some(SshAgentLaunchRoute.AuthorizedAgent)
+            return
+        }
+        self.active = None
+        self.state = match reply.outcome {
+            SshAgentAuthorizationOutcome.Locked => SshAgentState.Locked,
+            SshAgentAuthorizationOutcome.Denied => SshAgentState.Cancelled,
+            SshAgentAuthorizationOutcome.Cancelled => SshAgentState.Cancelled,
+            SshAgentAuthorizationOutcome.TimedOut => SshAgentState.TimedOut,
+            _ => SshAgentState.Unavailable,
+        }
+    }
+}
