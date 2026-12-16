@@ -1,0 +1,446 @@
+//! Portable workspace template and personal runbook contracts (TERMINA-46).
+//! Persist only the versioned template values. UI and process handles,
+//! connection settings, credentials, and history bodies stay with their owners.
+
+package x.terminal.workspace.template_runbook
+
+import std.collections.{Vec}
+import x.terminal.hosts.host_catalog.{HostId}
+import x.terminal.remote.provider_protocol.{ProviderId, RemoteIdentity}
+
+// The pinned runtime allocates process-wide IDs and stops on exhaustion.
+@no_alloc
+@no_suspend
+extern "C" fn keel_resource_next_incarnation() -> u64
+
+pub const WORKSPACE_TEMPLATE_LEGACY_VERSION: u32 = 1
+pub const WORKSPACE_TEMPLATE_VERSION: u32 = 2
+
+// Both references are scoped to the containing pane's catalog host.
+pub struct Worktree {
+    pub repository_id: String,
+    pub worktree_id: String,
+}
+
+// Non-empty, provider-issued identifier safe to persist. It is stable across
+// pane moves and reconnects and is never reassigned within its host/provider.
+pub struct DurableSessionKey {
+    pub value: String,
+}
+
+pub struct SessionRef {
+    pub provider_id: ProviderId,
+    pub key: DurableSessionKey,
+}
+
+pub struct WorkspacePane {
+    pub host_id: HostId,
+    pub worktree: Option[Worktree] = None,
+    pub session: Option[SessionRef] = None,
+}
+
+pub enum WorkspaceSplitAxis {
+    LeftRight,
+    TopBottom,
+}
+
+pub struct WorkspaceSplit {
+    pub axis: WorkspaceSplitAxis,
+    // Child indices address nodes in the containing tab.
+    pub first: u32,
+    pub second: u32,
+    // First child's share of available space, from 1 to 999 thousandths.
+    pub first_share_per_mille: u32,
+}
+
+pub enum WorkspaceLayoutNode {
+    Pane(WorkspacePane),
+    Split(WorkspaceSplit),
+}
+
+pub struct WorkspaceTab {
+    // Each tab owns a single tree with no cycles, shared children, or orphan nodes.
+    pub nodes: Vec[WorkspaceLayoutNode],
+    pub root: u32,
+    pub focused_pane: Option[u32] = None,
+}
+
+pub struct WorkspaceLayout {
+    pub tabs: Vec[WorkspaceTab],
+    pub active_tab: Option[u32] = None,
+}
+
+pub struct WorkspaceDisplayOptions {
+    pub theme_name: Option[String] = None,
+    pub font_size_px: Option[u32] = None,
+    pub ligatures: bool = false,
+}
+
+// The four values of a durable HistoryRecordId. Its host value belongs to
+// the history profile namespace, independent of the catalog host on a pane.
+pub struct HistoryCommandRef {
+    pub history_host_id: u64,
+    pub session_id: u64,
+    pub generation: u64,
+    pub seq: u64,
+}
+
+pub struct RunbookStep {
+    // Look up the command body only after a separate user action on the step.
+    pub command_record: HistoryCommandRef,
+}
+
+pub struct WorkspaceTemplate {
+    pub layout: WorkspaceLayout,
+    pub runbook: Vec[RunbookStep],
+    pub display: WorkspaceDisplayOptions = WorkspaceDisplayOptions {},
+}
+
+// Version 1 has one pane per tab and uses the default display options.
+pub struct WorkspaceTemplateV1 {
+    pub panes: Vec[WorkspacePane],
+    pub active_tab: Option[u32] = None,
+    pub runbook: Vec[RunbookStep],
+}
+
+pub enum VersionedWorkspaceTemplate {
+    V1(WorkspaceTemplateV1),
+    V2(WorkspaceTemplate),
+}
+
+pub enum WorkspacePlaceholder {
+    MissingHost,
+    OfflineHost,
+    MissingWorktree,
+    MissingSession,
+}
+
+pub struct WorkspacePaneLocation {
+    pub tab_index: u32,
+    pub node_index: u32,
+}
+
+pub struct WorkspacePanePreview {
+    pub location: WorkspacePaneLocation,
+    // None means the referenced resources are available at preview time.
+    pub placeholder: Option[WorkspacePlaceholder] = None,
+}
+
+pub struct WorkspaceRestorePreview {
+    // Fresh service-issued ID scoped to this restore plan. Never persisted.
+    pub preview_id: u64,
+    pub template: WorkspaceTemplate,
+    // One entry per pane, including placeholders, in tab and tree order.
+    pub panes: Vec[WorkspacePanePreview],
+}
+
+pub enum WorkspaceReconnectOutcome {
+    Connected,
+    Placeholder(WorkspacePlaceholder),
+}
+
+pub enum WorkspaceTemplateError {
+    NotFound,
+    StorageUnavailable,
+    InvalidTemplate,
+    UnsupportedVersion,
+    InvalidSessionBookmark,
+    InvalidCommandBookmark,
+    InvalidPreview,
+    ReconnectFailed,
+}
+
+// Callers own their inputs and returned vectors. The service owns any copies
+// retained for storage or preview validation.
+pub trait WorkspaceTemplateService {
+    // Save in the current schema. Reject session refs whose keys cannot be
+    // verified as provider-issued for the pane's host and provider.
+    fn save_template(mut self, template_id: String, template: WorkspaceTemplate) -> Result[void, WorkspaceTemplateError]
+    // Return the upgraded value without rewriting storage or contacting resources.
+    fn load_template(self, template_id: String) -> Result[WorkspaceTemplate, WorkspaceTemplateError]
+
+    // Preserve tab order, active tab and bookmark order across schema upgrades.
+    fn upgrade_template(self, saved: VersionedWorkspaceTemplate) -> Result[WorkspaceTemplate, WorkspaceTemplateError]
+    // Obtain the durable key from the selected session's provider. Return
+    // InvalidSessionBookmark if the provider cannot supply a key that resolves
+    // uniquely to that session.
+    // The caller stores the result under identity.host_id.
+    fn bookmark_session(self, identity: RemoteIdentity) -> Result[SessionRef, WorkspaceTemplateError]
+    // Validate that the reference identifies a command history record.
+    fn bookmark_history_command(self, record: HistoryCommandRef) -> Result[RunbookStep, WorkspaceTemplateError]
+
+    // Resolve against available resource metadata without connecting, opening
+    // processes, or resolving bookmark bodies. A missing pane leaves the
+    // other panes usable. Repeated previews do not create attachments. Use
+    // MissingSession when provider metadata yields zero or multiple key matches.
+    @io
+    fn preview_restore(mut self, template: WorkspaceTemplate) -> Result[WorkspaceRestorePreview, WorkspaceTemplateError]
+
+    // Only after the user selects a pane in the issued preview. Reject stale
+    // previews and non-pane locations. Revalidate the pane's resources. For a
+    // session bookmark, resolve the key to exactly one current provider identity
+    // before attaching or reusing its attachment. Return MissingSession for zero
+    // or multiple matches. Restore operations never submit commands.
+    @io
+    fn reconnect_pane(mut self, preview_id: u64, pane: WorkspacePaneLocation) -> Result[WorkspaceReconnectOutcome, WorkspaceTemplateError]
+}
+
+pub enum WorkspaceHostAvailability { Missing, Offline, Online }
+
+// The storage owner decodes and encodes only the versioned template values.
+// Reads return owned vectors. Writes atomically persist a borrowed value.
+// Resource queries inspect metadata only. The backend retains live attachments.
+pub trait WorkspaceTemplateBackend {
+    fn read_template(self, template_id: String) -> Result[VersionedWorkspaceTemplate, WorkspaceTemplateError]
+    fn write_template(mut self, template_id: String, saved: VersionedWorkspaceTemplate) -> Result[void, WorkspaceTemplateError]
+    fn host_availability(self, host: HostId) -> WorkspaceHostAvailability
+    fn has_worktree(self, host: HostId, worktree: Worktree) -> bool
+    fn session_key(self, identity: RemoteIdentity) -> Option[DurableSessionKey]
+    fn is_issued_session_ref(self, host: HostId, reference: SessionRef) -> bool
+    // Return None for zero or multiple current matches in this host/provider.
+    fn resolve_session(self, host: HostId, reference: SessionRef) -> Option[RemoteIdentity]
+    fn is_history_command(self, record: HistoryCommandRef) -> bool
+    // Reuse an active attachment to the same target. Failures are retryable.
+    @io
+    fn connect_or_reuse(mut self, pane: WorkspacePane, identity: Option[RemoteIdentity]) -> Result[void, WorkspaceTemplateError]
+    // Resolve the command body and submit it to the caller's selected target.
+    @io
+    fn submit_history_command(mut self, record: HistoryCommandRef) -> Result[void, WorkspaceTemplateError]
+}
+
+impl WorkspaceTemplate {
+    pub fn destroy(self) -> void {
+        let WorkspaceTemplate { layout, runbook, .. } = self
+        for tab in layout.tabs { tab.nodes.destroy() }
+        layout.tabs.destroy()
+        runbook.destroy()
+    }
+
+    pub fn copy(self) -> WorkspaceTemplate {
+        let tabs = Vec[WorkspaceTab].with_capacity(self.layout.tabs.len())
+        for tab in self.layout.tabs {
+            tabs.push(WorkspaceTab { nodes: tab.nodes.clone(), root: tab.root, focused_pane: tab.focused_pane })
+        }
+        return WorkspaceTemplate {
+            layout: WorkspaceLayout { tabs: tabs, active_tab: self.layout.active_tab },
+            runbook: self.runbook.clone(), display: self.display,
+        }
+    }
+}
+
+impl WorkspaceRestorePreview {
+    pub fn destroy(self) -> void {
+        let WorkspaceRestorePreview { template, panes, .. } = self
+        template.destroy()
+        panes.destroy()
+    }
+}
+
+struct RestoreTarget {
+    location: WorkspacePaneLocation,
+    pane: WorkspacePane,
+}
+
+// Traverse from each root, left/top child first. A second visit means a
+// cycle or a shared child, and unvisited nodes mean the layout has orphans.
+fn collect_targets(layout: WorkspaceLayout, targets: Vec[RestoreTarget]) -> Result[void, WorkspaceTemplateError] {
+    if let Some(active) = layout.active_tab {
+        if (active as i64) >= layout.tabs.len() { return Err(WorkspaceTemplateError.InvalidTemplate) }
+    }
+    let mut tab_index: u32 = 0
+    for tab in layout.tabs {
+        let pending = Vec[u32].new()
+        defer pending.destroy()
+        let mut visited = Vec[bool].with_capacity(tab.nodes.len())
+        defer visited.destroy()
+        for node in tab.nodes { visited.push(false) }
+        let mut count: i64 = 0
+        let mut found_focus = tab.focused_pane.is_none()
+        pending.push(tab.root)
+        while let Some(index) = pending.pop() {
+            let offset = index as i64
+            let node = tab.nodes.get(offset) ?? { return Err(WorkspaceTemplateError.InvalidTemplate) }
+            if visited[offset] { return Err(WorkspaceTemplateError.InvalidTemplate) }
+            visited.index_set(offset, true)
+            count += 1
+            match node {
+                WorkspaceLayoutNode.Pane(pane) => {
+                    if tab.focused_pane == Some(index) { found_focus = true }
+                    targets.push(RestoreTarget {
+                        location: WorkspacePaneLocation { tab_index: tab_index, node_index: index }, pane: pane,
+                    })
+                },
+                WorkspaceLayoutNode.Split(split) => {
+                    if split.first_share_per_mille == 0 || split.first_share_per_mille >= 1000 {
+                        return Err(WorkspaceTemplateError.InvalidTemplate)
+                    }
+                    pending.push(split.second)
+                    pending.push(split.first)
+                },
+            }
+        }
+        if count != tab.nodes.len() || !found_focus { return Err(WorkspaceTemplateError.InvalidTemplate) }
+        tab_index += 1
+    }
+    return Ok(void)
+}
+
+// The owner serializes calls. A successful preview replaces its previous plan.
+pub struct WorkspaceTemplateCoordinator[B: WorkspaceTemplateBackend] {
+    backend: B,
+    preview_id: Option[u64] = None,
+    targets: Vec[RestoreTarget],
+}
+
+impl[B: WorkspaceTemplateBackend] WorkspaceTemplateCoordinator[B] {
+    pub fn new(backend: B) -> WorkspaceTemplateCoordinator[B] {
+        return WorkspaceTemplateCoordinator[B] { backend: backend, targets: Vec[RestoreTarget].new() }
+    }
+
+    pub fn destroy(self) -> void { self.targets.destroy() }
+
+    // Call only for a separate user action selecting one bookmark to run.
+    @io
+    pub fn execute_runbook_step(mut self, step: RunbookStep) -> Result[void, WorkspaceTemplateError] {
+        if !self.backend.is_history_command(step.command_record) {
+            return Err(WorkspaceTemplateError.InvalidCommandBookmark)
+        }
+        return self.backend.submit_history_command(step.command_record)
+    }
+
+    fn resolve_bookmark(self, host: HostId, reference: SessionRef) -> Option[RemoteIdentity] {
+        if reference.key.value == "" { return None }
+        let identity = self.backend.resolve_session(host, reference) ?? { return None }
+        if identity.host_id.value != host.value || identity.provider_id.value != reference.provider_id.value ||
+            identity.session_id.value == "" || identity.run_id.value == "" { return None }
+        return Some(identity)
+    }
+
+    fn resolve_target(self, pane: WorkspacePane) -> Result[Option[RemoteIdentity], WorkspacePlaceholder] {
+        match self.backend.host_availability(pane.host_id) {
+            WorkspaceHostAvailability.Missing => { return Err(WorkspacePlaceholder.MissingHost) },
+            WorkspaceHostAvailability.Offline => { return Err(WorkspacePlaceholder.OfflineHost) },
+            WorkspaceHostAvailability.Online => {},
+        }
+        if let Some(tree) = pane.worktree {
+            if !self.backend.has_worktree(pane.host_id, tree) { return Err(WorkspacePlaceholder.MissingWorktree) }
+        }
+        if let Some(reference) = pane.session {
+            let identity = self.resolve_bookmark(pane.host_id, reference) ?? {
+                return Err(WorkspacePlaceholder.MissingSession)
+            }
+            return Ok(Some(identity))
+        }
+        return Ok(None)
+    }
+}
+
+impl[B: WorkspaceTemplateBackend] WorkspaceTemplateService for WorkspaceTemplateCoordinator[B] {
+    pub fn save_template(mut self, template_id: String, template: WorkspaceTemplate) -> Result[void, WorkspaceTemplateError] {
+        let targets = Vec[RestoreTarget].new()
+        defer targets.destroy()
+        try collect_targets(template.layout, targets)
+        for target in targets {
+            if let Some(reference) = target.pane.session {
+                if reference.key.value == "" || !self.backend.is_issued_session_ref(target.pane.host_id, reference) {
+                    return Err(WorkspaceTemplateError.InvalidSessionBookmark)
+                }
+            }
+        }
+        return self.backend.write_template(template_id, VersionedWorkspaceTemplate.V2(template))
+    }
+
+    pub fn load_template(self, template_id: String) -> Result[WorkspaceTemplate, WorkspaceTemplateError] {
+        let saved = try self.backend.read_template(template_id)
+        defer match saved {
+            VersionedWorkspaceTemplate.V1(legacy) => {
+                let WorkspaceTemplateV1 { panes, runbook, .. } = legacy
+                panes.destroy()
+                runbook.destroy()
+            },
+            VersionedWorkspaceTemplate.V2(template) => template.destroy(),
+        }
+        return self.upgrade_template(saved)
+    }
+
+    pub fn upgrade_template(self, saved: VersionedWorkspaceTemplate) -> Result[WorkspaceTemplate, WorkspaceTemplateError] {
+        match saved {
+            VersionedWorkspaceTemplate.V1(legacy) => {
+                if let Some(active) = legacy.active_tab {
+                    if (active as i64) >= legacy.panes.len() { return Err(WorkspaceTemplateError.InvalidTemplate) }
+                }
+                let tabs = Vec[WorkspaceTab].with_capacity(legacy.panes.len())
+                for pane in legacy.panes {
+                    let nodes = Vec[WorkspaceLayoutNode].new()
+                    nodes.push(WorkspaceLayoutNode.Pane(pane))
+                    tabs.push(WorkspaceTab { nodes: nodes, root: 0, focused_pane: Some(0) })
+                }
+                return Ok(WorkspaceTemplate {
+                    layout: WorkspaceLayout { tabs: tabs, active_tab: legacy.active_tab }, runbook: legacy.runbook.clone(),
+                })
+            },
+            VersionedWorkspaceTemplate.V2(template) => {
+                let targets = Vec[RestoreTarget].new()
+                defer targets.destroy()
+                try collect_targets(template.layout, targets)
+                return Ok(template.copy())
+            },
+        }
+    }
+
+    pub fn bookmark_session(self, identity: RemoteIdentity) -> Result[SessionRef, WorkspaceTemplateError] {
+        let key = self.backend.session_key(identity) ?? { return Err(WorkspaceTemplateError.InvalidSessionBookmark) }
+        let reference = SessionRef { provider_id: identity.provider_id, key: key }
+        let current = self.resolve_bookmark(identity.host_id, reference) ?? {
+            return Err(WorkspaceTemplateError.InvalidSessionBookmark)
+        }
+        if current.session_id.value != identity.session_id.value || current.run_id.value != identity.run_id.value {
+            return Err(WorkspaceTemplateError.InvalidSessionBookmark)
+        }
+        return Ok(reference)
+    }
+
+    pub fn bookmark_history_command(self, record: HistoryCommandRef) -> Result[RunbookStep, WorkspaceTemplateError] {
+        if !self.backend.is_history_command(record) { return Err(WorkspaceTemplateError.InvalidCommandBookmark) }
+        return Ok(RunbookStep { command_record: record })
+    }
+
+    @io
+    pub fn preview_restore(mut self, template: WorkspaceTemplate) -> Result[WorkspaceRestorePreview, WorkspaceTemplateError] {
+        let targets = Vec[RestoreTarget].new()
+        if let Err(error) = collect_targets(template.layout, targets) {
+            targets.destroy()
+            return Err(error)
+        }
+        let preview_id = unsafe { keel_resource_next_incarnation() }
+        let panes = Vec[WorkspacePanePreview].with_capacity(targets.len())
+        for target in targets {
+            let placeholder: Option[WorkspacePlaceholder] = match self.resolve_target(target.pane) {
+                Ok(_) => None,
+                Err(reason) => Some(reason),
+            }
+            panes.push(WorkspacePanePreview { location: target.location, placeholder: placeholder })
+        }
+        let old_targets = self.targets
+        self.targets = targets
+        old_targets.destroy()
+        self.preview_id = Some(preview_id)
+        return Ok(WorkspaceRestorePreview { preview_id: preview_id, template: template.copy(), panes: panes })
+    }
+
+    @io
+    pub fn reconnect_pane(mut self, preview_id: u64, pane: WorkspacePaneLocation) -> Result[WorkspaceReconnectOutcome, WorkspaceTemplateError] {
+        let current = self.preview_id ?? { return Err(WorkspaceTemplateError.InvalidPreview) }
+        if current != preview_id { return Err(WorkspaceTemplateError.InvalidPreview) }
+        for target in self.targets {
+            if target.location.tab_index == pane.tab_index && target.location.node_index == pane.node_index {
+                let identity = self.resolve_target(target.pane) catch reason {
+                    return Ok(WorkspaceReconnectOutcome.Placeholder(reason))
+                }
+                try self.backend.connect_or_reuse(target.pane, identity)
+                return Ok(WorkspaceReconnectOutcome.Connected)
+            }
+        }
+        return Err(WorkspaceTemplateError.InvalidPreview)
+    }
+}

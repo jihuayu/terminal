@@ -1,0 +1,210 @@
+//! Public data and lifecycle contracts for an on-demand Swarm monitor.
+//! The adapter starts no service or background worker. Sources are polled only
+//! on request while a view and its subscription are active.
+package x.terminal.devtools.swarm_monitor_adapter
+
+import std.collections.{Vec}
+import std.uuid.{Uuid}
+
+// Unknown is distinct from a reported zero, including after disconnection.
+pub enum SwarmMetric {
+    Unknown,
+    Known(u64),
+}
+
+pub enum SwarmServiceStatus {
+    Unknown,
+    Unavailable,
+    Disconnected,
+    Connected,
+}
+
+pub enum SwarmTaskStatus {
+    Unknown,
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+pub enum SwarmNodeStatus {
+    Unknown,
+    Online,
+    Offline,
+}
+
+// Identifiers are opaque and scoped to their Swarm service.
+pub struct SwarmTask {
+    pub id: String = "",
+    pub title: String = "",
+    pub status: SwarmTaskStatus = SwarmTaskStatus.Unknown,
+    pub node_id: Option[String] = None,
+    pub references: Option[Vec[SwarmReference]] = None,
+}
+
+pub struct SwarmNode {
+    pub id: String = "",
+    pub name: String = "",
+    pub host_id: String = "",
+    pub status: SwarmNodeStatus = SwarmNodeStatus.Unknown,
+}
+
+// Percentages are in basis points; memory and storage are in bytes.
+pub struct SwarmHostResources {
+    pub host_id: String = "",
+    pub cpu_basis_points: SwarmMetric = SwarmMetric.Unknown,
+    pub memory_used_bytes: SwarmMetric = SwarmMetric.Unknown,
+    pub memory_total_bytes: SwarmMetric = SwarmMetric.Unknown,
+    pub storage_used_bytes: SwarmMetric = SwarmMetric.Unknown,
+    pub storage_total_bytes: SwarmMetric = SwarmMetric.Unknown,
+}
+
+// Amount is in millionths of the named currency. An absent amount or currency
+// must remain Unknown; consumers must not assume a currency or a zero cost.
+pub struct SwarmCost {
+    pub amount_microunits: SwarmMetric = SwarmMetric.Unknown,
+    pub currency: Option[String] = None,
+}
+
+pub enum SwarmReferenceKind {
+    Linear,
+    GitHub,
+}
+
+pub struct SwarmReference {
+    pub kind: SwarmReferenceKind,
+    pub label: String = "",
+    pub url: String = "",
+}
+
+// Present vectors are owned by the recipient, including nested references.
+pub struct SwarmSnapshot {
+    pub status: SwarmServiceStatus = SwarmServiceStatus.Unknown,
+    pub tasks: Option[Vec[SwarmTask]] = None,
+    pub nodes: Option[Vec[SwarmNode]] = None,
+    pub hosts: Option[Vec[SwarmHostResources]] = None,
+    pub cost: SwarmCost = SwarmCost {},
+}
+
+// CLI and deep-link parsing produce these values only. Opening a view or an
+// external reference is the caller's decision and is never a parsing effect.
+pub enum SwarmNavigationIntent {
+    Monitor,
+    Task(String),
+    Node(String),
+    Host(String),
+    Reference(SwarmReference),
+}
+
+pub enum SwarmMonitorError {
+    NotImplemented,
+    ServiceUnavailable,
+    Disconnected,
+    InvalidRoute,
+    ViewHidden,
+    Cancelled,
+}
+
+// A subscription is an opaque, view-scoped handle. Cancellation must be
+// idempotent and release its resources; late updates must be discarded.
+pub struct SwarmSubscription {
+    pub id: u64 = 0,
+    adapter_id: Uuid,
+}
+
+pub enum SwarmViewState {
+    Hidden,
+    Visible,
+    Closed,
+}
+
+// The source owns its transport and returns an owned snapshot or an explicit
+// failure. No source is installed by default.
+pub type SwarmSnapshotSource = fn() -> Result[SwarmSnapshot, SwarmMonitorError]
+
+fn missing_service() -> Result[SwarmSnapshot, SwarmMonitorError] {
+    return Err(SwarmMonitorError.ServiceUnavailable)
+}
+
+pub struct SwarmMonitorAdapter {
+    state: SwarmViewState = SwarmViewState.Hidden,
+    source: SwarmSnapshotSource,
+    subscriptions: Vec[u64],
+    adapter_id: Uuid,
+    next_id: u64 = 1,
+}
+
+impl SwarmMonitorAdapter {
+    @io
+    pub fn create() -> SwarmMonitorAdapter {
+        return SwarmMonitorAdapter.create_with_source(missing_service)
+    }
+    @io
+    pub fn create_with_source(source: SwarmSnapshotSource) -> SwarmMonitorAdapter {
+        let identity = Uuid.v4() catch { return SwarmMonitorAdapter { source: source, subscriptions: Vec[u64].new(), adapter_id: Uuid.nil() } }
+        return SwarmMonitorAdapter { source: source, subscriptions: Vec[u64].new(), adapter_id: identity }
+    }
+    pub fn destroy(self) -> void { self.subscriptions.destroy() }
+
+    pub fn active_subscriptions(self) -> i64 { return self.subscriptions.len() }
+
+    // Only a visible view may subscribe or poll. Hide and close must
+    // synchronously stop all monitoring and polling, cancel every active
+    // subscription, release its resources and reject late updates. Repeated
+    // hide/close and cancellation must be safe. Reopening starts fresh.
+    pub fn set_view_state(mut self, state: SwarmViewState) -> Result[void, SwarmMonitorError] {
+        if state != SwarmViewState.Visible { self.subscriptions.clear() }
+        self.state = state
+        return Ok(void)
+    }
+
+    pub fn subscribe(mut self) -> Result[SwarmSubscription, SwarmMonitorError] {
+        if self.state != SwarmViewState.Visible { return Err(SwarmMonitorError.ViewHidden) }
+        let identity = self.adapter_id
+        if identity.is_nil() { return Err(SwarmMonitorError.ServiceUnavailable) }
+        // Never reuse an ID, including after a view is reopened.
+        if self.next_id == 0 { return Err(SwarmMonitorError.Cancelled) }
+        let id = self.next_id
+        self.next_id = self.next_id.wrapping_add(1)
+        self.subscriptions.push(id)
+        return Ok(SwarmSubscription { id: id, adapter_id: identity })
+    }
+
+    pub fn cancel(self, subscription: SwarmSubscription) -> Result[void, SwarmMonitorError] {
+        let identity = self.adapter_id
+        if !identity.eq(subscription.adapter_id) { return Ok(void) }
+        let mut index: i64 = 0
+        while index < self.subscriptions.len() {
+            if self.subscriptions.index_get(index) == subscription.id {
+                let _ = self.subscriptions.remove(index)
+                break
+            }
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    @io
+    pub fn poll(self, subscription: SwarmSubscription) -> Result[SwarmSnapshot, SwarmMonitorError] {
+        if self.state != SwarmViewState.Visible { return Err(SwarmMonitorError.ViewHidden) }
+        let identity = self.adapter_id
+        if !identity.eq(subscription.adapter_id) { return Err(SwarmMonitorError.Cancelled) }
+        let mut index: i64 = 0
+        while index < self.subscriptions.len() {
+            if self.subscriptions.index_get(index) == subscription.id { return self.source() }
+            index += 1
+        }
+        return Err(SwarmMonitorError.Cancelled)
+    }
+}
+
+// Invalid or unsupported routes must fail rather than navigate elsewhere.
+// Neither entry point starts monitoring, invokes a CLI, or opens a link.
+pub fn swarm_intent_from_cli(args: Vec[String]) -> Result[SwarmNavigationIntent, SwarmMonitorError] {
+    return Err(SwarmMonitorError.NotImplemented)
+}
+
+pub fn swarm_intent_from_deep_link(route: String) -> Result[SwarmNavigationIntent, SwarmMonitorError] {
+    return Err(SwarmMonitorError.InvalidRoute)
+}
