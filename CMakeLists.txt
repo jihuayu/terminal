@@ -179,20 +179,24 @@ option(
 
 include(CTest)
 if(BUILD_TESTING)
-    add_test(
-        NAME kova_terminal_v2_dev_isolation
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test tests/test_terminal_v2_dev_isolation.kova
+    foreach(suite IN ITEMS
+        dev_isolation core_vt core_obs mux_ssh_lens
+        surface_ui app_workbench dev_hotreload e2e_pipeline
     )
+        add_test(
+            NAME kova_terminal_v2_${suite}
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test --sanitize=mem
+                "tests/test_terminal_v2_${suite}.kova"
+        )
+        set_tests_properties(kova_terminal_v2_${suite} PROPERTIES TIMEOUT 300 LABELS "v2")
+    endforeach()
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(NAME kova_terminal_layers
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_terminal_layers.py")
     endif()
 
-    # Retained Kova workloads still call the retired ABI. Migrate to native tests
-    # in Wave 1 (VT/input, SSH, fuzz, soak), Wave 2 (lens, rendering, graphics)
-    # and Wave 3 (host, workbench, inspector, SDK).
     add_test(NAME kova_terminal_mux_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_mux> --version)
 
     add_test(NAME kova_terminal_cli_smoke COMMAND "${kova_terminal_cli_BIN}" --version)

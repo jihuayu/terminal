@@ -14,13 +14,6 @@ if [[ ! -d "${KOVA_UI_DIR}/x/ui" ]]; then
     fi
 fi
 
-mkdir -p "${ROOT_DIR}/deps"
-if [[ ! -e "${ROOT_DIR}/deps/kova-ui" && "${KOVA_UI_DIR}" != "${ROOT_DIR}/deps/kova-ui" ]]; then
-    ln -s "${KOVA_UI_DIR}" "${ROOT_DIR}/deps/kova-ui"
-fi
-ln -sfn "${KOVA_UI_DIR}/x/ui" "${ROOT_DIR}/x/ui"
-ln -sfn "${KOVA_UI_DIR}/x/infra" "${ROOT_DIR}/x/infra"
-
 KOVA_BIN="${KOVA_BIN:-$(command -v kova || true)}"
 if [[ -z "${KOVA_BIN}" && -n "${KOVA_SDK_DIR:-}" && -x "${KOVA_SDK_DIR}/bin/kova" ]]; then
     KOVA_BIN="${KOVA_SDK_DIR}/bin/kova"
@@ -30,7 +23,7 @@ if [[ -z "${KOVA_BIN}" ]]; then
     exit 1
 fi
 
-echo "=== 1. Pure-Kova Engine + Thin C11 PTY PAL, Warp Benchmarks & POSIX PTY E2E ==="
+echo "=== Terminal v2 build and CTest ==="
 cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build" \
     -DCMAKE_BUILD_TYPE=Release \
     -DKOVA_UI_DIR="${KOVA_UI_DIR}" \
@@ -38,33 +31,9 @@ cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build" \
 cmake --build "${ROOT_DIR}/build" --parallel
 ctest --test-dir "${ROOT_DIR}/build" --output-on-failure
 
-echo "=== 2. Pure-Kova x/terminal/** (incl. workbench) & cmd/kova_terminal/** Type & Semantic Check ==="
+echo "=== Type check terminal modules and command entrypoints ==="
 KOVA_FILES=()
-WORKBENCH_COUNT=0
 while IFS= read -r f; do
     KOVA_FILES+=("$f")
-    if [[ "$f" == x/terminal/workbench/* ]]; then
-        WORKBENCH_COUNT=$((WORKBENCH_COUNT + 1))
-    fi
-done < <(find x/terminal cmd/kova_terminal -name '*.kova' | sort)
-if [[ "${WORKBENCH_COUNT}" -eq 0 ]]; then
-    echo "ERROR: expected x/terminal/workbench/*.kova modules to be discovered for kova check." >&2
-    exit 1
-fi
+done < <(find x/terminal cmd -name '*.kova' | sort)
 "${KOVA_BIN}" check "${KOVA_FILES[@]}"
-
-echo "=== 3. Pure-Kova Conformance Test Suites (Stage 1 / Stage 2 / Stage 3 via kova test) ==="
-for suite in \
-    tests/conformance/ui_terminal_stage1.kova \
-    tests/conformance/ui_terminal_stage2.kova \
-    tests/conformance/ui_terminal_stage3.kova; do
-    if [[ "$(uname -s)" == "Linux" ]]; then
-        echo "testing ${suite}"
-        "${KOVA_BIN}" test "${suite}"
-    else
-        echo "checking ${suite} (kova test execution is Linux-only on current macOS nightly SDK)"
-        "${KOVA_BIN}" check "${suite}"
-    fi
-done
-
-echo "=== All Kova Terminal checks passed ==="
