@@ -19,7 +19,7 @@ import x.terminal.core.vt_engine.{
     VtSessionObj, plane_phys_row, vt_session_create_obj, vt_session_destroy_obj,
     vt_session_feed_fast, vt_session_resize_obj, vt_snapshot_restore_active_obj,
 }
-import x.terminal.mux.kmux_v2.{KmuxDaemonState, KmuxSessionHandle, KmuxMetrics, kmux_reap_eligible}
+import x.terminal.mux.kmux_v2.{KmuxDaemonState, KmuxSessionHandle, KmuxMetrics, KmuxResume, kmux_reap_eligible, kmux_resume}
 import x.terminal.mux.kmux_protocol.{
     KMUX_DELTA_RING_BYTES, KMUX_ERR_AUTH_FAILED, KMUX_ERR_BAD_FRAME, KMUX_ERR_PANE_NOT_FOUND,
     KMUX_ERR_SPAWN_FAILED, KMUX_ERR_VERSION_MISMATCH, KMUX_FLAG_ACTIVE_ONLY,
@@ -56,6 +56,7 @@ struct MuxCreditItem {
 struct MuxPaneSlot {
     in_use: bool = false,
     child_exited: bool = false,
+    attached_before: bool = false,
     cols: u16 = 80,
     rows: u16 = 24,
     pane_id: u32 = 0,
@@ -82,7 +83,6 @@ struct MuxClientSlot {
     credit_count: u32 = 0,
 }
 
-@repr(c)
 struct MuxDaemonState {
     metrics: KmuxMetrics,
     owner_uid: u32 = 0,
@@ -215,12 +215,7 @@ fn close_client_slot(d: MuxDaemonState, cslot: usize) -> void {
     if cslot >= KMUX_MAX_CLIENTS { return }
     let c = load_client(d, cslot)
     if !c.in_use { return }
-    let handle = KmuxSessionHandle.adopt(c.conn)
-    unsafe {
-        if c.last_sent_seq_ptr != 0 { kova_pty_pal_free(c.last_sent_seq_ptr) }
-        if c.needs_resync_ptr != 0 { kova_pty_pal_free(c.needs_resync_ptr) }
-        if c.credits_ptr != 0 { kova_pty_pal_free(c.credits_ptr) }
-    }
+    let handle = KmuxSessionHandle.take_client(c.conn, c.last_sent_seq_ptr, c.needs_resync_ptr, c.credits_ptr)
     store_client(d, cslot, MuxClientSlot {})
 }
 
@@ -603,15 +598,14 @@ fn handle_client_frame(
         }
 
         let one_u32: u32 = 1
-        c.attached_mask = c.attached_mask | (one_u32 << builtin.truncate[u32](pslot))
+        let bit = one_u32 << builtin.truncate[u32](pslot)
+        let reattaching = p.attached_before && (c.attached_mask & bit) == 0
+        c.attached_mask = c.attached_mask | bit
         store_client(d, cslot, c)
 
-        let ring_min: u64 = if p.pty_byte_seq > (KMUX_DELTA_RING_BYTES as u64) {
-            p.pty_byte_seq - (KMUX_DELTA_RING_BYTES as u64)
-        } else {
-            0
-        }
-        if last_seq > 0 && last_seq >= ring_min && last_seq <= p.pty_byte_seq {
+        let resume = kmux_resume(last_seq, p.pty_byte_seq)
+        let mut ok = true
+        if resume == KmuxResume.Replay {
             unsafe {
                 ptr_store[u64](builtin.bitcast[i64](c.last_sent_seq_ptr), builtin.bitcast[i64](pslot), last_seq)
                 ptr_store[bool](builtin.bitcast[i64](c.needs_resync_ptr), builtin.bitcast[i64](pslot), false)
@@ -623,16 +617,20 @@ fn handle_client_frame(
                 write_u32_le_ptr(dh.wrapping_add(4), 0)
                 kmux_write_u64_le(dh.wrapping_add(8), p.pty_byte_seq)
                 kmux_write_u64_le(dh.wrapping_add(16), p.pty_byte_seq)
-                let ok = kmux_send_frame(c.conn, KMUX_MSG_LIVE_VT_DELTA, KMUX_FLAG_NONE, dh, 24)
+                ok = kmux_send_frame(c.conn, KMUX_MSG_LIVE_VT_DELTA, KMUX_FLAG_NONE, dh, 24)
                 unsafe { kova_pty_pal_free(dh) }
-                return (d, tx_buf, ok)
             }
-            return (d, tx_buf, true)
+        } else {
+            let (ntx, hydrated) = send_active_hydrate(d, cslot, pslot, resume == KmuxResume.Resync, tx_buf)
+            tx_buf = ntx
+            ok = hydrated
         }
-
-        let overflowed = last_seq > 0 && last_seq < ring_min
-        let (ntx, ok) = send_active_hydrate(d, cslot, pslot, overflowed, tx_buf)
-        return (d, ntx, ok)
+        if ok {
+            if reattaching { d.metrics.reattach() }
+            p.attached_before = true
+            store_pane(d, pslot, p)
+        }
+        return (d, tx_buf, ok)
     }
 
     if hdr.msg_type == KMUX_MSG_HISTORY_CREDIT {
@@ -1038,7 +1036,7 @@ pub fn run_kmux_observed(
                     if rc == 0 { break }
                     did_work = true
                     if rc < 0 {
-                        if c_cur.authed { d.metrics.detach() }
+                        if c_cur.attached_mask != 0 { d.metrics.detach() }
                         close_client_slot(d, ci)
                         break
                     }
@@ -1046,10 +1044,8 @@ pub fn run_kmux_observed(
                     let (nd, ntx, ok) = handle_client_frame(d, ci, hdr, rx_buf.ptr, tx_buf)
                     d = nd
                     tx_buf = ntx
-                    if ok && hdr.msg_type == KMUX_MSG_ATTACH_REQ && hdr.payload_len == 16 &&
-                        find_pane_slot(d, read_u32_le_ptr(rx_buf.ptr)) >= 0 { d.metrics.reattach() }
                     if !ok {
-                        if c_cur.authed { d.metrics.detach() }
+                        if c_cur.attached_mask != 0 { d.metrics.detach() }
                         close_client_slot(d, ci)
                         break
                     }
@@ -1064,8 +1060,10 @@ pub fn run_kmux_observed(
         ci = 0
         while ci < KMUX_MAX_CLIENTS {
             if load_client(d, ci).in_use {
+                let attached = load_client(d, ci).attached_mask != 0
                 let (ntx, sent) = dispatch_lane_p1_deltas(d, ci, tx_buf)
                 tx_buf = ntx
+                if attached && !load_client(d, ci).in_use { d.metrics.detach() }
                 if sent { did_work = true }
             }
             ci = ci + 1
@@ -1075,8 +1073,10 @@ pub fn run_kmux_observed(
         ci = 0
         while ci < KMUX_MAX_CLIENTS {
             if load_client(d, ci).in_use {
+                let attached = load_client(d, ci).attached_mask != 0
                 let (ntx, sent) = dispatch_lane_p2_history_credits(d, ci, tx_buf)
                 tx_buf = ntx
+                if attached && !load_client(d, ci).in_use { d.metrics.detach() }
                 if sent { did_work = true }
             }
             ci = ci + 1
@@ -1093,7 +1093,7 @@ pub fn run_kmux_observed(
         let now_ms = unsafe { kova_pal_mux_monotonic_ms() }
         if !eligible {
             idle_since_ms = now_ms
-        } else if now_ms >= idle_since_ms + idle_ms {
+        } else if now_ms >= idle_since_ms && now_ms - idle_since_ms >= idle_ms {
             break
         }
 
