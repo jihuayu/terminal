@@ -122,43 +122,22 @@ target_link_libraries(kova_terminal INTERFACE kova_terminal_pal kova_ui kova_ui_
 
 file(GLOB_RECURSE KOVA_TERMINAL_PURE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/*.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/config.kova"
 )
-# 3. Native Desktop Host & CLI binary (`cmd/kova_terminal/main.kova` + `desktop_host_pal.c`).
-set(KOVA_TERMINAL_APP_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_app${CMAKE_C_OUTPUT_EXTENSION}")
-add_custom_command(
-    OUTPUT "${KOVA_TERMINAL_APP_OBJ}"
-    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
-        "${KOVA_TERMINAL_KOVA_BIN}" build
-        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
-        --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
-        -o "${KOVA_TERMINAL_APP_OBJ}"
-    DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
-        ${KOVA_TERMINAL_PURE_SOURCES}
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    VERBATIM
-)
-set_source_files_properties("${KOVA_TERMINAL_APP_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-
-add_executable(kova_terminal_cli
-    cmd/kova_terminal/desktop_host_pal.c
-    "${KOVA_TERMINAL_APP_OBJ}"
-)
-set_target_properties(kova_terminal_cli PROPERTIES OUTPUT_NAME "kova-terminal")
-target_link_libraries(kova_terminal_cli PRIVATE kova_terminal)
-if(APPLE)
-    target_sources(kova_terminal_cli PRIVATE cmd/kova_terminal/desktop_host_pal_macos.m)
-    set_source_files_properties(cmd/kova_terminal/desktop_host_pal_macos.m
-        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(kova_terminal_cli PRIVATE "-framework Cocoa" "-framework QuartzCore")
-endif()
-if(WIN32)
-    target_link_libraries(kova_terminal_cli PRIVATE user32 gdi32 dwmapi imm32)
-    # Link as Windows GUI subsystem so double-clicking kova-terminal.exe opens zero black console
-    # window while keeping main(argc, argv) and parent-console/pipe stdout for CLI flags.
-    target_link_options(kova_terminal_cli PRIVATE "/SUBSYSTEM:WINDOWS" "/ENTRY:mainCRTStartup")
-endif()
+# Standalone v2 commands compile the public UI modules directly.
+function(terminal_kova_command target output source)
+    set(binary "${CMAKE_CURRENT_BINARY_DIR}/${output}${CMAKE_EXECUTABLE_SUFFIX}")
+    add_custom_command(
+        OUTPUT "${binary}"
+        COMMAND "${KOVA_TERMINAL_KOVA_BIN}" build "${source}"
+            --release ${KOVA_TERMINAL_OBS_FLAG} -o "${binary}"
+        DEPENDS "${source}" cmd/kova_terminal/standalone.kova ${KOVA_TERMINAL_PURE_SOURCES}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        VERBATIM
+    )
+    add_custom_target(${target} ALL DEPENDS "${binary}")
+    set(${target}_BIN "${binary}" PARENT_SCOPE)
+endfunction()
+terminal_kova_command(kova_terminal_cli kova-terminal cmd/kova_terminal/main.kova)
 
 # 3b. Standalone OpenSSH SSH_ASKPASS IPC helper binary (TERMINA-18).
 add_executable(kova_ssh_askpass_helper src/pal/ssh_askpass_helper_main.c)
@@ -240,8 +219,8 @@ if(BUILD_TESTING)
     # and Wave 3 (host, workbench, inspector, SDK).
     add_test(NAME kova_terminal_mux_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_mux> --version)
 
-    add_test(NAME kova_terminal_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --version)
-    add_test(NAME kova_terminal_cli_headless_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --smoke)
+    add_test(NAME kova_terminal_cli_smoke COMMAND "${kova_terminal_cli_BIN}" --version)
+    add_test(NAME kova_terminal_cli_headless_smoke COMMAND "${kova_terminal_cli_BIN}" --smoke)
     add_test(
         NAME kova_terminal_visual_report_tests
         COMMAND $<TARGET_FILE:kova_terminal_visual_report>
