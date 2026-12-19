@@ -1,0 +1,207 @@
+//! One live terminal attachment. UI refresh never transfers session ownership.
+package x.terminal.app.pipeline
+
+import x.terminal.app.workbench.{TerminalWorkbench, ObsFrameSample}
+import std.collections.{Vec}
+import x.dev.fast_refresh.{ArtifactContract}
+import x.terminal.app.dev_bridge.{TerminalDevBridge, HotReloadReport, HotReloadPrepared, TERMINAL_SNAPSHOT_SCHEMA_HASH}
+import x.terminal.app.dev_env.{TerminalRunEnv}
+import x.terminal.app.keymap.{KeyDispatchOutcome}
+import x.terminal.core.raw_mem.{ext_decor_ul_style}
+import x.terminal.lens.logical_line_unwrapper.{UnwrappedBuffer}
+import x.terminal.lens.table_kv_jsonl_detector.{DetectedGridTable, GridKind, detect_grid_table}
+import x.terminal.surface.frame_model.{
+    TerminalFrameInput, TerminalRowModel, CellExtDecor, CursorModel, Osc133CommandBlock,
+    decode_cell_ext_decor, extract_cells_plain_text,
+}
+import x.terminal.surface.virtual_ax.{TerminalVirtualAxProjection}
+import x.ui.kit.workspace_ux_v2.{ShortcutPlatformStyle}
+import x.ui.theme.theme_runtime.{DensityMode, ThemeMode}
+import x.terminal.core.session_v2.{TerminalSessionV2, VisibleRow, CommandOutput}
+import x.terminal.mux.kmux_v2.{KmuxDaemonState, KmuxSessionHandle}
+import x.terminal.surface.canvas_surface.{TerminalCanvasSurface, TerminalSurfaceConfig, TerminalFrameOutput}
+
+pub struct PipelineFrame {
+    pub render: TerminalFrameOutput,
+    pub ax: TerminalVirtualAxProjection,
+    pub detected: Option[GridKind],
+}
+
+@unique
+pub struct TerminalPipeline {
+    bound_block: u64 = 0,
+    pub client: KmuxSessionHandle,
+    pub daemon: KmuxDaemonState,
+    pub session: TerminalSessionV2,
+    pub surface: TerminalCanvasSurface,
+    pub workbench: TerminalWorkbench,
+    pub dev_bridge: TerminalDevBridge,
+}
+
+impl Drop for TerminalPipeline {
+    @io
+    fn drop(move self) {
+        let mut surface = move self.surface
+        let mut wb = move self.workbench
+        surface.destroy()
+        wb.destroy()
+        self.dev_bridge.destroy()
+    }
+}
+
+impl TerminalPipeline {
+    // The PTY transfers only after all fallible UI setup has succeeded.
+    @io
+    pub fn create(
+        env: TerminalRunEnv, contract: ArtifactContract, config: TerminalSurfaceConfig,
+        theme: ThemeMode, density: DensityMode, locale: String, style: ShortcutPlatformStyle,
+        pty: usize,
+    ) -> Result[TerminalPipeline, String] {
+        let mut wb = TerminalWorkbench.create(theme, density, locale, style)?
+        let mut surface = TerminalCanvasSurface.new(config) catch {
+            wb.destroy()
+            return Err("surface allocation failed")
+        }
+        let grid = surface.grid_geometry()
+        if grid.cols > 1024 || grid.rows > 512 {
+            surface.destroy()
+            wb.destroy()
+            return Err("surface exceeds VT limits")
+        }
+        let mut session = TerminalSessionV2.create(
+            builtin.truncate[u16](grid.cols), builtin.truncate[u16](grid.rows), pty,
+        ) catch {
+            surface.destroy()
+            wb.destroy()
+            return Err("VT allocation failed")
+        }
+        session.set_shell_integration(true)
+        let daemon = KmuxDaemonState.local(wb.app.active_session_id)
+        let client = daemon.attach_local()
+        return Ok(TerminalPipeline {
+            client: move client, daemon: move daemon, session: move session,
+            workbench: move wb, surface: move surface, dev_bridge: TerminalDevBridge.new(env, contract),
+        })
+    }
+
+    // The host supplies the encoded bytes, including any platform-specific IME text.
+    @io
+    pub fn dispatch_key(mut self, key: u32, mods: u8, now_ms: u64, encoded: []u8) -> Result[KeyDispatchOutcome, String] {
+        let outcome = self.workbench.handle_key(key, mods, now_ms)
+        match outcome {
+            .PassthroughToPty { key_code, mods, session_id } => {
+                if session_id != self.client.session_id { return Err("inactive PTY attachment") }
+                let _ = self.session.write_key(encoded) catch { return Err("PTY write failed") }
+            },
+            _ => {},
+        }
+        return Ok(outcome)
+    }
+
+    @io
+    pub fn feed(mut self, data: []u8, now_ms: u64) -> Result[void, String] {
+        self.session.feed(data, now_ms) catch { return Err("VT feed failed") }
+        self.daemon.delivered(mut self.client, builtin.bitcast[u64](data.len()))
+        return Ok(void)
+    }
+
+    @io
+    fn bind_grid(mut self, move table: DetectedGridTable) -> Result[GridKind, String] {
+        self.workbench.reset_datalens_schema(table.headers.as_slice()) catch { return Err("invalid grid schema") }
+        let mut rows = move table.rows
+        rows.reverse()
+        while rows.len() > 0 {
+            let cells = rows.pop() ?? { return Err("missing grid row") }
+            let _ = self.workbench.push_datalens_row(move cells) catch { return Err("grid row rejected") }
+        }
+        let _ = self.workbench.refresh_datalens_view()
+        return Ok(table.kind)
+    }
+
+    @io
+    pub fn render_frame(mut self, now_ns: u64, elapsed_ns: u64, p99_us: u64) -> Result[PipelineFrame, String] {
+        let mut screen = self.session.visible_screen() ?? { return Err("synchronized output pending") }
+        let metrics = self.session.snapshot()
+        let height = builtin.truncate[u32](screen.rows.len())
+        let mut frame = TerminalFrameInput.empty(self.surface.surface_id(), self.surface.rendered_frame_count() + 1, screen.cols, height)
+        frame.now_ticks_ns = now_ns
+        frame.request_tag = metrics.frame_tag
+        frame.scroll_top_abs_row = screen.top
+        frame.cursor = CursorModel { col: screen.cursor_col, row: screen.cursor_row, visible: screen.cursor_visible }
+        let mut lines = UnwrappedBuffer.create(height)
+        defer lines.destroy()
+        screen.rows.reverse()
+        let mut y: u32 = 0
+        while y < height {
+            let row = screen.rows.pop() ?? { return Err("missing VT row") }
+            let model = project_row(move row, y, screen.top, screen.output, self.bound_block, mut lines)?
+            frame.rows_data.push(move model)
+            y += 1
+        }
+        let mut detected: Option[GridKind] = None
+        if let Some(b) = screen.output {
+            frame.command_blocks.push(Osc133CommandBlock {
+                block_id: b.id, start_abs_row: screen.top + (b.first as u64),
+                end_abs_row: screen.top + (b.last as u64), shell_phase: self.session.shell_phase(),
+                exit_code: b.exit_code, has_exit_code: true,
+            })
+            if b.id != self.bound_block {
+                lines.finish()
+                if let Some(grid) = detect_grid_table(lines) {
+                    detected = Some(self.bind_grid(move grid)?)
+                }
+                self.bound_block = b.id
+            }
+        }
+        let ax = self.surface.project_virtual_ax(frame, height + 2)
+        let render = self.surface.render_frame(frame, elapsed_ns) catch { return Err("display list failed") }
+        let obs = self.surface.obs_snapshot()
+        let _ = self.workbench.record_obs_frame_sample(ObsFrameSample {
+            frame_seq: render.frame_seq, frame_time_us: elapsed_ns / 1000, p99_frame_us: p99_us,
+            arena_rss_kb: builtin.bitcast[u64](obs.last_arena_retained_bytes + metrics.parse_arena_retained_bytes) / 1024,
+            dirty_rows: render.dirty_row_count, glyph_atlas_pct: 0, jank: elapsed_ns > frame.frame_budget_ns,
+            request_tag: render.request_tag, vt_bytes_fed: metrics.vt_bytes_fed, vt_feed_ns: metrics.vt_feed_ns,
+        }) catch { return Err("OBS row rejected") }
+        return Ok(PipelineFrame { render: move render, ax: move ax, detected: detected })
+    }
+
+    @io
+    pub fn prepare_reload(mut self, next: ArtifactContract) -> HotReloadPrepared {
+        return self.dev_bridge.prepare_hot_reload(next, TERMINAL_SNAPSHOT_SCHEMA_HASH, self.workbench)
+    }
+
+    @io
+    pub fn complete_reload(mut self, prepared: HotReloadPrepared, next: ArtifactContract, now_ms: u64) -> HotReloadReport {
+        return self.dev_bridge.complete_hot_reload(
+            prepared.vault_wire_klhp1, TERMINAL_SNAPSHOT_SCHEMA_HASH, next, mut self.workbench, now_ms,
+        )
+    }
+}
+
+@io
+fn project_row(move row: VisibleRow, y: u32, top: u64, output_block: Option[CommandOutput],
+    bound_block: u64, mut lines: UnwrappedBuffer) -> Result[TerminalRowModel, String] {
+    let mut decor = Vec[CellExtDecor].with_capacity(row.cells.len())
+    let mut x: i64 = 0
+    while x < row.cells.len() {
+        let bits = row.decorations.index_get(x)
+        decor.push(decode_cell_ext_decor(bits, ext_decor_ul_style(bits), row.cells.index_get(x).reserved as u32))
+        x += 1
+    }
+    let text = extract_cells_plain_text(row.cells.as_slice())
+    let mut block_id: u64 = 0
+    if let Some(b) = output_block {
+        if y >= b.first && y <= b.last {
+            block_id = b.id
+            if b.id != bound_block {
+                let start: i64 = if y == b.first { b.first_col as i64 } else { 0 }
+                let output = if start > 0 { extract_cells_plain_text(row.cells.as_slice()[start..]) } else { text }
+                if !lines.push_row(output, y > b.first && row.wrapped) { return Err("output buffer full") }
+            }
+        }
+    }
+    return Ok(TerminalRowModel {
+        row_index: y, abs_row: top + (y as u64), row_generation: row.generation,
+        cells: move row.cells, ext_decor: move decor, plain_text: text, command_block_id: block_id,
+    })
+}
