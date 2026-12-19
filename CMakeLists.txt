@@ -224,6 +224,17 @@ option(
 
 include(CTest)
 if(BUILD_TESTING)
+    add_test(
+        NAME kova_terminal_v2_dev_isolation
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test tests/test_terminal_v2_dev_isolation.kova
+    )
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME kova_terminal_layers
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_terminal_layers.py")
+    endif()
+
     # Retained Kova workloads still call the retired ABI. Migrate to native tests
     # in Wave 1 (VT/input, SSH, fuzz, soak), Wave 2 (lens, rendering, graphics)
     # and Wave 3 (host, workbench, inspector, SDK).
@@ -237,7 +248,6 @@ if(BUILD_TESTING)
             --out-dir "${CMAKE_CURRENT_BINARY_DIR}/visual-report-test-out"
     )
 
-    find_package(Python3 QUIET COMPONENTS Interpreter)
     # The Python E2E suites exercise the POSIX pty/termios/fcntl modules directly.
     if(Python3_Interpreter_FOUND AND NOT WIN32)
         add_test(
