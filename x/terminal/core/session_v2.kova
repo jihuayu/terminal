@@ -2,6 +2,8 @@
 package x.terminal.core.session_v2
 
 import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.terminal.core.types.{Cell}
 import std.bytes.bytesize.{ByteSize}
 import std.mem.scope_arena.{ScopeArena, RetainPolicy, ScopeSlice}
 import std.task.{TaskMgr, TaskScope}
@@ -10,10 +12,36 @@ import x.terminal.core.obs_metrics.{TerminalObsMetrics, TerminalObsSnapshot, sta
 import x.terminal.core.pty_actor.{PtyActorState}
 import x.terminal.core.raw_mem.{kova_pal_pty_destroy, kova_pal_pty_read, kova_pal_pty_write, VtCellC}
 import x.terminal.core.vt_engine.{
-    VtSessionObj, vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, plane_phys_row,
+    CommandBlockRaw, VtSessionObj, vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, plane_phys_row,
 }
 
 pub enum SessionError { InvalidSize, Allocation, Queue, Feed, Pty, Task }
+
+// Owned copies only. No pointer into a rotating plane survives a feed.
+pub struct VisibleRow {
+    pub generation: u64,
+    pub wrapped: bool,
+    pub cells: Vec[Cell],
+    pub decorations: Vec[u32],
+}
+
+pub struct CommandOutput {
+    pub id: u64,
+    pub first: u32,
+    pub first_col: u32,
+    pub last: u32,
+    pub exit_code: i32,
+}
+
+pub struct VisibleScreen {
+    pub cols: u32,
+    pub rows: Vec[VisibleRow],
+    pub top: u64,
+    pub cursor_col: u32,
+    pub cursor_row: u32,
+    pub cursor_visible: bool,
+    pub output: Option[CommandOutput] = None,
+}
 
 @unique
 pub struct TerminalSessionV2 {
@@ -82,6 +110,54 @@ impl TerminalSessionV2 {
         let plane = if s.use_alternate { s.alternate } else { s.primary }
         let index = plane_phys_row(plane, row) * s.cols + col
         return Some(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](plane.cells_ptr), index as i64) })
+    }
+
+    pub fn visible_screen(self) -> Option[VisibleScreen] {
+        let s = self.state()
+        if s.sync_output_2026 { return None }
+        let p = if s.use_alternate { s.alternate } else { s.primary }
+        let mut screen = VisibleScreen {
+            cols: s.cols, rows: Vec[VisibleRow].with_capacity(s.rows as i64),
+            top: if p.scroll_seq > 0 { builtin.bitcast[u64](p.scroll_seq) } else { 0 },
+            cursor_col: p.cursor_col, cursor_row: p.cursor_row, cursor_visible: s.cursor_visible,
+        }
+        if !s.use_alternate && s.blocks_len > 0 {
+            let b = unsafe { ptr_load[CommandBlockRaw](builtin.bitcast[i64](s.blocks_ptr), builtin.bitcast[i64](s.blocks_len - 1)) }
+            if b.finished && b.has_output_rows && b.output_start_row >= 0 && b.output_end_row >= b.output_start_row {
+                screen.output = Some(CommandOutput {
+                    id: b.block_id, first: builtin.bitcast[u32](b.output_start_row),
+                    first_col: b.output_start_col, last: builtin.bitcast[u32](b.output_end_row),
+                    exit_code: b.exit_code,
+                })
+            }
+        }
+        let mut y: u32 = 0
+        while y < s.rows {
+            let py = plane_phys_row(p, y)
+            let mut row = VisibleRow {
+                generation: unsafe { ptr_load[u64](builtin.bitcast[i64](s.row_generations_ptr), y as i64) },
+                wrapped: unsafe { ptr_load[u8](builtin.bitcast[i64](p.row_wrapped_prev_ptr), py as i64) != 0 },
+                cells: Vec[Cell].with_capacity(s.cols as i64),
+                decorations: Vec[u32].with_capacity(s.cols as i64),
+            }
+            let mut x: u32 = 0
+            while x < s.cols {
+                let idx = (py * s.cols + x) as i64
+                let c = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](p.cells_ptr), idx) }
+                row.cells.push(Cell {
+                    codepoint: c.codepoint, width: c.width, attrs: c.attrs,
+                    fg_rgb: c.fg_rgb, bg_rgb: c.bg_rgb, reserved: c.reserved,
+                })
+                let bits: u32 = if p.ext_decor_ptr == 0 { 0 } else {
+                    unsafe { ptr_load[u32](builtin.bitcast[i64](p.ext_decor_ptr), idx) }
+                }
+                row.decorations.push(bits)
+                x += 1
+            }
+            screen.rows.push(move row)
+            y += 1
+        }
+        return Some(move screen)
     }
 
     // One deferred chunk lets a producer release its borrowed input before
