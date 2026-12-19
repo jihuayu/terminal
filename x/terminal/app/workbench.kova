@@ -1,0 +1,1045 @@
+//! Terminal v2 Desktop Workbench Shell (`TERMINA-73`).
+//!
+//! Composes `x.ui.kit.workspace_ux_v2` (`KitSplitPane`, `KitNotificationCenter`,
+//! `KitShortcutCheatSheet`, `KitErrorBoundary`), `x.ui.command_palette`,
+//! `x.ui.kit.menu_bar`, `x.ui.desktop_window_manager`, `x.ui.desktop_tray_bridge`,
+//! `x.ui.desktop_file_dialog_bridge`, `x.ui.kit.data_grid_v2` (for structured
+//! DataLens tables & live OBS Frame P99 / Arena RSS telemetry), and
+//! `x.ui.i18n.i18n` (`zh-CN` / `en-US` localization).
+
+package x.terminal.app.workbench
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import x.terminal.app.keymap.{
+    KeyDispatchOutcome, TerminalKeyAction, TerminalKeymap,
+}
+import x.terminal.app.state.{
+    DEFAULT_INSPECTOR_SPLIT_RATIO, DEFAULT_MAIN_SPLIT_RATIO, DEFAULT_WINDOW_H, DEFAULT_WINDOW_W,
+    SshHostBadge, TerminalAppState, TerminalPalette,
+}
+import x.ui.command_palette.{
+    CommandPaletteState, CommandPolicy, CommandStatus, PaletteCommandEntry, contains_case_folded,
+}
+import x.ui.desktop_file_dialog_bridge.{
+    DesktopFileDialogBridge, FileDialogWireCall, FileDialogWireResponse,
+}
+import x.ui.desktop_tray_bridge.{
+    DEFAULT_TRAY_CLOSE_TO_TRAY_ID, DEFAULT_TRAY_QUIT_ID, DEFAULT_TRAY_SHOW_HIDE_ID,
+    DesktopTrayBridge, TrayBridgeConfig, TrayWindowCommand,
+}
+import x.ui.desktop_window_manager.{
+    DesktopWindowManager, DragRegion, FramelessChromeSpec, NcHitZone,
+}
+import x.ui.i18n.i18n.{
+    LocaleRuntime, MessageCatalog, MessageParam,
+}
+import x.ui.kit.data_grid_v2.{
+    CopyExportFormat, GridSceneMountSummary, KitDataGridV2, KitDataGridV2Config, SortDirection,
+}
+import x.ui.kit.menu_bar.{
+    CommandRouter, KitMenuBar, MenuBarSpec, MenuEntry, MenuPlatformMode,
+}
+import x.ui.kit.v2_components.{KitMount, KitThemeTokens}
+import x.ui.kit.workspace_ux_v2.{
+    KitErrorBoundary, KitNotificationCenter, KitSplitPane, NotificationFilter, NotificationItem,
+    NotificationLevel, ShortcutPlatformStyle, SplitAxis, SplitLayoutResult,
+}
+import x.ui.obs_bridge.{UiObsRecorder, UiObsSummary}
+import x.ui.platform_services.{
+    FileDialogMode, FileDialogRequest, FileDialogResult, FileFilter, TrayEvent, TrayIconSpec,
+    WindowBounds, WindowId,
+}
+import x.ui.runtime.event_router.{
+    KEY_MOD_CMD, KEY_MOD_SHIFT,
+}
+import x.ui.runtime.overlay_portal.{OverlayPortalStack, OverlayRect}
+import x.ui.scene.retained_scene.{NodePaintStyle, SceneGraph, SceneNode}
+import x.ui.state.signal.{StateError, StateRuntime}
+import x.ui.surfaces.types.{
+    ColumnKey, ColumnPin, DataBudgetConfig, DataDenseError, DataGridColumnSpec, DataWindowStore,
+    GridViewport2D, RowKey,
+}
+import x.ui.theme.theme_runtime.{DensityMode, ThemeMode}
+
+// Stable scene & overlay node IDs
+pub const NODE_WORKBENCH_ROOT: u64 = 100
+pub const NODE_MENU_BAR: u64 = 110
+pub const NODE_SPLIT_ROOT: u64 = 200
+pub const GROUP_ROOT_SHELL: u64 = 1
+pub const GROUP_TERMINAL_PANES: u64 = 2
+pub const PANE_TERMINAL_CLUSTER: u64 = 10
+pub const PANE_INSPECTOR_DRAWER: u64 = 11
+pub const PANE_TERM_PRIMARY: u64 = 101
+pub const PANE_TERM_SECONDARY: u64 = 102
+
+pub const OVERLAY_NOTIFICATIONS: u64 = 5001
+pub const NODE_NOTIFICATIONS: u64 = 5002
+pub const OVERLAY_SHORTCUTS: u64 = 5011
+pub const NODE_SHORTCUTS: u64 = 5012
+pub const BOUNDARY_TERMINAL_SURFACE: u64 = 6001
+pub const NODE_ERROR_BOUNDARY: u64 = 6002
+pub const NODE_DATALENS_GRID: u64 = 7000
+pub const NODE_OBS_GRID: u64 = 15000
+
+// Menu action IDs
+pub const ACTION_NEW_TAB: u32 = 101
+pub const ACTION_CLOSE_TAB: u32 = 102
+pub const ACTION_SPLIT_VERTICAL: u32 = 103
+pub const ACTION_SPLIT_HORIZONTAL: u32 = 104
+pub const ACTION_EXPORT_SESSION: u32 = 105
+pub const ACTION_TOGGLE_INSPECTOR: u32 = 201
+pub const ACTION_TOGGLE_THEME: u32 = 202
+pub const ACTION_TOGGLE_LOCALE: u32 = 203
+pub const ACTION_OPEN_SHORTCUTS: u32 = 301
+
+// =============================================================================
+// Structured OBS Frame / Arena Telemetry Sample
+// =============================================================================
+
+pub struct ObsFrameSample {
+    pub frame_seq: u64,
+    pub frame_time_us: u64,
+    pub p99_frame_us: u64,
+    pub arena_rss_kb: u64,
+    pub dirty_rows: u32,
+    pub glyph_atlas_pct: u32,
+    pub jank: bool,
+}
+
+// =============================================================================
+// Bilingual Message Catalog (`en-US` & `zh-CN`)
+// =============================================================================
+
+pub fn build_terminal_message_catalog() -> MessageCatalog {
+    let mut cat = MessageCatalog.new("en-US")
+
+    // English (en-US)
+    cat.set_message("en-US", "app.title", "Kova Terminal")
+    cat.set_message("en-US", "menu.shell", "&Shell")
+    cat.set_message("en-US", "menu.view", "&View")
+    cat.set_message("en-US", "menu.help", "&Help")
+    cat.set_message("en-US", "menu.new_tab", "New Tab")
+    cat.set_message("en-US", "menu.close_tab", "Close Tab")
+    cat.set_message("en-US", "menu.split_vertical", "Split Vertical")
+    cat.set_message("en-US", "menu.split_horizontal", "Split Horizontal")
+    cat.set_message("en-US", "menu.export_session", "Export Session...")
+    cat.set_message("en-US", "menu.toggle_inspector", "DataLens & OBS Inspector")
+    cat.set_message("en-US", "menu.toggle_theme", "Switch Theme")
+    cat.set_message("en-US", "menu.toggle_locale", "Switch Language (zh-CN / en-US)")
+    cat.set_message("en-US", "menu.shortcuts", "Keyboard Shortcuts")
+    cat.set_message("en-US", "inspector.datalens", "DataLens Table")
+    cat.set_message("en-US", "inspector.obs", "OBS Frame & Arena")
+    cat.set_message("en-US", "status.connected", "Connected to {host} ({rtt}ms)")
+    cat.set_message("en-US", "status.local", "Local Session #{id}")
+    cat.set_message("en-US", "hotreload.restored", "Hot reload gen {gen} restored ({sessions} live sessions)")
+    cat.set_message("en-US", "hotreload.fallback", "Schema changed on gen {gen}; safe UI reset with {sessions} live sessions preserved")
+    cat.set_plural_messages(
+        "en-US",
+        "tabs.count",
+        Some("No open tabs"),
+        Some("{count} tab"),
+        "{count} tabs",
+    )
+
+    // Simplified Chinese (zh-CN)
+    cat.set_message("zh-CN", "app.title", "Kova 终端")
+    cat.set_message("zh-CN", "menu.shell", "终端(&S)")
+    cat.set_message("zh-CN", "menu.view", "视图(&V)")
+    cat.set_message("zh-CN", "menu.help", "帮助(&H)")
+    cat.set_message("zh-CN", "menu.new_tab", "新建标签页")
+    cat.set_message("zh-CN", "menu.close_tab", "关闭标签页")
+    cat.set_message("zh-CN", "menu.split_vertical", "垂直分屏")
+    cat.set_message("zh-CN", "menu.split_horizontal", "水平分屏")
+    cat.set_message("zh-CN", "menu.export_session", "导出会话记录...")
+    cat.set_message("zh-CN", "menu.toggle_inspector", "DataLens 与 OBS 监控面板")
+    cat.set_message("zh-CN", "menu.toggle_theme", "切换主题")
+    cat.set_message("zh-CN", "menu.toggle_locale", "切换语言 (中文 / English)")
+    cat.set_message("zh-CN", "menu.shortcuts", "快捷键一览")
+    cat.set_message("zh-CN", "inspector.datalens", "DataLens 结构化表格")
+    cat.set_message("zh-CN", "inspector.obs", "OBS 帧率与内存监控")
+    cat.set_message("zh-CN", "status.connected", "已连接至 {host} ({rtt}ms)")
+    cat.set_message("zh-CN", "status.local", "本地会话 #{id}")
+    cat.set_message("zh-CN", "hotreload.restored", "热重载第 {gen} 代状态已恢复（保留 {sessions} 个活跃会话）")
+    cat.set_message("zh-CN", "hotreload.fallback", "第 {gen} 代结构变更，已安全重置界面并保留 {sessions} 个活跃会话")
+    cat.set_plural_messages(
+        "zh-CN",
+        "tabs.count",
+        Some("无打开的标签页"),
+        None,
+        "{count} 个标签页",
+    )
+
+    return move cat
+}
+
+fn build_menu_spec(locale: LocaleRuntime, mut cat: MessageCatalog) -> MenuBarSpec {
+    let mut spec = MenuBarSpec.new()
+    // Top-level menus
+    let _ = spec.add_entry(MenuEntry.submenu(1, 0, locale.t(mut cat, "menu.shell")))
+    let _ = spec.add_entry(MenuEntry.submenu(2, 0, locale.t(mut cat, "menu.view")))
+    let _ = spec.add_entry(MenuEntry.submenu(3, 0, locale.t(mut cat, "menu.help")))
+
+    // Shell menu items
+    let _ = spec.add_entry(
+        MenuEntry.action(11, 1, locale.t(mut cat, "menu.new_tab"), ACTION_NEW_TAB, "tab.new")
+            .with_shortcut("T", KEY_MOD_CMD),
+    )
+    let _ = spec.add_entry(
+        MenuEntry.action(12, 1, locale.t(mut cat, "menu.close_tab"), ACTION_CLOSE_TAB, "tab.close")
+            .with_shortcut("W", KEY_MOD_CMD),
+    )
+    let _ = spec.add_entry(MenuEntry.separator(13, 1))
+    let _ = spec.add_entry(
+        MenuEntry.action(
+            14,
+            1,
+            locale.t(mut cat, "menu.split_vertical"),
+            ACTION_SPLIT_VERTICAL,
+            "pane.split_vertical",
+        ).with_shortcut("D", KEY_MOD_CMD),
+    )
+    let _ = spec.add_entry(
+        MenuEntry.action(
+            15,
+            1,
+            locale.t(mut cat, "menu.split_horizontal"),
+            ACTION_SPLIT_HORIZONTAL,
+            "pane.split_horizontal",
+        ).with_shortcut("D", KEY_MOD_CMD | KEY_MOD_SHIFT),
+    )
+    let _ = spec.add_entry(MenuEntry.separator(16, 1))
+    let _ = spec.add_entry(
+        MenuEntry.action(
+            17,
+            1,
+            locale.t(mut cat, "menu.export_session"),
+            ACTION_EXPORT_SESSION,
+            "session.export",
+        ),
+    )
+
+    // View menu items
+    let _ = spec.add_entry(
+        MenuEntry.checkbox(
+            21,
+            2,
+            locale.t(mut cat, "menu.toggle_inspector"),
+            ACTION_TOGGLE_INSPECTOR,
+            "inspector.toggle",
+            false,
+        ).with_shortcut("I", KEY_MOD_CMD | KEY_MOD_SHIFT),
+    )
+    let _ = spec.add_entry(
+        MenuEntry.action(22, 2, locale.t(mut cat, "menu.toggle_theme"), ACTION_TOGGLE_THEME, "theme.toggle"),
+    )
+    let _ = spec.add_entry(
+        MenuEntry.action(23, 2, locale.t(mut cat, "menu.toggle_locale"), ACTION_TOGGLE_LOCALE, "locale.toggle"),
+    )
+
+    // Help menu items
+    let _ = spec.add_entry(
+        MenuEntry.action(31, 3, locale.t(mut cat, "menu.shortcuts"), ACTION_OPEN_SHORTCUTS, "help.shortcuts"),
+    )
+    return move spec
+}
+
+fn build_default_split_pane(divider_px: f32) -> KitSplitPane {
+    // Root horizontal split: Main terminal workspace (72%) + collapsible DataLens/OBS Inspector (28%)
+    let mut split = KitSplitPane.new(GROUP_ROOT_SHELL, SplitAxis.Horizontal, divider_px)
+    let _ = split.add_group(GROUP_TERMINAL_PANES, SplitAxis.Vertical, divider_px)
+    let _ = split.add_nested_pane(
+        GROUP_ROOT_SHELL,
+        PANE_TERMINAL_CLUSTER,
+        GROUP_TERMINAL_PANES,
+        DEFAULT_MAIN_SPLIT_RATIO,
+        320.0,
+        false,
+    )
+    let _ = split.add_pane(
+        GROUP_ROOT_SHELL,
+        PANE_INSPECTOR_DRAWER,
+        DEFAULT_INSPECTOR_SPLIT_RATIO,
+        180.0,
+        true,
+    )
+    // Default single terminal pane inside the cluster; secondary pane expands when split
+    let _ = split.add_pane(GROUP_TERMINAL_PANES, PANE_TERM_PRIMARY, 0.5, 160.0, false)
+    let _ = split.add_pane(GROUP_TERMINAL_PANES, PANE_TERM_SECONDARY, 0.5, 160.0, true)
+    let _ = split.collapse_pane(PANE_TERM_SECONDARY)
+    let _ = split.collapse_pane(PANE_INSPECTOR_DRAWER)
+    return move split
+}
+
+@io
+fn create_obs_grid_and_store() -> Result[(KitDataGridV2, DataWindowStore), DataDenseError] {
+    let mut cols = Vec[DataGridColumnSpec].new()
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 1, name: "frame" },
+        title: "Frame",
+        width_px: 76.0,
+        pin: ColumnPin.Left,
+        editable: false,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 2, name: "frame_us" },
+        title: "Frame(us)",
+        width_px: 96.0,
+        pin: ColumnPin.None,
+        editable: false,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 3, name: "p99_us" },
+        title: "P99(us)",
+        width_px: 96.0,
+        pin: ColumnPin.None,
+        editable: false,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 4, name: "arena_rss_kb" },
+        title: "Arena RSS(KB)",
+        width_px: 120.0,
+        pin: ColumnPin.None,
+        editable: false,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 5, name: "dirty_rows" },
+        title: "Dirty Rows",
+        width_px: 90.0,
+        pin: ColumnPin.None,
+        editable: false,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 6, name: "atlas_pct" },
+        title: "Atlas(%)",
+        width_px: 84.0,
+        pin: ColumnPin.None,
+        editable: false,
+        sortable: true,
+    })
+    cols.push(DataGridColumnSpec {
+        key: ColumnKey { id: 7, name: "status" },
+        title: "Status",
+        width_px: 88.0,
+        pin: ColumnPin.Right,
+        editable: false,
+        sortable: true,
+    })
+
+    let cfg = KitDataGridV2Config {
+        root_node_id: NODE_OBS_GRID,
+        initial_row_count: 0,
+        header_height_px: 28.0,
+        resize_handle_width_px: 5.0,
+        vlist_slot_cap: 32,
+        viewport: GridViewport2D {
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            viewport_w: 640.0,
+            viewport_h: 220.0,
+            row_height_px: 22.0,
+            overscan_rows: 2,
+            overscan_cols: 1,
+        },
+    }
+    let grid = KitDataGridV2.create(move cols, cfg)?
+    let mut store = DataWindowStore.create(DataBudgetConfig {
+        max_cached_rows: 256,
+        max_cached_bytes: 524288,
+        page_size: 64,
+        max_copy_bytes: 131072,
+    })?
+    let _ = store.begin_snapshot_load(Some(0))
+    return Ok((grid, store))
+}
+
+@io
+fn create_datalens_grid_and_store(headers: []String) -> Result[(KitDataGridV2, DataWindowStore), DataDenseError] {
+    let mut cols = Vec[DataGridColumnSpec].new()
+    if headers.len() == 0 {
+        cols.push(DataGridColumnSpec {
+            key: ColumnKey { id: 1, name: "key" },
+            title: "Key",
+            width_px: 140.0,
+            pin: ColumnPin.Left,
+            editable: false,
+            sortable: true,
+        })
+        cols.push(DataGridColumnSpec {
+            key: ColumnKey { id: 2, name: "value" },
+            title: "Value",
+            width_px: 240.0,
+            pin: ColumnPin.None,
+            editable: false,
+            sortable: true,
+        })
+    } else {
+        let mut i: i64 = 0
+        while i < headers.len() {
+            let h = headers[i]
+            let pin = if i == 0 { ColumnPin.Left } else { ColumnPin.None }
+            let w: f32 = if i == 0 { 132.0 } else { 156.0 }
+            cols.push(DataGridColumnSpec {
+                key: ColumnKey { id: builtin.lossy_to[u64](i + 1), name: h },
+                title: h,
+                width_px: w,
+                pin: pin,
+                editable: false,
+                sortable: true,
+            })
+            i += 1
+        }
+    }
+
+    let cfg = KitDataGridV2Config {
+        root_node_id: NODE_DATALENS_GRID,
+        initial_row_count: 0,
+        header_height_px: 28.0,
+        resize_handle_width_px: 5.0,
+        vlist_slot_cap: 48,
+        viewport: GridViewport2D {
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            viewport_w: 640.0,
+            viewport_h: 240.0,
+            row_height_px: 22.0,
+            overscan_rows: 2,
+            overscan_cols: 1,
+        },
+    }
+    let grid = KitDataGridV2.create(move cols, cfg)?
+    let mut store = DataWindowStore.create(DataBudgetConfig {
+        max_cached_rows: 512,
+        max_cached_bytes: 1048576,
+        page_size: 64,
+        max_copy_bytes: 262144,
+    })?
+    let _ = store.begin_snapshot_load(Some(0))
+    return Ok((grid, store))
+}
+
+fn headless_file_dialog_dispatcher(_call: FileDialogWireCall) -> FileDialogWireResponse {
+    return FileDialogWireResponse.unavailable()
+}
+
+// =============================================================================
+// TerminalWorkbench: Full Desktop Shell Controller
+// =============================================================================
+
+pub struct TerminalWorkbench {
+    pub rt: StateRuntime,
+    pub app: TerminalAppState,
+    pub keymap: TerminalKeymap,
+    pub locale: LocaleRuntime,
+    pub catalog: MessageCatalog,
+    pub split_pane: KitSplitPane,
+    pub notifications: KitNotificationCenter,
+    pub error_boundary: KitErrorBoundary,
+    pub palette: CommandPaletteState,
+    pub palette_entries: Vec[PaletteCommandEntry],
+    pub menu_bar: KitMenuBar,
+    pub menu_router: CommandRouter,
+    pub window_manager: DesktopWindowManager,
+    pub main_window_id: WindowId,
+    pub tray: DesktopTrayBridge,
+    pub file_dialog: DesktopFileDialogBridge,
+    pub portals: OverlayPortalStack,
+
+    // DataLens structured table & live OBS metrics grids
+    pub datalens_grid: KitDataGridV2,
+    pub datalens_store: DataWindowStore,
+    pub datalens_row_count: i64 = 0,
+    pub obs_grid: KitDataGridV2,
+    pub obs_store: DataWindowStore,
+    pub obs_recorder: UiObsRecorder,
+    pub obs_row_count: i64 = 0,
+    pub last_obs_p99_us: u64 = 0,
+    pub last_obs_arena_rss_kb: u64 = 0,
+    pub last_exported_path: String = "",
+}
+
+impl TerminalWorkbench {
+    @io
+    pub fn create(
+        initial_theme: ThemeMode,
+        initial_density: DensityMode,
+        initial_locale: String,
+        platform_style: ShortcutPlatformStyle,
+    ) -> Result[TerminalWorkbench, String] {
+        let mut rt = StateRuntime.new()
+        let mut app = TerminalAppState.new(mut rt, initial_theme, initial_density) catch {
+            return Err("failed to initialize TerminalAppState")
+        }
+        let locale = LocaleRuntime.new(mut rt, initial_locale)
+        let mut catalog = build_terminal_message_catalog()
+        let app_title = locale.t(mut catalog, "app.title")
+
+        let win_app_id = app.create_window(mut rt, "main", app_title, DEFAULT_WINDOW_W, DEFAULT_WINDOW_H) catch {
+            return Err("failed to create app window")
+        }
+        let _ = app.open_tab(mut rt, win_app_id, "shell-1", "~", 0) catch {
+            return Err("failed to open initial terminal tab")
+        }
+
+        let keymap = TerminalKeymap.new(OVERLAY_SHORTCUTS, NODE_SHORTCUTS, platform_style)
+        let split_pane = build_default_split_pane(app.palette.split_divider_px)
+        let notifications = KitNotificationCenter.new(mut rt, OVERLAY_NOTIFICATIONS, NODE_NOTIFICATIONS)
+        let error_boundary = KitErrorBoundary.new(mut rt, BOUNDARY_TERMINAL_SURFACE, NODE_ERROR_BOUNDARY, 3)
+
+        let palette = CommandPaletteState.create()
+        let mut palette_entries = Vec[PaletteCommandEntry].new()
+        palette_entries.push(PaletteCommandEntry {
+            registration: 1, id: "tab.new", label: "New Terminal Tab", shortcut: "cmd+t", scope: 0, status: CommandStatus {},
+        })
+        palette_entries.push(PaletteCommandEntry {
+            registration: 2, id: "tab.close", label: "Close Terminal Tab", shortcut: "cmd+w", scope: 0, status: CommandStatus {},
+        })
+        palette_entries.push(PaletteCommandEntry {
+            registration: 3, id: "pane.split_vertical", label: "Split Pane Vertically", shortcut: "cmd+d", scope: 0, status: CommandStatus {},
+        })
+        palette_entries.push(PaletteCommandEntry {
+            registration: 4, id: "pane.split_horizontal", label: "Split Pane Horizontally", shortcut: "cmd+shift+d", scope: 0, status: CommandStatus {},
+        })
+        palette_entries.push(PaletteCommandEntry {
+            registration: 5, id: "inspector.toggle", label: "Toggle DataLens & OBS Inspector", shortcut: "cmd+shift+i", scope: 0, status: CommandStatus {},
+        })
+        palette_entries.push(PaletteCommandEntry {
+            registration: 6, id: "theme.toggle", label: "Switch Theme (Ink / Paper / Contrast)", shortcut: "", scope: 0, status: CommandStatus {},
+        })
+        palette_entries.push(PaletteCommandEntry {
+            registration: 7, id: "locale.toggle", label: "Switch Locale (en-US / zh-CN)", shortcut: "", scope: 0, status: CommandStatus {},
+        })
+        palette_entries.push(PaletteCommandEntry {
+            registration: 8,
+            id: "session.export",
+            label: "Export Session Output...",
+            shortcut: "",
+            scope: 0,
+            status: CommandStatus {
+                enabled: true,
+                policy: CommandPolicy.Confirm,
+                confirmation_prompt: "Export visible session transcript?",
+            },
+        })
+
+        let menu_mode = match platform_style {
+            .MacOs => MenuPlatformMode.NativeMacOs,
+            .Standard => MenuPlatformMode.SelfDrawn,
+        }
+        let menu_spec = build_menu_spec(locale, mut catalog)
+        let mut menu_router = CommandRouter.new()
+        let _ = menu_spec.sync_command_router(mut menu_router)
+        let menu_bar = KitMenuBar.new(menu_mode, move menu_spec, NODE_MENU_BAR, DEFAULT_WINDOW_W, DEFAULT_WINDOW_H)
+
+        let mut wm = DesktopWindowManager.with_primary_display(1920.0, 1080.0, 2.0)
+        let chrome = FramelessChromeSpec.standard_frameless(app.palette.tab_bar_height_px, 6.0)
+        let main_bounds = WindowBounds {
+            x: 80.0,
+            y: 60.0,
+            w: DEFAULT_WINDOW_W,
+            h: DEFAULT_WINDOW_H,
+            maximized: false,
+        }
+        let main_win = wm.open_frameless("terminal.main", app_title, main_bounds, true, chrome) catch {
+            return Err("failed to open main desktop window")
+        }
+        let _ = wm.add_drag_region(main_win, DragRegion {
+            x: 0.0,
+            y: 0.0,
+            w: DEFAULT_WINDOW_W,
+            h: app.palette.tab_bar_height_px,
+        })
+        let _ = wm.add_interactive_exclude(main_win, DragRegion {
+            x: 72.0,
+            y: 0.0,
+            w: 480.0,
+            h: app.palette.tab_bar_height_px,
+        })
+
+        let tray_cfg = TrayBridgeConfig {
+            main_window: main_win,
+            close_to_tray_enabled: true,
+            restore_on_single_click: true,
+            restore_on_double_click: true,
+            toggle_window_on_icon_click: false,
+            show_hide_item_id: DEFAULT_TRAY_SHOW_HIDE_ID,
+            close_to_tray_item_id: DEFAULT_TRAY_CLOSE_TO_TRAY_ID,
+            quit_item_id: DEFAULT_TRAY_QUIT_ID,
+            show_window_label: "Show Kova Terminal",
+            hide_window_label: "Hide Kova Terminal",
+        }
+        let tray_icon = TrayIconSpec {
+            icon_id: "kova-terminal-monochrome",
+            tooltip: app_title,
+            template_icon: true,
+            badge_text: "",
+        }
+        let mut tray = DesktopTrayBridge.new(mut rt, tray_cfg, tray_icon, true) catch {
+            return Err("failed to initialize DesktopTrayBridge")
+        }
+        let default_menu = tray.build_default_menu()
+        let _ = tray.set_menu(mut rt, move default_menu)
+
+        let empty_headers: [0]String = []
+        let (dl_grid, dl_store) = create_datalens_grid_and_store(empty_headers) catch {
+            return Err("failed to initialize DataLens KitDataGridV2")
+        }
+        let (obs_grid, obs_store) = create_obs_grid_and_store() catch {
+            return Err("failed to initialize OBS KitDataGridV2")
+        }
+        let mut obs_recorder = UiObsRecorder.new(256, true)
+        obs_recorder.set_origin(1000, 1700000000000000000)
+
+        return Ok(TerminalWorkbench {
+            rt: rt,
+            app: app,
+            keymap: keymap,
+            locale: locale,
+            catalog: catalog,
+            split_pane: split_pane,
+            notifications: notifications,
+            error_boundary: error_boundary,
+            palette: palette,
+            palette_entries: move palette_entries,
+            menu_bar: menu_bar,
+            menu_router: menu_router,
+            window_manager: wm,
+            main_window_id: main_win,
+            tray: tray,
+            file_dialog: DesktopFileDialogBridge.headless(),
+            portals: OverlayPortalStack.new(),
+            datalens_grid: dl_grid,
+            datalens_store: dl_store,
+            obs_grid: obs_grid,
+            obs_store: obs_store,
+            obs_recorder: obs_recorder,
+        })
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.datalens_grid.destroy()
+        self.obs_grid.destroy()
+        self.palette.destroy()
+        self.obs_recorder.destroy()
+        let _ = self.tray.dispose(mut self.rt)
+        let _ = self.notifications.dispose(mut self.rt)
+        let _ = self.error_boundary.dispose(mut self.rt)
+        let _ = self.locale.dispose(mut self.rt)
+        let _ = self.app.dispose(mut self.rt)
+    }
+
+    // -------------------------------------------------------------------------
+    // Theme, Locale & Aesthetic Token Helpers
+    // -------------------------------------------------------------------------
+
+    pub fn active_palette(self) -> TerminalPalette {
+        return self.app.palette
+    }
+
+    pub fn active_kit_theme(self) -> KitThemeTokens {
+        return self.app.palette.to_kit_theme()
+    }
+
+    pub fn set_theme_mode(mut self, mode: ThemeMode) -> Result[bool, StateError] {
+        return self.app.set_theme_mode(mut self.rt, mode)
+    }
+
+    pub fn set_theme_by_name(mut self, theme_name: String) -> Result[bool, StateError] {
+        return self.app.set_theme_by_name(mut self.rt, theme_name)
+    }
+
+    pub fn cycle_theme(mut self) -> Result[bool, StateError] {
+        let next = match self.app.theme.mode() {
+            .Dark => ThemeMode.Light,
+            .Light => ThemeMode.HighContrast,
+            .HighContrast => ThemeMode.Dark,
+        }
+        return self.set_theme_mode(next)
+    }
+
+    pub fn set_locale(mut self, next_locale: String) -> Result[bool, StateError] {
+        let changed = self.locale.set_locale(mut self.rt, next_locale)?
+        if !changed {
+            return Ok(false)
+        }
+        let next_spec = build_menu_spec(self.locale, mut self.catalog)
+        self.menu_bar.spec = move next_spec
+        let _ = self.menu_bar.spec.sync_command_router(mut self.menu_router)
+        let title = self.locale.t(mut self.catalog, "app.title")
+        let _ = self.tray.set_tooltip(mut self.rt, title)
+        return Ok(true)
+    }
+
+    pub fn toggle_locale(mut self) -> Result[bool, StateError] {
+        let target = if self.locale.locale() == "zh-CN" { "en-US" } else { "zh-CN" }
+        return self.set_locale(target)
+    }
+
+    pub fn t(mut self, key: String) -> String {
+        return self.locale.t(mut self.catalog, key)
+    }
+
+    pub fn t_tabs_count(mut self) -> String {
+        let empty: [0]MessageParam = []
+        return self.locale.t_plural(mut self.catalog, "tabs.count", self.app.tabs.len(), empty)
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab, Split, Inspector Drawer & Notification Actions
+    // -------------------------------------------------------------------------
+
+    pub fn open_new_tab(mut self, title: String, cwd: String) -> Result[(u64, u64, u64), StateError] {
+        return self.app.open_tab(mut self.rt, self.app.active_window_id, title, cwd, 0)
+    }
+
+    pub fn split_pane(mut self, axis: SplitAxis, title: String) -> Result[(u64, u64), StateError] {
+        let _ = axis
+        let res = self.app.split_active_tab(mut self.rt, title, "~", 0)?
+        let _ = self.split_pane.expand_pane(PANE_TERM_SECONDARY)
+        return Ok(res)
+    }
+
+    pub fn set_inspector_open(mut self, open: bool, tab_name: String) -> Result[void, StateError] {
+        self.app.set_inspector_drawer(mut self.rt, open, tab_name)?
+        if open {
+            let _ = self.split_pane.expand_pane(PANE_INSPECTOR_DRAWER)
+        } else {
+            let _ = self.split_pane.collapse_pane(PANE_INSPECTOR_DRAWER)
+        }
+        return Ok(void)
+    }
+
+    pub fn toggle_inspector(mut self) -> Result[bool, StateError] {
+        let next = !self.app.inspector.open
+        self.set_inspector_open(next, self.app.inspector.active_tab)?
+        return Ok(next)
+    }
+
+    pub fn compute_workspace_layout(self, width: f32, height: f32) -> SplitLayoutResult {
+        let top = self.app.palette.tab_bar_height_px
+        let bottom = self.app.palette.status_bar_height_px
+        let body_h: f32 = if height > top + bottom { height - top - bottom } else { 120.0 }
+        return self.split_pane.compute_layout(0.0, top, width, body_h)
+    }
+
+    pub fn push_notification(
+        mut self,
+        level: NotificationLevel,
+        title: String,
+        body: String,
+        source: String,
+        timestamp_ms: u64,
+    ) -> Result[u64, StateError] {
+        let nid = self.notifications.push(mut self.rt, level, title, body, source, timestamp_ms)?
+        let unread = self.notifications.unread_count()
+        let _ = self.tray.set_badge_count(mut self.rt, unread)
+        return Ok(nid)
+    }
+
+    pub fn mark_all_notifications_read(mut self) -> Result[u64, StateError] {
+        let n = self.notifications.mark_all_read(mut self.rt)?
+        let _ = self.tray.set_badge_count(mut self.rt, 0)
+        return Ok(n)
+    }
+
+    pub fn active_ssh_badge(self) -> SshHostBadge {
+        return self.app.active_ssh_badge()
+    }
+
+    pub fn search_palette(self, query: String, for_agent: bool) -> Vec[PaletteCommandEntry] {
+        let mut out = Vec[PaletteCommandEntry].new()
+        let entries = self.palette_entries.as_slice()
+        let mut i: i64 = 0
+        while i < entries.len() {
+            let e = entries[i]
+            i += 1
+            if !e.status.enabled { continue }
+            if for_agent {
+                let visible = match e.status.policy {
+                    .Allow => true,
+                    .Confirm => true,
+                    _ => false,
+                }
+                if !visible { continue }
+            }
+            if contains_case_folded(e.label, query) || contains_case_folded(e.id, query) {
+                out.push(e)
+            }
+        }
+        return move out
+    }
+
+    pub fn request_export_session_with_dispatcher(
+        mut self,
+        default_dir: String,
+        default_name: String,
+        dispatch: fn(FileDialogWireCall) -> FileDialogWireResponse,
+    ) -> FileDialogResult {
+        let mut req = FileDialogRequest.new(FileDialogMode.SaveFile, self.t("menu.export_session"))
+        req.default_dir = default_dir
+        req.default_name = default_name
+        let mut exts = Vec[String].new()
+        exts.push("txt")
+        exts.push("log")
+        exts.push("jsonl")
+        req.filters.push(FileFilter.new("Terminal Transcript", move exts))
+        let res = self.file_dialog.show_with_dispatcher(move req, dispatch)
+        match res {
+            .Accepted(paths) => {
+                if paths.len() > 0 {
+                    self.last_exported_path = paths.index_get(0)
+                }
+                return FileDialogResult.Accepted(move paths)
+            },
+            .Cancelled => { return FileDialogResult.Cancelled },
+            .Error(e) => { return FileDialogResult.Error(e) },
+        }
+    }
+
+    pub fn request_export_session(mut self, default_dir: String, default_name: String) -> FileDialogResult {
+        return self.request_export_session_with_dispatcher(
+            default_dir,
+            default_name,
+            headless_file_dialog_dispatcher,
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Keymap & Command Execution
+    // -------------------------------------------------------------------------
+
+    pub fn handle_key(
+        mut self,
+        key_code: u32,
+        mods: u8,
+        now_ms: u64,
+    ) -> KeyDispatchOutcome {
+        let overlay_open = self.palette.palette_open() ||
+            self.notifications.is_open() ||
+            self.keymap.cheat_sheet.is_open()
+        let outcome = self.keymap.dispatch_key(
+            key_code,
+            mods,
+            now_ms,
+            self.app.active_session_id,
+            overlay_open,
+        )
+        match outcome {
+            KeyDispatchOutcome.WorkbenchCommand { command_id: cmd_id, action: act } => {
+                let _ = cmd_id
+                let _ = self.execute_action(act)
+            },
+            _ => {},
+        }
+        return outcome
+    }
+
+    pub fn execute_action(mut self, action: TerminalKeyAction) -> bool {
+        return match action {
+            .NewTab => {
+                let title = "shell-" + fmt_i64(self.app.tabs.len() + 1)
+                let _ = self.open_new_tab(title, "~") catch { return false }
+                true
+            },
+            .CloseTab => {
+                let _ = self.app.close_tab(mut self.rt, self.app.active_tab_id) catch { return false }
+                true
+            },
+            .SplitVertical => {
+                let _ = self.split_pane(SplitAxis.Vertical, "pane-v") catch { return false }
+                true
+            },
+            .SplitHorizontal => {
+                let _ = self.split_pane(SplitAxis.Horizontal, "pane-h") catch { return false }
+                true
+            },
+            .OpenCommandPalette => {
+                self.palette.open_palette()
+                true
+            },
+            .ToggleSearch => {
+                let next = !self.app.search.open
+                let _ = self.app.set_search_open(mut self.rt, next) catch { return false }
+                true
+            },
+            .ToggleInspector => {
+                let _ = self.toggle_inspector() catch { return false }
+                true
+            },
+            .ToggleNotifications => {
+                if self.notifications.is_open() {
+                    let _ = self.notifications.close_popover(mut self.portals)
+                } else {
+                    let anchor = OverlayRect(1240.0, 4.0, 96.0, 26.0)
+                    let _ = self.notifications.open_popover(mut self.portals, anchor, DEFAULT_WINDOW_W, DEFAULT_WINDOW_H, None)
+                }
+                true
+            },
+            .ToggleTheme => {
+                let _ = self.cycle_theme() catch { return false }
+                true
+            },
+            .ToggleLocale => {
+                let _ = self.toggle_locale() catch { return false }
+                true
+            },
+            .OpenShortcutCheatSheet => {
+                if self.keymap.cheat_sheet.is_open() {
+                    let _ = self.keymap.cheat_sheet.close(mut self.portals)
+                } else {
+                    let _ = self.keymap.cheat_sheet.open(mut self.portals, DEFAULT_WINDOW_W, DEFAULT_WINDOW_H, None)
+                }
+                true
+            },
+            .DismissOverlay => {
+                if self.palette.palette_open() {
+                    self.palette.close_palette()
+                }
+                if self.notifications.is_open() {
+                    let _ = self.notifications.close_popover(mut self.portals)
+                }
+                if self.keymap.cheat_sheet.is_open() {
+                    let _ = self.keymap.cheat_sheet.close(mut self.portals)
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // DataLens Table Binding -> `KitDataGridV2`
+    // -------------------------------------------------------------------------
+
+    @io
+    pub fn reset_datalens_schema(mut self, headers: []String) -> Result[void, DataDenseError] {
+        self.datalens_grid.destroy()
+        let (next_grid, next_store) = create_datalens_grid_and_store(headers)?
+        self.datalens_grid = next_grid
+        self.datalens_store = next_store
+        self.datalens_row_count = 0
+        return Ok(void)
+    }
+
+    @io
+    pub fn push_datalens_row(mut self, move cells: Vec[String]) -> Result[i64, DataDenseError] {
+        let idx = self.datalens_row_count
+        let gen = self.datalens_store.snapshot_gen
+        let _ = self.datalens_store.apply_snapshot_row(
+            gen,
+            idx,
+            RowKey { value: builtin.lossy_to[u64](idx + 1) },
+            move cells,
+            Some(idx + 1),
+        )?
+        self.datalens_row_count = idx + 1
+        self.datalens_grid.set_total_logical_rows(self.datalens_row_count)
+        return Ok(idx)
+    }
+
+    pub fn refresh_datalens_view(mut self) -> i64 {
+        let mut candidates = Vec[i64].with_capacity(self.datalens_row_count)
+        let mut i: i64 = 0
+        while i < self.datalens_row_count {
+            candidates.push(i)
+            i += 1
+        }
+        return self.datalens_grid.refresh_view_projection(mut self.datalens_store, candidates.as_slice())
+    }
+
+    pub fn export_datalens_csv(mut self, max_bytes: i64) -> Result[String, DataDenseError] {
+        return self.datalens_grid.export_selection_csv(mut self.datalens_store, max_bytes)
+    }
+
+    // -------------------------------------------------------------------------
+    // Live OBS Frame / Arena Metrics Binding -> `KitDataGridV2` + `UiObsRecorder`
+    // -------------------------------------------------------------------------
+
+    @io
+    pub fn record_obs_frame_sample(mut self, sample: ObsFrameSample) -> Result[i64, DataDenseError] {
+        let now_ticks: u64 = 1000 + sample.frame_seq * 16666667
+        let elapsed_ns: u64 = sample.frame_time_us * 1000
+        let budget_ns: u64 = 16666667
+        self.obs_recorder.emit_frame_begin(now_ticks, sample.frame_seq, budget_ns)
+        self.obs_recorder.emit_frame_end(now_ticks + elapsed_ns, sample.frame_seq, elapsed_ns, budget_ns, 1)
+        self.obs_recorder.emit_arena_pressure(now_ticks + elapsed_ns, false, sample.arena_rss_kb * 1024, 1)
+
+        let idx = self.obs_row_count
+        let gen = self.obs_store.snapshot_gen
+        let mut cells = Vec[String].with_capacity(7)
+        cells.push("#" + fmt_u64(sample.frame_seq))
+        cells.push(fmt_u64(sample.frame_time_us))
+        cells.push(fmt_u64(sample.p99_frame_us))
+        cells.push(fmt_u64(sample.arena_rss_kb))
+        cells.push(fmt_u64(builtin.to[u64](sample.dirty_rows)))
+        cells.push(fmt_u64(builtin.to[u64](sample.glyph_atlas_pct)) + "%")
+        cells.push(if sample.jank { "JANK" } else { "OK" })
+
+        let _ = self.obs_store.apply_snapshot_row(
+            gen,
+            idx,
+            RowKey { value: sample.frame_seq },
+            move cells,
+            Some(idx + 1),
+        )?
+        self.obs_row_count = idx + 1
+        self.last_obs_p99_us = sample.p99_frame_us
+        self.last_obs_arena_rss_kb = sample.arena_rss_kb
+        self.obs_grid.set_total_logical_rows(self.obs_row_count)
+        return Ok(idx)
+    }
+
+    pub fn obs_summary(self) -> UiObsSummary {
+        return self.obs_recorder.summarize()
+    }
+
+    // -------------------------------------------------------------------------
+    // SceneGraph Mounting
+    // -------------------------------------------------------------------------
+
+    pub fn mount_to_scene(mut self, mut scene: SceneGraph) -> Result[i64, String] {
+        let theme = self.active_kit_theme()
+        if !scene.contains(NODE_WORKBENCH_ROOT) {
+            let mut root = SceneNode.new(NODE_WORKBENCH_ROOT, 0)
+            root.style = NodePaintStyle {
+                background_rgba: theme.canvas_rgba,
+                border_rgba: theme.border_rgba,
+                border_width: 0.0,
+            }
+            let _ = scene.insert_node(root)
+        }
+
+        let mut mounted_count: i64 = 1
+        let bar_mounts = self.menu_bar.mount_bar(mut scene, NODE_WORKBENCH_ROOT, theme)?
+        mounted_count += bar_mounts.len()
+
+        let split_mounts = self.split_pane.mount_to_scene(
+            mut scene,
+            NODE_WORKBENCH_ROOT,
+            NODE_SPLIT_ROOT,
+            theme,
+        )?
+        mounted_count += split_mounts.len()
+
+        if self.error_boundary.is_faulted() {
+            let err_mounts = self.error_boundary.mount_to_scene(mut scene, NODE_WORKBENCH_ROOT, theme)?
+            mounted_count += err_mounts.len()
+        }
+
+        if self.app.inspector.open {
+            if self.app.inspector.active_tab == "obs" {
+                let s: GridSceneMountSummary = self.obs_grid.mount_scene(mut scene, mut self.obs_store, theme)
+                mounted_count += s.mounted_header_nodes + s.mounted_cell_nodes
+            } else {
+                let s: GridSceneMountSummary = self.datalens_grid.mount_scene(mut scene, mut self.datalens_store, theme)
+                mounted_count += s.mounted_header_nodes + s.mounted_cell_nodes
+            }
+        }
+        return Ok(mounted_count)
+    }
+}

@@ -1,0 +1,656 @@
+//! Terminal v2 Fast Refresh, Hot Reload Vault & CDP Budget Barrier Bridge (`TERMINA-73`).
+//!
+//! Integrates:
+//! - `x.dev.fast_refresh.{FastRefreshPath, ArtifactContract, classify_refresh_path}`
+//! - `x.dev.hot_reload_state.{HotReloadVault, RestoreOutcome, VAULT_FORMAT, decode_vault}`
+//! - `x.terminal.app.dev_env.{TerminalRunEnv}`
+//!
+//! Guarantees that UI hot reloads (`Path0` theme token updates & `PathA` UI logic
+//! reloads) preserve window geometry, active tab index, split tree ratios, theme,
+//! locale, inspector drawer state, scroll offset, AND all live `kmux` / PTY
+//! session IDs, while `PathB` / `SchemaMismatch` falls back safely without
+//! corrupting UI state or dropping live sessions.
+
+package x.terminal.app.dev_bridge
+
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64, fmt_u64}
+import std.text.{byte_len, parse_i64, parse_u64, split_vec}
+import std.url.{percent_decode, percent_encode}
+import x.dev.fast_refresh.{
+    ArtifactContract, FastRefreshPath, classify_refresh_path, fast_refresh_path_name,
+}
+import x.dev.hot_reload_state.{
+    HotReloadVault, RestoreOutcome, VAULT_FORMAT, VaultError, VaultStats, decode_vault,
+}
+import x.terminal.app.dev_env.{TerminalRunEnv}
+import x.terminal.app.state.{THEME_NAME_KOVA_INK}
+import x.terminal.app.workbench.{
+    PANE_INSPECTOR_DRAWER, TerminalWorkbench,
+}
+import x.ui.kit.workspace_ux_v2.{NotificationLevel}
+import x.ui.platform_services.{WindowBounds}
+
+pub const TERMINAL_SNAPSHOT_VAULT_KEY: String = "terminal.workbench.state"
+pub const TERMINAL_SNAPSHOT_SCHEMA_HASH: u64 = 0x5452_4D56_3200_0001
+pub const DEFAULT_CDP_EVIDENCE_BUDGET_BYTES: u64 = 16777216 // 16 MiB
+
+// =============================================================================
+// Serializable Terminal Workbench Hot-Reload Snapshot
+// =============================================================================
+
+pub struct TerminalWorkbenchSnapshot {
+    pub active_tab_index: i64,
+    pub active_pane_id: u64,
+    pub split_ratios_json: String,
+    pub window_x_i64: i64,
+    pub window_y_i64: i64,
+    pub window_w_i64: i64,
+    pub window_h_i64: i64,
+    pub window_maximized: bool,
+    pub theme_name: String,
+    pub locale: String,
+    pub inspector_open: bool,
+    pub inspector_tab: String,
+    pub scroll_offset_lines: u32,
+    pub kmux_session_ids: Vec[u64],
+}
+
+fn format_u64_csv(ids: []u64) -> String {
+    if ids.len() == 0 {
+        return "-"
+    }
+    let mut b = Buf.new()
+    let mut i: i64 = 0
+    while i < ids.len() {
+        if i > 0 {
+            b.push_str(",")
+        }
+        b.push_str(fmt_u64(ids[i]))
+        i += 1
+    }
+    return b.into_string()
+}
+
+fn parse_u64_csv(raw: String) -> Option[Vec[u64]] {
+    let mut out = Vec[u64].new()
+    if raw == "-" || byte_len(raw) == 0 {
+        return Some(move out)
+    }
+    let parts = split_vec(raw, ",")
+    let mut i: i64 = 0
+    while i < parts.len() {
+        let v = parse_u64(parts.index_get(i)) ?? { return None }
+        out.push(v)
+        i += 1
+    }
+    return Some(move out)
+}
+
+/// Deterministic percent-escaped wire encoding for `TerminalWorkbenchSnapshot`.
+pub fn encode_workbench_snapshot(snap: TerminalWorkbenchSnapshot) -> String {
+    let mut b = Buf.new()
+    b.push_str("TWBS1|")
+    b.push_str(fmt_i64(snap.active_tab_index))
+    b.push_str("|")
+    b.push_str(fmt_u64(snap.active_pane_id))
+    b.push_str("|")
+    b.push_str(percent_encode(snap.split_ratios_json))
+    b.push_str("|")
+    b.push_str(fmt_i64(snap.window_x_i64))
+    b.push_str("|")
+    b.push_str(fmt_i64(snap.window_y_i64))
+    b.push_str("|")
+    b.push_str(fmt_i64(snap.window_w_i64))
+    b.push_str("|")
+    b.push_str(fmt_i64(snap.window_h_i64))
+    b.push_str("|")
+    b.push_str(if snap.window_maximized { "1" } else { "0" })
+    b.push_str("|")
+    b.push_str(percent_encode(snap.theme_name))
+    b.push_str("|")
+    b.push_str(percent_encode(snap.locale))
+    b.push_str("|")
+    b.push_str(if snap.inspector_open { "1" } else { "0" })
+    b.push_str("|")
+    b.push_str(percent_encode(snap.inspector_tab))
+    b.push_str("|")
+    b.push_str(fmt_u64(builtin.to[u64](snap.scroll_offset_lines)))
+    b.push_str("|")
+    b.push_str(format_u64_csv(snap.kmux_session_ids.as_slice()))
+    return b.into_string()
+}
+
+/// Decodes a `TWBS1` payload back into `TerminalWorkbenchSnapshot`.
+pub fn decode_workbench_snapshot(payload: String) -> Option[TerminalWorkbenchSnapshot] {
+    let fields = split_vec(payload, "|")
+    if fields.len() != 15 || fields.index_get(0) != "TWBS1" {
+        return None
+    }
+    let active_tab_index = parse_i64(fields.index_get(1)) ?? { return None }
+    let active_pane_id = parse_u64(fields.index_get(2)) ?? { return None }
+    let split_ratios_json = percent_decode(fields.index_get(3)) catch { return None }
+    let wx = parse_i64(fields.index_get(4)) ?? { return None }
+    let wy = parse_i64(fields.index_get(5)) ?? { return None }
+    let ww = parse_i64(fields.index_get(6)) ?? { return None }
+    let wh = parse_i64(fields.index_get(7)) ?? { return None }
+    let wmax = fields.index_get(8) == "1"
+    let theme_name = percent_decode(fields.index_get(9)) catch { return None }
+    let locale = percent_decode(fields.index_get(10)) catch { return None }
+    let insp_open = fields.index_get(11) == "1"
+    let insp_tab = percent_decode(fields.index_get(12)) catch { return None }
+    let scroll_u64 = parse_u64(fields.index_get(13)) ?? { return None }
+    let session_ids = parse_u64_csv(fields.index_get(14)) ?? { return None }
+
+    return Some(TerminalWorkbenchSnapshot {
+        active_tab_index: active_tab_index,
+        active_pane_id: active_pane_id,
+        split_ratios_json: split_ratios_json,
+        window_x_i64: wx,
+        window_y_i64: wy,
+        window_w_i64: ww,
+        window_h_i64: wh,
+        window_maximized: wmax,
+        theme_name: theme_name,
+        locale: locale,
+        inspector_open: insp_open,
+        inspector_tab: insp_tab,
+        scroll_offset_lines: builtin.lossy_to[u32](scroll_u64),
+        kmux_session_ids: move session_ids,
+    })
+}
+
+// =============================================================================
+// Hot Reload Outcome & CDP Observation Barrier Types
+// =============================================================================
+
+pub enum HotReloadDisposition {
+    Path0TokenInPlace,
+    PathARestoredFromVault,
+    PathBSchemaMismatchFallback,
+    VaultDecodeError,
+}
+
+impl HotReloadDisposition {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Path0TokenInPlace => 0,
+            .PathARestoredFromVault => 1,
+            .PathBSchemaMismatchFallback => 2,
+            .VaultDecodeError => 3,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: HotReloadDisposition) -> bool {
+        return self.code() == other.code()
+    }
+}
+
+pub struct HotReloadPrepared {
+    pub generation: u64,
+    pub path: FastRefreshPath,
+    pub schema_hash: u64,
+    pub vault_wire_klhp1: String,
+    pub live_session_count: i64,
+}
+
+pub struct HotReloadReport {
+    pub generation: u64,
+    pub path: FastRefreshPath,
+    pub disposition: HotReloadDisposition,
+    pub preserved_session_count: i64,
+    pub schema_mismatch_detected: bool,
+    pub old_schema_hash: u64,
+    pub new_schema_hash: u64,
+    pub diagnostic: String,
+}
+
+pub struct CdpBarrierCheckpoint {
+    pub stage: String,
+    pub worktree_id: String,
+    pub application_run_id: String,
+    pub code_epoch: u64,
+    pub state_revision: u64,
+    pub frame_id: u64,
+    pub target_id: String,
+    pub cdp_session_id: String,
+    pub envelope_json: String,
+}
+
+// =============================================================================
+// TerminalDevBridge: FastRefresh + HotReloadVault + CDP Barrier/Budget Hooks
+// =============================================================================
+
+pub struct TerminalDevBridge {
+    pub run_env: TerminalRunEnv,
+    pub vault: HotReloadVault,
+    pub active_contract: ArtifactContract,
+    pub generation: u64 = 1,
+    pub code_epoch: u64 = 1,
+    pub state_revision: u64 = 1,
+    pub frame_id: u64 = 1,
+    pub cdp_budget_max_bytes: u64 = DEFAULT_CDP_EVIDENCE_BUDGET_BYTES,
+    pub cdp_budget_used_bytes: u64 = 0,
+    pub barrier_checkpoints: Vec[CdpBarrierCheckpoint],
+    pub path0_count: u64 = 0,
+    pub path_a_count: u64 = 0,
+    pub path_b_count: u64 = 0,
+    pub schema_mismatch_fallbacks: u64 = 0,
+}
+
+impl TerminalDevBridge {
+    pub fn new(run_env: TerminalRunEnv, initial_contract: ArtifactContract) -> TerminalDevBridge {
+        return TerminalDevBridge {
+            run_env: run_env,
+            vault: HotReloadVault.new(),
+            active_contract: initial_contract,
+            barrier_checkpoints: Vec[CdpBarrierCheckpoint].new(),
+        }
+    }
+
+    @io
+    pub fn destroy(move self) -> void {
+        self.vault.destroy()
+    }
+
+    pub fn classify_change(self, next_contract: ArtifactContract) -> FastRefreshPath {
+        return classify_refresh_path(self.active_contract, next_contract)
+    }
+
+    pub fn capture_workbench_snapshot(self, wb: TerminalWorkbench) -> TerminalWorkbenchSnapshot {
+        let mut wx: f32 = 80.0
+        let mut wy: f32 = 60.0
+        let mut ww: f32 = 1360.0
+        let mut wh: f32 = 860.0
+        let mut wmax = false
+        if let Some(rec) = wb.window_manager.get(wb.main_window_id) {
+            wx = rec.bounds.x
+            wy = rec.bounds.y
+            ww = rec.bounds.w
+            wh = rec.bounds.h
+            wmax = rec.bounds.maximized
+        }
+        let session_ids = wb.app.collect_live_kmux_session_ids()
+        return TerminalWorkbenchSnapshot {
+            active_tab_index: wb.app.active_window_tab_index(),
+            active_pane_id: wb.app.active_pane_id,
+            split_ratios_json: wb.split_pane.serialize_ratios_json(),
+            window_x_i64: builtin.lossy_to[i64](wx),
+            window_y_i64: builtin.lossy_to[i64](wy),
+            window_w_i64: builtin.lossy_to[i64](ww),
+            window_h_i64: builtin.lossy_to[i64](wh),
+            window_maximized: wmax,
+            theme_name: wb.app.palette.name,
+            locale: wb.locale.locale(),
+            inspector_open: wb.app.inspector.open,
+            inspector_tab: wb.app.inspector.active_tab,
+            scroll_offset_lines: wb.app.active_scroll_offset(),
+            kmux_session_ids: move session_ids,
+        }
+    }
+
+    pub fn apply_workbench_snapshot(
+        self,
+        mut wb: TerminalWorkbench,
+        snap: TerminalWorkbenchSnapshot,
+    ) -> i64 {
+        // Restore theme & locale reactively
+        let _ = wb.set_theme_by_name(snap.theme_name)
+        let _ = wb.set_locale(snap.locale)
+
+        // Restore window bounds cleanly
+        let restored_bounds = WindowBounds {
+            x: builtin.lossy_to[f32](snap.window_x_i64),
+            y: builtin.lossy_to[f32](snap.window_y_i64),
+            w: builtin.lossy_to[f32](snap.window_w_i64),
+            h: builtin.lossy_to[f32](snap.window_h_i64),
+            maximized: snap.window_maximized,
+        }
+        let _ = wb.window_manager.set_bounds(wb.main_window_id, restored_bounds)
+        let _ = wb.app.set_window_geometry(
+            wb.app.active_window_id,
+            restored_bounds.x,
+            restored_bounds.y,
+            restored_bounds.w,
+            restored_bounds.h,
+            restored_bounds.maximized,
+        )
+
+        // Ensure all live kmux session IDs remain attached without recreating sessions!
+        let existing_ids = wb.app.collect_live_kmux_session_ids()
+        let mut preserved: i64 = 0
+        let mut si: i64 = 0
+        while si < snap.kmux_session_ids.len() {
+            let sid = snap.kmux_session_ids.index_get(si)
+            let mut found = false
+            let mut ei: i64 = 0
+            while ei < existing_ids.len() {
+                if existing_ids.index_get(ei) == sid {
+                    found = true
+                    break
+                }
+                ei += 1
+            }
+            if !found {
+                let title = "restored-" + fmt_u64(sid)
+                let _ = wb.app.open_tab(mut wb.rt, wb.app.active_window_id, title, "~", sid)
+            }
+            preserved += 1
+            si += 1
+        }
+
+        // Restore active tab, inspector drawer, split ratios & scroll offset
+        let _ = wb.app.select_tab_index(mut wb.rt, snap.active_tab_index)
+        let _ = wb.set_inspector_open(snap.inspector_open, snap.inspector_tab)
+        let _ = wb.split_pane.deserialize_ratios_json(snap.split_ratios_json)
+        let _ = wb.app.set_pane_scroll_offset(wb.app.active_pane_id, snap.scroll_offset_lines)
+        return preserved
+    }
+
+    /// Phase 1 (before UI unload): classify refresh path, serialize workbench
+    /// state into `HotReloadVault` (`KLHP1`), and return the encoded vault bytes.
+    pub fn prepare_hot_reload(
+        mut self,
+        next_contract: ArtifactContract,
+        schema_hash: u64,
+        wb: TerminalWorkbench,
+    ) -> HotReloadPrepared {
+        let path = classify_refresh_path(self.active_contract, next_contract)
+        let next_gen = self.generation + 1
+        let snap = self.capture_workbench_snapshot(wb)
+        let session_count = snap.kmux_session_ids.len()
+
+        let _ = self.vault.begin_reload(next_gen)
+        let encoded_snap = encode_workbench_snapshot(snap)
+        let _ = self.vault.preserve(TERMINAL_SNAPSHOT_VAULT_KEY, schema_hash, encoded_snap)
+        let wire = self.vault.encode_vault()
+
+        return HotReloadPrepared {
+            generation: next_gen,
+            path: path,
+            schema_hash: schema_hash,
+            vault_wire_klhp1: wire,
+            live_session_count: session_count,
+        }
+    }
+
+    /// Phase 2 (after replacement UI module loads): decode `KLHP1`, apply
+    /// `Path0` / `PathA` / `PathB` semantics, and guarantee live `kmux` sessions
+    /// are NEVER dropped even on `PathB` (`SchemaMismatch`) fallback.
+    @io
+    pub fn complete_hot_reload(
+        mut self,
+        wire_klhp1: String,
+        expected_schema_hash: u64,
+        next_contract: ArtifactContract,
+        mut wb: TerminalWorkbench,
+        timestamp_ms: u64,
+    ) -> HotReloadReport {
+        let path = classify_refresh_path(self.active_contract, next_contract)
+        let live_sessions_before = wb.app.collect_live_kmux_session_ids()
+        let preserved_count = live_sessions_before.len()
+
+        // Path0: Token / style-only edit (no code CGU or state layout change)
+        match path {
+            .Path0 => {
+                self.generation += 1
+                self.frame_id += 1
+                self.active_contract = next_contract
+                self.path0_count += 1
+                let _ = wb.obs_recorder.emit_fast_refresh(timestamp_ms * 1000000, self.generation, 400000, 1)
+                return HotReloadReport {
+                    generation: self.generation,
+                    path: FastRefreshPath.Path0,
+                    disposition: HotReloadDisposition.Path0TokenInPlace,
+                    preserved_session_count: preserved_count,
+                    schema_mismatch_detected: false,
+                    old_schema_hash: expected_schema_hash,
+                    new_schema_hash: expected_schema_hash,
+                    diagnostic: "path0 token refresh applied in place",
+                }
+            },
+            _ => {},
+        }
+
+        let mut decoded = decode_vault(wire_klhp1) catch {
+            return HotReloadReport {
+                generation: self.generation,
+                path: path,
+                disposition: HotReloadDisposition.VaultDecodeError,
+                preserved_session_count: preserved_count,
+                schema_mismatch_detected: false,
+                old_schema_hash: 0,
+                new_schema_hash: expected_schema_hash,
+                diagnostic: "failed to decode KLHP1 vault wire payload",
+            }
+        }
+
+        let restore_outcome = decoded.restore(TERMINAL_SNAPSHOT_VAULT_KEY, expected_schema_hash)
+        let decoded_gen = decoded.generation()
+        decoded.destroy()
+
+        return match restore_outcome {
+            .Restored(payload) => {
+                match path {
+                    .PathB => {
+                        // Even if vault slot hash matched, PathB contract drift forces safe UI fallback
+                        self.apply_safe_fallback_preserving_sessions(mut wb, timestamp_ms)
+                        self.generation = decoded_gen
+                        self.code_epoch += 1
+                        self.state_revision += 1
+                        self.active_contract = next_contract
+                        self.path_b_count += 1
+                        self.schema_mismatch_fallbacks += 1
+                        HotReloadReport {
+                            generation: self.generation,
+                            path: FastRefreshPath.PathB,
+                            disposition: HotReloadDisposition.PathBSchemaMismatchFallback,
+                            preserved_session_count: wb.app.collect_live_kmux_session_ids().len(),
+                            schema_mismatch_detected: true,
+                            old_schema_hash: expected_schema_hash,
+                            new_schema_hash: expected_schema_hash,
+                            diagnostic: "path_b contract drift triggered safe UI fallback; live sessions preserved",
+                        }
+                    },
+                    _ => {
+                        if let Some(snap) = decode_workbench_snapshot(payload) {
+                            let count = self.apply_workbench_snapshot(mut wb, snap)
+                            self.generation = decoded_gen
+                            self.code_epoch += 1
+                            self.state_revision += 1
+                            self.frame_id += 1
+                            self.active_contract = next_contract
+                            self.path_a_count += 1
+                            let _ = wb.obs_recorder.emit_fast_refresh(timestamp_ms * 1000000, self.generation, 1200000, 2)
+                            HotReloadReport {
+                                generation: self.generation,
+                                path: FastRefreshPath.PathA,
+                                disposition: HotReloadDisposition.PathARestoredFromVault,
+                                preserved_session_count: count,
+                                schema_mismatch_detected: false,
+                                old_schema_hash: expected_schema_hash,
+                                new_schema_hash: expected_schema_hash,
+                                diagnostic: "path_a snapshot restored from KLHP1 vault",
+                            }
+                        } else {
+                            self.apply_safe_fallback_preserving_sessions(mut wb, timestamp_ms)
+                            self.path_b_count += 1
+                            self.schema_mismatch_fallbacks += 1
+                            HotReloadReport {
+                                generation: decoded_gen,
+                                path: FastRefreshPath.PathB,
+                                disposition: HotReloadDisposition.PathBSchemaMismatchFallback,
+                                preserved_session_count: wb.app.collect_live_kmux_session_ids().len(),
+                                schema_mismatch_detected: true,
+                                old_schema_hash: expected_schema_hash,
+                                new_schema_hash: expected_schema_hash,
+                                diagnostic: "corrupt snapshot payload fell back safely without dropping sessions",
+                            }
+                        }
+                    },
+                }
+            },
+            .SchemaMismatch { old_hash, new_hash, claimed_generation } => {
+                let _ = claimed_generation
+                self.apply_safe_fallback_preserving_sessions(mut wb, timestamp_ms)
+                self.generation = decoded_gen
+                self.code_epoch += 1
+                self.state_revision += 1
+                self.frame_id += 1
+                self.active_contract = next_contract
+                self.path_b_count += 1
+                self.schema_mismatch_fallbacks += 1
+                HotReloadReport {
+                    generation: self.generation,
+                    path: FastRefreshPath.PathB,
+                    disposition: HotReloadDisposition.PathBSchemaMismatchFallback,
+                    preserved_session_count: wb.app.collect_live_kmux_session_ids().len(),
+                    schema_mismatch_detected: true,
+                    old_schema_hash: old_hash,
+                    new_schema_hash: new_hash,
+                    diagnostic: "KLHP1 SchemaMismatch detected; safe default UI restored while preserving live sessions",
+                }
+            },
+            .Missing => {
+                self.apply_safe_fallback_preserving_sessions(mut wb, timestamp_ms)
+                self.generation = decoded_gen
+                self.path_b_count += 1
+                HotReloadReport {
+                    generation: self.generation,
+                    path: FastRefreshPath.PathB,
+                    disposition: HotReloadDisposition.PathBSchemaMismatchFallback,
+                    preserved_session_count: wb.app.collect_live_kmux_session_ids().len(),
+                    schema_mismatch_detected: true,
+                    old_schema_hash: 0,
+                    new_schema_hash: expected_schema_hash,
+                    diagnostic: "KLHP1 vault key missing; safe UI fallback applied",
+                }
+            },
+        }
+    }
+
+    fn apply_safe_fallback_preserving_sessions(
+        self,
+        mut wb: TerminalWorkbench,
+        timestamp_ms: u64,
+    ) -> void {
+        // Reset visual layout & theme to clean deterministic defaults, NEVER closing live kmux sessions
+        let _ = wb.set_theme_by_name(THEME_NAME_KOVA_INK)
+        let _ = wb.set_inspector_open(false, "datalens")
+        let _ = wb.split_pane.reset_group_to_default(1)
+        let _ = wb.split_pane.collapse_pane(PANE_INSPECTOR_DRAWER)
+        let _ = wb.push_notification(
+            NotificationLevel.Warn,
+            "Hot Reload Fallback",
+            "Schema mismatch detected; UI layout reset safely while preserving live terminal sessions.",
+            "x.dev.hot_reload_state",
+            timestamp_ms,
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // CDP Debug & Observation Budget Barrier Hooks
+    // -------------------------------------------------------------------------
+
+    pub fn cdp_reserve_evidence_bytes(mut self, bytes: u64) -> bool {
+        if bytes > self.cdp_budget_max_bytes || self.cdp_budget_used_bytes + bytes > self.cdp_budget_max_bytes {
+            return false
+        }
+        self.cdp_budget_used_bytes += bytes
+        return true
+    }
+
+    pub fn cdp_reset_evidence_budget(mut self) -> void {
+        self.cdp_budget_used_bytes = 0
+    }
+
+    pub fn cdp_record_barrier_checkpoint(
+        mut self,
+        stage: String,
+        target_id: String,
+        cdp_session_id: String,
+    ) -> CdpBarrierCheckpoint {
+        self.frame_id += 1
+        let mut b = Buf.new()
+        b.push_str("{\"schema\":\"kova.ui.observation_envelope.v1\"")
+        b.push_str(",\"stage\":\"")
+        b.push_str(stage)
+        b.push_str("\",\"worktree_id\":\"")
+        b.push_str(self.run_env.namespace.worktree_id)
+        b.push_str("\",\"application_run_id\":\"")
+        b.push_str(self.run_env.namespace.application_run_id)
+        b.push_str("\",\"code_epoch\":")
+        b.push_str(fmt_u64(self.code_epoch))
+        b.push_str(",\"state_revision\":")
+        b.push_str(fmt_u64(self.state_revision))
+        b.push_str(",\"frame_id\":")
+        b.push_str(fmt_u64(self.frame_id))
+        b.push_str(",\"target_id\":\"")
+        b.push_str(target_id)
+        b.push_str("\",\"cdp_session_id\":\"")
+        b.push_str(cdp_session_id)
+        b.push_str("\",\"kmux_socket\":\"")
+        b.push_str(self.run_env.kmux_socket)
+        b.push_str("\",\"kova_obs_socket\":\"")
+        b.push_str(self.run_env.kova_obs_socket)
+        b.push_str("\",\"vault_format\":\"")
+        b.push_str(VAULT_FORMAT)
+        b.push_str("\"}")
+        let env_json = b.into_string()
+
+        let cp = CdpBarrierCheckpoint {
+            stage: stage,
+            worktree_id: self.run_env.namespace.worktree_id,
+            application_run_id: self.run_env.namespace.application_run_id,
+            code_epoch: self.code_epoch,
+            state_revision: self.state_revision,
+            frame_id: self.frame_id,
+            target_id: target_id,
+            cdp_session_id: cdp_session_id,
+            envelope_json: env_json,
+        }
+        self.barrier_checkpoints.push(cp)
+        return cp
+    }
+
+    pub fn cdp_debug_snapshot_json(self, wb: TerminalWorkbench) -> String {
+        let mut b = Buf.new()
+        b.push_str("{\"app\":\"kova_terminal_v2\"")
+        b.push_str(",\"worktree_id\":\"")
+        b.push_str(self.run_env.namespace.worktree_id)
+        b.push_str("\",\"generation\":")
+        b.push_str(fmt_u64(self.generation))
+        b.push_str(",\"code_epoch\":")
+        b.push_str(fmt_u64(self.code_epoch))
+        b.push_str(",\"theme\":\"")
+        b.push_str(wb.app.palette.name)
+        b.push_str("\",\"locale\":\"")
+        b.push_str(wb.locale.locale())
+        b.push_str("\",\"tabs\":")
+        b.push_str(fmt_i64(wb.app.tabs.len()))
+        b.push_str(",\"panes\":")
+        b.push_str(fmt_i64(wb.app.panes.len()))
+        b.push_str(",\"active_session_id\":")
+        b.push_str(fmt_u64(wb.app.active_session_id))
+        b.push_str(",\"obs_p99_us\":")
+        b.push_str(fmt_u64(wb.last_obs_p99_us))
+        b.push_str(",\"obs_arena_rss_kb\":")
+        b.push_str(fmt_u64(wb.last_obs_arena_rss_kb))
+        b.push_str(",\"cdp_budget_used_bytes\":")
+        b.push_str(fmt_u64(self.cdp_budget_used_bytes))
+        b.push_str(",\"last_refresh_path\":\"")
+        b.push_str(fast_refresh_path_name(classify_refresh_path(self.active_contract, self.active_contract)))
+        b.push_str("\"}")
+        return b.into_string()
+    }
+
+    pub fn vault_stats(self) -> VaultStats {
+        return self.vault.stats()
+    }
+}
