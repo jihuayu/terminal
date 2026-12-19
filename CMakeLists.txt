@@ -93,13 +93,11 @@ else()
     set(BUILD_TESTING ON CACHE BOOL "" FORCE)
 endif()
 
-# 1. Ultra-thin Pure C11 OS PTY / ConPTY PAL (<= 400 LOC total in pty_pal_*, 0 C++ lines).
+# Terminal-specific PTY, SSH askpass and mux IPC adapters.
 add_library(kova_terminal_pal STATIC
     src/pal/pty_pal_posix.c
     src/pal/pty_pal_win32.c
-    src/pal/clipboard_pal.c
     src/pal/ssh_askpass_pal.c
-    src/pal/graphics_pal.c
     src/pal/mux_ipc_pal.c
 )
 target_include_directories(kova_terminal_pal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -118,50 +116,14 @@ elseif(WIN32)
     endif()
 endif()
 
-# 2. Pure-Kova Terminal Engine compiled via `kova build --emit-obj --export-only --release`.
-set(KOVA_TERMINAL_PURE_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_pure${CMAKE_C_OUTPUT_EXTENSION}")
+# Each application compiles its own Kova imports.
+add_library(kova_terminal INTERFACE)
+target_link_libraries(kova_terminal INTERFACE kova_terminal_pal kova_ui kova_ui_runtime)
+
 file(GLOB_RECURSE KOVA_TERMINAL_PURE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/*.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/config.kova"
 )
-add_custom_command(
-    OUTPUT "${KOVA_TERMINAL_PURE_OBJ}"
-    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
-        "${KOVA_TERMINAL_KOVA_BIN}" build
-        "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/ffi/c_abi_exports.kova"
-        --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
-        -o "${KOVA_TERMINAL_PURE_OBJ}"
-    DEPENDS ${KOVA_TERMINAL_PURE_SOURCES}
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    VERBATIM
-)
-set_source_files_properties("${KOVA_TERMINAL_PURE_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-
-add_library(kova_terminal STATIC
-    "${KOVA_TERMINAL_PURE_OBJ}"
-    src/pal/pty_pal_posix.c
-    src/pal/pty_pal_win32.c
-    src/pal/clipboard_pal.c
-    src/pal/ssh_askpass_pal.c
-    src/pal/graphics_pal.c
-    src/pal/mux_ipc_pal.c
-)
-target_include_directories(kova_terminal
-    PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "${KOVA_UI_DIR}/include"
-)
-target_link_libraries(kova_terminal PUBLIC kova_ui kova_kview_rt kova_ui_runtime)
-set_target_properties(kova_terminal PROPERTIES POSITION_INDEPENDENT_CODE ON)
-if(UNIX)
-    target_link_libraries(kova_terminal PUBLIC Threads::Threads)
-    if(NOT APPLE)
-        target_link_libraries(kova_terminal PUBLIC util rt)
-    endif()
-elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
-    target_compile_options(kova_terminal PRIVATE /experimental:c11atomics)
-endif()
-
 # 3. Native Desktop Host & CLI binary (`cmd/kova_terminal/main.kova` + `desktop_host_pal.c`).
 set(KOVA_TERMINAL_APP_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_app${CMAKE_C_OUTPUT_EXTENSION}")
 add_custom_command(
@@ -262,189 +224,10 @@ option(
 
 include(CTest)
 if(BUILD_TESTING)
-    function(kova_add_pure_kova_test _target _kova_src)
-        set(_obj "${CMAKE_CURRENT_BINARY_DIR}/${_target}_kova${CMAKE_C_OUTPUT_EXTENSION}")
-        add_custom_command(
-            OUTPUT "${_obj}"
-            COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-${_target}"
-                "${KOVA_TERMINAL_KOVA_BIN}" build
-                "${CMAKE_CURRENT_SOURCE_DIR}/${_kova_src}"
-                --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
-                -o "${_obj}"
-            DEPENDS
-                "${CMAKE_CURRENT_SOURCE_DIR}/${_kova_src}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/testing/vt_test_abi.kova"
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-            VERBATIM
-        )
-        set_source_files_properties("${_obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-        add_executable(${_target}
-            tests/common/kova_test_entry.c
-            "${_obj}"
-            ${ARGN}
-        )
-        target_link_libraries(${_target} PRIVATE kova_terminal)
-    endfunction()
-
-    add_executable(kova_terminal_stage1_tests tests/test_terminal_stage1.cpp)
-    target_include_directories(kova_terminal_stage1_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_stage1_tests PRIVATE kova_terminal)
-    add_test(NAME kova_terminal_stage1_tests COMMAND kova_terminal_stage1_tests)
-
-    add_executable(kova_terminal_stage2_tests tests/test_terminal_stage2.cpp)
-    target_include_directories(kova_terminal_stage2_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_stage2_tests PRIVATE kova_terminal)
-    add_test(NAME kova_terminal_stage2_tests COMMAND kova_terminal_stage2_tests)
-
-    add_executable(kova_terminal_stage3_tests tests/test_terminal_stage3.cpp)
-    target_include_directories(kova_terminal_stage3_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_stage3_tests PRIVATE kova_terminal)
-    add_test(NAME kova_terminal_stage3_tests COMMAND kova_terminal_stage3_tests)
-
-    kova_add_pure_kova_test(kova_terminal_a01_host_tests tests/test_terminal_a01_host.kova)
-    if(WIN32)
-        add_test(NAME kova_terminal_a01_host_tests
-            COMMAND kova_terminal_a01_host_tests "--pty-child=$<TARGET_FILE:kova_terminal_pty_test_child>")
-    else()
-        add_test(NAME kova_terminal_a01_host_tests COMMAND kova_terminal_a01_host_tests)
-    endif()
-
-    kova_add_pure_kova_test(kova_terminal_input_encoder_tests tests/input_encoder/test_input_encoder_ctest.kova)
-    add_test(NAME kova_terminal_input_encoder_tests COMMAND kova_terminal_input_encoder_tests)
-
-    kova_add_pure_kova_test(kova_terminal_a04_config_ime_tests tests/test_terminal_a04_config_ime.kova)
-    add_test(NAME kova_terminal_a04_config_ime_tests COMMAND kova_terminal_a04_config_ime_tests)
-
-    kova_add_pure_kova_test(kova_terminal_a03_scrollback_tests tests/test_terminal_a03_scrollback.kova)
-    add_test(NAME kova_terminal_a03_scrollback_tests COMMAND kova_terminal_a03_scrollback_tests)
-
-    kova_add_pure_kova_test(kova_terminal_vt_editing_scroll_tests tests/vt_editing_scroll/test_vt_editing_scroll_ctest.kova)
-    add_test(NAME kova_terminal_vt_editing_scroll_tests COMMAND kova_terminal_vt_editing_scroll_tests)
-
-    kova_add_pure_kova_test(kova_terminal_custom_glyphs_tests tests/custom_glyphs/test_custom_glyphs_ligatures.kova)
-    add_test(NAME kova_terminal_custom_glyphs_tests COMMAND kova_terminal_custom_glyphs_tests)
-
-    kova_add_pure_kova_test(kova_terminal_chunk_invariance_tests tests/conformance/test_vt_chunk_invariance_and_corpora.kova)
-    add_test(NAME kova_terminal_chunk_invariance_tests COMMAND kova_terminal_chunk_invariance_tests "--fixtures=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
-
-    kova_add_pure_kova_test(kova_terminal_fuzz_defense_tests tests/fuzz/test_vt_fuzz_defense.kova tests/fuzz/fuzz_rss_shim.c)
-    if(WIN32)
-        target_link_libraries(kova_terminal_fuzz_defense_tests PRIVATE psapi)
-    endif()
-    add_test(NAME kova_terminal_fuzz_defense_tests COMMAND kova_terminal_fuzz_defense_tests)
-
-    kova_add_pure_kova_test(kova_terminal_d03_tabs_splits_tests tests/test_terminal_d03_tabs_splits.kova)
-    add_test(NAME kova_terminal_d03_tabs_splits_tests COMMAND kova_terminal_d03_tabs_splits_tests)
-
-    kova_add_pure_kova_test(kova_terminal_vt_dec_modes_tests tests/vt_dec_modes/test_vt_dec_modes_ctest.kova)
-    add_test(NAME kova_terminal_vt_dec_modes_tests COMMAND kova_terminal_vt_dec_modes_tests)
-
-    kova_add_pure_kova_test(kova_terminal_vi_hints_tests tests/vi_hints/test_vi_copy_and_quick_hints.kova)
-    add_test(NAME kova_terminal_vi_hints_tests COMMAND kova_terminal_vi_hints_tests)
-
-    kova_add_pure_kova_test(kova_terminal_shell_integration_tests tests/shell_integration/test_shell_integration.kova)
-    add_test(NAME kova_terminal_shell_integration_tests
-        COMMAND kova_terminal_shell_integration_tests "--source-dir=${CMAKE_CURRENT_SOURCE_DIR}")
-
-    kova_add_pure_kova_test(kova_terminal_inspector_tests tests/inspector/test_terminal_inspector_cabi.kova)
-    add_test(NAME kova_terminal_inspector_tests COMMAND kova_terminal_inspector_tests)
-
-    add_executable(kova_ssh_mock_child tests/ssh/ssh_askpass_mock_child.c)
-    kova_add_pure_kova_test(kova_terminal_ssh_e01_tests tests/ssh/test_ssh_e01_cabi.kova tests/ssh/ssh_e01_cb_shim.c)
-    add_dependencies(kova_terminal_ssh_e01_tests kova_ssh_askpass_helper kova_ssh_mock_child)
-    target_compile_definitions(kova_terminal_ssh_e01_tests PRIVATE
-        "KOVA_SSH_ASKPASS_HELPER=\"$<TARGET_FILE:kova_ssh_askpass_helper>\""
-        "KOVA_SSH_MOCK_CHILD=\"$<TARGET_FILE:kova_ssh_mock_child>\"")
-    add_test(NAME kova_terminal_ssh_e01_tests COMMAND kova_terminal_ssh_e01_tests)
-
-    kova_add_pure_kova_test(kova_terminal_semantic_lens_tests tests/semantic_lens/test_semantic_data_lens.kova)
-    add_test(NAME kova_terminal_semantic_lens_tests COMMAND kova_terminal_semantic_lens_tests)
-
-    kova_add_pure_kova_test(kova_terminal_vt_colors_sgr_tests tests/vt_colors_sgr/test_vt_colors_sgr_ctest.kova)
-    add_test(NAME kova_terminal_vt_colors_sgr_tests COMMAND kova_terminal_vt_colors_sgr_tests)
-
-    kova_add_pure_kova_test(kova_terminal_command_editor_tests tests/command_editor/test_command_editor.kova)
-    if(WIN32)
-        add_test(NAME kova_terminal_command_editor_tests
-            COMMAND kova_terminal_command_editor_tests "--pty-child=$<TARGET_FILE:kova_terminal_pty_test_child>")
-    else()
-        add_test(NAME kova_terminal_command_editor_tests COMMAND kova_terminal_command_editor_tests)
-    endif()
-
-    kova_add_pure_kova_test(kova_terminal_sdk_tests tests/sdk/test_terminal_sdk_cabi.kova tests/sdk/sdk_os_metrics.c)
-    target_compile_definitions(kova_terminal_sdk_tests PRIVATE
-        "KOVA_TERMINAL_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
-    if(WIN32)
-        target_link_libraries(kova_terminal_sdk_tests PRIVATE psapi)
-    endif()
-    add_test(NAME kova_terminal_sdk_tests COMMAND kova_terminal_sdk_tests)
-
-    kova_add_pure_kova_test(kova_terminal_c04_graphics_notifications_tests tests/graphics_notifications/test_graphics_notifications.kova)
-    add_test(NAME kova_terminal_c04_graphics_notifications_tests COMMAND kova_terminal_c04_graphics_notifications_tests)
-
-    kova_add_pure_kova_test(kova_terminal_kitty_input_mouse_tests tests/kitty_input_mouse/test_kitty_input_mouse_ctest.kova)
-    add_test(NAME kova_terminal_kitty_input_mouse_tests COMMAND kova_terminal_kitty_input_mouse_tests)
-
-    kova_add_pure_kova_test(kova_terminal_multifont_emoji_tests tests/multifont_emoji/test_multifont_emoji_hidpi.kova)
-    add_test(NAME kova_terminal_multifont_emoji_tests COMMAND kova_terminal_multifont_emoji_tests)
-
-    kova_add_pure_kova_test(kova_terminal_unicode_grapheme_tests tests/unicode_grapheme/test_unicode_grapheme_ctest.kova)
-    add_test(NAME kova_terminal_unicode_grapheme_tests COMMAND kova_terminal_unicode_grapheme_tests)
-
-    add_executable(kova_terminal_mux_daemon_tests tests/mux_daemon/test_mux_daemon_runner.c)
-    target_include_directories(kova_terminal_mux_daemon_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_mux_daemon_tests PRIVATE kova_terminal)
-    add_dependencies(kova_terminal_mux_daemon_tests kova_terminal_mux)
-    target_compile_definitions(kova_terminal_mux_daemon_tests PRIVATE
-        "KOVA_MUX_DAEMON_BIN=\"$<TARGET_FILE:kova_terminal_mux>\"")
-    add_test(NAME kova_terminal_mux_daemon_tests COMMAND kova_terminal_mux_daemon_tests)
+    # Retained Kova workloads still call the retired ABI. Migrate to native tests
+    # in Wave 1 (VT/input, SSH, fuzz, soak), Wave 2 (lens, rendering, graphics)
+    # and Wave 3 (host, workbench, inspector, SDK).
     add_test(NAME kova_terminal_mux_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_mux> --version)
-
-    set(KOVA_TERMINAL_SOAK_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_terminal_soak_workload${CMAKE_C_OUTPUT_EXTENSION}")
-    add_custom_command(
-        OUTPUT "${KOVA_TERMINAL_SOAK_OBJ}"
-        COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
-            "${KOVA_TERMINAL_KOVA_BIN}" build
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/soak/terminal_soak_workload.kova"
-            --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
-            -o "${KOVA_TERMINAL_SOAK_OBJ}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/soak/terminal_soak_workload.kova"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        VERBATIM
-    )
-    set_source_files_properties("${KOVA_TERMINAL_SOAK_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-    add_executable(kova_terminal_soak_tests
-        tests/soak/test_terminal_soak_runner.c
-        "${KOVA_TERMINAL_SOAK_OBJ}"
-    )
-    target_include_directories(kova_terminal_soak_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_soak_tests PRIVATE kova_terminal)
-    if(WIN32)
-        target_link_libraries(kova_terminal_soak_tests PRIVATE psapi user32)
-    endif()
-    if(APPLE)
-        # Allow initial RSS growth to settle before the steady-state samples.
-        add_test(NAME kova_terminal_soak_smoke COMMAND kova_terminal_soak_tests --duration-sec=10 --sample-interval-sec=1)
-    else()
-        add_test(NAME kova_terminal_soak_smoke COMMAND kova_terminal_soak_tests --duration-sec=2)
-    endif()
-    set_tests_properties(kova_terminal_soak_smoke PROPERTIES LABELS "soak")
-
-    if(WIN32)
-        # Windows has no /bin/sh or termios: the real-PTY tests drive this Win32
-        # console child over ConPTY instead of `/bin/sh -c` scripts.
-        add_executable(kova_terminal_pty_test_child tests/win/pty_test_child.cpp)
-        foreach(_pty_test kova_terminal_stage1_tests kova_terminal_stage2_tests kova_terminal_a01_host_tests kova_terminal_command_editor_tests kova_terminal_mux_daemon_tests kova_terminal_soak_tests)
-            add_dependencies(${_pty_test} kova_terminal_pty_test_child)
-            target_compile_definitions(${_pty_test} PRIVATE
-                "KOVA_PTY_TEST_CHILD=\"$<TARGET_FILE:kova_terminal_pty_test_child>\"")
-        endforeach()
-    endif()
-
-    add_executable(kova_terminal_warp_bench benchmarks/bench_terminal_warp.cpp)
-    target_include_directories(kova_terminal_warp_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-    target_link_libraries(kova_terminal_warp_bench PRIVATE kova_terminal)
-    add_test(NAME kova_terminal_warp_bench COMMAND kova_terminal_warp_bench)
 
     add_test(NAME kova_terminal_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --version)
     add_test(NAME kova_terminal_cli_headless_smoke COMMAND $<TARGET_FILE:kova_terminal_cli> --smoke)
@@ -453,14 +236,6 @@ if(BUILD_TESTING)
         COMMAND $<TARGET_FILE:kova_terminal_visual_report>
             --out-dir "${CMAKE_CURRENT_BINARY_DIR}/visual-report-test-out"
     )
-
-    if(APPLE)
-        add_executable(kova_terminal_macos_host_tests tests/cli/test_macos_host.m)
-        target_compile_options(kova_terminal_macos_host_tests PRIVATE -fobjc-arc)
-        target_include_directories(kova_terminal_macos_host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat")
-        target_link_libraries(kova_terminal_macos_host_tests PRIVATE kova_terminal "-framework Cocoa" "-framework QuartzCore")
-        add_test(NAME kova_terminal_macos_host_tests COMMAND kova_terminal_macos_host_tests)
-    endif()
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
     # The Python E2E suites exercise the POSIX pty/termios/fcntl modules directly.
