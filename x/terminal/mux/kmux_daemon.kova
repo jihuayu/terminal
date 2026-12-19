@@ -19,6 +19,7 @@ import x.terminal.core.vt_engine.{
     VtSessionObj, plane_phys_row, vt_session_create_obj, vt_session_destroy_obj,
     vt_session_feed_fast, vt_session_resize_obj, vt_snapshot_restore_active_obj,
 }
+import x.terminal.mux.kmux_v2.{KmuxDaemonState, KmuxSessionHandle, KmuxMetrics, kmux_reap_eligible}
 import x.terminal.mux.kmux_protocol.{
     KMUX_DELTA_RING_BYTES, KMUX_ERR_AUTH_FAILED, KMUX_ERR_BAD_FRAME, KMUX_ERR_PANE_NOT_FOUND,
     KMUX_ERR_SPAWN_FAILED, KMUX_ERR_VERSION_MISMATCH, KMUX_FLAG_ACTIVE_ONLY,
@@ -32,13 +33,13 @@ import x.terminal.mux.kmux_protocol.{
     KMUX_MSG_PONG, KMUX_MSG_RESIZE_REQ, KMUX_MSG_SET_TOPOLOGY_REQ, KMUX_MSG_SHUTDOWN_REQ,
     KMUX_MSG_TOPOLOGY_DATA, KMUX_SLOW_CLIENT_WATERMARK_BYTES, KMUX_TOKEN_HEX_LEN, KMUX_VERSION,
     KmuxFrameHeader,
-    kmux_build_default_endpoint_cstr, kmux_ct_memeq, kmux_generate_token_hex,
+    kmux_build_default_endpoint_cstr, kmux_authenticate, kmux_generate_token_hex,
     kmux_read_token_file, kmux_read_u16_le, kmux_read_u64_le, kmux_recv_frame,
     kmux_send_frame, kmux_send_frame_ver, kmux_write_token_file, kmux_write_u16_le,
     kmux_write_u64_le,
     kova_pal_mux_client_connect, kova_pal_mux_conn_close, kova_pal_mux_conn_poll_readable,
     kova_pal_mux_current_pid, kova_pal_mux_current_uid, kova_pal_mux_monotonic_ms,
-    kova_pal_mux_server_accept, kova_pal_mux_server_destroy, kova_pal_mux_server_listen,
+    kova_pal_mux_server_accept, kova_pal_mux_server_listen,
     kova_pal_mux_sleep_ms, kova_pal_mux_unlink_file,
 }
 
@@ -83,6 +84,7 @@ struct MuxClientSlot {
 
 @repr(c)
 struct MuxDaemonState {
+    metrics: KmuxMetrics,
     owner_uid: u32 = 0,
     daemon_pid: u32 = 0,
     mux_session_id: u64 = 0,
@@ -213,8 +215,8 @@ fn close_client_slot(d: MuxDaemonState, cslot: usize) -> void {
     if cslot >= KMUX_MAX_CLIENTS { return }
     let c = load_client(d, cslot)
     if !c.in_use { return }
+    let handle = KmuxSessionHandle.adopt(c.conn)
     unsafe {
-        if c.conn != 0 { kova_pal_mux_conn_close(c.conn) }
         if c.last_sent_seq_ptr != 0 { kova_pty_pal_free(c.last_sent_seq_ptr) }
         if c.needs_resync_ptr != 0 { kova_pty_pal_free(c.needs_resync_ptr) }
         if c.credits_ptr != 0 { kova_pty_pal_free(c.credits_ptr) }
@@ -522,13 +524,15 @@ fn handle_client_frame(
 
     if !c.authed {
         if hdr.msg_type != KMUX_MSG_HELLO_REQ || hdr.payload_len != 80 {
+            d.metrics.reject()
             let _ = send_error_frame(c.conn, KMUX_ERR_AUTH_FAILED, 1)
             return (d, tx_buf, false)
         }
         let client_uid = read_u32_le_ptr(payload)
         let caps = read_u32_le_ptr(payload.wrapping_add(8))
         let tok_ptr = payload.wrapping_add(16)
-        if client_uid != d.owner_uid || !kmux_ct_memeq(tok_ptr, d.token_ptr, KMUX_TOKEN_HEX_LEN) {
+        if !kmux_authenticate(d.owner_uid, client_uid, d.token_ptr, tok_ptr) {
+            d.metrics.reject()
             let _ = send_error_frame(c.conn, KMUX_ERR_AUTH_FAILED, 2)
             return (d, tx_buf, false)
         }
@@ -883,6 +887,17 @@ pub fn run_kmux_daemon_loop(
     idle_ms: u64,
     ephemeral: bool,
 ) -> i32 {
+    return run_kmux_observed(endpoint_cstr, explicit_token_cstr, token_file_cstr, idle_ms, ephemeral, ignore_snapshot)
+}
+
+fn ignore_snapshot(snapshot: KmuxMetrics) {}
+
+@io
+pub fn run_kmux_observed(
+    endpoint_cstr: usize, explicit_token_cstr: usize, token_file_cstr: usize,
+    idle_ms: u64, ephemeral: bool, observe: fn(KmuxMetrics) -> void,
+) -> i32 {
+    let metrics = match KmuxMetrics.create() { Ok(value) => value, Err(_) => { return 1 } }
     let mut default_ep = RawBuf.empty()
     let ep: usize = if endpoint_cstr != 0 && cstr_len(endpoint_cstr) > 0 {
         endpoint_cstr
@@ -899,6 +914,10 @@ pub fn run_kmux_daemon_loop(
     let pty_scratch = unsafe { kova_pty_pal_calloc(32768, 1) }
     let peer_box = unsafe { kova_pty_pal_calloc(8, 1) }
 
+    let mut owner = KmuxDaemonState {
+        token: token_ptr, path: token_file_ptr, panes: panes_ptr, clients: clients_ptr,
+        topology: topology_ptr, scratch: pty_scratch, peer: peer_box,
+    }
     if token_ptr == 0 || token_file_ptr == 0 || panes_ptr == 0 || clients_ptr == 0 ||
         topology_ptr == 0 || pty_scratch == 0 || peer_box == 0 {
         default_ep.destroy()
@@ -929,11 +948,13 @@ pub fn run_kmux_daemon_loop(
     let srv = unsafe { kova_pal_mux_server_listen(ep) }
     default_ep.destroy()
     if srv == 0 { return 2 }
+    owner.server = srv
 
     let uid = unsafe { kova_pal_mux_current_uid() }
     let pid = unsafe { kova_pal_mux_current_pid() }
     let now0 = unsafe { kova_pal_mux_monotonic_ms() }
     let mut d = MuxDaemonState {
+        metrics: metrics,
         owner_uid: uid,
         daemon_pid: pid,
         mux_session_id: ((pid as u64) << 32) ^ (now0 | 1),
@@ -1017,13 +1038,18 @@ pub fn run_kmux_daemon_loop(
                     if rc == 0 { break }
                     did_work = true
                     if rc < 0 {
+                        if c_cur.authed { d.metrics.detach() }
                         close_client_slot(d, ci)
                         break
                     }
+                    d.metrics.frame(hdr.payload_len)
                     let (nd, ntx, ok) = handle_client_frame(d, ci, hdr, rx_buf.ptr, tx_buf)
                     d = nd
                     tx_buf = ntx
+                    if ok && hdr.msg_type == KMUX_MSG_ATTACH_REQ && hdr.payload_len == 16 &&
+                        find_pane_slot(d, read_u32_le_ptr(rx_buf.ptr)) >= 0 { d.metrics.reattach() }
                     if !ok {
+                        if c_cur.authed { d.metrics.detach() }
                         close_client_slot(d, ci)
                         break
                     }
@@ -1059,11 +1085,11 @@ pub fn run_kmux_daemon_loop(
         // 6. Idle Auto-Reap Check
         let live_clients = count_active_clients(d)
         let live_panes = count_active_panes(d)
-        let eligible = if ephemeral {
-            ever_had_client && live_clients == 0
-        } else {
-            live_clients == 0 && live_panes == 0
+        if did_work || d.metrics.active.value() != (live_panes as i64) {
+            d.metrics.sessions(live_panes)
+            observe(d.metrics)
         }
+        let eligible = kmux_reap_eligible(ephemeral, ever_had_client, live_clients, live_panes)
         let now_ms = unsafe { kova_pal_mux_monotonic_ms() }
         if !eligible {
             idle_since_ms = now_ms
@@ -1087,17 +1113,10 @@ pub fn run_kmux_daemon_loop(
         pi_clean = pi_clean + 1
     }
     unsafe {
-        kova_pal_mux_server_destroy(srv)
         if cstr_len(token_file_ptr) > 0 { kova_pal_mux_unlink_file(token_file_ptr) }
-        let _ = memset(token_ptr, 0, 65)
-        kova_pty_pal_free(token_ptr)
-        kova_pty_pal_free(token_file_ptr)
-        kova_pty_pal_free(panes_ptr)
-        kova_pty_pal_free(clients_ptr)
-        kova_pty_pal_free(topology_ptr)
-        kova_pty_pal_free(pty_scratch)
-        kova_pty_pal_free(peer_box)
     }
+    d.metrics.sessions(0)
+    observe(d.metrics)
     rx_buf.destroy()
     tx_buf.destroy()
     return 0
