@@ -1,8 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
 project(kova-terminal LANGUAGES C CXX)
-if(APPLE)
-    enable_language(OBJC)
-endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -13,7 +10,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Locate kova-pl/ui public package (consumes only public kova_ui target & C11 ABI headers).
+# Locate kova-pl/ui public package.
 set(KOVA_UI_DIR "" CACHE PATH "Path to a local checkout of kova-pl/ui")
 if(NOT KOVA_UI_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui/include/kova/ffi/kova_app_infra_abi.h")
     set(KOVA_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui")
@@ -81,17 +78,18 @@ else()
     set(KOVA_TERMINAL_OBS_FLAG --obs=off)
 endif()
 
-set(_saved_build_testing "${BUILD_TESTING}")
-set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(KOVA_UI_BUILD_WORKBENCH OFF CACHE BOOL "" FORCE)
-set(KOVA_UI_BUILD_TUI OFF CACHE BOOL "" FORCE)
-set(KOVA_UI_ENABLE_WEBP OFF CACHE BOOL "Terminal does not require WebP; enable zero-third-party-DLL builds" FORCE)
-add_subdirectory("${KOVA_UI_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/kova-ui" EXCLUDE_FROM_ALL)
-if(_saved_build_testing)
-    set(BUILD_TESTING ON CACHE BOOL "" FORCE)
-else()
-    set(BUILD_TESTING ON CACHE BOOL "" FORCE)
-endif()
+# Only the mux embeds a Kova object in a native executable. Resolve the
+# matching runtime directly from the compiler, including source-tree builds.
+execute_process(
+    COMMAND "${KOVA_TERMINAL_KOVA_BIN}" print-link-args --emit-obj-runtime --json
+    OUTPUT_VARIABLE runtime_json COMMAND_ERROR_IS_FATAL ANY
+)
+string(JSON runtime_count LENGTH "${runtime_json}" args)
+math(EXPR runtime_last "${runtime_count} - 1")
+foreach(index RANGE ${runtime_last})
+    string(JSON arg GET "${runtime_json}" args ${index})
+    list(APPEND terminal_runtime "${arg}")
+endforeach()
 
 # Terminal-specific PTY, SSH askpass and mux IPC adapters.
 add_library(kova_terminal_pal STATIC
@@ -118,7 +116,7 @@ endif()
 
 # Each application compiles its own Kova imports.
 add_library(kova_terminal INTERFACE)
-target_link_libraries(kova_terminal INTERFACE kova_terminal_pal kova_ui kova_ui_runtime)
+target_link_libraries(kova_terminal INTERFACE kova_terminal_pal ${terminal_runtime})
 
 file(GLOB_RECURSE KOVA_TERMINAL_PURE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/*.kova"
