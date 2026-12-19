@@ -1,0 +1,583 @@
+//! Terminal v2 Wave 3 Workbench & SDK Verification Suite (`TERMINA-73`).
+//!
+//! Verifies reactive app state, `KitSplitPane`, `ChordKeymapRouter` + PTY
+//! passthrough separation, `ThemeRuntime` + 16-ANSI sync, `LocaleRuntime`
+//! (`zh-CN` / `en-US`), `KitNotificationCenter`, `KitErrorBoundary`,
+//! `CommandPaletteState`, `KitMenuBar`, `DesktopWindowManager`,
+//! `DesktopTrayBridge`, `DesktopFileDialogBridge`, DataLens & OBS
+//! `KitDataGridV2` binding, `x.terminal.sdk`, and `cmd.kova_terminal.v2_entry`
+//! with zero memory leaks under `--sanitize=mem`.
+
+package tests.test_terminal_v2_app_workbench
+
+import std.collections.{Vec}
+import std.text.{contains}
+import cmd.kova_terminal.v2_entry.{TerminalV2App, TerminalV2LaunchOptions}
+import x.infra.render.{RectF}
+import x.terminal.app.keymap.{
+    KEY_B, KEY_C, KEY_ESCAPE, KEY_K, KEY_PERCENT, KEY_QUOTE, KEY_S, KeyDispatchOutcome,
+    TerminalKeyAction,
+}
+import x.terminal.app.state.{
+    AsyncCompletionOutcome, THEME_NAME_KOVA_CONTRAST, THEME_NAME_KOVA_INK, THEME_NAME_KOVA_PAPER,
+}
+import x.terminal.app.workbench.{
+    ACTION_NEW_TAB, GROUP_ROOT_SHELL, ObsFrameSample, PANE_INSPECTOR_DRAWER,
+    PANE_TERMINAL_CLUSTER, PANE_TERM_PRIMARY, PANE_TERM_SECONDARY, TerminalWorkbench,
+}
+import x.terminal.sdk.{
+    EmbedHostTarget, FocusOwnerKind, KeyRouteDecision, TerminalSdkConfig, TerminalSdkHostContext,
+    terminal_sdk_abi_version, terminal_sdk_verify_abi_compat,
+}
+import x.ui.command_palette.{ShortcutDispatchKind}
+import x.ui.desktop_tray_bridge.{TrayWindowCommand}
+import x.ui.desktop_window_manager.{NcHitZone}
+import x.ui.kit.data_grid_v2.{SortDirection}
+import x.ui.kit.workspace_ux_v2.{
+    NotificationFilter, NotificationLevel, ShortcutPlatformStyle, SplitAxis,
+}
+import x.ui.platform_services.{
+    FileDialogResult, SystemAppearance, TrayEvent,
+}
+import x.ui.runtime.event_router.{
+    KEY_MOD_CMD, KEY_MOD_CTRL, KEY_MOD_NONE, KEY_MOD_SHIFT,
+}
+import x.ui.scene.retained_scene.{SceneGraph}
+import x.ui.theme.theme_runtime.{DensityMode, ThemeMode}
+
+@io
+@test("reactive tab/split/ssh/search state and generation-fenced async resources")
+fn test_reactive_state_tabs_splits_ssh_search_and_resources() {
+    let mut wb = TerminalWorkbench.create(
+        ThemeMode.Dark,
+        DensityMode.Default,
+        "en-US",
+        ShortcutPlatformStyle.MacOs,
+    ) catch {
+        assert(false)
+        return
+    }
+
+    let rev0 = wb.app.status_revision(mut wb.rt) catch { 0 }
+    assert(rev0 > 0)
+    assert_eq(wb.app.tabs.len(), 1)
+    assert_eq(wb.app.panes.len(), 1)
+    let first_session = wb.app.active_session_id
+    assert(first_session > 0)
+
+    // Open second tab and bind an SSH host badge to it
+    let (tab2, pane2, sess2) = wb.open_new_tab("prod-api", "/srv/app") catch {
+        assert(false)
+        wb.destroy()
+        return
+    }
+    assert(tab2 != 0 && pane2 != 0 && sess2 != first_session)
+    assert_eq(wb.app.tabs.len(), 2)
+    let tab_sig_val = wb.rt.get_signal_i64(wb.app.tab_count_sig) catch { -1 }
+    assert_eq(tab_sig_val, 2)
+
+    let _ = wb.app.set_pane_ssh_host(mut wb.rt, pane2, "ops", "prod-edge-01", true, 18) catch { false }
+    let badge_ssh = wb.active_ssh_badge()
+    assert(badge_ssh.is_remote)
+    assert(badge_ssh.connected)
+    assert_eq(badge_ssh.rtt_ms, 18)
+    assert(contains(badge_ssh.label, "ops@prod-edge-01"))
+    assert(contains(badge_ssh.label, "18ms"))
+
+    // Switch back to tab 0 -> badge reactively switches back to local
+    let switched = wb.app.select_tab_index(mut wb.rt, 0) catch { false }
+    assert(switched)
+    let badge_local = wb.active_ssh_badge()
+    assert(!badge_local.is_remote)
+    assert_eq(badge_local.label, "local")
+
+    // Search overlay reactive signals
+    let _ = wb.app.set_search_open(mut wb.rt, true) catch { false }
+    let _ = wb.app.set_search_query(mut wb.rt, "panic", 7) catch { false }
+    assert(wb.app.search.open)
+    assert_eq(wb.app.search.total_matches, 7)
+
+    // Generation-fenced async SSH probe: stale gen1 completion must be ignored
+    let g1 = wb.app.begin_ssh_probe(mut wb.rt) catch { 0 }
+    let g2 = wb.app.begin_ssh_probe(mut wb.rt) catch { 0 }
+    assert_eq(g1, 1)
+    assert_eq(g2, 2)
+    let stale = wb.app.complete_ssh_probe(mut wb.rt, g1, "stale") catch {
+        assert(false)
+        wb.destroy()
+        return
+    }
+    match stale {
+        .IgnoredStale(active_gen) => assert_eq(active_gen, 2),
+        _ => assert(false),
+    }
+    let fresh = wb.app.complete_ssh_probe(mut wb.rt, g2, "rtt=18ms") catch {
+        assert(false)
+        wb.destroy()
+        return
+    }
+    match fresh {
+        .Applied(rev) => assert_eq(rev, 1),
+        _ => assert(false),
+    }
+
+    let rev1 = wb.app.status_revision(mut wb.rt) catch { 0 }
+    assert(rev1 != rev0)
+    wb.destroy()
+}
+
+@io
+@test("KitSplitPane ratios, drawer collapse/expand, reset, and JSON roundtrip")
+fn test_kit_split_pane_ratios_collapse_reset_and_json() {
+    let mut wb = TerminalWorkbench.create(
+        ThemeMode.Dark,
+        DensityMode.Default,
+        "en-US",
+        ShortcutPlatformStyle.MacOs,
+    ) catch {
+        assert(false)
+        return
+    }
+
+    // Inspector drawer starts collapsed cleanly
+    assert(wb.split_pane.is_pane_collapsed(PANE_INSPECTOR_DRAWER))
+    assert(wb.split_pane.is_pane_collapsed(PANE_TERM_SECONDARY))
+
+    // Expanding inspector drawer gives balanced main + inspector proportions summing to 1.0
+    let _ = wb.set_inspector_open(true, "datalens") catch { assert(false) }
+    assert(!wb.split_pane.is_pane_collapsed(PANE_INSPECTOR_DRAWER))
+    let r_main = wb.split_pane.pane_ratio(PANE_TERMINAL_CLUSTER) ?? 0.0
+    let r_insp = wb.split_pane.pane_ratio(PANE_INSPECTOR_DRAWER) ?? 0.0
+    assert(r_main > 0.70 && r_main < 0.82)
+    assert(r_insp > 0.18 && r_insp < 0.30)
+    assert(r_main + r_insp > 0.99 && r_main + r_insp < 1.01)
+
+    // Split terminal pane vertically and verify nested layout rects
+    let _ = wb.split_pane(SplitAxis.Vertical, "shell-right") catch {
+        assert(false)
+        wb.destroy()
+        return
+    }
+    assert(!wb.split_pane.is_pane_collapsed(PANE_TERM_SECONDARY))
+    let layout = wb.compute_workspace_layout(1360.0, 860.0)
+    let p1 = layout.find_pane_rect(PANE_TERM_PRIMARY)
+    let p2 = layout.find_pane_rect(PANE_TERM_SECONDARY)
+    let pinsp = layout.find_pane_rect(PANE_INSPECTOR_DRAWER)
+    assert(p1.is_some() && p2.is_some() && pinsp.is_some())
+    if let Some(r1) = p1 {
+        assert(r1.w > 200.0 && r1.h > 200.0)
+    }
+    if let Some(ri) = pinsp {
+        assert(ri.w >= 180.0 && !ri.collapsed)
+    }
+
+    // JSON ratio serialization & roundtrip + divider double-click reset
+    let json = wb.split_pane.serialize_ratios_json()
+    assert(contains(json, "groups"))
+    let _ = wb.split_pane.on_divider_double_click(GROUP_ROOT_SHELL, 0)
+    let restored = wb.split_pane.deserialize_ratios_json(json)
+    assert(restored.is_ok())
+
+    wb.destroy()
+}
+
+@io
+@test("ChordKeymapRouter tmux chords, Cmd+K Cmd+S cheat sheet, and PTY passthrough")
+fn test_chord_keymap_router_tmux_and_pty_passthrough() {
+    let mut wb = TerminalWorkbench.create(
+        ThemeMode.Dark,
+        DensityMode.Default,
+        "en-US",
+        ShortcutPlatformStyle.MacOs,
+    ) catch {
+        assert(false)
+        return
+    }
+
+    assert(wb.keymap.is_synced())
+    let active_sid = wb.app.active_session_id
+
+    // Ordinary Ctrl+C MUST pass straight through to the active PTY session
+    let ctrl_c = wb.handle_key(KEY_C, KEY_MOD_CTRL, 100)
+    match ctrl_c {
+        .PassthroughToPty { key_code, mods, session_id } => {
+            assert_eq(key_code, KEY_C)
+            assert_eq(mods, KEY_MOD_CTRL)
+            assert_eq(session_id, active_sid)
+        },
+        _ => assert(false),
+    }
+
+    // tmux chord: Ctrl+B -> PendingChord (does not leak to PTY), then % -> SplitVertical!
+    let leader = wb.handle_key(KEY_B, KEY_MOD_CTRL, 200)
+    match leader {
+        .PendingChord { leader_key, leader_mods } => {
+            assert_eq(leader_key, KEY_B)
+            assert_eq(leader_mods, KEY_MOD_CTRL)
+        },
+        _ => assert(false),
+    }
+    assert(wb.keymap.is_pending_chord(250))
+
+    let split_v = wb.handle_key(KEY_PERCENT, KEY_MOD_SHIFT, 300)
+    match split_v {
+        .WorkbenchCommand { command_id, action } => {
+            assert_eq(command_id, "pane.split_vertical")
+            assert(action.equals(TerminalKeyAction.SplitVertical))
+        },
+        _ => assert(false),
+    }
+    assert_eq(wb.app.panes.len(), 2)
+
+    // tmux chord: Ctrl+B " -> SplitHorizontal
+    let _ = wb.handle_key(KEY_B, KEY_MOD_CTRL, 500)
+    let split_h = wb.handle_key(KEY_QUOTE, KEY_MOD_SHIFT, 600)
+    match split_h {
+        .WorkbenchCommand { command_id, action } => {
+            assert_eq(command_id, "pane.split_horizontal")
+            assert(action.equals(TerminalKeyAction.SplitHorizontal))
+        },
+        _ => assert(false),
+    }
+    assert_eq(wb.app.panes.len(), 3)
+
+    // Desktop chord: Cmd+K Cmd+S -> opens KitShortcutCheatSheet overlay
+    let _ = wb.handle_key(KEY_K, KEY_MOD_CMD, 1000)
+    let cheat = wb.handle_key(KEY_S, KEY_MOD_CMD, 1100)
+    match cheat {
+        .WorkbenchCommand { command_id, action } => {
+            assert_eq(command_id, "help.shortcuts")
+            assert(action.equals(TerminalKeyAction.OpenShortcutCheatSheet))
+        },
+        _ => assert(false),
+    }
+    assert(wb.keymap.cheat_sheet.is_open())
+
+    // While overlay is open, unbound keys are consumed by overlay (never leaked to PTY)
+    let overlay_key = wb.handle_key(KEY_C, KEY_MOD_NONE, 1200)
+    match overlay_key {
+        .ConsumedByOverlay { scope } => assert_eq(scope, "overlay"),
+        _ => assert(false),
+    }
+
+    // Escape dismisses overlay cleanly
+    let esc = wb.handle_key(KEY_ESCAPE, KEY_MOD_NONE, 1300)
+    match esc {
+        .WorkbenchCommand { command_id, action } => {
+            assert_eq(command_id, "overlay.dismiss")
+            assert(action.equals(TerminalKeyAction.DismissOverlay))
+        },
+        _ => assert(false),
+    }
+    assert(!wb.keymap.cheat_sheet.is_open())
+
+    wb.destroy()
+}
+
+@io
+@test("ThemeRuntime dark/light/high-contrast + 16-ANSI sync & LocaleRuntime zh-CN/en-US")
+fn test_theme_runtime_ansi_sync_and_locale_switching() {
+    let mut wb = TerminalWorkbench.create(
+        ThemeMode.Dark,
+        DensityMode.Default,
+        "en-US",
+        ShortcutPlatformStyle.MacOs,
+    ) catch {
+        assert(false)
+        return
+    }
+
+    assert_eq(wb.app.palette.name, THEME_NAME_KOVA_INK)
+    let dark_bg = wb.app.palette.terminal_bg_rgba
+    let dark_ansi_red = wb.app.palette.ansi_color(1)
+    assert(dark_bg != wb.app.palette.terminal_fg_rgba)
+    assert(dark_ansi_red != 0)
+
+    // No-op write suppressed cleanly
+    let noop = wb.set_theme_mode(ThemeMode.Dark) catch { true }
+    assert(!noop)
+    assert_eq(wb.app.theme.noop_suppressions(), 1)
+
+    // Switch to Light (`kova-paper`) -> palette + KitThemeTokens + ANSI colors update
+    let changed_light = wb.set_theme_mode(ThemeMode.Light) catch { false }
+    assert(changed_light)
+    assert_eq(wb.app.palette.name, THEME_NAME_KOVA_PAPER)
+    assert(wb.app.palette.terminal_bg_rgba != dark_bg)
+    assert_eq(wb.active_kit_theme().canvas_rgba, wb.app.palette.terminal_bg_rgba)
+    assert(wb.app.palette.ansi_color(1) != dark_ansi_red)
+
+    // Sync system appearance to HighContrast
+    let synced_hc = wb.app.sync_system_appearance(mut wb.rt, SystemAppearance.HighContrast) catch { false }
+    assert(synced_hc)
+    assert_eq(wb.app.palette.name, THEME_NAME_KOVA_CONTRAST)
+    assert_eq(wb.app.palette.terminal_bg_rgba, 0x000000FF)
+    assert_eq(wb.app.palette.terminal_fg_rgba, 0xFFFFFFFF)
+
+    // LocaleRuntime en-US <-> zh-CN switching & canonical no-op suppression
+    assert_eq(wb.t("app.title"), "Kova Terminal")
+    assert_eq(wb.t_tabs_count(), "1 tab")
+    let loc_changed = wb.set_locale("zh-CN") catch { false }
+    assert(loc_changed)
+    assert_eq(wb.locale.locale(), "zh-CN")
+    assert_eq(wb.t("app.title"), "Kova 终端")
+    assert_eq(wb.t("menu.new_tab"), "新建标签页")
+    assert_eq(wb.t_tabs_count(), "1 个标签页")
+    let loc_noop = wb.set_locale("zh_cn") catch { true }
+    assert(!loc_noop)
+    assert_eq(wb.locale.noop_suppressions(), 1)
+
+    wb.destroy()
+}
+
+@io
+@test("KitNotificationCenter, KitErrorBoundary, CommandPalette, MenuBar, WindowManager, Tray & FileDialog")
+fn test_desktop_shell_widgets_and_bridges() {
+    let mut wb = TerminalWorkbench.create(
+        ThemeMode.Dark,
+        DensityMode.Default,
+        "en-US",
+        ShortcutPlatformStyle.MacOs,
+    ) catch {
+        assert(false)
+        return
+    }
+
+    // NotificationCenter unread badge signal & filtering
+    let _ = wb.push_notification(NotificationLevel.Info, "kmux", "Attached session", "mux", 1000) catch { 0 }
+    let _ = wb.push_notification(NotificationLevel.Error, "ssh", "Host timeout", "ssh", 1100) catch { 0 }
+    assert_msg(wb.notifications.unread_count() == 2, "notif unread_count")
+    let sig_unread = wb.notifications.unread_count_from_signal(mut wb.rt) catch { 0 }
+    assert_msg(sig_unread == 2, "notif sig_unread")
+    wb.notifications.set_filter(NotificationFilter.ErrorOnly)
+    assert_msg(wb.notifications.filtered_items().len() == 1, "notif filter")
+    let _ = wb.mark_all_notifications_read() catch { 0 }
+    assert_msg(wb.notifications.unread_count() == 0, "notif mark_all_read")
+
+    // ErrorBoundary fault isolation, JSON diagnostic, retry & reset
+    assert_msg(!wb.error_boundary.is_faulted(), "err not faulted")
+    let _ = wb.error_boundary.capture_error(
+        mut wb.rt,
+        "TERM_GPU_01",
+        "Glyph atlas lost",
+        "TerminalSurface",
+        "surface.kova:88",
+        "frame_pass -> upload_atlas",
+        1200,
+    )
+    assert_msg(wb.error_boundary.is_faulted(), "err faulted")
+    assert_msg(wb.error_boundary.can_retry(), "err can_retry")
+    assert_msg(contains(wb.error_boundary.format_diagnostic_json(), "TERM_GPU_01"), "err json")
+    let retry_n = wb.error_boundary.retry(mut wb.rt) catch { 0 }
+    assert_msg(retry_n == 1, "err retry_n")
+    assert_msg(!wb.error_boundary.is_faulted(), "err cleared")
+
+    // CommandPalette reserved cmd+k & fuzzy search
+    let pal_res = wb.palette.resolve_shortcut("cmd+k")
+    match pal_res.kind {
+        .OpenedPalette => assert_msg(wb.palette.palette_open(), "pal open"),
+        _ => assert_msg(false, "pal kind"),
+    }
+    let found = wb.search_palette("split", false)
+    assert_msg(found.len() >= 2, "pal search")
+    wb.palette.close_palette()
+
+    // KitMenuBar native snapshot & action dispatch
+    let snap = wb.menu_bar.export_native_snapshot(wb.rt) catch {
+        assert_msg(false, "menu snap err")
+        wb.destroy()
+        return
+    }
+    assert_msg(snap.len() >= 10, "menu snap len")
+    let dispatched = wb.menu_bar.dispatch_native_action(mut wb.rt, mut wb.menu_router, ACTION_NEW_TAB) catch { false }
+    assert_msg(dispatched, "menu dispatched")
+    assert_msg(wb.menu_router.last_command_id == "tab.new", "menu last_cmd")
+
+    // DesktopWindowManager frameless hit test (caption vs tab interactive exclude vs resize edge)
+    let hit_caption = wb.window_manager.hit_test_window(wb.main_window_id, 900.0, 14.0)
+    assert_msg(hit_caption.equals(NcHitZone.Caption), "wm caption")
+    let hit_tab = wb.window_manager.hit_test_window(wb.main_window_id, 140.0, 14.0)
+    assert_msg(hit_tab.equals(NcHitZone.Client), "wm client")
+    let hit_edge = wb.window_manager.hit_test_window(wb.main_window_id, 2.0, 400.0)
+    assert_msg(hit_edge.equals(NcHitZone.Left), "wm left")
+
+    // DesktopTrayBridge close-to-tray & restore
+    let hide_cmd = wb.tray.handle_main_window_close_request(mut wb.rt, mut wb.window_manager.state) catch {
+        TrayWindowCommand.Noop
+    }
+    match hide_cmd {
+        .HideMainWindow(_) => assert_msg(wb.tray.minimized_to_tray, "tray hide"),
+        _ => assert_msg(false, "tray hide kind"),
+    }
+    let show_cmd = wb.tray.process_tray_event(mut wb.rt, mut wb.window_manager.state, TrayEvent.IconClicked) catch {
+        TrayWindowCommand.Noop
+    }
+    match show_cmd {
+        .ShowAndFocusMainWindow(_) => assert_msg(!wb.tray.minimized_to_tray, "tray show"),
+        _ => assert_msg(false, "tray show kind"),
+    }
+
+    // DesktopFileDialogBridge headless export mock
+    let mut paths = Vec[String].new()
+    paths.push("exports/session-1.log")
+    wb.file_dialog.enqueue_mock_result(FileDialogResult.Accepted(move paths))
+    let dlg = wb.request_export_session("exports", "session-1.log")
+    assert_msg(dlg.is_accepted(), "dlg accepted")
+    assert_msg(wb.last_exported_path == "exports/session-1.log", "dlg path")
+
+    wb.destroy()
+}
+
+@io
+@test("DataLens structured table & live OBS Frame P99/Arena RSS KitDataGridV2 binding")
+fn test_datalens_and_obs_kit_data_grid_v2_binding() {
+    let mut wb = TerminalWorkbench.create(
+        ThemeMode.Dark,
+        DensityMode.Default,
+        "en-US",
+        ShortcutPlatformStyle.MacOs,
+    ) catch {
+        assert(false)
+        return
+    }
+
+    // Bind structured DataLens table (JSONL/table output -> KitDataGridV2)
+    let headers = ["Service", "Status", "LatencyMs"]
+    let _ = wb.reset_datalens_schema(headers) catch {
+        assert(false)
+        wb.destroy()
+        return
+    }
+    let mut r0 = Vec[String].new()
+    r0.push("auth-api")
+    r0.push("healthy")
+    r0.push("14")
+    let _ = wb.push_datalens_row(move r0) catch { assert(false); -1 }
+
+    let mut r1 = Vec[String].new()
+    r1.push("worker-pool")
+    r1.push("degraded")
+    r1.push("88")
+    let _ = wb.push_datalens_row(move r1) catch { assert(false); -1 }
+
+    let mut r2 = Vec[String].new()
+    r2.push("gateway")
+    r2.push("healthy")
+    r2.push("09")
+    let _ = wb.push_datalens_row(move r2) catch { assert(false); -1 }
+
+    assert_eq(wb.datalens_row_count, 3)
+    assert_eq(wb.datalens_grid.column_count(), 3)
+
+    // Filter DataLens rows by Status = "healthy" & sort ascending by Service
+    let _ = wb.datalens_grid.set_column_filter(1, "healthy")
+    let sort_dir = wb.datalens_grid.click_column_header_sort(0, false) catch { SortDirection.None }
+    assert(sort_dir.equals(SortDirection.Asc))
+    let visible_rows = wb.refresh_datalens_view()
+    assert_eq(visible_rows, 2)
+    // First sorted healthy row should be auth-api (source row 0)
+    assert_eq(wb.datalens_grid.resolve_source_row(0), 0)
+    assert_eq(wb.datalens_grid.resolve_source_row(1), 2)
+
+    // Select & export CSV from DataLens KitDataGridV2
+    let _ = wb.datalens_grid.select_cell(0, 0)
+    let _ = wb.datalens_grid.extend_selection_to(1, 2)
+    let csv = wb.export_datalens_csv(4096) catch { "" }
+    assert(contains(csv, "auth-api"))
+    assert(contains(csv, "gateway"))
+
+    // Record live OBS frame P99 & Arena RSS samples into OBS KitDataGridV2 + UiObsRecorder
+    let _ = wb.record_obs_frame_sample(ObsFrameSample {
+        frame_seq: 1,
+        frame_time_us: 3900,
+        p99_frame_us: 6100,
+        arena_rss_kb: 24576,
+        dirty_rows: 3,
+        glyph_atlas_pct: 19,
+        jank: false,
+    })
+    let _ = wb.record_obs_frame_sample(ObsFrameSample {
+        frame_seq: 2,
+        frame_time_us: 19200,
+        p99_frame_us: 19200,
+        arena_rss_kb: 26112,
+        dirty_rows: 36,
+        glyph_atlas_pct: 34,
+        jank: true,
+    })
+    assert_eq(wb.obs_row_count, 2)
+    assert_eq(wb.last_obs_p99_us, 19200)
+    assert_eq(wb.last_obs_arena_rss_kb, 26112)
+    assert_eq(wb.obs_store.read_cell_direct(1, 2) ?? "", "19200")
+    assert_eq(wb.obs_store.read_cell_direct(1, 3) ?? "", "26112")
+    assert_eq(wb.obs_store.read_cell_direct(1, 6) ?? "", "JANK")
+
+    let obs_sum = wb.obs_summary()
+    assert_eq(obs_sum.total_frames, 2)
+    assert_eq(obs_sum.jank_frames, 1)
+
+    // Mount full workbench + OBS inspector grid into SceneGraph
+    let _ = wb.set_inspector_open(true, "obs") catch { assert(false) }
+    let mut scene = SceneGraph.new()
+    let mounted = wb.mount_to_scene(mut scene) catch { 0 }
+    assert(mounted >= 10)
+
+    wb.destroy()
+}
+
+@io
+@test("Terminal v2 SDK facade multi-instance, mirrors, focus arbitration & v2_entry bootstrap")
+fn test_terminal_v2_sdk_and_entry() {
+    assert_eq(terminal_sdk_abi_version(), 2)
+    assert(terminal_sdk_verify_abi_compat(1))
+    assert(terminal_sdk_verify_abi_compat(2))
+    assert(!terminal_sdk_verify_abi_compat(99))
+
+    let mut host = TerminalSdkHostContext.create(1, EmbedHostTarget.EditorIdePanel, 42, 77)
+    assert(host.supports_local_pty())
+    let id1 = host.spawn_instance(TerminalSdkConfig {}, true)
+    let id2 = host.spawn_instance(TerminalSdkConfig {}, false)
+    let mid1 = host.attach_mirror(id1, true, true)
+    assert(id1 > 0 && id2 > 0 && mid1 > 0)
+
+    let _ = host.feed_instance_bytes(id1, 512)
+    let pass = host.render_shared_frame_pass()
+    assert_eq(pass.instances_rendered, 1)
+    assert_eq(pass.mirrors_rendered, 1)
+    assert_eq(pass.hidden_skipped, 1)
+
+    // Focus arbitration: host native input yields terminal keys cleanly
+    assert(host.focus_host_control(FocusOwnerKind.HostNativeInput, 999))
+    assert(host.route_key_event(id1).equals(KeyRouteDecision.YieldToHostControl))
+    assert(host.focus_instance(id1))
+    assert(host.route_key_event(id1).equals(KeyRouteDecision.DeliverToTerminalInstance))
+    assert(host.focus_mirror(mid1))
+    assert(host.route_key_event(mid1).equals(KeyRouteDecision.DeliverToTerminalMirror))
+
+    // Resize updates both instance and mirror
+    assert(host.resize_instance_bounds(id1, RectF { x: 0.0, y: 0.0, w: 972.0, h: 732.0 }))
+    let inst1 = host.get_instance(id1)
+    assert(inst1.is_some())
+    if let Some(iv) = inst1 {
+        assert_eq(iv.cols, 120)
+        assert_eq(iv.rows, 40)
+    }
+
+    // Slot reuse across 40 open/close cycles keeps slot capacity bounded
+    let mut cycle: i64 = 0
+    while cycle < 40 {
+        let tmp = host.spawn_instance(TerminalSdkConfig {}, true)
+        assert(tmp > 0)
+        assert(host.destroy_instance(tmp))
+        cycle += 1
+    }
+    let ledger = host.resource_ledger()
+    assert(ledger.instance_slot_capacity <= 4)
+
+    // Zero-C-ABI v2_entry bootstrap & clean teardown
+    let mut app = TerminalV2App.bootstrap(TerminalV2LaunchOptions {}) catch {
+        assert(false)
+        return
+    }
+    assert(app.booted)
+    app.shutdown()
+}

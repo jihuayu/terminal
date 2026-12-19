@@ -1,0 +1,347 @@
+//! Terminal v2 Wave 3 Fast Refresh, KLHP1 HotReloadVault & Isolation Suite (`TERMINA-73`).
+//!
+//! Verifies:
+//! - `FastRefreshPath` classification (`Path0`, `PathA`, `PathB`)
+//! - `HotReloadVault` (`KLHP1`) encode/decode preserving active tab, split ratios,
+//!   window geometry, theme, locale, inspector drawer, scroll offset, and live
+//!   `kmux` session IDs across UI hot reload
+//! - `RestoreOutcome.SchemaMismatch` / `PathB` safe fallback without corrupt state
+//!   or dropped live `kmux` sessions
+//! - `TerminalRunEnv` worktree isolation & CDP evidence budget / observation barriers
+//! - Zero memory leaks under `--sanitize=mem`.
+
+package tests.test_terminal_v2_dev_hotreload
+
+import std.fs.{path_join}
+import std.text.{contains}
+import x.dev.fast_refresh.{
+    ArtifactContract, FastRefreshPath, classify_refresh_path, fast_refresh_path_name,
+}
+import x.dev.hot_reload_state.{VAULT_FORMAT}
+import x.terminal.app.dev_bridge.{
+    HotReloadDisposition, TERMINAL_SNAPSHOT_SCHEMA_HASH, TerminalDevBridge,
+}
+import x.terminal.app.dev_env.{
+    can_terminate_run, terminal_run_env, terminal_runs_isolated,
+}
+import x.terminal.app.state.{THEME_NAME_KOVA_INK, THEME_NAME_KOVA_PAPER}
+import x.terminal.app.workbench.{
+    PANE_INSPECTOR_DRAWER, TerminalWorkbench,
+}
+import x.ui.dev_isolation.{BoundEndpoint, OwnershipStatus, RunNamespace}
+import x.ui.kit.workspace_ux_v2.{ShortcutPlatformStyle, SplitAxis}
+import x.ui.platform_services.{WindowBounds}
+import x.ui.theme.theme_runtime.{DensityMode, ThemeMode}
+
+fn make_worktree_ns(root: String, ipc: String) -> RunNamespace {
+    return RunNamespace {
+        worktree_id: root,
+        worktree_root: root,
+        application_run_id: path_join(root, "run"),
+        profile_dir: path_join(root, "profile"),
+        prefs_dir: path_join(root, "prefs"),
+        sqlite_dir: path_join(root, "sqlite"),
+        tmp_dir: path_join(root, "tmp"),
+        logs_dir: path_join(root, "logs"),
+        screenshots_dir: path_join(root, "screenshots"),
+        locks_dir: path_join(root, "locks"),
+        ipc_dir: ipc,
+        cas_readonly_dir: "shared-cas",
+    }
+}
+
+fn make_endpoint(port: u32) -> BoundEndpoint {
+    return BoundEndpoint {
+        bind_verified: true,
+        host: "127.0.0.1",
+        port: port,
+        http_discovery_url: "http://127.0.0.1/json/list",
+        ws_browser_url: "ws://127.0.0.1/devtools/browser",
+    }
+}
+
+fn base_contract() -> ArtifactContract {
+    return ArtifactContract {
+        view_hir_digest: 0x1001,
+        code_cgu_digest: 0x2001,
+        state_layout_fingerprint: TERMINAL_SNAPSHOT_SCHEMA_HASH,
+        callback_sig_digest: 0x3001,
+        capture_contract_digest: 0x4001,
+    }
+}
+
+@test("FastRefreshPath classifies Path0 (tokens), PathA (UI logic), and PathB (schema drift)")
+fn test_fast_refresh_path_classification() {
+    let c0 = base_contract()
+
+    // Path0: view/token edit only (code_cgu_digest & layout/ABI unchanged)
+    let c_path0 = ArtifactContract {
+        view_hir_digest: 0x1002,
+        code_cgu_digest: c0.code_cgu_digest,
+        state_layout_fingerprint: c0.state_layout_fingerprint,
+        callback_sig_digest: c0.callback_sig_digest,
+        capture_contract_digest: c0.capture_contract_digest,
+    }
+    let p0 = classify_refresh_path(c0, c_path0)
+    assert_eq(fast_refresh_path_name(p0), "path0")
+
+    // PathA: UI logic code edit with compatible state layout & callback contract
+    let c_path_a = ArtifactContract {
+        view_hir_digest: 0x1003,
+        code_cgu_digest: 0x2099,
+        state_layout_fingerprint: c0.state_layout_fingerprint,
+        callback_sig_digest: c0.callback_sig_digest,
+        capture_contract_digest: c0.capture_contract_digest,
+    }
+    let pa = classify_refresh_path(c0, c_path_a)
+    assert_eq(fast_refresh_path_name(pa), "path_a")
+
+    // PathB: state layout fingerprint changed -> incompatible schema
+    let c_path_b = ArtifactContract {
+        view_hir_digest: 0x1004,
+        code_cgu_digest: 0x2099,
+        state_layout_fingerprint: TERMINAL_SNAPSHOT_SCHEMA_HASH + 1,
+        callback_sig_digest: c0.callback_sig_digest,
+        capture_contract_digest: c0.capture_contract_digest,
+    }
+    let pb = classify_refresh_path(c0, c_path_b)
+    assert_eq(fast_refresh_path_name(pb), "path_b")
+}
+
+@io
+@test("KLHP1 HotReloadVault PathA restores workbench UI state while preserving live kmux sessions")
+fn test_hot_reload_path_a_preserves_state_and_sessions() {
+    let env = terminal_run_env(
+        make_worktree_ns("wt-hotreload-a", "wt-hotreload-a/ipc"),
+        make_endpoint(4301),
+        OwnershipStatus.LiveOwned,
+    )
+    let mut wb = TerminalWorkbench.create(
+        ThemeMode.Dark,
+        DensityMode.Default,
+        "en-US",
+        ShortcutPlatformStyle.MacOs,
+    ) catch {
+        assert(false)
+        return
+    }
+    let mut bridge = TerminalDevBridge.new(env, base_contract())
+
+    // Build rich workbench state with 2 tabs, 1 split (3 live kmux sessions!)
+    let s1 = wb.app.active_session_id
+    let (_tab2, pane2, s2) = wb.open_new_tab("backend-logs", "/srv/logs") catch {
+        assert(false)
+        wb.destroy()
+        bridge.destroy()
+        return
+    }
+    let (_pane3, s3) = wb.split_pane(SplitAxis.Vertical, "metrics") catch {
+        assert(false)
+        wb.destroy()
+        bridge.destroy()
+        return
+    }
+    let _ = pane2
+    let _ = wb.set_theme_by_name(THEME_NAME_KOVA_PAPER)
+    let _ = wb.set_locale("zh-CN")
+    let _ = wb.set_inspector_open(true, "obs")
+    let _ = wb.app.set_pane_scroll_offset(wb.app.active_pane_id, 42)
+    let custom_bounds = WindowBounds {
+        x: 140.0,
+        y: 90.0,
+        w: 1480.0,
+        h: 920.0,
+        maximized: false,
+    }
+    let _ = wb.window_manager.set_bounds(wb.main_window_id, custom_bounds)
+    let _ = wb.app.set_window_geometry(wb.app.active_window_id, 140.0, 90.0, 1480.0, 920.0, false)
+
+    // PathA contract: UI logic updated, state schema hash unchanged
+    let next_contract = ArtifactContract {
+        view_hir_digest: 0x1010,
+        code_cgu_digest: 0x2099,
+        state_layout_fingerprint: TERMINAL_SNAPSHOT_SCHEMA_HASH,
+        callback_sig_digest: 0x3001,
+        capture_contract_digest: 0x4001,
+    }
+
+    let prepared = bridge.prepare_hot_reload(next_contract, TERMINAL_SNAPSHOT_SCHEMA_HASH, wb)
+    assert_eq(prepared.generation, 2)
+    assert_eq(prepared.live_session_count, 3)
+    assert(contains(prepared.vault_wire_klhp1, VAULT_FORMAT))
+
+    // Simulate freshly reloaded UI defaults before KLHP1 restore (live sessions remain alive)
+    let _ = wb.set_theme_by_name(THEME_NAME_KOVA_INK)
+    let _ = wb.set_locale("en-US")
+    let _ = wb.set_inspector_open(false, "datalens")
+    let _ = wb.app.select_tab_index(mut wb.rt, 0)
+    let _ = wb.app.set_pane_scroll_offset(wb.app.active_pane_id, 0)
+
+    let report = bridge.complete_hot_reload(
+        prepared.vault_wire_klhp1,
+        TERMINAL_SNAPSHOT_SCHEMA_HASH,
+        next_contract,
+        mut wb,
+        5000,
+    )
+    assert(report.disposition.equals(HotReloadDisposition.PathARestoredFromVault))
+    assert(!report.schema_mismatch_detected)
+    assert_eq(report.preserved_session_count, 3)
+    assert_eq(bridge.path_a_count, 1)
+
+    // Verify all UI state & live kmux sessions were faithfully restored!
+    assert_eq(wb.app.palette.name, THEME_NAME_KOVA_PAPER)
+    assert_eq(wb.locale.locale(), "zh-CN")
+    assert(wb.app.inspector.open)
+    assert_eq(wb.app.inspector.active_tab, "obs")
+    assert(!wb.split_pane.is_pane_collapsed(PANE_INSPECTOR_DRAWER))
+    assert_eq(wb.app.active_window_tab_index(), 1)
+    assert_eq(wb.app.active_scroll_offset(), 42)
+    if let Some(rec) = wb.window_manager.get(wb.main_window_id) {
+        assert_eq(builtin.lossy_to[i64](rec.bounds.w), 1480)
+        assert_eq(builtin.lossy_to[i64](rec.bounds.h), 920)
+    } else {
+        assert(false)
+    }
+
+    let live = wb.app.collect_live_kmux_session_ids()
+    assert_eq(live.len(), 3)
+    assert_eq(live.index_get(0), s1)
+    assert_eq(live.index_get(1), s2)
+    assert_eq(live.index_get(2), s3)
+
+    wb.destroy()
+    bridge.destroy()
+}
+
+@io
+@test("Path0 token refresh and PathB SchemaMismatch safe fallback preserve live sessions")
+fn test_hot_reload_path0_and_path_b_schema_mismatch() {
+    let env = terminal_run_env(
+        make_worktree_ns("wt-hotreload-b", "wt-hotreload-b/ipc"),
+        make_endpoint(4302),
+        OwnershipStatus.LiveOwned,
+    )
+    let mut wb = TerminalWorkbench.create(
+        ThemeMode.Light,
+        DensityMode.Default,
+        "en-US",
+        ShortcutPlatformStyle.MacOs,
+    ) catch {
+        assert(false)
+        return
+    }
+    let mut bridge = TerminalDevBridge.new(env, base_contract())
+
+    let s1 = wb.app.active_session_id
+    let (_t2, _p2, s2) = wb.open_new_tab("dev-server", ".") catch {
+        assert(false)
+        wb.destroy()
+        bridge.destroy()
+        return
+    }
+    let _ = wb.set_inspector_open(true, "datalens")
+
+    // 1. Path0 token-only refresh applies in place with zero session loss
+    let c_token = ArtifactContract {
+        view_hir_digest: 0x1055,
+        code_cgu_digest: 0x2001,
+        state_layout_fingerprint: TERMINAL_SNAPSHOT_SCHEMA_HASH,
+        callback_sig_digest: 0x3001,
+        capture_contract_digest: 0x4001,
+    }
+    let rep0 = bridge.complete_hot_reload("", TERMINAL_SNAPSHOT_SCHEMA_HASH, c_token, mut wb, 6000)
+    assert(rep0.disposition.equals(HotReloadDisposition.Path0TokenInPlace))
+    assert_eq(rep0.preserved_session_count, 2)
+    assert_eq(bridge.path0_count, 1)
+
+    // 2. PathB with mismatched schema hash triggers KLHP1 SchemaMismatch safe fallback
+    let new_schema_hash: u64 = TERMINAL_SNAPSHOT_SCHEMA_HASH + 99
+    let c_schema_drift = ArtifactContract {
+        view_hir_digest: 0x1099,
+        code_cgu_digest: 0x2199,
+        state_layout_fingerprint: new_schema_hash,
+        callback_sig_digest: 0x3001,
+        capture_contract_digest: 0x4001,
+    }
+    let prep_b = bridge.prepare_hot_reload(c_schema_drift, TERMINAL_SNAPSHOT_SCHEMA_HASH, wb)
+    let rep_b = bridge.complete_hot_reload(
+        prep_b.vault_wire_klhp1,
+        new_schema_hash,
+        c_schema_drift,
+        mut wb,
+        7000,
+    )
+    assert(rep_b.disposition.equals(HotReloadDisposition.PathBSchemaMismatchFallback))
+    assert(rep_b.schema_mismatch_detected)
+    assert_eq(rep_b.old_schema_hash, TERMINAL_SNAPSHOT_SCHEMA_HASH)
+    assert_eq(rep_b.new_schema_hash, new_schema_hash)
+    assert_eq(bridge.schema_mismatch_fallbacks, 1)
+
+    // Safe fallback resets UI layout cleanly to dark default & collapses inspector,
+    // emits a warning notification, and NEVER drops the 2 live kmux sessions!
+    assert_eq(wb.app.palette.name, THEME_NAME_KOVA_INK)
+    assert(!wb.app.inspector.open)
+    assert(wb.split_pane.is_pane_collapsed(PANE_INSPECTOR_DRAWER))
+    assert(wb.notifications.unread_count() >= 1)
+
+    let live_after = wb.app.collect_live_kmux_session_ids()
+    assert_eq(live_after.len(), 2)
+    assert_eq(live_after.index_get(0), s1)
+    assert_eq(live_after.index_get(1), s2)
+
+    wb.destroy()
+    bridge.destroy()
+}
+
+@io
+@test("TerminalRunEnv worktree isolation and CDP observation barrier / evidence budget hooks")
+fn test_worktree_isolation_and_cdp_budget_barrier() {
+    let env_a = terminal_run_env(
+        make_worktree_ns("wt-alpha", "wt-alpha/ipc"),
+        make_endpoint(4401),
+        OwnershipStatus.LiveOwned,
+    )
+    let env_b = terminal_run_env(
+        make_worktree_ns("wt-beta", "wt-beta/ipc"),
+        make_endpoint(4402),
+        OwnershipStatus.PidReusedOrUnowned,
+    )
+    assert(terminal_runs_isolated(env_a, env_b))
+    assert(can_terminate_run(env_a))
+    assert(!can_terminate_run(env_b))
+
+    let mut wb = TerminalWorkbench.create(
+        ThemeMode.Dark,
+        DensityMode.Default,
+        "en-US",
+        ShortcutPlatformStyle.Standard,
+    ) catch {
+        assert(false)
+        return
+    }
+    let mut bridge = TerminalDevBridge.new(env_a, base_contract())
+
+    // CDP evidence budget barrier enforces hard cap
+    bridge.cdp_budget_max_bytes = 1024
+    assert(bridge.cdp_reserve_evidence_bytes(512))
+    assert(bridge.cdp_reserve_evidence_bytes(512))
+    assert(!bridge.cdp_reserve_evidence_bytes(1))
+    bridge.cdp_reset_evidence_budget()
+    assert(bridge.cdp_reserve_evidence_bytes(256))
+
+    // Observation barrier checkpoint & CDP debug telemetry snapshot
+    let cp = bridge.cdp_record_barrier_checkpoint("frame_ready", "terminal.main", "cdp-s1")
+    assert_eq(cp.worktree_id, "wt-alpha")
+    assert(contains(cp.envelope_json, "kova.ui.observation_envelope.v1"))
+    assert(contains(cp.envelope_json, "wt-alpha/ipc/kmux.sock"))
+    assert(contains(cp.envelope_json, VAULT_FORMAT))
+
+    let dbg = bridge.cdp_debug_snapshot_json(wb)
+    assert(contains(dbg, "kova_terminal_v2"))
+    assert(contains(dbg, "wt-alpha"))
+    assert(contains(dbg, "kova-ink"))
+
+    wb.destroy()
+    bridge.destroy()
+}

@@ -1,0 +1,354 @@
+//! Terminal v2 Keymap & Chord Router (`TERMINA-73`).
+//!
+//! Integrates `x.ui.runtime.event_router.ChordKeymapRouter` and
+//! `x.ui.kit.workspace_ux_v2.KitShortcutCheatSheet` so tmux-style chords
+//! (`Ctrl+B %`, `Ctrl+B "`, `Ctrl+B c`, `Ctrl+B z`) and desktop chords
+//! (`Cmd+K Cmd+S`, `Cmd+K Cmd+T`, `Cmd+K Cmd+L`) route cleanly to workbench
+//! actions while non-bound keystrokes pass directly to the active PTY session.
+
+package x.terminal.app.keymap
+
+import x.ui.kit.workspace_ux_v2.{
+    KitShortcutCheatSheet, ShortcutPlatformStyle,
+}
+import x.ui.runtime.event_router.{
+    ChordKeymapRouter, KEY_MOD_ALT, KEY_MOD_CMD, KEY_MOD_CTRL, KEY_MOD_NONE, KEY_MOD_SHIFT,
+    KeyStroke, KeymapMatch,
+}
+
+// ASCII / virtual key codes matching `x.ui.kit.workspace_ux_v2.format_key_code`
+pub const KEY_ESCAPE: u32 = 27
+pub const KEY_QUOTE: u32 = 34   // '"'
+pub const KEY_PERCENT: u32 = 37 // '%'
+pub const KEY_B: u32 = 66
+pub const KEY_C: u32 = 67
+pub const KEY_D: u32 = 68
+pub const KEY_F: u32 = 70
+pub const KEY_I: u32 = 73
+pub const KEY_K: u32 = 75
+pub const KEY_L: u32 = 76
+pub const KEY_N: u32 = 78
+pub const KEY_P: u32 = 80
+pub const KEY_R: u32 = 82
+pub const KEY_S: u32 = 83
+pub const KEY_T: u32 = 84
+pub const KEY_W: u32 = 87
+pub const KEY_Z: u32 = 90
+
+pub const SCOPE_GLOBAL: String = ""
+pub const SCOPE_TERMINAL: String = "terminal"
+pub const SCOPE_OVERLAY: String = "overlay"
+
+pub const DEFAULT_CHORD_TIMEOUT_MS: u64 = 1200
+
+pub enum TerminalKeyAction {
+    None,
+    NewTab,
+    CloseTab,
+    SplitVertical,
+    SplitHorizontal,
+    ToggleZoomPane,
+    OpenCommandPalette,
+    ToggleSearch,
+    ToggleInspector,
+    ToggleNotifications,
+    ToggleTheme,
+    ToggleLocale,
+    OpenShortcutCheatSheet,
+    TriggerHotReload,
+    DismissOverlay,
+}
+
+impl TerminalKeyAction {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .None => 0,
+            .NewTab => 1,
+            .CloseTab => 2,
+            .SplitVertical => 3,
+            .SplitHorizontal => 4,
+            .ToggleZoomPane => 5,
+            .OpenCommandPalette => 6,
+            .ToggleSearch => 7,
+            .ToggleInspector => 8,
+            .ToggleNotifications => 9,
+            .ToggleTheme => 10,
+            .ToggleLocale => 11,
+            .OpenShortcutCheatSheet => 12,
+            .TriggerHotReload => 13,
+            .DismissOverlay => 14,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: TerminalKeyAction) -> bool {
+        return self.code() == other.code()
+    }
+}
+
+pub enum KeyDispatchOutcome {
+    WorkbenchCommand { command_id: String, action: TerminalKeyAction },
+    PendingChord { leader_key: u32, leader_mods: u8 },
+    PassthroughToPty { key_code: u32, mods: u8, session_id: u64 },
+    ConsumedByOverlay { scope: String },
+}
+
+pub fn action_for_command_id(command_id: String) -> TerminalKeyAction {
+    if command_id == "tab.new" { return TerminalKeyAction.NewTab }
+    if command_id == "tab.close" { return TerminalKeyAction.CloseTab }
+    if command_id == "pane.split_vertical" { return TerminalKeyAction.SplitVertical }
+    if command_id == "pane.split_horizontal" { return TerminalKeyAction.SplitHorizontal }
+    if command_id == "pane.toggle_zoom" { return TerminalKeyAction.ToggleZoomPane }
+    if command_id == "palette.open" { return TerminalKeyAction.OpenCommandPalette }
+    if command_id == "search.toggle" { return TerminalKeyAction.ToggleSearch }
+    if command_id == "inspector.toggle" { return TerminalKeyAction.ToggleInspector }
+    if command_id == "notifications.toggle" { return TerminalKeyAction.ToggleNotifications }
+    if command_id == "theme.toggle" { return TerminalKeyAction.ToggleTheme }
+    if command_id == "locale.toggle" { return TerminalKeyAction.ToggleLocale }
+    if command_id == "help.shortcuts" { return TerminalKeyAction.OpenShortcutCheatSheet }
+    if command_id == "dev.hot_reload" { return TerminalKeyAction.TriggerHotReload }
+    if command_id == "overlay.dismiss" { return TerminalKeyAction.DismissOverlay }
+    return TerminalKeyAction.None
+}
+
+pub struct TerminalKeymap {
+    pub router: ChordKeymapRouter,
+    pub cheat_sheet: KitShortcutCheatSheet,
+    pub passthrough_count: u64 = 0,
+    pub command_count: u64 = 0,
+    pub pending_chord_count: u64 = 0,
+    pub overlay_consumed_count: u64 = 0,
+}
+
+impl TerminalKeymap {
+    pub fn new(
+        cheat_sheet_overlay_id: u64,
+        cheat_sheet_root_node_id: u64,
+        style: ShortcutPlatformStyle,
+    ) -> TerminalKeymap {
+        let mut router = ChordKeymapRouter.new(DEFAULT_CHORD_TIMEOUT_MS)
+        let mut sheet = KitShortcutCheatSheet.new(
+            cheat_sheet_overlay_id,
+            cheat_sheet_root_node_id,
+            style,
+        )
+
+        let ctrl_b = KeyStroke.new(KEY_B, KEY_MOD_CTRL)
+        let cmd_k = KeyStroke.new(KEY_K, KEY_MOD_CMD)
+
+        // tmux-style pane & tab chords (registered in both router & cheat sheet)
+        let _ = sheet.bind_chord(
+            mut router,
+            ctrl_b,
+            KeyStroke.new(KEY_PERCENT, KEY_MOD_SHIFT),
+            SCOPE_TERMINAL,
+            100,
+            "pane.split_vertical",
+            "Split Pane Vertically (tmux Ctrl+B %)",
+        )
+        let _ = sheet.bind_chord(
+            mut router,
+            ctrl_b,
+            KeyStroke.new(KEY_QUOTE, KEY_MOD_SHIFT),
+            SCOPE_TERMINAL,
+            100,
+            "pane.split_horizontal",
+            "Split Pane Horizontally (tmux Ctrl+B \")",
+        )
+        let _ = sheet.bind_chord(
+            mut router,
+            ctrl_b,
+            KeyStroke.new(KEY_C, KEY_MOD_NONE),
+            SCOPE_TERMINAL,
+            100,
+            "tab.new",
+            "New Terminal Tab (tmux Ctrl+B c)",
+        )
+        let _ = sheet.bind_chord(
+            mut router,
+            ctrl_b,
+            KeyStroke.new(KEY_Z, KEY_MOD_NONE),
+            SCOPE_TERMINAL,
+            100,
+            "pane.toggle_zoom",
+            "Toggle Pane Zoom (tmux Ctrl+B z)",
+        )
+
+        // VS Code / Desktop workbench Cmd+K chords
+        let _ = sheet.bind_chord(
+            mut router,
+            cmd_k,
+            KeyStroke.new(KEY_S, KEY_MOD_CMD),
+            SCOPE_GLOBAL,
+            120,
+            "help.shortcuts",
+            "Open Keyboard Shortcut Cheat Sheet",
+        )
+        let _ = sheet.bind_chord(
+            mut router,
+            cmd_k,
+            KeyStroke.new(KEY_T, KEY_MOD_CMD),
+            SCOPE_GLOBAL,
+            120,
+            "theme.toggle",
+            "Cycle Terminal Theme (Dark / Light / Contrast)",
+        )
+        let _ = sheet.bind_chord(
+            mut router,
+            cmd_k,
+            KeyStroke.new(KEY_L, KEY_MOD_CMD),
+            SCOPE_GLOBAL,
+            120,
+            "locale.toggle",
+            "Switch Locale (en-US / zh-CN)",
+        )
+
+        // Direct desktop single-stroke bindings (never shadow ordinary Ctrl+C/Ctrl+D PTY keys!)
+        let _ = sheet.bind_single(
+            mut router,
+            KeyStroke.new(KEY_T, KEY_MOD_CMD),
+            SCOPE_GLOBAL,
+            90,
+            "tab.new",
+            "New Terminal Tab",
+        )
+        let _ = sheet.bind_single(
+            mut router,
+            KeyStroke.new(KEY_W, KEY_MOD_CMD),
+            SCOPE_GLOBAL,
+            90,
+            "tab.close",
+            "Close Active Tab",
+        )
+        let _ = sheet.bind_single(
+            mut router,
+            KeyStroke.new(KEY_D, KEY_MOD_CMD),
+            SCOPE_TERMINAL,
+            90,
+            "pane.split_vertical",
+            "Split Pane Vertically",
+        )
+        let _ = sheet.bind_single(
+            mut router,
+            KeyStroke.new(KEY_D, KEY_MOD_CMD | KEY_MOD_SHIFT),
+            SCOPE_TERMINAL,
+            95,
+            "pane.split_horizontal",
+            "Split Pane Horizontally",
+        )
+        let _ = sheet.bind_single(
+            mut router,
+            KeyStroke.new(KEY_F, KEY_MOD_CMD),
+            SCOPE_TERMINAL,
+            90,
+            "search.toggle",
+            "Find in Scrollback",
+        )
+        let _ = sheet.bind_single(
+            mut router,
+            KeyStroke.new(KEY_P, KEY_MOD_CMD | KEY_MOD_SHIFT),
+            SCOPE_GLOBAL,
+            110,
+            "palette.open",
+            "Open Command Palette",
+        )
+        let _ = sheet.bind_single(
+            mut router,
+            KeyStroke.new(KEY_I, KEY_MOD_CMD | KEY_MOD_SHIFT),
+            SCOPE_GLOBAL,
+            110,
+            "inspector.toggle",
+            "Toggle DataLens & OBS Inspector Drawer",
+        )
+        let _ = sheet.bind_single(
+            mut router,
+            KeyStroke.new(KEY_N, KEY_MOD_CMD | KEY_MOD_SHIFT),
+            SCOPE_GLOBAL,
+            110,
+            "notifications.toggle",
+            "Toggle Notification Center",
+        )
+        let _ = sheet.bind_single(
+            mut router,
+            KeyStroke.new(KEY_R, KEY_MOD_CMD | KEY_MOD_ALT),
+            SCOPE_GLOBAL,
+            110,
+            "dev.hot_reload",
+            "Trigger Fast Refresh Hot Reload",
+        )
+        let _ = sheet.bind_single(
+            mut router,
+            KeyStroke.new(KEY_ESCAPE, KEY_MOD_NONE),
+            SCOPE_OVERLAY,
+            150,
+            "overlay.dismiss",
+            "Dismiss Active Overlay",
+        )
+
+        return TerminalKeymap {
+            router: router,
+            cheat_sheet: sheet,
+        }
+    }
+
+    pub fn is_synced(mut self) -> bool {
+        return self.cheat_sheet.is_synced_with_router(mut self.router)
+    }
+
+    pub fn is_pending_chord(self, now_ms: u64) -> bool {
+        return self.router.is_pending_chord(now_ms)
+    }
+
+    pub fn clear_pending(mut self) -> void {
+        self.router.clear_pending_chord()
+    }
+
+    /// Routes a key press between workbench chords/commands, active overlays, and
+    /// active PTY passthrough. Ordinary terminal keys (`a`..`z`, `Ctrl+C`, `Ctrl+D`,
+    /// etc.) are never captured by workbench chrome and go straight to the PTY.
+    pub fn dispatch_key(
+        mut self,
+        key_code: u32,
+        mods: u8,
+        now_ms: u64,
+        active_session_id: u64,
+        overlay_active: bool,
+    ) -> KeyDispatchOutcome {
+        let scope = if overlay_active { SCOPE_OVERLAY } else { SCOPE_TERMINAL }
+        let matched = self.router.feed_key(key_code, mods, now_ms, scope)
+        return match matched {
+            .PendingChord => {
+                self.pending_chord_count += 1
+                KeyDispatchOutcome.PendingChord {
+                    leader_key: key_code,
+                    leader_mods: mods,
+                }
+            },
+            .Matched(cmd) => {
+                self.command_count += 1
+                KeyDispatchOutcome.WorkbenchCommand {
+                    command_id: cmd,
+                    action: action_for_command_id(cmd),
+                }
+            },
+            .None => {
+                if overlay_active {
+                    self.overlay_consumed_count += 1
+                    KeyDispatchOutcome.ConsumedByOverlay { scope: scope }
+                } else {
+                    self.passthrough_count += 1
+                    KeyDispatchOutcome.PassthroughToPty {
+                        key_code: key_code,
+                        mods: mods,
+                        session_id: active_session_id,
+                    }
+                }
+            },
+        }
+    }
+}
