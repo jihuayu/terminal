@@ -1,0 +1,1354 @@
+//! High-FPS `TerminalCanvasSurface` bridging `x.ui.draw_surface`,
+//! `x.ui.scene.{retained_scene, display_list, render_pipeline}`, per-frame
+//! `ScopeArena(RetainPolicy.Adaptive)`, dirty-row partial damage tracking,
+//! rich SGR decorations, overlays (selection/IME/Vi-Hints/StickyHeader),
+//! Kitty 7-layer Z-order `AssetCache` integration, `UiObsRecorder`, and `VirtualAX`.
+package x.terminal.surface.canvas_surface
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.mem.{ByteSize, RetainPolicy}
+import std.mem.scope_arena.{ArenaErr, ScopeArena}
+import std.text.{byte_len}
+import x.infra.render.{RectF}
+import x.pal.sys.{StringBuffer, sb_byte, sb_finish, sb_new}
+import x.terminal.core.types.{
+    ATTR_BOLD,
+    ATTR_HIDDEN,
+    ATTR_STRIKETHROUGH,
+    ATTR_UNDERLINE,
+    ATTR_WIDE_CONT,
+    Cell,
+    UL_STYLE_CURLY,
+    UL_STYLE_DASHED,
+    UL_STYLE_DOTTED,
+    UL_STYLE_DOUBLE,
+    UL_STYLE_NONE,
+    UL_STYLE_SINGLE,
+}
+import x.terminal.surface.frame_model.{
+    CellExtDecor,
+    CursorStyle,
+    KITTY_LAYER_ABOVE_TEXT,
+    KITTY_LAYER_BETWEEN_BG_AND_TEXT,
+    KITTY_LAYER_CELL_BG,
+    KITTY_LAYER_CELL_TEXT,
+    KITTY_LAYER_OVERLAYS,
+    KITTY_LAYER_TOP_IMAGE,
+    KITTY_LAYER_UNDER_BG,
+    KittyPlacementModel,
+    SelectionAnchor,
+    SurfaceCellMetrics,
+    TerminalFrameInput,
+    TerminalRowModel,
+    effective_cell_bg_rgb,
+    effective_cell_fg_rgb,
+    kitty_z_layer,
+    rgb24_to_rgba,
+}
+import x.terminal.surface.obs_recorder.{
+    CACHE_KIND_KITTY_IMAGE,
+    TerminalSurfaceObs,
+    TerminalSurfaceObsConfig,
+    TerminalSurfaceObsSnapshot,
+}
+import x.terminal.surface.virtual_ax.{
+    TerminalVirtualAxProjection,
+    project_terminal_virtual_ax,
+}
+import x.ui.{KeyEvent, PointerEvent, Role, Style, UiNode, WheelEvent}
+import x.ui.draw_surface.{
+    DrawBackendFallback,
+    DrawSurface,
+    DrawSurfaceCapabilities,
+    DrawSurfaceProps,
+}
+import x.ui.frame_arena.{FrameScratch, FrameScratchConfig}
+import x.ui.layout.layout_contract.{LayoutBoxC, LayoutSnapshot}
+import x.ui.runtime.asset_cache.{
+    AssetCache,
+    ImageFitMode,
+    compute_image_fit_rects,
+    select_dpi_variant,
+}
+import x.ui.scene.display_list.{
+    DisplayList,
+    DisplayListError,
+    PaintBorder,
+    PaintClip,
+    PaintRect,
+    PaintTextRun,
+}
+import x.ui.scene.render_pipeline.{RenderViewport, SceneRenderer}
+import x.ui.scene.retained_scene.{
+    DIRTY_LAYOUT,
+    DIRTY_PAINT,
+    DamageRect,
+    NodePaintStyle,
+    SceneGraph,
+    SceneNode,
+}
+
+const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037
+const FNV1A_PRIME: u64 = 1099511628211
+
+const SCENE_NODE_ROOT: u64 = 1
+const SCENE_NODE_DAMAGE: u64 = 2
+const SCENE_NODE_OVERLAY: u64 = 3
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv_mix_u8(h: u64, b: u8) -> u64 {
+    return (h ^ builtin.to[u64](b)).wrapping_mul(FNV1A_PRIME)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv_mix_u32(h: u64, v: u32) -> u64 {
+    let mut acc = fnv_mix_u8(h, builtin.truncate[u8](v & 255))
+    acc = fnv_mix_u8(acc, builtin.truncate[u8]((v >> 8) & 255))
+    acc = fnv_mix_u8(acc, builtin.truncate[u8]((v >> 16) & 255))
+    return fnv_mix_u8(acc, builtin.truncate[u8]((v >> 24) & 255))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let acc = fnv_mix_u32(h, builtin.truncate[u32](v & 0xffffffff))
+    return fnv_mix_u32(acc, builtin.truncate[u32]((v >> 32) & 0xffffffff))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn fnv_mix_f32(h: u64, v: f32) -> u64 {
+    let bits: u32 = if v == 0.0 { 0 } else { builtin.bitcast[u32](v) }
+    return fnv_mix_u32(h, bits)
+}
+
+pub struct SurfaceGridGeometry {
+    pub cols: u32,
+    pub rows: u32,
+    pub content_width: f32,
+    pub content_height: f32,
+    pub metrics: SurfaceCellMetrics,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_grid_geometry(
+    bounds: RectF,
+    metrics: SurfaceCellMetrics,
+    padding_px: f32,
+) -> SurfaceGridGeometry {
+    let pad: f32 = if padding_px > 0.0 { padding_px } else { 0.0 }
+    let pad2: f32 = pad * 2.0
+    let avail_w: f32 = if bounds.w > pad2 { bounds.w - pad2 } else { 0.0 }
+    let avail_h: f32 = if bounds.h > pad2 { bounds.h - pad2 } else { 0.0 }
+    let cw: f32 = if metrics.cell_width_px > 1.0 { metrics.cell_width_px } else { 8.0 }
+    let ch: f32 = if metrics.cell_height_px > 1.0 { metrics.cell_height_px } else { 17.0 }
+    let raw_cols: u32 = if avail_w >= cw { builtin.lossy_to[u32](avail_w / cw) } else { 1 }
+    let raw_rows: u32 = if avail_h >= ch { builtin.lossy_to[u32](avail_h / ch) } else { 1 }
+    let cols: u32 = if raw_cols < 1 { 1 } else { raw_cols }
+    let rows: u32 = if raw_rows < 1 { 1 } else { raw_rows }
+    return SurfaceGridGeometry {
+        cols: cols,
+        rows: rows,
+        content_width: builtin.lossy_to[f32](cols) * cw,
+        content_height: builtin.lossy_to[f32](rows) * ch,
+        metrics: metrics,
+    }
+}
+
+pub struct ResizeDecision {
+    pub committed: bool,
+    pub coalesced: bool,
+    pub geometry_changed: bool,
+    pub geometry: SurfaceGridGeometry,
+}
+
+pub struct FrameArenaStats {
+    pub bytes_used: i64,
+    pub peak_bytes: i64,
+    pub retained_bytes: i64,
+    pub budget_bytes: i64,
+    pub upstream_alloc_count: u64,
+    pub reset_count: u64,
+    pub alloc_count: u64,
+}
+
+pub struct TerminalSurfaceConfig {
+    pub surface_id: u64 = 1,
+    pub bounds: RectF = RectF { x: 0.0, y: 0.0, w: 800.0, h: 480.0 },
+    pub padding_px: f32 = 6.0,
+    pub font_size_px: f32 = 14.0,
+    pub line_height: f32 = 1.2,
+    pub dpi_scale: f32 = 1.0,
+    pub raw_cell_w: f32 = 8.0,
+    pub raw_cell_h: f32 = 17.0,
+    pub raw_baseline: f32 = 13.0,
+    pub resize_debounce_ms: u64 = 16,
+    pub arena_min_retain_bytes: u64 = 8192,
+    pub arena_max_budget_bytes: u64 = 1048576,
+    pub asset_cache_max_bytes: usize = 4194304,
+    pub obs_config: TerminalSurfaceObsConfig = TerminalSurfaceObsConfig {},
+}
+
+pub struct TerminalFrameOutput {
+    pub frame_seq: u64,
+    pub request_tag: u64,
+    pub cols: u32,
+    pub rows: u32,
+    pub dirty_row_count: u32,
+    pub clean_row_count: u32,
+    pub full_repaint: bool,
+    pub pixel_write_savings_pct: u32,
+    pub partial_damage: DamageRect,
+    pub display_list: DisplayList,
+    pub display_list_digest: u64,
+    pub scene_tape_digest: u64,
+    pub frame_checksum: u64,
+    pub sgr_decor_ops: u32,
+    pub overlay_ops: u32,
+    pub kitty_placed_count: u32,
+    pub kitty_cache_used_bytes: usize,
+    pub kitty_cache_pressure: bool,
+    pub ime_clamped_rect: RectF,
+    pub layer_emit_order: Vec[u8],
+    pub arena_bytes_used_in_frame: i64,
+    pub arena_retained_after_reset: i64,
+    pub arena_upstream_allocs: u64,
+    pub jank_ring_frozen: bool,
+}
+
+fn push_layer_tag(mut order: Vec[u8], layer: u8) -> void {
+    let n = order.len()
+    if n > 0 && order.index_get(n - 1) == layer {
+        return
+    }
+    order.push(layer)
+}
+
+fn encode_utf8_cp(sb: StringBuffer, cp: u32) -> void {
+    if cp == 0 || cp > 0x10ffff {
+        sb_byte(sb, 32)
+        return
+    }
+    if cp < 0x80 {
+        sb_byte(sb, builtin.truncate[u8](cp))
+    } else if cp < 0x800 {
+        sb_byte(sb, builtin.truncate[u8](0xc0 | (cp >> 6)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    } else if cp < 0x10000 {
+        sb_byte(sb, builtin.truncate[u8](0xe0 | (cp >> 12)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    } else {
+        sb_byte(sb, builtin.truncate[u8](0xf0 | (cp >> 18)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3f)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    }
+}
+
+fn build_run_text(cells: []Cell, start_col: i64, end_col_excl: i64) -> String {
+    let sb = sb_new()
+    let mut i = start_col
+    while i < end_col_excl {
+        let c = cells[i]
+        if (c.attrs & ATTR_WIDE_CONT) == 0 {
+            if (c.attrs & ATTR_HIDDEN) != 0 {
+                sb_byte(sb, 32)
+            } else {
+                let cp: u32 = if c.codepoint == 0 { 32 } else { c.codepoint }
+                encode_utf8_cp(sb, cp)
+            }
+        }
+        i += 1
+    }
+    return sb_finish(sb)
+}
+
+pub struct TerminalCanvasSurface {
+    surface_id: u64,
+    bounds: RectF,
+    padding_px: f32,
+    raw_cell_w: f32,
+    raw_cell_h: f32,
+    raw_baseline: f32,
+    font_size_px: f32,
+    line_height: f32,
+    metrics: SurfaceCellMetrics,
+    grid: SurfaceGridGeometry,
+    resize_debounce_ms: u64,
+    last_resize_commit_ms: u64 = 0,
+    has_committed_resize: bool = false,
+    has_pending_resize: bool = false,
+    pending_resize_bounds: RectF = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    pending_resize_dpi: f32 = 1.0,
+    pending_resize_since_ms: u64 = 0,
+    frame_arena: ScopeArena,
+    frame_scratch: FrameScratch,
+    asset_cache: AssetCache,
+    scene: SceneGraph,
+    renderer: SceneRenderer,
+    obs: TerminalSurfaceObs,
+    prev_row_generations: Vec[u64],
+    prev_cols: u32 = 0,
+    prev_rows: u32 = 0,
+    prev_scroll_top_abs_row: u64 = 0,
+    prev_cursor_row: u32 = 0,
+    prev_cursor_col: u32 = 0,
+    prev_cursor_visible: bool = false,
+    prev_selection: SelectionAnchor = SelectionAnchor {},
+    prev_ime_active: bool = false,
+    prev_ime_row: u32 = 0,
+    prev_sticky_active: bool = false,
+    prev_vi_hint_count: u32 = 0,
+    last_frame_checksum: u64 = 0,
+    rendered_frame_count: u64 = 0,
+}
+
+impl TerminalCanvasSurface {
+    pub fn new(config: TerminalSurfaceConfig) -> Result[TerminalCanvasSurface, ArenaErr] {
+        let min_b: u64 = if config.arena_min_retain_bytes < 1024 { 1024 } else { config.arena_min_retain_bytes }
+        let max_b: u64 = if config.arena_max_budget_bytes < min_b { min_b } else { config.arena_max_budget_bytes }
+        let frame_arena = ScopeArena.with_policy(
+            "terminal-surface-frame",
+            ByteSize.b(min_b),
+            ByteSize.b(max_b),
+            RetainPolicy.Adaptive,
+        )?
+        let metrics = SurfaceCellMetrics.snapped(
+            config.raw_cell_w,
+            config.raw_cell_h,
+            config.raw_baseline,
+            config.font_size_px,
+            config.dpi_scale,
+            config.line_height,
+        )
+        let grid = compute_grid_geometry(config.bounds, metrics, config.padding_px)
+
+        let mut scene = SceneGraph.new()
+        let _ = scene.insert_node(SceneNode {
+            node_id: SCENE_NODE_ROOT,
+            parent_id: 0,
+            clips_children: true,
+        })
+        let _ = scene.insert_node(SceneNode {
+            node_id: SCENE_NODE_DAMAGE,
+            parent_id: SCENE_NODE_ROOT,
+            z_order: 1,
+            has_explicit_z: true,
+        })
+        let _ = scene.insert_node(SceneNode {
+            node_id: SCENE_NODE_OVERLAY,
+            parent_id: SCENE_NODE_ROOT,
+            z_order: 5,
+            has_explicit_z: true,
+        })
+
+        return Ok(TerminalCanvasSurface {
+            surface_id: config.surface_id,
+            bounds: config.bounds,
+            padding_px: config.padding_px,
+            raw_cell_w: config.raw_cell_w,
+            raw_cell_h: config.raw_cell_h,
+            raw_baseline: config.raw_baseline,
+            font_size_px: config.font_size_px,
+            line_height: config.line_height,
+            metrics: metrics,
+            grid: grid,
+            resize_debounce_ms: config.resize_debounce_ms,
+            frame_arena: move frame_arena,
+            frame_scratch: FrameScratch.new(FrameScratchConfig {
+                min_retain_bytes: 16384,
+                max_retain_bytes: 1048576,
+                shrink_cooldown_frames: 16,
+                ema_shift: 3,
+            }),
+            asset_cache: AssetCache.new(config.asset_cache_max_bytes),
+            scene: move scene,
+            renderer: SceneRenderer.new(),
+            obs: TerminalSurfaceObs.new(config.obs_config),
+            prev_row_generations: Vec[u64].new(),
+        })
+    }
+
+    pub fn surface_id(self) -> u64 { return self.surface_id }
+    pub fn bounds(self) -> RectF { return self.bounds }
+    pub fn padding_px(self) -> f32 { return self.padding_px }
+    pub fn metrics(self) -> SurfaceCellMetrics { return self.metrics }
+    pub fn grid_geometry(self) -> SurfaceGridGeometry { return self.grid }
+    pub fn last_frame_checksum(self) -> u64 { return self.last_frame_checksum }
+    pub fn rendered_frame_count(self) -> u64 { return self.rendered_frame_count }
+    pub fn asset_cache_used_bytes(self) -> usize { return self.asset_cache.used_bytes() }
+    pub fn asset_cache_len(self) -> i64 { return self.asset_cache.len() }
+    pub fn asset_cache_contains(self, key: String) -> bool { return self.asset_cache.contains(key) }
+    pub fn obs_snapshot(self) -> TerminalSurfaceObsSnapshot { return self.obs.snapshot() }
+    pub fn obs_is_frozen(self) -> bool { return self.obs.is_frozen() }
+    pub fn obs_unfreeze(mut self) -> void { self.obs.unfreeze() }
+    pub fn obs_encode_kobs_v2(self) -> Bytes { return self.obs.encode_kobs_v2() }
+
+    pub fn set_obs_origin(mut self, origin_ticks: u64, origin_unix_ns: u64) -> void {
+        self.obs.set_origin(origin_ticks, origin_unix_ns)
+    }
+
+    pub fn frame_arena_stats(self) -> FrameArenaStats {
+        return FrameArenaStats {
+            bytes_used: self.frame_arena.bytes_used(),
+            peak_bytes: self.frame_arena.peak_bytes(),
+            retained_bytes: self.frame_arena.retained_bytes(),
+            budget_bytes: self.frame_arena.budget_bytes(),
+            upstream_alloc_count: self.frame_arena.upstream_alloc_count(),
+            reset_count: self.frame_arena.reset_count(),
+            alloc_count: self.frame_arena.alloc_count(),
+        }
+    }
+
+    /// Creates the `x.ui.draw_surface.DrawSurface` `UiNode` backed by this surface.
+    pub fn build_ui_node(
+        self,
+        style: Style,
+        on_key: Option[fn(KeyEvent) -> bool],
+        on_pointer: Option[fn(PointerEvent) -> bool],
+        on_wheel: Option[fn(WheelEvent) -> bool],
+    ) -> UiNode {
+        return DrawSurface(DrawSurfaceProps {
+            style: style,
+            role: Role.Group,
+            role_description: "Terminal Surface",
+            subtree_boundary: true,
+            capabilities: DrawSurfaceCapabilities {
+                requires_gpu: true,
+                supports_hit_test: true,
+                supports_a11y_bridge: true,
+                fallback: DrawBackendFallback.SoftwareDisplayList,
+            },
+            on_key: on_key,
+            on_pointer: on_pointer,
+            on_wheel: on_wheel,
+        })
+    }
+
+    fn apply_resize_now(mut self, bounds: RectF, dpi_scale: f32, now_ms: u64) -> ResizeDecision {
+        let next_metrics = SurfaceCellMetrics.snapped(
+            self.raw_cell_w,
+            self.raw_cell_h,
+            self.raw_baseline,
+            self.font_size_px,
+            dpi_scale,
+            self.line_height,
+        )
+        let next_grid = compute_grid_geometry(bounds, next_metrics, self.padding_px)
+        let changed = next_grid.cols != self.grid.cols ||
+            next_grid.rows != self.grid.rows ||
+            next_metrics.dpi_scale != self.metrics.dpi_scale
+        self.bounds = bounds
+        self.metrics = next_metrics
+        self.grid = next_grid
+        self.last_resize_commit_ms = now_ms
+        self.has_committed_resize = true
+        self.has_pending_resize = false
+        if changed {
+            self.prev_row_generations.clear()
+        }
+        return ResizeDecision {
+            committed: true,
+            coalesced: false,
+            geometry_changed: changed,
+            geometry: next_grid,
+        }
+    }
+
+    /// Proposes a container resize with deterministic coalescing debounce so rapid
+    /// drag-resizes do not storm PTY SIGWINCH or full grid reallocations.
+    pub fn propose_resize(mut self, bounds: RectF, dpi_scale: f32, now_ms: u64) -> ResizeDecision {
+        if !self.has_committed_resize || self.resize_debounce_ms == 0 ||
+            now_ms >= self.last_resize_commit_ms + self.resize_debounce_ms {
+            return self.apply_resize_now(bounds, dpi_scale, now_ms)
+        }
+        self.has_pending_resize = true
+        self.pending_resize_bounds = bounds
+        self.pending_resize_dpi = dpi_scale
+        self.pending_resize_since_ms = now_ms
+        return ResizeDecision {
+            committed: false,
+            coalesced: true,
+            geometry_changed: false,
+            geometry: self.grid,
+        }
+    }
+
+    pub fn flush_pending_resize(mut self, now_ms: u64) -> ResizeDecision {
+        if !self.has_pending_resize {
+            return ResizeDecision {
+                committed: false,
+                coalesced: false,
+                geometry_changed: false,
+                geometry: self.grid,
+            }
+        }
+        if now_ms < self.last_resize_commit_ms + self.resize_debounce_ms {
+            return ResizeDecision {
+                committed: false,
+                coalesced: true,
+                geometry_changed: false,
+                geometry: self.grid,
+            }
+        }
+        let b = self.pending_resize_bounds
+        let dpi = self.pending_resize_dpi
+        return self.apply_resize_now(b, dpi, now_ms)
+    }
+
+    pub fn project_virtual_ax(self, frame: TerminalFrameInput, max_nodes: u32) -> TerminalVirtualAxProjection {
+        return project_terminal_virtual_ax(frame, self.bounds, self.metrics, self.padding_px, max_nodes)
+    }
+
+    fn emit_kitty_layer(
+        mut self,
+        frame: TerminalFrameInput,
+        target_layer: u8,
+        pad: f32,
+        cw: f32,
+        ch: f32,
+        mut list: DisplayList,
+        mut order: Vec[u8],
+        mut placed_count: u32,
+        mut evictions_or_misses: u64,
+    ) -> Result[(u32, u64), DisplayListError] {
+        let mut i: i64 = 0
+        while i < frame.kitty_images.len() {
+            let img = frame.kitty_images.index_get(i)
+            if kitty_z_layer(img.info.z_index) == target_layer {
+                let dpi_key = select_dpi_variant(img.asset_key, self.metrics.dpi_scale)
+                let was_present = self.asset_cache.contains(dpi_key)
+                let prev_len = self.asset_cache.len()
+                if was_present {
+                    let _ = self.asset_cache.touch(dpi_key)
+                } else {
+                    evictions_or_misses += 1
+                    let inserted = self.asset_cache.insert(dpi_key, img.byte_size)
+                    if !inserted {
+                        evictions_or_misses += 1
+                    } else if self.asset_cache.len() <= prev_len && prev_len > 0 {
+                        // Cache evicted at least one older entry to fit this image.
+                        evictions_or_misses += 1
+                    }
+                }
+                if img.pinned && self.asset_cache.ref_count(dpi_key) == 0 {
+                    let _ = self.asset_cache.pin(dpi_key)
+                }
+
+                let dst_x = pad + builtin.lossy_to[f32](img.info.anchor_col) * cw
+                let dst_y = pad + builtin.lossy_to[f32](img.info.anchor_row) * ch
+                let dst_w = builtin.lossy_to[f32](img.info.cols_span) * cw
+                let dst_h = builtin.lossy_to[f32](img.info.rows_span) * ch
+                let fit = compute_image_fit_rects(
+                    builtin.lossy_to[f32](img.info.width_px),
+                    builtin.lossy_to[f32](img.info.height_px),
+                    dst_w,
+                    dst_h,
+                    ImageFitMode.Contain,
+                )
+                if fit.dst_w > 0.0 && fit.dst_h > 0.0 {
+                    push_layer_tag(mut order, target_layer)
+                    // Encode deterministic image placement rect + border marker in flat DisplayList.
+                    let tag_rgba = rgb24_to_rgba(
+                        (img.info.image_id.wrapping_mul(2654435761)) & 0x00ffffff,
+                        255,
+                    )
+                    list.fill_rect(PaintRect {
+                        x: dst_x + fit.dst_x,
+                        y: dst_y + fit.dst_y,
+                        width: fit.dst_w,
+                        height: fit.dst_h,
+                        color_rgba: tag_rgba,
+                        corner_radius: 0.0,
+                    })?
+                    placed_count += 1
+                }
+            }
+            i += 1
+        }
+        return Ok((placed_count, evictions_or_misses))
+    }
+
+    fn emit_underline_decor(
+        self,
+        ul_style: u8,
+        x: f32,
+        y_base: f32,
+        w: f32,
+        rgba: u32,
+        mut list: DisplayList,
+    ) -> Result[u32, DisplayListError] {
+        let mut ops: u32 = 0
+        if ul_style == UL_STYLE_NONE || w <= 0.0 { return Ok(0) }
+        if ul_style == UL_STYLE_SINGLE {
+            list.fill_rect(PaintRect {
+                x: x, y: y_base, width: w, height: 1.0, color_rgba: rgba, corner_radius: 0.0,
+            })?
+            return Ok(1)
+        }
+        if ul_style == UL_STYLE_DOUBLE {
+            list.fill_rect(PaintRect {
+                x: x, y: y_base - 1.0, width: w, height: 1.0, color_rgba: rgba, corner_radius: 0.0,
+            })?
+            list.fill_rect(PaintRect {
+                x: x, y: y_base + 1.0, width: w, height: 1.0, color_rgba: rgba, corner_radius: 0.0,
+            })?
+            return Ok(2)
+        }
+        if ul_style == UL_STYLE_CURLY {
+            // Segmented deterministic wave pattern across cell width.
+            let seg_w: f32 = 2.0
+            let mut cur_x: f32 = x
+            let end_x: f32 = x + w
+            let mut step: u32 = 0
+            while cur_x < end_x {
+                let sw = if cur_x + seg_w <= end_x { seg_w } else { end_x - cur_x }
+                let dy: f32 = if (step & 1) == 0 { -1.0 } else { 1.0 }
+                list.fill_rect(PaintRect {
+                    x: cur_x, y: y_base + dy, width: sw, height: 1.0, color_rgba: rgba, corner_radius: 0.0,
+                })?
+                ops += 1
+                cur_x += seg_w
+                step += 1
+            }
+            return Ok(ops)
+        }
+        if ul_style == UL_STYLE_DOTTED || ul_style == UL_STYLE_DASHED {
+            let dot_w: f32 = if ul_style == UL_STYLE_DOTTED { 1.5 } else { 3.5 }
+            let gap_w: f32 = if ul_style == UL_STYLE_DOTTED { 1.5 } else { 2.0 }
+            let mut cur_x: f32 = x
+            let end_x: f32 = x + w
+            while cur_x < end_x {
+                let sw = if cur_x + dot_w <= end_x { dot_w } else { end_x - cur_x }
+                list.fill_rect(PaintRect {
+                    x: cur_x, y: y_base, width: sw, height: 1.0, color_rgba: rgba, corner_radius: 0.0,
+                })?
+                ops += 1
+                cur_x += dot_w + gap_w
+            }
+            return Ok(ops)
+        }
+        return Ok(0)
+    }
+
+    fn sync_retained_scene(
+        mut self,
+        frame: TerminalFrameInput,
+        partial_damage: DamageRect,
+        has_overlay: bool,
+    ) -> Result[u64, DisplayListError] {
+        let bg_rgba = rgb24_to_rgba(frame.default_bg_rgb, 255)
+        let _ = self.scene.set_style(SCENE_NODE_ROOT, NodePaintStyle {
+            background_rgba: bg_rgba,
+        })
+        let _ = self.scene.set_style(SCENE_NODE_DAMAGE, NodePaintStyle {
+            background_rgba: if !partial_damage.is_empty() { bg_rgba } else { 0 },
+        })
+        let _ = self.scene.set_visible(SCENE_NODE_OVERLAY, has_overlay)
+        let _ = self.scene.set_style(SCENE_NODE_OVERLAY, NodePaintStyle {
+            border_rgba: if has_overlay { frame.sticky_header.border_rgba } else { 0 },
+            border_width: if has_overlay { 1.0 } else { 0.0 },
+        })
+        let dirty_mask: u32 = (DIRTY_LAYOUT as u32) | (DIRTY_PAINT as u32)
+        let _ = self.scene.mark_dirty(SCENE_NODE_DAMAGE, dirty_mask)
+
+        let mut snapshot = LayoutSnapshot.new()
+        let _ = snapshot.push(LayoutBoxC {
+            node_id: 1,
+            parent_id: 0,
+            flags: 3,
+            z_index: 0,
+            x: 0.0,
+            y: 0.0,
+            width: self.bounds.w,
+            height: self.bounds.h,
+            content_x: 0.0,
+            content_y: 0.0,
+            content_width: self.bounds.w,
+            content_height: self.bounds.h,
+        })
+        let dmg = if !partial_damage.is_empty() {
+            partial_damage
+        } else {
+            DamageRect.from_xywh(0.0, 0.0, self.bounds.w, self.bounds.h)
+        }
+        let _ = snapshot.push(LayoutBoxC {
+            node_id: 2,
+            parent_id: 1,
+            flags: 1,
+            z_index: 1,
+            x: dmg.x,
+            y: dmg.y,
+            width: dmg.width,
+            height: dmg.height,
+        })
+        let _ = snapshot.push(LayoutBoxC {
+            node_id: 3,
+            parent_id: 1,
+            flags: if has_overlay { 1 } else { 0 },
+            z_index: 5,
+            x: self.padding_px,
+            y: self.padding_px,
+            width: self.grid.content_width,
+            height: self.metrics.cell_height_px,
+        })
+
+        let vp = RenderViewport.new(0.0, 0.0, self.bounds.w, self.bounds.h)
+        let res = self.renderer.render_damage(
+            mut self.scene,
+            mut snapshot,
+            vp,
+            dmg,
+            mut self.frame_scratch,
+        )?
+        return Ok(res.stats.tape_digest)
+    }
+
+    /// Renders a single terminal frame with dirty-row partial damage calculation,
+    /// per-frame `ScopeArena(RetainPolicy.Adaptive)` reset, 7-layer Kitty + SGR +
+    /// overlay compositing, OBS telemetry with causal `request_tag`, and
+    /// deterministic FNV-1a 64-bit frame checksum.
+    pub fn render_frame(
+        mut self,
+        frame: TerminalFrameInput,
+        frame_elapsed_ns: u64,
+    ) -> Result[TerminalFrameOutput, DisplayListError] {
+        let now_ticks = frame.now_ticks_ns
+        let req_tag = frame.request_tag
+        let budget_ns = frame.frame_budget_ns
+        self.obs.begin_frame(now_ticks, frame.frame_seq, req_tag, budget_ns)
+
+        let total_rows: u32 = frame.rows
+        let total_cols: u32 = frame.cols
+        let pad: f32 = if self.padding_px > 0.0 { self.padding_px } else { 0.0 }
+        let cw: f32 = if self.metrics.cell_width_px > 1.0 { self.metrics.cell_width_px } else { 8.0 }
+        let ch: f32 = if self.metrics.cell_height_px > 1.0 { self.metrics.cell_height_px } else { 17.0 }
+        let baseline: f32 = self.metrics.baseline_px
+
+        // Stage per-frame scratch working set in ScopeArena(RetainPolicy.Adaptive).
+        let upstream_before = self.frame_arena.upstream_alloc_count()
+        let rows_sl = frame.rows_data.as_slice()
+        let mut row_stage_idx: i64 = 0
+        while row_stage_idx < rows_sl.len() {
+            let _ = self.frame_arena.alloc_pod[u64](rows_sl[row_stage_idx].row_generation)
+            row_stage_idx += 1
+        }
+        if frame.extra_arena_burst_bytes > 0 {
+            let chunk: [1024]u8 = [0x5a; 1024]
+            let mut rem = frame.extra_arena_burst_bytes
+            while rem >= 1024 {
+                let _ = self.frame_arena.alloc_slice_copy[u8](chunk[..])
+                rem -= 1024
+            }
+            if rem > 0 {
+                let _ = self.frame_arena.alloc_pod[u64](builtin.lossy_to[u64](rem))
+            }
+        }
+        let arena_used_in_frame = self.frame_arena.bytes_used()
+        let arena_grew = self.frame_arena.upstream_alloc_count() > upstream_before
+
+        // 1. Determine dirty rows & partial damage bounding rect.
+        let full_repaint = frame.force_full_repaint ||
+            self.rendered_frame_count == 0 ||
+            self.prev_cols != total_cols ||
+            self.prev_rows != total_rows ||
+            self.prev_scroll_top_abs_row != frame.scroll_top_abs_row ||
+            frame.scroll_fallback_reason != 0 ||
+            self.prev_row_generations.len() != (total_rows as i64)
+
+        let sel_changed = !self.prev_selection.equals(frame.selection)
+        let cursor_changed = self.prev_cursor_row != frame.cursor.row ||
+            self.prev_cursor_col != frame.cursor.col ||
+            self.prev_cursor_visible != frame.cursor.visible
+        let ime_changed = self.prev_ime_active != frame.ime.active ||
+            (frame.ime.active && self.prev_ime_row != frame.ime.row)
+        let sticky_changed = self.prev_sticky_active != frame.sticky_header.active
+        let vi_changed = self.prev_vi_hint_count != builtin.lossy_to[u32](frame.vi_hints.len())
+
+        let mut dirty_flags = Vec[bool].with_capacity(total_rows as i64)
+        let mut r_init: u32 = 0
+        while r_init < total_rows {
+            dirty_flags.push(full_repaint)
+            r_init += 1
+        }
+
+        if !full_repaint {
+            let mut ri: i64 = 0
+            while ri < rows_sl.len() {
+                let r_idx = rows_sl[ri].row_index
+                let r_abs = rows_sl[ri].abs_row
+                let r_gen = rows_sl[ri].row_generation
+                if r_idx < total_rows {
+                    let idx = r_idx as i64
+                    if self.prev_row_generations.index_get(idx) != r_gen {
+                        let _ = dirty_flags.set(idx, true)
+                    }
+                    if sel_changed {
+                        let had_sel = self.prev_selection.span_for_abs_row(r_abs, total_cols).is_some()
+                        let has_sel = frame.selection.span_for_abs_row(r_abs, total_cols).is_some()
+                        if had_sel || has_sel {
+                            let _ = dirty_flags.set(idx, true)
+                        }
+                    }
+                }
+                ri += 1
+            }
+            if cursor_changed {
+                if self.prev_cursor_row < total_rows {
+                    let _ = dirty_flags.set(self.prev_cursor_row as i64, true)
+                }
+                if frame.cursor.row < total_rows {
+                    let _ = dirty_flags.set(frame.cursor.row as i64, true)
+                }
+            }
+            if ime_changed {
+                if self.prev_ime_row < total_rows {
+                    let _ = dirty_flags.set(self.prev_ime_row as i64, true)
+                }
+                if frame.ime.row < total_rows {
+                    let _ = dirty_flags.set(frame.ime.row as i64, true)
+                }
+            }
+            if sticky_changed && total_rows > 0 {
+                let _ = dirty_flags.set(0, true)
+            }
+            if vi_changed {
+                let mut vi: i64 = 0
+                while vi < frame.vi_hints.len() {
+                    let h = frame.vi_hints.index_get(vi)
+                    if h.row < total_rows {
+                        let _ = dirty_flags.set(h.row as i64, true)
+                    }
+                    vi += 1
+                }
+            }
+        }
+
+        let mut dirty_row_count: u32 = 0
+        let mut partial_damage = DamageRect.empty()
+        let row_w = builtin.lossy_to[f32](total_cols) * cw
+        let mut r_scan: u32 = 0
+        while r_scan < total_rows {
+            if dirty_flags.index_get(r_scan as i64) {
+                dirty_row_count += 1
+                let row_rect = DamageRect.from_xywh(
+                    pad,
+                    pad + builtin.lossy_to[f32](r_scan) * ch,
+                    row_w,
+                    ch,
+                )
+                partial_damage = partial_damage.union_with(row_rect)
+            }
+            r_scan += 1
+        }
+        let clean_row_count: u32 = if total_rows >= dirty_row_count {
+            total_rows - dirty_row_count
+        } else {
+            0
+        }
+        let savings_pct: u32 = if total_rows > 0 {
+            (clean_row_count * 100) / total_rows
+        } else {
+            0
+        }
+
+        if frame.scroll_fallback_reason != 0 {
+            self.obs.record_scroll_fallback(
+                now_ticks,
+                frame.scroll_fallback_reason,
+                dirty_row_count as u64,
+                req_tag,
+            )
+        }
+
+        // Sync retained SceneGraph & RenderPipeline damage pass.
+        let has_overlay = frame.sticky_header.active || frame.ime.active || frame.vi_hints.len() > 0
+        let scene_digest = self.sync_retained_scene(frame, partial_damage, has_overlay)?
+
+        // 2. Build 7-layer flat DisplayList for dirty rows, Kitty images, SGR & overlays.
+        let mut list = DisplayList.with_capacity(256)
+        let mut layer_order = Vec[u8].with_capacity(8)
+        let mut sgr_decor_ops: u32 = 0
+        let mut overlay_ops: u32 = 0
+        let mut kitty_placed: u32 = 0
+        let mut kitty_evict_or_miss: u64 = 0
+
+        list.push_clip(PaintClip {
+            x: 0.0,
+            y: 0.0,
+            width: self.bounds.w,
+            height: self.bounds.h,
+            corner_radius: 0.0,
+        })?
+
+        // Layer 0: Kitty images under cell background.
+        let l0 = self.emit_kitty_layer(
+            frame, KITTY_LAYER_UNDER_BG, pad, cw, ch,
+            mut list, mut layer_order, kitty_placed, kitty_evict_or_miss,
+        )?
+        kitty_placed = l0.0
+        kitty_evict_or_miss = l0.1
+
+        // Layer 1: Cell backgrounds (only dirty rows!).
+        let default_bg_rgba = rgb24_to_rgba(frame.default_bg_rgb, 255)
+        if full_repaint && self.bounds.w > 0.0 && self.bounds.h > 0.0 {
+            push_layer_tag(mut layer_order, KITTY_LAYER_CELL_BG)
+            list.fill_rect(PaintRect {
+                x: 0.0, y: 0.0, width: self.bounds.w, height: self.bounds.h,
+                color_rgba: default_bg_rgba, corner_radius: 0.0,
+            })?
+        }
+
+        let mut ri_bg: i64 = 0
+        while ri_bg < rows_sl.len() {
+            let r_idx = rows_sl[ri_bg].row_index
+            if r_idx < total_rows && dirty_flags.index_get(r_idx as i64) {
+                let row_y = pad + builtin.lossy_to[f32](r_idx) * ch
+                if !full_repaint && row_w > 0.0 && ch > 0.0 {
+                    push_layer_tag(mut layer_order, KITTY_LAYER_CELL_BG)
+                    list.fill_rect(PaintRect {
+                        x: pad, y: row_y, width: row_w, height: ch,
+                        color_rgba: default_bg_rgba, corner_radius: 0.0,
+                    })?
+                }
+                let cells_sl = rows_sl[ri_bg].cells.as_slice()
+                let ncells = cells_sl.len()
+                let mut c: i64 = 0
+                while c < ncells {
+                    let cell = cells_sl[c]
+                    let eff_bg = effective_cell_bg_rgb(cell, frame.default_fg_rgb, frame.default_bg_rgb)
+                    if eff_bg != frame.default_bg_rgb {
+                        let start_c = c
+                        c += 1
+                        while c < ncells {
+                            let next_bg = effective_cell_bg_rgb(
+                                cells_sl[c],
+                                frame.default_fg_rgb,
+                                frame.default_bg_rgb,
+                            )
+                            if next_bg != eff_bg { break }
+                            c += 1
+                        }
+                        push_layer_tag(mut layer_order, KITTY_LAYER_CELL_BG)
+                        list.fill_rect(PaintRect {
+                            x: pad + builtin.lossy_to[f32](start_c) * cw,
+                            y: row_y,
+                            width: builtin.lossy_to[f32](c - start_c) * cw,
+                            height: ch,
+                            color_rgba: rgb24_to_rgba(eff_bg, 255),
+                            corner_radius: 0.0,
+                        })?
+                    } else {
+                        c += 1
+                    }
+                }
+            }
+            ri_bg += 1
+        }
+
+        // Layer 2: Kitty images between cell background and text.
+        let l2 = self.emit_kitty_layer(
+            frame, KITTY_LAYER_BETWEEN_BG_AND_TEXT, pad, cw, ch,
+            mut list, mut layer_order, kitty_placed, kitty_evict_or_miss,
+        )?
+        kitty_placed = l2.0
+        kitty_evict_or_miss = l2.1
+
+        // Layer 3: Cell text runs + Rich SGR decorations (only dirty rows!).
+        let mut ri_txt: i64 = 0
+        while ri_txt < rows_sl.len() {
+            let r_idx = rows_sl[ri_txt].row_index
+            if r_idx < total_rows && dirty_flags.index_get(r_idx as i64) {
+                let row_y = pad + builtin.lossy_to[f32](r_idx) * ch
+                let cells_sl = rows_sl[ri_txt].cells.as_slice()
+                let ext_sl = rows_sl[ri_txt].ext_decor.as_slice()
+                let ncells = cells_sl.len()
+                let has_ext = ext_sl.len() == ncells
+                let mut c: i64 = 0
+                while c < ncells {
+                    let cell = cells_sl[c]
+                    if (cell.attrs & ATTR_WIDE_CONT) != 0 {
+                        c += 1
+                        continue
+                    }
+                    let eff_fg = effective_cell_fg_rgb(cell, frame.default_fg_rgb, frame.default_bg_rgb)
+                    let eff_attrs = cell.attrs
+                    let run_start = c
+                    c += 1
+                    while c < ncells {
+                        let nc = cells_sl[c]
+                        if (nc.attrs & ATTR_WIDE_CONT) != 0 {
+                            c += 1
+                            continue
+                        }
+                        let nfg = effective_cell_fg_rgb(nc, frame.default_fg_rgb, frame.default_bg_rgb)
+                        if nfg != eff_fg || nc.attrs != eff_attrs { break }
+                        c += 1
+                    }
+                    if (eff_attrs & ATTR_HIDDEN) == 0 {
+                        let run_text = build_run_text(cells_sl, run_start, c)
+                        if byte_len(run_text) > 0 {
+                            push_layer_tag(mut layer_order, KITTY_LAYER_CELL_TEXT)
+                            let font_sz = if (eff_attrs & ATTR_BOLD) != 0 {
+                                self.metrics.font_size_px + 0.5
+                            } else {
+                                self.metrics.font_size_px
+                            }
+                            list.draw_text_run(PaintTextRun {
+                                x: pad + builtin.lossy_to[f32](run_start) * cw,
+                                y: row_y + baseline,
+                                color_rgba: rgb24_to_rgba(eff_fg, 255),
+                                font_size: font_sz,
+                                text: run_text,
+                            })?
+                        }
+                    }
+                }
+
+                // Per-cell rich SGR decorations (underline styles + custom color, strikethrough, overline).
+                let mut dc: i64 = 0
+                while dc < ncells {
+                    let cell = cells_sl[dc]
+                    if (cell.attrs & ATTR_WIDE_CONT) != 0 {
+                        dc += 1
+                        continue
+                    }
+                    let span_cells: i64 = if cell.width > 1 { cell.width as i64 } else { 1 }
+                    let cx = pad + builtin.lossy_to[f32](dc) * cw
+                    let span_w = builtin.lossy_to[f32](span_cells) * cw
+                    let eff_fg = effective_cell_fg_rgb(cell, frame.default_fg_rgb, frame.default_bg_rgb)
+                    let fg_rgba = rgb24_to_rgba(eff_fg, 255)
+
+                    let mut ul_style: u8 = if (cell.attrs & ATTR_UNDERLINE) != 0 {
+                        UL_STYLE_SINGLE
+                    } else {
+                        UL_STYLE_NONE
+                    }
+                    let mut ul_rgba = fg_rgba
+                    let mut has_overline = false
+                    if has_ext {
+                        let ext = ext_sl[dc]
+                        if ext.underline_style != UL_STYLE_NONE {
+                            ul_style = ext.underline_style
+                        }
+                        if ext.has_underline_color {
+                            ul_rgba = rgb24_to_rgba(ext.underline_rgb, 255)
+                        }
+                        has_overline = ext.overline
+                    }
+
+                    if ul_style != UL_STYLE_NONE {
+                        push_layer_tag(mut layer_order, KITTY_LAYER_CELL_TEXT)
+                        let added = self.emit_underline_decor(
+                            ul_style, cx, row_y + baseline + 2.0, span_w, ul_rgba, mut list,
+                        )?
+                        sgr_decor_ops += added
+                    }
+                    if (cell.attrs & ATTR_STRIKETHROUGH) != 0 {
+                        push_layer_tag(mut layer_order, KITTY_LAYER_CELL_TEXT)
+                        list.fill_rect(PaintRect {
+                            x: cx,
+                            y: row_y + (ch * 0.5),
+                            width: span_w,
+                            height: 1.0,
+                            color_rgba: fg_rgba,
+                            corner_radius: 0.0,
+                        })?
+                        sgr_decor_ops += 1
+                    }
+                    if has_overline {
+                        push_layer_tag(mut layer_order, KITTY_LAYER_CELL_TEXT)
+                        list.fill_rect(PaintRect {
+                            x: cx,
+                            y: row_y + 1.0,
+                            width: span_w,
+                            height: 1.0,
+                            color_rgba: fg_rgba,
+                            corner_radius: 0.0,
+                        })?
+                        sgr_decor_ops += 1
+                    }
+                    dc += 1
+                }
+            }
+            ri_txt += 1
+        }
+
+        // Layer 4: Kitty images above text, below overlays.
+        let l4 = self.emit_kitty_layer(
+            frame, KITTY_LAYER_ABOVE_TEXT, pad, cw, ch,
+            mut list, mut layer_order, kitty_placed, kitty_evict_or_miss,
+        )?
+        kitty_placed = l4.0
+        kitty_evict_or_miss = l4.1
+
+        // Layer 5: Overlays (Selection, Cursor, IME Preedit, Vi-Hints, Sticky OSC 133 Header).
+        // 5a. Selection highlight (monotonic absolute row anchoring).
+        if frame.selection.active {
+            let mut si: i64 = 0
+            while si < rows_sl.len() {
+                let r_idx = rows_sl[si].row_index
+                let r_abs = rows_sl[si].abs_row
+                if r_idx < total_rows {
+                    if let Some(span) = frame.selection.span_for_abs_row(r_abs, total_cols) {
+                        push_layer_tag(mut layer_order, KITTY_LAYER_OVERLAYS)
+                        let sel_cols = (span.col_end - span.col_start) + 1
+                        list.fill_rect(PaintRect {
+                            x: pad + builtin.lossy_to[f32](span.col_start) * cw,
+                            y: pad + builtin.lossy_to[f32](r_idx) * ch,
+                            width: builtin.lossy_to[f32](sel_cols) * cw,
+                            height: ch,
+                            color_rgba: frame.selection.highlight_rgba,
+                            corner_radius: 0.0,
+                        })?
+                        overlay_ops += 1
+                    }
+                }
+                si += 1
+            }
+        }
+
+        // 5b. Cursor overlay.
+        if frame.cursor.visible && frame.cursor.row < total_rows && frame.cursor.col < total_cols {
+            push_layer_tag(mut layer_order, KITTY_LAYER_OVERLAYS)
+            let cur_x = pad + builtin.lossy_to[f32](frame.cursor.col) * cw
+            let cur_y = pad + builtin.lossy_to[f32](frame.cursor.row) * ch
+            let cur_rgba = rgb24_to_rgba(frame.cursor.color_rgb, 230)
+            match frame.cursor.style {
+                .Block => {
+                    list.fill_rect(PaintRect {
+                        x: cur_x, y: cur_y, width: cw, height: ch,
+                        color_rgba: cur_rgba, corner_radius: 0.0,
+                    })?
+                },
+                .Underline => {
+                    list.fill_rect(PaintRect {
+                        x: cur_x, y: cur_y + ch - 2.0, width: cw, height: 2.0,
+                        color_rgba: cur_rgba, corner_radius: 0.0,
+                    })?
+                },
+                .Bar => {
+                    list.fill_rect(PaintRect {
+                        x: cur_x, y: cur_y, width: 2.0, height: ch,
+                        color_rgba: cur_rgba, corner_radius: 0.0,
+                    })?
+                },
+            }
+            overlay_ops += 1
+        }
+
+        // 5c. IME preedit box placement (clamped within surface bounds!).
+        let mut ime_rect = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        if frame.ime.active && byte_len(frame.ime.text) > 0 {
+            push_layer_tag(mut layer_order, KITTY_LAYER_OVERLAYS)
+            let est_cols = byte_len(frame.ime.text)
+            let raw_w = builtin.lossy_to[f32](if est_cols < 2 { 2 } else { est_cols }) * cw + 8.0
+            let box_w = if raw_w > self.bounds.w { self.bounds.w } else { raw_w }
+            let box_h = if ch + 4.0 > self.bounds.h { self.bounds.h } else { ch + 4.0 }
+            let mut box_x = pad + builtin.lossy_to[f32](frame.ime.col) * cw
+            let mut box_y = pad + builtin.lossy_to[f32](frame.ime.row) * ch
+            if box_x + box_w > self.bounds.w {
+                box_x = if self.bounds.w > box_w { self.bounds.w - box_w } else { 0.0 }
+            }
+            if box_y + box_h > self.bounds.h {
+                box_y = if self.bounds.h > box_h { self.bounds.h - box_h } else { 0.0 }
+            }
+            ime_rect = RectF { x: box_x, y: box_y, w: box_w, h: box_h }
+            list.fill_rect(PaintRect {
+                x: box_x, y: box_y, width: box_w, height: box_h,
+                color_rgba: frame.ime.bg_rgba, corner_radius: 3.0,
+            })?
+            list.draw_text_run(PaintTextRun {
+                x: box_x + 4.0, y: box_y + baseline,
+                color_rgba: frame.ime.fg_rgba,
+                font_size: self.metrics.font_size_px,
+                text: frame.ime.text,
+            })?
+            list.fill_rect(PaintRect {
+                x: box_x + 2.0, y: box_y + box_h - 2.0, width: if box_w > 4.0 { box_w - 4.0 } else { box_w }, height: 2.0,
+                color_rgba: frame.ime.underline_rgba, corner_radius: 0.0,
+            })?
+            overlay_ops += 3
+        }
+
+        // 5d. Vi-Hints label overlay.
+        let mut vh: i64 = 0
+        while vh < frame.vi_hints.len() {
+            let hint = frame.vi_hints.index_get(vh)
+            if hint.row < total_rows && hint.col < total_cols && byte_len(hint.label) > 0 {
+                push_layer_tag(mut layer_order, KITTY_LAYER_OVERLAYS)
+                let hx = pad + builtin.lossy_to[f32](hint.col) * cw
+                let hy = pad + builtin.lossy_to[f32](hint.row) * ch
+                let hcols = if hint.span_cols > 0 { hint.span_cols } else { 2 }
+                let hw = builtin.lossy_to[f32](hcols) * cw + 4.0
+                list.fill_rect(PaintRect {
+                    x: hx, y: hy, width: hw, height: ch,
+                    color_rgba: hint.bg_rgba, corner_radius: 2.0,
+                })?
+                list.stroke_rect(PaintBorder {
+                    x: hx, y: hy, width: hw, height: ch,
+                    color_rgba: hint.fg_rgba, stroke_width: 1.0, corner_radius: 2.0,
+                })?
+                list.draw_text_run(PaintTextRun {
+                    x: hx + 2.0, y: hy + baseline,
+                    color_rgba: hint.fg_rgba,
+                    font_size: self.metrics.font_size_px,
+                    text: hint.label,
+                })?
+                overlay_ops += 3
+            }
+            vh += 1
+        }
+
+        // 5e. Sticky OSC 133 command header pinned at top of surface.
+        if frame.sticky_header.active && byte_len(frame.sticky_header.command_text) > 0 {
+            push_layer_tag(mut layer_order, KITTY_LAYER_OVERLAYS)
+            let sh_w = if row_w > 0.0 { row_w } else { self.bounds.w }
+            list.fill_rect(PaintRect {
+                x: pad, y: pad, width: sh_w, height: ch,
+                color_rgba: frame.sticky_header.bg_rgba, corner_radius: 2.0,
+            })?
+            list.stroke_rect(PaintBorder {
+                x: pad, y: pad, width: sh_w, height: ch,
+                color_rgba: frame.sticky_header.border_rgba, stroke_width: 1.0, corner_radius: 2.0,
+            })?
+            list.draw_text_run(PaintTextRun {
+                x: pad + 4.0, y: pad + baseline,
+                color_rgba: frame.sticky_header.fg_rgba,
+                font_size: self.metrics.font_size_px,
+                text: frame.sticky_header.command_text,
+            })?
+            overlay_ops += 3
+        }
+
+        // Layer 6: Top-most Kitty images above overlays.
+        let l6 = self.emit_kitty_layer(
+            frame, KITTY_LAYER_TOP_IMAGE, pad, cw, ch,
+            mut list, mut layer_order, kitty_placed, kitty_evict_or_miss,
+        )?
+        kitty_placed = l6.0
+        kitty_evict_or_miss = l6.1
+
+        list.pop_clip()?
+
+        // 3. Finalize DisplayList into FrameScratch & compute deterministic FNV-1a 64-bit frame checksum.
+        self.frame_scratch.begin_frame()
+        let dl_digest_res = list.finalize_with_scratch(mut self.frame_scratch)
+        self.frame_scratch.end_frame()
+        let dl_digest = dl_digest_res?
+
+        let mut frame_ck: u64 = FNV1A_OFFSET_BASIS
+        frame_ck = fnv_mix_u64(frame_ck, dl_digest)
+        frame_ck = fnv_mix_u64(frame_ck, scene_digest)
+        frame_ck = fnv_mix_u32(frame_ck, total_cols)
+        frame_ck = fnv_mix_u32(frame_ck, total_rows)
+        frame_ck = fnv_mix_u32(frame_ck, dirty_row_count)
+        frame_ck = fnv_mix_u32(frame_ck, kitty_placed)
+        frame_ck = fnv_mix_f32(frame_ck, self.metrics.dpi_scale)
+
+        // 4. Reset per-frame ScopeArena(RetainPolicy.Adaptive) at end-of-frame!
+        self.frame_arena.reset()
+        let arena_retained_after = self.frame_arena.retained_bytes()
+        let arena_upstream_after = self.frame_arena.upstream_alloc_count()
+
+        // 5. Emit OBS telemetry (dirty/arena, cache pressure, frame_end + jank ring-freeze).
+        self.obs.record_dirty_and_arena(
+            now_ticks,
+            dirty_row_count,
+            total_rows,
+            arena_retained_after,
+            arena_grew,
+            req_tag,
+        )
+        let cache_pressure = self.obs.record_cache_state(
+            now_ticks,
+            CACHE_KIND_KITTY_IMAGE,
+            self.asset_cache.used_bytes(),
+            self.asset_cache.max_bytes(),
+            kitty_evict_or_miss,
+            req_tag,
+        )
+        let jank_frozen = self.obs.end_frame(
+            now_ticks + frame_elapsed_ns,
+            frame.frame_seq,
+            frame_elapsed_ns,
+            budget_ns,
+            req_tag,
+        )
+
+        // 6. Commit tracking state for next frame's partial damage diff.
+        let mut next_gens = Vec[u64].with_capacity(total_rows as i64)
+        let mut gi: u32 = 0
+        while gi < total_rows {
+            next_gens.push(0)
+            gi += 1
+        }
+        let mut ri_save: i64 = 0
+        while ri_save < rows_sl.len() {
+            let r_idx = rows_sl[ri_save].row_index
+            let r_gen = rows_sl[ri_save].row_generation
+            if r_idx < total_rows {
+                let _ = next_gens.set(r_idx as i64, r_gen)
+            }
+            ri_save += 1
+        }
+        self.prev_row_generations = move next_gens
+        self.prev_cols = total_cols
+        self.prev_rows = total_rows
+        self.prev_scroll_top_abs_row = frame.scroll_top_abs_row
+        self.prev_cursor_row = frame.cursor.row
+        self.prev_cursor_col = frame.cursor.col
+        self.prev_cursor_visible = frame.cursor.visible
+        self.prev_selection = frame.selection
+        self.prev_ime_active = frame.ime.active
+        self.prev_ime_row = frame.ime.row
+        self.prev_sticky_active = frame.sticky_header.active
+        self.prev_vi_hint_count = builtin.lossy_to[u32](frame.vi_hints.len())
+        self.last_frame_checksum = frame_ck
+        self.rendered_frame_count += 1
+
+        return Ok(TerminalFrameOutput {
+            frame_seq: frame.frame_seq,
+            request_tag: req_tag,
+            cols: total_cols,
+            rows: total_rows,
+            dirty_row_count: dirty_row_count,
+            clean_row_count: clean_row_count,
+            full_repaint: full_repaint,
+            pixel_write_savings_pct: savings_pct,
+            partial_damage: partial_damage,
+            display_list: move list,
+            display_list_digest: dl_digest,
+            scene_tape_digest: scene_digest,
+            frame_checksum: frame_ck,
+            sgr_decor_ops: sgr_decor_ops,
+            overlay_ops: overlay_ops,
+            kitty_placed_count: kitty_placed,
+            kitty_cache_used_bytes: self.asset_cache.used_bytes(),
+            kitty_cache_pressure: cache_pressure,
+            ime_clamped_rect: ime_rect,
+            layer_emit_order: move layer_order,
+            arena_bytes_used_in_frame: arena_used_in_frame,
+            arena_retained_after_reset: arena_retained_after,
+            arena_upstream_allocs: arena_upstream_after,
+            jank_ring_frozen: jank_frozen,
+        })
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.frame_scratch.destroy()
+        self.obs.destroy()
+        self.prev_row_generations.clear()
+    }
+}
