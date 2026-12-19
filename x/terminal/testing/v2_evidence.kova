@@ -1,0 +1,303 @@
+//! Terminal v2 L2/L3 honest visual & semantic test evidence contract.
+//! Aligns terminal offscreen testing to `x.ui.testing.ui_test` and
+//! `x.infra.headless.capture_provenance` (`CaptureKind` honesty rules).
+package x.terminal.testing.v2_evidence
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_len}
+import x.infra.headless.capture_provenance.{
+    CaptureHonestyError,
+    CaptureKind,
+    ControllableUiClock,
+    HeadlessFrameReceipt,
+    NativeIslandHole,
+    OcclusionRegion,
+    build_honest_hybrid_receipt,
+    verify_capture_evidence_kind,
+    verify_capture_hit_ax_alignment,
+}
+import x.infra.render.{RectF}
+import x.pal.sys.{sb_finish, sb_new, sb_str}
+import x.terminal.surface.canvas_surface.{TerminalFrameOutput}
+import x.terminal.surface.virtual_ax.{TerminalVirtualAxProjection}
+import x.ui.{VirtualAccessNode}
+import x.ui.testing.ui_test.{
+    CommitAssertionError,
+    FrameBarrierReceipt,
+    LocatorError,
+    LocatorStrategy,
+    MutationIntent,
+    MutationReceipt,
+    MutationStatus,
+    ReportArtifactKind,
+    ReportAssetSpec,
+    SemanticLocator,
+    UiTestDescriptor,
+    UiTestKind,
+    ViewportSpec,
+    resolve_virtual_ax_node,
+    verify_async_commit,
+}
+
+pub enum TerminalEvidenceError {
+    CaptureHonesty(CaptureHonestyError),
+    Locator(LocatorError),
+    Commit(CommitAssertionError),
+    ChecksumMismatch { expected: u64, actual: u64 },
+    MissingRequiredAsset { kind: ReportArtifactKind },
+    EmptyBuildIdentity,
+    IncompleteFrameForbidden,
+    HitAxPixelMisaligned,
+}
+
+pub struct TerminalEvidenceBundle {
+    pub descriptor: UiTestDescriptor,
+    pub build_identity: String,
+    pub instance_id: String,
+    pub frame_barrier: FrameBarrierReceipt,
+    pub headless_receipt: HeadlessFrameReceipt,
+    pub frame_checksum: u64,
+    pub dirty_row_count: u32,
+    pub total_rows: u32,
+    pub assets: Vec[ReportAssetSpec],
+    pub mutations: Vec[MutationReceipt],
+}
+
+pub fn make_terminal_ui_test_descriptor(
+    name: String,
+    kind: UiTestKind,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    require_complete_frame: bool,
+) -> UiTestDescriptor {
+    return UiTestDescriptor {
+        name: name,
+        kind: kind,
+        viewport: ViewportSpec {
+            width: width,
+            height: height,
+            scale_factor: scale_factor,
+        },
+        require_complete_frame: require_complete_frame,
+    }
+}
+
+pub fn capture_kind_label(kind: CaptureKind) -> String {
+    return match kind {
+        .SimSemanticOnly => "SimSemanticOnly",
+        .SoftwareReference => "SoftwareReference",
+        .GpuOffscreen => "GpuOffscreen",
+        .RealNativeWindow => "RealNativeWindow",
+    }
+}
+
+pub fn report_artifact_label(kind: ReportArtifactKind) -> String {
+    return match kind {
+        .MarkdownReport => "MarkdownReport",
+        .HtmlPreview => "HtmlPreview",
+        .PngScreenshot => "PngScreenshot",
+        .Mp4Recording => "Mp4Recording",
+        .EvidenceManifest => "EvidenceManifest",
+    }
+}
+
+/// Validates requested `CaptureKind` strictly against `x.infra.headless.capture_provenance`
+/// honesty rules and produces a `TerminalEvidenceBundle` linking `FrameBarrierReceipt`,
+/// `HeadlessFrameReceipt`, deterministic `frame_checksum`, and `ReportAssetSpec`s.
+pub fn build_honest_terminal_evidence(
+    descriptor: UiTestDescriptor,
+    build_identity: String,
+    instance_id: String,
+    build_epoch: u64,
+    state_revision: u64,
+    clock: ControllableUiClock,
+    frame_out: TerminalFrameOutput,
+    requested_kind: CaptureKind,
+    require_pixel_export: bool,
+    gpu_available: bool,
+    window_server_composited: bool,
+    islands: Vec[NativeIslandHole],
+    occlusions: Vec[OcclusionRegion],
+    move assets: Vec[ReportAssetSpec],
+    move mutations: Vec[MutationReceipt],
+) -> Result[TerminalEvidenceBundle, TerminalEvidenceError] {
+    if byte_len(build_identity) == 0 {
+        return Err(TerminalEvidenceError.EmptyBuildIdentity)
+    }
+
+    let verified_kind = match verify_capture_evidence_kind(
+        requested_kind,
+        require_pixel_export,
+        gpu_available,
+        window_server_composited,
+        islands,
+    ) {
+        Ok(k) => k,
+        Err(e) => { return Err(TerminalEvidenceError.CaptureHonesty(e)) },
+    }
+
+    let headless_receipt = build_honest_hybrid_receipt(
+        gpu_available,
+        window_server_composited,
+        build_epoch,
+        state_revision,
+        frame_out.frame_seq,
+        clock,
+        islands,
+        occlusions,
+    )
+
+    if descriptor.require_complete_frame &&
+        verified_kind == CaptureKind.RealNativeWindow &&
+        headless_receipt.unrendered_island_count > 0 {
+        return Err(TerminalEvidenceError.IncompleteFrameForbidden)
+    }
+
+    let barrier = FrameBarrierReceipt {
+        build_identity: build_identity,
+        instance_id: instance_id,
+        state_revision: state_revision,
+        frame_id: frame_out.frame_seq,
+        ui_clock_ms: clock.now_ms,
+        capture_kind: verified_kind,
+        unrendered_island_count: headless_receipt.unrendered_island_count,
+    }
+
+    return Ok(TerminalEvidenceBundle {
+        descriptor: descriptor,
+        build_identity: build_identity,
+        instance_id: instance_id,
+        frame_barrier: barrier,
+        headless_receipt: headless_receipt,
+        frame_checksum: frame_out.frame_checksum,
+        dirty_row_count: frame_out.dirty_row_count,
+        total_rows: frame_out.rows,
+        assets: move assets,
+        mutations: move mutations,
+    })
+}
+
+fn bundle_has_asset_kind(assets: []ReportAssetSpec, kind: ReportArtifactKind) -> bool {
+    let mut i: i64 = 0
+    while i < assets.len() {
+        if assets[i].kind == kind && byte_len(assets[i].relative_path) > 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn verify_evidence_bundle(
+    bundle: TerminalEvidenceBundle,
+    expected_checksum: Option[u64],
+    require_screenshot: bool,
+    require_manifest: bool,
+) -> Result[void, TerminalEvidenceError] {
+    if byte_len(bundle.build_identity) == 0 {
+        return Err(TerminalEvidenceError.EmptyBuildIdentity)
+    }
+    if let Some(exp) = expected_checksum {
+        if bundle.frame_checksum != exp {
+            return Err(TerminalEvidenceError.ChecksumMismatch {
+                expected: exp,
+                actual: bundle.frame_checksum,
+            })
+        }
+    }
+    if require_screenshot {
+        if bundle.frame_barrier.capture_kind == CaptureKind.SimSemanticOnly {
+            return Err(TerminalEvidenceError.CaptureHonesty(CaptureHonestyError.SemanticOnlyHasNoPixels))
+        }
+        if !bundle_has_asset_kind(bundle.assets.as_slice(), ReportArtifactKind.PngScreenshot) {
+            return Err(TerminalEvidenceError.MissingRequiredAsset { kind: ReportArtifactKind.PngScreenshot })
+        }
+    }
+    if require_manifest && !bundle_has_asset_kind(bundle.assets.as_slice(), ReportArtifactKind.EvidenceManifest) {
+        return Err(TerminalEvidenceError.MissingRequiredAsset { kind: ReportArtifactKind.EvidenceManifest })
+    }
+    return Ok(void)
+}
+
+pub fn verify_terminal_semantic_target(
+    proj: TerminalVirtualAxProjection,
+    locator: SemanticLocator,
+) -> Result[VirtualAccessNode, LocatorError] {
+    return resolve_virtual_ax_node(proj.nodes.as_slice(), locator)
+}
+
+pub fn verify_terminal_hit_ax_capture_alignment(
+    node: VirtualAccessNode,
+    surface_origin_x: f32,
+    surface_origin_y: f32,
+    captured_pixel_bounds: RectF,
+    dpi_scale: f32,
+    epsilon_px: f32,
+) -> bool {
+    let logical = RectF {
+        x: surface_origin_x + node.bounds_in_surface.x,
+        y: surface_origin_y + node.bounds_in_surface.y,
+        w: node.bounds_in_surface.w,
+        h: node.bounds_in_surface.h,
+    }
+    return verify_capture_hit_ax_alignment(
+        logical,
+        logical,
+        captured_pixel_bounds,
+        dpi_scale,
+        epsilon_px,
+    )
+}
+
+pub fn verify_terminal_mutation_commit(
+    intent: MutationIntent,
+    receipt: MutationReceipt,
+    ui_consumed_version: u64,
+    min_frame_id: u64,
+    frame: FrameBarrierReceipt,
+) -> Result[void, CommitAssertionError] {
+    return verify_async_commit(
+        intent.op_id,
+        receipt,
+        ui_consumed_version,
+        min_frame_id,
+        frame,
+    )
+}
+
+pub fn render_evidence_manifest_md(bundle: TerminalEvidenceBundle) -> String {
+    let sb = sb_new()
+    sb_str(sb, "# Terminal v2 Evidence Bundle: ")
+    sb_str(sb, bundle.descriptor.name)
+    sb_str(sb, "\n\n")
+    sb_str(sb, "- Build: `")
+    sb_str(sb, bundle.build_identity)
+    sb_str(sb, "`\n- CaptureKind: `")
+    sb_str(sb, capture_kind_label(bundle.frame_barrier.capture_kind))
+    sb_str(sb, "`\n- FrameId: `")
+    sb_str(sb, fmt_u64(bundle.frame_barrier.frame_id))
+    sb_str(sb, "`\n- FrameChecksum: `")
+    sb_str(sb, fmt_u64(bundle.frame_checksum))
+    sb_str(sb, "`\n- DirtyRows: `")
+    sb_str(sb, fmt_u64(bundle.dirty_row_count as u64))
+    sb_str(sb, "/")
+    sb_str(sb, fmt_u64(bundle.total_rows as u64))
+    sb_str(sb, "`\n- UnrenderedNativeIslands: `")
+    sb_str(sb, fmt_u64(bundle.frame_barrier.unrendered_island_count as u64))
+    sb_str(sb, "`\n- Assets: `")
+    sb_str(sb, fmt_u64(builtin.lossy_to[u64](bundle.assets.len())))
+    sb_str(sb, "`\n")
+    let mut i: i64 = 0
+    while i < bundle.assets.len() {
+        let a = bundle.assets.index_get(i)
+        sb_str(sb, "  - [")
+        sb_str(sb, report_artifact_label(a.kind))
+        sb_str(sb, "] ")
+        sb_str(sb, a.relative_path)
+        sb_str(sb, "\n")
+        i += 1
+    }
+    return sb_finish(sb)
+}

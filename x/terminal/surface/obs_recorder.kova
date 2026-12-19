@@ -1,0 +1,302 @@
+//! Terminal surface observability recorder bridging `x.ui.obs_bridge.UiObsRecorder`.
+//! Captures frame begin/end with causal `request_tag`, dirty-row counts, Kitty/glyph
+//! cache pressure, scroll fallback, frame arena retained bytes, and ring-freeze on jank.
+package x.terminal.surface.obs_recorder
+
+import std.bytes.{Bytes}
+import x.ui.obs_bridge.{
+    UI_OBS_EV_ARENA_BORROW,
+    UI_OBS_EV_POOL_MISS,
+    UI_OBS_EV_RING_FREEZE,
+    UI_OBS_EV_UI_CACHE_PRESSURE,
+    UI_OBS_EV_UI_FRAME_BEGIN,
+    UI_OBS_EV_UI_FRAME_END,
+    UI_OBS_EV_UI_SCROLL_FALLBACK,
+    UiObsRecorder,
+    UiObsSummary,
+}
+
+pub const CACHE_KIND_KITTY_IMAGE: u64 = 1
+pub const CACHE_KIND_GLYPH_ATLAS: u64 = 2
+
+pub const SCROLL_FALLBACK_RESIZE: u64 = 1
+pub const SCROLL_FALLBACK_ALT_SCREEN: u64 = 2
+pub const SCROLL_FALLBACK_FULL_DAMAGE: u64 = 3
+
+pub const OBS_FLAG_JANK: u16 = 1
+pub const OBS_FLAG_RING_FROZEN: u16 = 2
+
+pub struct TerminalSurfaceObsConfig {
+    pub capacity: i64 = 1024,
+    pub enabled: bool = true,
+    pub default_budget_ns: u64 = 16666667,
+    pub freeze_on_jank: bool = true,
+    pub cache_pressure_threshold_pct: u32 = 85,
+}
+
+pub struct TerminalSurfaceObsSnapshot {
+    pub ui_summary: UiObsSummary,
+    pub frozen: bool,
+    pub freeze_frame_seq: u64,
+    pub freeze_request_tag: u64,
+    pub freeze_elapsed_ns: u64,
+    pub last_request_tag: u64,
+    pub last_dirty_rows: u32,
+    pub last_total_rows: u32,
+    pub last_arena_retained_bytes: i64,
+    pub last_cache_used_bytes: usize,
+    pub last_cache_max_bytes: usize,
+    pub total_dirty_rows_painted: u64,
+    pub total_clean_rows_skipped: u64,
+    pub jank_freeze_count: u64,
+    pub cache_pressure_emitted: u64,
+    pub scroll_fallback_emitted: u64,
+}
+
+pub struct TerminalSurfaceObs {
+    config: TerminalSurfaceObsConfig,
+    recorder: UiObsRecorder,
+    frozen: bool = false,
+    freeze_frame_seq: u64 = 0,
+    freeze_request_tag: u64 = 0,
+    freeze_elapsed_ns: u64 = 0,
+    last_request_tag: u64 = 0,
+    last_dirty_rows: u32 = 0,
+    last_total_rows: u32 = 0,
+    last_arena_retained_bytes: i64 = 0,
+    last_cache_used_bytes: usize = 0,
+    last_cache_max_bytes: usize = 0,
+    total_dirty_rows_painted: u64 = 0,
+    total_clean_rows_skipped: u64 = 0,
+    jank_freeze_count: u64 = 0,
+    cache_pressure_emitted: u64 = 0,
+    scroll_fallback_emitted: u64 = 0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn req_tag_lo(request_tag: u64) -> u32 {
+    return builtin.truncate[u32](request_tag & 0xffffffff)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn req_tag_hi(request_tag: u64) -> u32 {
+    return builtin.truncate[u32]((request_tag >> 32) & 0xffffffff)
+}
+
+impl TerminalSurfaceObs {
+    pub fn new(config: TerminalSurfaceObsConfig) -> TerminalSurfaceObs {
+        return TerminalSurfaceObs {
+            config: config,
+            recorder: UiObsRecorder.new(config.capacity, config.enabled),
+        }
+    }
+
+    pub fn set_origin(mut self, origin_ticks: u64, origin_unix_ns: u64) -> void {
+        self.recorder.set_origin(origin_ticks, origin_unix_ns)
+    }
+
+    pub fn set_identity(mut self, machine: u16, worker_id: u32) -> void {
+        self.recorder.set_identity(machine, worker_id)
+    }
+
+    pub fn is_frozen(self) -> bool {
+        return self.frozen
+    }
+
+    pub fn begin_frame(
+        mut self,
+        now_ticks: u64,
+        frame_seq: u64,
+        request_tag: u64,
+        budget_ns: u64,
+    ) -> void {
+        self.last_request_tag = request_tag
+        if self.frozen { return }
+        let eff_budget = if budget_ns > 0 { budget_ns } else { self.config.default_budget_ns }
+        self.recorder.emit_raw(
+            now_ticks,
+            UI_OBS_EV_UI_FRAME_BEGIN,
+            0,
+            req_tag_lo(request_tag),
+            req_tag_hi(request_tag),
+            frame_seq,
+            eff_budget,
+        )
+    }
+
+    pub fn record_dirty_and_arena(
+        mut self,
+        now_ticks: u64,
+        dirty_rows: u32,
+        total_rows: u32,
+        arena_retained_bytes: i64,
+        arena_grew: bool,
+        request_tag: u64,
+    ) -> void {
+        self.last_dirty_rows = dirty_rows
+        self.last_total_rows = total_rows
+        self.last_arena_retained_bytes = arena_retained_bytes
+        self.total_dirty_rows_painted += dirty_rows as u64
+        if total_rows >= dirty_rows {
+            self.total_clean_rows_skipped += (total_rows - dirty_rows) as u64
+        }
+        if self.frozen { return }
+        let kind: u16 = if arena_grew { UI_OBS_EV_POOL_MISS } else { UI_OBS_EV_ARENA_BORROW }
+        let retained_u64 = if arena_retained_bytes > 0 {
+            builtin.lossy_to[u64](arena_retained_bytes)
+        } else {
+            0
+        }
+        let packed_rows: u64 = ((total_rows as u64) << 32) | (dirty_rows as u64)
+        self.recorder.emit_raw(
+            now_ticks,
+            kind,
+            0,
+            req_tag_lo(request_tag),
+            req_tag_hi(request_tag),
+            retained_u64,
+            packed_rows,
+        )
+    }
+
+    pub fn record_cache_state(
+        mut self,
+        now_ticks: u64,
+        cache_kind: u64,
+        used_bytes: usize,
+        max_bytes: usize,
+        evictions_or_misses: u64,
+        request_tag: u64,
+    ) -> bool {
+        self.last_cache_used_bytes = used_bytes
+        self.last_cache_max_bytes = max_bytes
+        let usage_pct: u32 = if max_bytes > 0 {
+            builtin.lossy_to[u32]((builtin.lossy_to[u64](used_bytes) * 100) / builtin.lossy_to[u64](max_bytes))
+        } else {
+            0
+        }
+        let under_pressure = evictions_or_misses > 0 || usage_pct >= self.config.cache_pressure_threshold_pct
+        if under_pressure {
+            self.cache_pressure_emitted += 1
+            if !self.frozen {
+                let signal_val = if evictions_or_misses > 0 { evictions_or_misses } else { usage_pct as u64 }
+                self.recorder.emit_raw(
+                    now_ticks,
+                    UI_OBS_EV_UI_CACHE_PRESSURE,
+                    0,
+                    req_tag_lo(request_tag),
+                    req_tag_hi(request_tag),
+                    cache_kind,
+                    signal_val,
+                )
+            }
+        }
+        return under_pressure
+    }
+
+    pub fn record_scroll_fallback(
+        mut self,
+        now_ticks: u64,
+        reason: u64,
+        damage_rects: u64,
+        request_tag: u64,
+    ) -> void {
+        if reason == 0 { return }
+        self.scroll_fallback_emitted += 1
+        if self.frozen { return }
+        self.recorder.emit_raw(
+            now_ticks,
+            UI_OBS_EV_UI_SCROLL_FALLBACK,
+            0,
+            req_tag_lo(request_tag),
+            req_tag_hi(request_tag),
+            reason,
+            damage_rects,
+        )
+    }
+
+    /// Emits `UI_OBS_EV_UI_FRAME_END` carrying `request_tag` and freezes the ring
+    /// via `UI_OBS_EV_RING_FREEZE` when `elapsed_ns` exceeds `budget_ns`.
+    /// Returns `true` if this frame triggered a jank ring-freeze.
+    pub fn end_frame(
+        mut self,
+        now_ticks: u64,
+        frame_seq: u64,
+        elapsed_ns: u64,
+        budget_ns: u64,
+        request_tag: u64,
+    ) -> bool {
+        self.last_request_tag = request_tag
+        if self.frozen { return false }
+        let eff_budget = if budget_ns > 0 { budget_ns } else { self.config.default_budget_ns }
+        let is_jank = elapsed_ns > eff_budget
+        let flags: u16 = if is_jank { OBS_FLAG_JANK } else { 0 }
+        self.recorder.emit_raw(
+            now_ticks,
+            UI_OBS_EV_UI_FRAME_END,
+            flags,
+            req_tag_lo(request_tag),
+            req_tag_hi(request_tag),
+            frame_seq,
+            elapsed_ns,
+        )
+        if is_jank && self.config.freeze_on_jank {
+            self.recorder.emit_raw(
+                now_ticks,
+                UI_OBS_EV_RING_FREEZE,
+                OBS_FLAG_JANK | OBS_FLAG_RING_FROZEN,
+                req_tag_lo(request_tag),
+                req_tag_hi(request_tag),
+                frame_seq,
+                elapsed_ns,
+            )
+            self.frozen = true
+            self.freeze_frame_seq = frame_seq
+            self.freeze_request_tag = request_tag
+            self.freeze_elapsed_ns = elapsed_ns
+            self.jank_freeze_count += 1
+            self.recorder.set_enabled(false)
+            return true
+        }
+        return false
+    }
+
+    pub fn unfreeze(mut self) -> void {
+        self.frozen = false
+        self.recorder.set_enabled(self.config.enabled)
+    }
+
+    pub fn encode_kobs_v2(self) -> Bytes {
+        return self.recorder.encode_kobs_v2()
+    }
+
+    pub fn snapshot(self) -> TerminalSurfaceObsSnapshot {
+        return TerminalSurfaceObsSnapshot {
+            ui_summary: self.recorder.summarize(),
+            frozen: self.frozen,
+            freeze_frame_seq: self.freeze_frame_seq,
+            freeze_request_tag: self.freeze_request_tag,
+            freeze_elapsed_ns: self.freeze_elapsed_ns,
+            last_request_tag: self.last_request_tag,
+            last_dirty_rows: self.last_dirty_rows,
+            last_total_rows: self.last_total_rows,
+            last_arena_retained_bytes: self.last_arena_retained_bytes,
+            last_cache_used_bytes: self.last_cache_used_bytes,
+            last_cache_max_bytes: self.last_cache_max_bytes,
+            total_dirty_rows_painted: self.total_dirty_rows_painted,
+            total_clean_rows_skipped: self.total_clean_rows_skipped,
+            jank_freeze_count: self.jank_freeze_count,
+            cache_pressure_emitted: self.cache_pressure_emitted,
+            scroll_fallback_emitted: self.scroll_fallback_emitted,
+        }
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.frozen = false
+        self.recorder.destroy()
+    }
+}

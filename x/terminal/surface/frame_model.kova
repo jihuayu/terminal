@@ -1,0 +1,568 @@
+//! Clean UI-side frame input model for Terminal v2 surface rendering.
+//! Decouples `x.terminal.surface` from `x.terminal.app` while reusing core cell
+//! and Kitty placement value types from `x.terminal.core.types`.
+package x.terminal.surface.frame_model
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{StringBuffer, sb_byte, sb_finish, sb_new}
+import x.terminal.core.types.{
+    ATTR_BOLD,
+    ATTR_DIM,
+    ATTR_HIDDEN,
+    ATTR_ITALIC,
+    ATTR_REVERSE,
+    ATTR_STRIKETHROUGH,
+    ATTR_UNDERLINE,
+    ATTR_WIDE_CONT,
+    Cell,
+    DEFAULT_BG_RGB,
+    DEFAULT_CURSOR_RGB,
+    DEFAULT_FG_RGB,
+    EXT_DECOR_HAS_UL_COLOR,
+    EXT_DECOR_OVERLINE,
+    KittyImageInfoC,
+    SHELL_PHASE_EXECUTING,
+    SHELL_PHASE_FINISHED,
+    SHELL_PHASE_PROMPT_ACTIVE,
+    SHELL_PHASE_RAW_FALLBACK,
+    UL_STYLE_CURLY,
+    UL_STYLE_DASHED,
+    UL_STYLE_DOTTED,
+    UL_STYLE_DOUBLE,
+    UL_STYLE_NONE,
+    UL_STYLE_SINGLE,
+}
+
+// Kitty 7-layer Z-order specification for deterministic compositing.
+pub const KITTY_LAYER_UNDER_BG: u8 = 0
+pub const KITTY_LAYER_CELL_BG: u8 = 1
+pub const KITTY_LAYER_BETWEEN_BG_AND_TEXT: u8 = 2
+pub const KITTY_LAYER_CELL_TEXT: u8 = 3
+pub const KITTY_LAYER_ABOVE_TEXT: u8 = 4
+pub const KITTY_LAYER_OVERLAYS: u8 = 5
+pub const KITTY_LAYER_TOP_IMAGE: u8 = 6
+
+// Kitty Z-index thresholds per Kitty graphics protocol.
+pub const KITTY_Z_UNDER_BG_THRESHOLD: i32 = -1073741824
+pub const KITTY_Z_TOP_OVERLAY_THRESHOLD: i32 = 1073741824
+
+pub const DEFAULT_FRAME_BUDGET_NS_60HZ: u64 = 16666667
+pub const DEFAULT_FRAME_BUDGET_NS_120HZ: u64 = 8333333
+
+pub const VI_HINT_KIND_URL: u8 = 1
+pub const VI_HINT_KIND_PATH: u8 = 2
+pub const VI_HINT_KIND_HASH: u8 = 3
+pub const VI_HINT_KIND_IP: u8 = 4
+
+@pure
+@no_alloc
+@no_suspend
+pub fn rgb24_to_rgba(rgb: u32, alpha: u8) -> u32 {
+    return ((rgb & 0x00ffffff) << 8) | (alpha as u32)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn dim_rgb24(rgb: u32) -> u32 {
+    let r = (((rgb >> 16) & 0xff) * 2) / 3
+    let g = (((rgb >> 8) & 0xff) * 2) / 3
+    let b = ((rgb & 0xff) * 2) / 3
+    return (r << 16) | (g << 8) | b
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kitty_z_layer(z_index: i32) -> u8 {
+    if z_index < KITTY_Z_UNDER_BG_THRESHOLD {
+        return KITTY_LAYER_UNDER_BG
+    }
+    if z_index < 0 {
+        return KITTY_LAYER_BETWEEN_BG_AND_TEXT
+    }
+    if z_index < KITTY_Z_TOP_OVERLAY_THRESHOLD {
+        return KITTY_LAYER_ABOVE_TEXT
+    }
+    return KITTY_LAYER_TOP_IMAGE
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn round_px_f32(v: f32) -> f32 {
+    if v <= 0.0 { return 0.0 }
+    return builtin.lossy_to[f32](builtin.lossy_to[i32](v + 0.5))
+}
+
+pub struct SurfaceCellMetrics {
+    pub cell_width_px: f32 = 8.0,
+    pub cell_height_px: f32 = 17.0,
+    pub baseline_px: f32 = 13.0,
+    pub font_size_px: f32 = 14.0,
+    pub line_height: f32 = 1.2,
+    pub dpi_scale: f32 = 1.0,
+}
+
+impl SurfaceCellMetrics {
+    /// Snaps monospace cell metrics to crisp physical integer pixels across
+    /// arbitrary DPI scales (1.0x, 1.25x, 1.5x, 2.0x) and line-height multipliers.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn snapped(
+        raw_cell_w: f32,
+        raw_cell_h: f32,
+        raw_baseline: f32,
+        font_size_px: f32,
+        dpi_scale: f32,
+        line_height: f32,
+    ) -> SurfaceCellMetrics {
+        let dpi: f32 = if dpi_scale >= 0.5 && dpi_scale <= 4.0 { dpi_scale } else { 1.0 }
+        let lh: f32 = if line_height >= 0.8 && line_height <= 3.0 { line_height } else { 1.2 }
+        let fsz: f32 = if font_size_px >= 6.0 && font_size_px <= 96.0 { font_size_px } else { 14.0 }
+        let base_w: f32 = if raw_cell_w > 1.0 { raw_cell_w } else { 8.0 }
+        let base_h: f32 = if raw_cell_h > 1.0 { raw_cell_h } else { 17.0 }
+        let base_bl: f32 = if raw_baseline > 1.0 && raw_baseline <= base_h {
+            raw_baseline
+        } else {
+            base_h * 0.78
+        }
+
+        let phys_w = round_px_f32(base_w * dpi)
+        let clamped_phys_w: f32 = if phys_w < 4.0 { 4.0 } else { phys_w }
+        let snapped_w = clamped_phys_w / dpi
+
+        let lh_scale: f32 = lh / 1.2
+        let phys_h = round_px_f32(base_h * lh_scale * dpi)
+        let min_phys_h = round_px_f32(base_h * 0.8 * dpi)
+        let floor_phys_h: f32 = if min_phys_h < 8.0 { 8.0 } else { min_phys_h }
+        let clamped_phys_h: f32 = if phys_h < floor_phys_h { floor_phys_h } else { phys_h }
+        let snapped_h = clamped_phys_h / dpi
+
+        let extra_leading = snapped_h - base_h
+        let phys_bl = round_px_f32((base_bl + extra_leading * 0.5) * dpi)
+        let mut snapped_bl = phys_bl / dpi
+        if snapped_bl < 1.0 { snapped_bl = 1.0 }
+        if snapped_bl > snapped_h - 1.0 { snapped_bl = snapped_h - 1.0 }
+
+        return SurfaceCellMetrics {
+            cell_width_px: snapped_w,
+            cell_height_px: snapped_h,
+            baseline_px: snapped_bl,
+            font_size_px: fsz,
+            line_height: lh,
+            dpi_scale: dpi,
+        }
+    }
+}
+
+pub struct CellExtDecor {
+    pub underline_style: u8 = UL_STYLE_NONE,
+    pub overline: bool = false,
+    pub has_underline_color: bool = false,
+    pub underline_rgb: u32 = DEFAULT_FG_RGB,
+    pub hyperlink_id: u32 = 0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn decode_cell_ext_decor(ext_bits: u32, ul_style: u8, hyperlink_id: u32) -> CellExtDecor {
+    let has_ul_color = (ext_bits & EXT_DECOR_HAS_UL_COLOR) != 0
+    return CellExtDecor {
+        underline_style: ul_style,
+        overline: (ext_bits & EXT_DECOR_OVERLINE) != 0,
+        has_underline_color: has_ul_color,
+        underline_rgb: if has_ul_color { ext_bits & 0x00ffffff } else { DEFAULT_FG_RGB },
+        hyperlink_id: hyperlink_id,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn make_cell(codepoint: u32, fg_rgb: u32, bg_rgb: u32, width: u8, attrs: u8) -> Cell {
+    return Cell {
+        codepoint: codepoint,
+        fg_rgb: fg_rgb,
+        bg_rgb: bg_rgb,
+        width: width,
+        attrs: attrs,
+        reserved: 0,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn blank_cell(fg_rgb: u32, bg_rgb: u32) -> Cell {
+    return Cell {
+        codepoint: 32,
+        fg_rgb: fg_rgb,
+        bg_rgb: bg_rgb,
+        width: 1,
+        attrs: 0,
+        reserved: 0,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn effective_cell_fg_rgb(cell: Cell, default_fg: u32, default_bg: u32) -> u32 {
+    let mut fg = if cell.fg_rgb != 0 { cell.fg_rgb } else { default_fg }
+    let bg = if cell.bg_rgb != 0 { cell.bg_rgb } else { default_bg }
+    if (cell.attrs & ATTR_REVERSE) != 0 {
+        fg = bg
+    }
+    if (cell.attrs & ATTR_DIM) != 0 {
+        fg = dim_rgb24(fg)
+    }
+    return fg
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn effective_cell_bg_rgb(cell: Cell, default_fg: u32, default_bg: u32) -> u32 {
+    let fg = if cell.fg_rgb != 0 { cell.fg_rgb } else { default_fg }
+    let bg = if cell.bg_rgb != 0 { cell.bg_rgb } else { default_bg }
+    if (cell.attrs & ATTR_REVERSE) != 0 {
+        return fg
+    }
+    return bg
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn cell_is_bold(cell: Cell) -> bool { return (cell.attrs & ATTR_BOLD) != 0 }
+
+@pure
+@no_alloc
+@no_suspend
+pub fn cell_is_italic(cell: Cell) -> bool { return (cell.attrs & ATTR_ITALIC) != 0 }
+
+@pure
+@no_alloc
+@no_suspend
+pub fn cell_is_underlined(cell: Cell) -> bool { return (cell.attrs & ATTR_UNDERLINE) != 0 }
+
+@pure
+@no_alloc
+@no_suspend
+pub fn cell_is_strikethrough(cell: Cell) -> bool { return (cell.attrs & ATTR_STRIKETHROUGH) != 0 }
+
+@pure
+@no_alloc
+@no_suspend
+pub fn cell_is_hidden(cell: Cell) -> bool { return (cell.attrs & ATTR_HIDDEN) != 0 }
+
+@pure
+@no_alloc
+@no_suspend
+pub fn cell_is_wide_cont(cell: Cell) -> bool { return (cell.attrs & ATTR_WIDE_CONT) != 0 }
+
+fn push_utf8_codepoint(sb: StringBuffer, cp: u32) -> void {
+    if cp == 0 || cp > 0x10ffff {
+        sb_byte(sb, 32)
+        return
+    }
+    if cp < 0x80 {
+        sb_byte(sb, builtin.truncate[u8](cp))
+    } else if cp < 0x800 {
+        sb_byte(sb, builtin.truncate[u8](0xc0 | (cp >> 6)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    } else if cp < 0x10000 {
+        sb_byte(sb, builtin.truncate[u8](0xe0 | (cp >> 12)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    } else {
+        sb_byte(sb, builtin.truncate[u8](0xf0 | (cp >> 18)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3f)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    }
+}
+
+pub fn extract_cells_plain_text(cells: []Cell) -> String {
+    let sb = sb_new()
+    let mut i: i64 = 0
+    while i < cells.len() {
+        let c = cells[i]
+        if (c.attrs & ATTR_WIDE_CONT) == 0 {
+            if (c.attrs & ATTR_HIDDEN) != 0 {
+                sb_byte(sb, 32)
+            } else {
+                let cp: u32 = if c.codepoint == 0 { 32 } else { c.codepoint }
+                push_utf8_codepoint(sb, cp)
+            }
+        }
+        i += 1
+    }
+    return sb_finish(sb)
+}
+
+pub struct TerminalRowModel {
+    pub row_index: u32,
+    pub abs_row: u64,
+    pub row_generation: u64,
+    pub cells: Vec[Cell],
+    pub ext_decor: Vec[CellExtDecor],
+    pub plain_text: String = "",
+    pub command_block_id: u64 = 0,
+    pub is_prompt_row: bool = false,
+}
+
+impl TerminalRowModel {
+    pub fn from_ascii_text(
+        row_index: u32,
+        abs_row: u64,
+        row_generation: u64,
+        text: String,
+        fg_rgb: u32,
+        bg_rgb: u32,
+        attrs: u8,
+    ) -> TerminalRowModel {
+        let n = byte_len(text)
+        let mut cells = Vec[Cell].with_capacity(n)
+        let mut i: i64 = 0
+        while i < n {
+            let b = byte_at(text, i)
+            cells.push(Cell {
+                codepoint: builtin.lossy_to[u32](b),
+                fg_rgb: fg_rgb,
+                bg_rgb: bg_rgb,
+                width: 1,
+                attrs: attrs,
+                reserved: 0,
+            })
+            i += 1
+        }
+        return TerminalRowModel {
+            row_index: row_index,
+            abs_row: abs_row,
+            row_generation: row_generation,
+            cells: move cells,
+            ext_decor: Vec[CellExtDecor].new(),
+            plain_text: text,
+        }
+    }
+
+    pub fn resolved_text(self) -> String {
+        if byte_len(self.plain_text) > 0 {
+            return self.plain_text
+        }
+        return extract_cells_plain_text(self.cells.as_slice())
+    }
+}
+
+pub struct SelectionRowSpan {
+    pub col_start: u32,
+    pub col_end: u32,
+}
+
+/// Monotonic absolute-row selection anchor that stays pinned to exact content
+/// lines even as the terminal scrolls through scrollback history.
+pub struct SelectionAnchor {
+    pub active: bool = false,
+    pub start_abs_row: u64 = 0,
+    pub start_col: u32 = 0,
+    pub end_abs_row: u64 = 0,
+    pub end_col: u32 = 0,
+    pub block_mode: bool = false,
+    pub highlight_rgba: u32 = 0x3b82f688,
+}
+
+impl SelectionAnchor {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn normalized(self) -> SelectionAnchor {
+        if !self.active { return self }
+        if self.start_abs_row > self.end_abs_row ||
+            (self.start_abs_row == self.end_abs_row && self.start_col > self.end_col) {
+            return SelectionAnchor {
+                active: true,
+                start_abs_row: self.end_abs_row,
+                start_col: self.end_col,
+                end_abs_row: self.start_abs_row,
+                end_col: self.start_col,
+                block_mode: self.block_mode,
+                highlight_rgba: self.highlight_rgba,
+            }
+        }
+        return self
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn span_for_abs_row(self, abs_row: u64, cols: u32) -> Option[SelectionRowSpan] {
+        if !self.active || cols == 0 { return None }
+        let norm = self.normalized()
+        if abs_row < norm.start_abs_row || abs_row > norm.end_abs_row {
+            return None
+        }
+        let max_col = cols - 1
+        if norm.block_mode {
+            let lo = if norm.start_col < norm.end_col { norm.start_col } else { norm.end_col }
+            let hi = if norm.start_col > norm.end_col { norm.start_col } else { norm.end_col }
+            let c0 = if lo > max_col { max_col } else { lo }
+            let c1 = if hi > max_col { max_col } else { hi }
+            return Some(SelectionRowSpan { col_start: c0, col_end: c1 })
+        }
+        let c0: u32 = if abs_row == norm.start_abs_row {
+            if norm.start_col > max_col { max_col } else { norm.start_col }
+        } else {
+            0
+        }
+        let c1: u32 = if abs_row == norm.end_abs_row {
+            if norm.end_col > max_col { max_col } else { norm.end_col }
+        } else {
+            max_col
+        }
+        if c1 < c0 { return None }
+        return Some(SelectionRowSpan { col_start: c0, col_end: c1 })
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: SelectionAnchor) -> bool {
+        return self.active == other.active &&
+            self.start_abs_row == other.start_abs_row &&
+            self.start_col == other.start_col &&
+            self.end_abs_row == other.end_abs_row &&
+            self.end_col == other.end_col &&
+            self.block_mode == other.block_mode &&
+            self.highlight_rgba == other.highlight_rgba
+    }
+}
+
+pub enum CursorStyle {
+    Block,
+    Underline,
+    Bar,
+}
+
+pub struct CursorModel {
+    pub col: u32 = 0,
+    pub row: u32 = 0,
+    pub visible: bool = true,
+    pub blinking: bool = false,
+    pub style: CursorStyle = CursorStyle.Block,
+    pub color_rgb: u32 = DEFAULT_CURSOR_RGB,
+}
+
+pub struct ImePreeditOverlay {
+    pub active: bool = false,
+    pub col: u32 = 0,
+    pub row: u32 = 0,
+    pub text: String = "",
+    pub cursor_byte_offset: u32 = 0,
+    pub bg_rgba: u32 = 0x1f2937f0,
+    pub fg_rgba: u32 = 0xf9fafbff,
+    pub underline_rgba: u32 = 0x60a5faff,
+}
+
+pub struct ViHintLabel {
+    pub label: String,
+    pub row: u32,
+    pub col: u32,
+    pub span_cols: u32 = 2,
+    pub kind_tag: u8 = VI_HINT_KIND_URL,
+    pub target_text: String = "",
+    pub bg_rgba: u32 = 0xf59e0bff,
+    pub fg_rgba: u32 = 0x111827ff,
+}
+
+pub struct StickyCommandHeader {
+    pub active: bool = false,
+    pub block_id: u64 = 0,
+    pub command_text: String = "",
+    pub exit_code: i32 = 0,
+    pub has_exit_code: bool = false,
+    pub shell_phase: u32 = SHELL_PHASE_RAW_FALLBACK,
+    pub bg_rgba: u32 = 0x161b22ee,
+    pub fg_rgba: u32 = 0xe6edf3ff,
+    pub border_rgba: u32 = 0x30363dff,
+}
+
+pub struct Osc133CommandBlock {
+    pub block_id: u64,
+    pub start_abs_row: u64,
+    pub end_abs_row: u64,
+    pub command_text: String = "",
+    pub cwd: String = "",
+    pub shell_phase: u32 = SHELL_PHASE_EXECUTING,
+    pub exit_code: i32 = 0,
+    pub has_exit_code: bool = false,
+}
+
+pub fn shell_phase_name(phase: u32) -> String {
+    if phase == SHELL_PHASE_PROMPT_ACTIVE { return "prompt" }
+    if phase == SHELL_PHASE_EXECUTING { return "executing" }
+    if phase == SHELL_PHASE_FINISHED { return "finished" }
+    return "raw"
+}
+
+pub struct Osc8HyperlinkSpan {
+    pub hyperlink_id: u32,
+    pub row: u32,
+    pub abs_row: u64,
+    pub col_start: u32,
+    pub col_end: u32,
+    pub uri: String,
+    pub label: String = "",
+}
+
+pub struct KittyPlacementModel {
+    pub info: KittyImageInfoC,
+    pub asset_key: String,
+    pub byte_size: usize,
+    pub pinned: bool = false,
+}
+
+pub struct TerminalFrameInput {
+    pub surface_id: u64,
+    pub frame_seq: u64,
+    pub request_tag: u64 = 0,
+    pub now_ticks_ns: u64 = 0,
+    pub frame_budget_ns: u64 = DEFAULT_FRAME_BUDGET_NS_60HZ,
+    pub cols: u32,
+    pub rows: u32,
+    pub scroll_top_abs_row: u64 = 0,
+    pub default_fg_rgb: u32 = DEFAULT_FG_RGB,
+    pub default_bg_rgb: u32 = DEFAULT_BG_RGB,
+    pub cursor: CursorModel = CursorModel {},
+    pub rows_data: Vec[TerminalRowModel],
+    pub selection: SelectionAnchor = SelectionAnchor {},
+    pub ime: ImePreeditOverlay = ImePreeditOverlay {},
+    pub vi_hints: Vec[ViHintLabel],
+    pub sticky_header: StickyCommandHeader = StickyCommandHeader {},
+    pub command_blocks: Vec[Osc133CommandBlock],
+    pub hyperlinks: Vec[Osc8HyperlinkSpan],
+    pub kitty_images: Vec[KittyPlacementModel],
+    pub force_full_repaint: bool = false,
+    pub scroll_fallback_reason: u64 = 0,
+    pub extra_arena_burst_bytes: i64 = 0,
+}
+
+impl TerminalFrameInput {
+    pub fn empty(surface_id: u64, frame_seq: u64, cols: u32, rows: u32) -> TerminalFrameInput {
+        return TerminalFrameInput {
+            surface_id: surface_id,
+            frame_seq: frame_seq,
+            cols: cols,
+            rows: rows,
+            rows_data: Vec[TerminalRowModel].new(),
+            vi_hints: Vec[ViHintLabel].new(),
+            command_blocks: Vec[Osc133CommandBlock].new(),
+            hyperlinks: Vec[Osc8HyperlinkSpan].new(),
+            kitty_images: Vec[KittyPlacementModel].new(),
+        }
+    }
+}
