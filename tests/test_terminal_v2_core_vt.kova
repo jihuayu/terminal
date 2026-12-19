@@ -1,0 +1,173 @@
+package tests.test_terminal_v2_core_vt
+import std.task.{TaskMgr}
+import x.terminal.core.input_encoder.{osc52_base64_encode, osc52_base64_decode, sanitize_paste_payload}
+import x.terminal.core.session_v2.{TerminalSessionV2}
+import x.terminal.core.types.{ATTR_BOLD, SHELL_PHASE_PROMPT_ACTIVE}
+
+import x.terminal.core.png_zlib_codec.{zlib_inflate_raw}
+
+import x.terminal.core.recording_snapshot.{kvts_bytes, OptInSessionRecorder, RecordedEventKind}
+import x.terminal.core.raw_mem.{memcmp, SNAPSHOT_OK, SNAPSHOT_ERR_PERMISSION_UID}
+import x.terminal.core.vt_engine.{vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, vt_snapshot_restore_active_obj, vt_snapshot_restore_history_obj}
+
+@test("engine ownership")
+@io
+fn test_engine() {
+    let engine = vt_session_create_obj(20, 4)
+    assert(engine != 0)
+    vt_session_destroy_obj(engine)
+}
+
+// Standalone kova test has no application PAL. Use the same libc allocator
+// as RawBuf.realloc and deny all external graphics transfers.
+extern "c" fn calloc(n: usize, size: usize) -> usize
+extern "c" fn free(p: usize) -> void
+
+@export
+@io
+pub fn kova_pty_pal_calloc(n: usize, size: usize) -> usize { return unsafe { calloc(n, size) } }
+@export
+@io
+pub fn kova_pty_pal_free(p: usize) -> void { unsafe { free(p) } }
+@export
+pub fn kova_pal_mono_font_destroy(font: usize) -> void { assert(font == 0) }
+@export
+pub fn kova_pal_read_sandboxed_transfer(m: u8, path: usize, n: usize, max: usize, buf: usize, len: usize) -> bool { return false }
+@export
+@io
+pub fn kova_pal_graphics_free(p: usize) -> void { unsafe { free(p) } }
+
+@test("RFC 1950 payload respects PNG output budget and checksum")
+@io
+fn test_inflate() {
+    let compressed: [11]u8 = [120, 156, 75, 76, 74, 6, 0, 2, 77, 1, 39]
+    let src = builtin.addr(&compressed)
+    assert(!zlib_inflate_raw(src, 11, 2).ok)
+    assert(!zlib_inflate_raw(src, 10, 3).ok)
+    let decoded = zlib_inflate_raw(src, 11, 3)
+    assert(decoded.ok)
+    let mut buf = decoded.buf
+    defer buf.destroy()
+    assert_eq(buf.len, 3)
+    assert_eq(unsafe { ptr_load[u8](builtin.bitcast[i64](buf.ptr), 2) }, 99)
+}
+
+@test("KVTS v3 active and history round trip byte for byte")
+@io
+fn test_snapshot() {
+    let engine = vt_session_create_obj(12, 2)
+    defer vt_session_destroy_obj(engine)
+    let target = vt_session_create_obj(12, 2)
+    defer vt_session_destroy_obj(target)
+    let data = "first\r\nsecond\r\nthird".as_bytes()
+    assert(vt_session_feed_fast(engine, builtin.addr(data.as_ptr()), builtin.lossy_to[usize](data.len())))
+    let blob = kvts_bytes(engine, 7) catch { assert(false); return }
+    let p = builtin.addr(blob.as_slice().as_ptr())
+    let n = builtin.bitcast[usize](blob.len())
+    assert_eq(vt_snapshot_restore_active_obj(p, n, 8, false, target, 0), SNAPSHOT_ERR_PERMISSION_UID)
+    assert_eq(vt_snapshot_restore_active_obj(p, n, 7, false, target, 0), SNAPSHOT_OK)
+    assert_eq(vt_snapshot_restore_history_obj(p, n, 7, 0, 10, target, 0), SNAPSHOT_OK)
+    let restored = kvts_bytes(target, 7) catch { assert(false); return }
+    assert_eq(restored.len(), blob.len())
+    assert_eq(unsafe { memcmp(p, builtin.addr(restored.as_slice().as_ptr()), n) }, 0)
+}
+
+@test("ECHO off overrides recording preferences for input and output")
+fn test_redaction() {
+    let mut recorder = OptInSessionRecorder.create(1024)
+    recorder.set_enabled(true)
+    recorder.redact_user_input_by_default = false
+    recorder.set_sensitive_echo_hidden(true)
+    let _ = recorder.append_event(1, RecordedEventKind.UserKeystrokeInput, "secret") catch { assert(false); return }
+    let _ = recorder.append_event(2, RecordedEventKind.PtyOutputBytes, "secret") catch { assert(false); return }
+    assert_eq(recorder.used_bytes, 68)
+    assert_eq(recorder.events[0].payload_text, "[REDACTED]")
+    assert_eq(recorder.events[1].payload_text, "[REDACTED]")
+}
+
+@export
+pub fn kova_pal_pty_destroy(pty: usize) -> void { assert_eq(pty, 42) }
+@export
+pub fn kova_pal_pty_write(pty: usize, src: usize, n: usize) -> i64 {
+    assert_eq(pty, 42)
+    assert(n > 0)
+    return 1
+}
+@export
+pub fn kova_pal_pty_read(pty: usize, dst: usize, cap: usize) -> i64 {
+    assert_eq(pty, 42)
+    assert(cap >= 1)
+    unsafe { ptr_store[u8](builtin.bitcast[i64](dst), 0, 65) }
+    return 1
+}
+
+@test("scoped PTY read joins before VT feed and session drop")
+@io
+fn test_pump() {
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let mut session = TerminalSessionV2.create(20, 4, 42) catch { assert(false); return }
+    let tag = session.write_key("xy".as_bytes()) catch { assert(false); return }
+    assert_eq(tag, 1)
+    assert(session.write_key("z".as_bytes()).is_err())
+    let received = session.pump(mgr, 100) catch { assert(false); return }
+    assert_eq(received, 1)
+    let s = session.snapshot()
+    assert_eq(s.frame_tag, 1)
+    assert_eq(s.vt_bytes_fed, 1)
+    assert_eq(s.pty_queue_depth, 0)
+}
+
+@test("CSI positioning, SGR, CJK, alternate plane, OSC 133 and DEC 2026")
+@io
+fn test_session() {
+    let mut session = TerminalSessionV2.create(20, 4, 0) catch { assert(false); return }
+    session.set_shell_integration(true)
+    session.feed("\x1b[2;3H\x1b[1m界".as_bytes(), 0) catch { assert(false) }
+    let cell = session.cell(2, 1) ?? { assert(false); return }
+    assert_eq(cell.codepoint, 0x754c)
+    assert_eq(cell.width, 2)
+    assert((cell.attrs & ATTR_BOLD) != 0)
+    session.feed("\x1b[?1049hX".as_bytes(), 1) catch { assert(false) }
+    assert(session.alternate())
+    session.feed("\x1b[?1049l\x1b]133;A\x07".as_bytes(), 2) catch { assert(false) }
+    assert(!session.alternate())
+    assert_eq(session.shell_phase(), SHELL_PHASE_PROMPT_ACTIVE)
+    session.feed("\x1b[?2026hA".as_bytes(), 10) catch { assert(false) }
+    assert(!session.expire_hold(19, 10))
+    assert(session.expire_hold(20, 10))
+    assert(!session.expire_hold(21, 10))
+    assert_eq(session.snapshot().dec2026_hold_timeouts, 1)
+}
+
+@test("queued input is ordered and adaptive retention decays after a burst")
+@io
+fn test_arena_decay() {
+    let mut session = TerminalSessionV2.create(20, 4, 0) catch { assert(false); return }
+    session.feed("a".as_bytes(), 1) catch { assert(false) }
+    let baseline = session.snapshot().parse_arena_retained_bytes
+    let burst: [16384]u8 = [65; 16384]
+    session.stage(burst[..]) catch { assert(false) }
+    assert_eq(session.snapshot().pty_queue_depth, 16384)
+    assert(session.feed("b".as_bytes(), 2).is_err())
+    session.flush_staged(3) catch { assert(false) }
+    let peak = session.snapshot()
+    assert(peak.parse_arena_retained_bytes > baseline)
+    assert(peak.scrollback_rows > 0)
+    assert_eq(peak.pty_queue_depth, 0)
+    for _ in 0..8 { session.feed("z".as_bytes(), 4) catch { assert(false) } }
+    assert_eq(session.snapshot().parse_arena_retained_bytes, baseline)
+}
+
+@test("OSC 52 requires canonical padded Base64 and UTF-8")
+fn test_clipboard_encoding() {
+    assert_eq(osc52_base64_encode("Kova终端"), "S292Yee7iOerrw==")
+    assert_eq(osc52_base64_decode("S292Yee7iOerrw==") ?? "", "Kova终端")
+    assert(osc52_base64_decode("ab==").is_none())
+    assert(osc52_base64_decode("/w==").is_none())
+}
+
+@test("paste retains UTF-8 while removing NUL and ESC")
+fn test_paste() {
+    assert_eq(sanitize_paste_payload("a\x00b\x1b[201~界"), "ab[201~界")
+}

@@ -1,0 +1,218 @@
+//! Single owner of the live VT (including its ScrollbackStore ring) and PTY.
+package x.terminal.core.session_v2
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.mem.scope_arena.{ScopeArena, RetainPolicy, ScopeSlice}
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline}
+import x.terminal.core.obs_metrics.{TerminalObsMetrics, TerminalObsSnapshot, start_feed_span}
+import x.terminal.core.pty_actor.{PtyActorState}
+import x.terminal.core.raw_mem.{kova_pal_pty_destroy, kova_pal_pty_read, kova_pal_pty_write, VtCellC}
+import x.terminal.core.vt_engine.{
+    VtSessionObj, vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, plane_phys_row,
+}
+
+pub enum SessionError { InvalidSize, Allocation, Queue, Feed, Pty, Task }
+
+@unique
+pub struct TerminalSessionV2 {
+    engine: usize,
+    pty: usize,
+    actor: PtyActorState,
+    metrics: TerminalObsMetrics,
+    parse_arena: ScopeArena,
+    io_arena: ScopeArena,
+    staged: Option[ScopeSlice[u8]] = None,
+    tx: Option[ScopeSlice[u8]] = None,
+    tx_tag: u64 = 0,
+    pending_tag: u64 = 0,
+}
+
+impl Drop for TerminalSessionV2 {
+    @io
+    fn drop(move self) -> void {
+        if self.pty != 0 { unsafe { kova_pal_pty_destroy(self.pty) } }
+        vt_session_destroy_obj(self.engine)
+        let mut parse = move self.parse_arena
+        parse.reset()
+        let mut io = move self.io_arena
+        io.reset()
+        // ScopeArena.Drop releases all retained chunks and pending drops.
+    }
+}
+
+impl TerminalSessionV2 {
+    // Ownership of a nonzero PTY transfers only on success.
+    @io
+    pub fn create(cols: u16, rows: u16, pty: usize) -> Result[TerminalSessionV2, SessionError] {
+        if cols > 1024 || rows > 512 { return Err(SessionError.InvalidSize) }
+        let actor = PtyActorState.create(1, 1, cols, rows, 4194304) catch { return Err(SessionError.InvalidSize) }
+        let metrics = TerminalObsMetrics.create() catch { return Err(SessionError.Allocation) }
+        let parse = ScopeArena.with_policy("terminal.parse", ByteSize.b(4096), ByteSize.b(8388608), RetainPolicy.Adaptive) catch { return Err(SessionError.Allocation) }
+        let io = ScopeArena.named(131072, "terminal.io") catch { return Err(SessionError.Allocation) }
+        let engine = vt_session_create_obj(cols as u32, rows as u32)
+        if engine == 0 { return Err(SessionError.Allocation) }
+        return Ok(TerminalSessionV2 {
+            engine: engine, pty: pty, actor: actor, metrics: metrics,
+            parse_arena: move parse, io_arena: move io,
+        })
+    }
+
+    pub fn snapshot(self) -> TerminalObsSnapshot { return self.metrics.snapshot() }
+
+    pub fn render_prometheus(self) -> String { return self.metrics.render_prometheus() }
+
+    fn state(self) -> VtSessionObj {
+        return unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](self.engine), 0) }
+    }
+
+    pub fn set_shell_integration(mut self, enabled: bool) -> void {
+        let mut s = self.state()
+        s.shell_integration_opt_in = enabled
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](self.engine), 0, s) }
+    }
+
+    pub fn shell_phase(self) -> u32 { return self.state().shell_phase }
+    pub fn alternate(self) -> bool { return self.state().use_alternate }
+
+    pub fn cell(self, col: u32, row: u32) -> Option[VtCellC] {
+        let s = self.state()
+        if col >= s.cols || row >= s.rows { return None }
+        let plane = if s.use_alternate { s.alternate } else { s.primary }
+        let index = plane_phys_row(plane, row) * s.cols + col
+        return Some(unsafe { ptr_load[VtCellC](builtin.bitcast[i64](plane.cells_ptr), index as i64) })
+    }
+
+    // One deferred chunk lets a producer release its borrowed input before
+    // dispatch. An immediate feed cannot overtake the queued bytes.
+    pub fn stage(mut self, data: []u8) -> Result[void, SessionError] {
+        if data.len() == 0 || data.len() > 4194304 || self.staged.is_some() {
+            return Err(SessionError.Queue)
+        }
+        let chunk = self.parse_arena.alloc_slice_copy[u8](data) catch { return Err(SessionError.Allocation) }
+        self.staged = Some(chunk)
+        self.metrics.queued(data.len())
+        return Ok(void)
+    }
+
+    @io
+    pub fn flush_staged(mut self, now_ms: u64) -> Result[void, SessionError] {
+        let chunk = self.staged ?? { return Ok(void) }
+        let mut data = Bytes.try_with_capacity(chunk.len()) catch { return Err(SessionError.Allocation) }
+        data.set_len(chunk.len())
+        self.parse_arena.copy_to[u8](chunk, 0, data.as_mut_slice()) catch { return Err(SessionError.Feed) }
+        self.staged = None
+        return self.feed(data.as_slice(), now_ms)
+    }
+
+    // Accept one input at a time. Partial writes retain the same tag across
+    // retries. A staged response must be consumed before a newer request.
+    @io
+    pub fn write_key(mut self, data: []u8) -> Result[u64, SessionError] {
+        if self.pty == 0 { return Err(SessionError.Pty) }
+        if self.tx.is_some() || self.staged.is_some() || data.len() <= 0 || data.len() > 65536 {
+            return Err(SessionError.Queue)
+        }
+        let chunk = self.io_arena.alloc_slice_copy[u8](data) catch { return Err(SessionError.Allocation) }
+        self.tx = Some(chunk)
+        self.tx_tag = self.metrics.key_input()
+        let _ = self.actor.record_partial_write(builtin.truncate[u32](data.len()), 0)
+        let _ = self.flush_write()?
+        return Ok(self.tx_tag)
+    }
+
+    @io
+    pub fn flush_write(mut self) -> Result[bool, SessionError] {
+        let chunk = self.tx ?? { return Ok(true) }
+        if self.staged.is_some() { return Err(SessionError.Queue) }
+        let n = self.actor.pending_tx_bytes as i64
+        let mut data = Bytes.try_with_capacity(n) catch { return Err(SessionError.Allocation) }
+        data.set_len(n)
+        self.io_arena.copy_to[u8](chunk, chunk.len() - n, data.as_mut_slice()) catch { return Err(SessionError.Pty) }
+        let written = unsafe { kova_pal_pty_write(self.pty, builtin.addr(data.as_slice().as_ptr()), builtin.bitcast[usize](n)) }
+        if written < 0 || written > n { return Err(SessionError.Pty) }
+        if written > 0 {
+            self.metrics.wrote(self.tx_tag)
+            self.pending_tag = self.tx_tag
+        }
+        let remaining = self.actor.flush_pending_tx(builtin.truncate[u32](written))
+        if remaining != 0 { return Ok(false) }
+        self.tx = None
+        self.io_arena.reset()
+        return Ok(true)
+    }
+
+    @io
+    pub fn feed(mut self, data: []u8, now_ms: u64) -> Result[void, SessionError] {
+        if self.staged.is_some() { return Err(SessionError.Queue) }
+        let n = data.len()
+        if n == 0 { return Ok(void) }
+        if n > 4194304 { return Err(SessionError.Queue) }
+        let count = builtin.truncate[u32](n)
+        self.actor.try_enqueue_pty_chunk(count) catch { return Err(SessionError.Queue) }
+        self.metrics.queued(self.actor.queued_rx_bytes as i64)
+        let mut s = self.state()
+        s.clock_now_ms = now_ms
+        let engine = self.engine
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](engine), 0, s) }
+        let address = builtin.addr(data.as_ptr())
+        let size = builtin.lossy_to[usize](n)
+        let span = start_feed_span(self.pending_tag)
+        let ok = self.parse_arena.step[bool](|| {
+            return vt_session_feed_fast(engine, address, size)
+        })
+        let elapsed = span.finish()
+        let _ = self.actor.drain_batched_to_vt(count)
+        self.metrics.queued(self.actor.queued_rx_bytes as i64)
+        if !ok { return Err(SessionError.Feed) }
+        let after = self.state()
+        self.metrics.fed(self.pending_tag, n, elapsed, builtin.bitcast[i64](after.sb.lines_len),
+            self.parse_arena.retained_bytes()) catch { return Err(SessionError.Feed) }
+        self.pending_tag = 0
+        if !after.sync_output_2026 && after.frame_generation != s.frame_generation { self.metrics.frame_ready() }
+        return Ok(void)
+    }
+
+    pub fn expire_hold(mut self, now_ms: u64, timeout_ms: u64) -> bool {
+        let mut s = self.state()
+        if !s.sync_output_2026 || now_ms < s.sync_2026_started_ms ||
+            now_ms - s.sync_2026_started_ms < timeout_ms { return false }
+        s.sync_output_2026 = false
+        unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](self.engine), 0, s) }
+        self.metrics.hold_timeout() catch { return false }
+        self.metrics.frame_ready()
+        return true
+    }
+
+    // A child borrows only the PAL handle and the writable buffer. Joining
+    // before publishing the length keeps all engine access on this owner.
+    @io
+    pub fn pump(mut self, mgr: TaskMgr, now_ms: u64) -> Result[i64, SessionError] {
+        self.flush_staged(now_ms)?
+        let _ = self.flush_write()?
+        let pty = self.pty
+        if pty == 0 { return Err(SessionError.Pty) }
+        let mut buf = Bytes.try_with_capacity(32768) catch { return Err(SessionError.Allocation) }
+        let dst = builtin.addr(buf.as_mut_ptr())
+        let received = read_scoped(mgr, pty, dst)?
+        if received < 0 || received > 32768 { return Err(SessionError.Pty) }
+        buf.set_len(received)
+        self.feed(buf.as_slice(), now_ms)?
+        return Ok(received)
+    }
+}
+
+@io
+fn read_scoped(mgr: TaskMgr, pty: usize, dst: usize) -> Result[i64, SessionError] {
+    let mut received: i64 = -1
+    let result = builtin.bitcast[i64](builtin.addr(&received))
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    scope.spawn(move || {
+        let n = unsafe { kova_pal_pty_read(pty, dst, 32768) }
+        unsafe { ptr_store[i64](result, 0, n) }
+    }) catch { return Err(SessionError.Task) }
+    scope.join() catch { return Err(SessionError.Task) }
+    return Ok(received)
+}
