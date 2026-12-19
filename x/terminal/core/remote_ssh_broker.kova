@@ -7,6 +7,7 @@
 
 package x.terminal.core.remote_ssh_broker
 
+import std.obs.{Gauge, Counter, ObsErr}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice}
@@ -185,7 +186,7 @@ pub fn build_system_ssh_command_args(spec: SshConnectorSpec) -> Result[Vec[Strin
     if !validate_ssh_token_safe(spec.host, false) || !validate_ssh_token_safe(spec.user, false) {
         return Err(TransportError.InvalidHostOrUser)
     }
-    let args = Vec[String].with_capacity(11)
+    let mut args = Vec[String].with_capacity(11)
     args.push("ssh")
     args.push("-tt")
     args.push("-o")
@@ -220,7 +221,7 @@ pub fn build_interactive_ssh_argv(spec: SshLaunchSpec) -> Result[Vec[String], Tr
         return Err(TransportError.UnsafeArgumentRejected)
     }
 
-    let args = Vec[String].with_capacity(18)
+    let mut args = Vec[String].with_capacity(18)
     args.push("ssh")
     args.push("-tt")
     if !spec.interactive_auth {
@@ -386,7 +387,7 @@ fn ssh_cfg_unquote(val: String) -> String {
 }
 
 fn ssh_cfg_split_tokens(val: String) -> Vec[String] {
-    let out = Vec[String].new()
+    let mut out = Vec[String].new()
     let n = byte_len(val)
     let mut i: i64 = 0
     while i < n {
@@ -451,10 +452,10 @@ fn ssh_cfg_parse_bool(val: String) -> bool {
     return ssh_str_eq_ci(t, "yes") || ssh_str_eq_ci(t, "true") || t == "1"
 }
 
-fn ssh_cfg_find_or_add_host(entries: Vec[SshConfigHostEntry], alias: String) -> i64 {
+fn ssh_cfg_find_or_add_host(mut entries: Vec[SshConfigHostEntry], alias: String) -> i64 {
     let mut i: i64 = 0
     while i < entries.len() {
-        let e = entries.get(i) ?? { break }
+        let e = entries.index_get(i)
         if e.alias == alias {
             return i
         }
@@ -489,7 +490,7 @@ fn ssh_cfg_split_key_value(clean: String) -> (String, String) {
 }
 
 pub fn extract_ssh_config_includes(content: String) -> Vec[String] {
-    let includes = Vec[String].new()
+    let mut includes = Vec[String].new()
     let n = byte_len(content)
     let mut pos: i64 = 0
     while pos < n {
@@ -508,21 +509,20 @@ pub fn extract_ssh_config_includes(content: String) -> Vec[String] {
             let toks = ssh_cfg_split_tokens(val)
             let mut k: i64 = 0
             while k < toks.len() {
-                let p = toks.get(k) ?? { break }
+                let p = toks.index_get(k)
                 if byte_len(p) > 0 {
                     includes.push(p)
                 }
                 k = k + 1
             }
-            toks.destroy()
         }
     }
     return includes
 }
 
 pub fn parse_ssh_config_text(content: String) -> Vec[SshConfigHostEntry] {
-    let entries = Vec[SshConfigHostEntry].new()
-    let active_indices = Vec[i64].new()
+    let mut entries = Vec[SshConfigHostEntry].new()
+    let mut active_indices = Vec[i64].new()
     let mut active_global_wildcard = false
     let mut default_user: String = ""
     let mut default_port: u16 = 0
@@ -555,7 +555,7 @@ pub fn parse_ssh_config_text(content: String) -> Vec[SshConfigHostEntry] {
             let toks = ssh_cfg_split_tokens(raw_val)
             let mut k: i64 = 0
             while k < toks.len() {
-                let pat = toks.get(k) ?? { break }
+                let pat = toks.index_get(k)
                 if pat == "*" {
                     active_global_wildcard = true
                 } else if !ssh_cfg_is_wildcard_or_negated(pat) {
@@ -566,7 +566,6 @@ pub fn parse_ssh_config_text(content: String) -> Vec[SshConfigHostEntry] {
                 }
                 k = k + 1
             }
-            toks.destroy()
             continue
         }
 
@@ -597,8 +596,8 @@ pub fn parse_ssh_config_text(content: String) -> Vec[SshConfigHostEntry] {
 
         let mut ai: i64 = 0
         while ai < active_indices.len() {
-            let idx = active_indices.get(ai) ?? { break }
-            let cur = entries.get(idx) ?? { break }
+            let idx = active_indices.index_get(ai)
+            let cur = entries.index_get(idx)
             let mut next = cur
             if ssh_str_eq_ci(key, "hostname") && byte_len(next.hostname) == 0 {
                 next.hostname = val
@@ -621,7 +620,7 @@ pub fn parse_ssh_config_text(content: String) -> Vec[SshConfigHostEntry] {
     // Apply `Host *` fallback defaults only to unset fields (OpenSSH first-match-wins semantics).
     let mut ei: i64 = 0
     while ei < entries.len() {
-        let cur = entries.get(ei) ?? { break }
+        let cur = entries.index_get(ei)
         let mut next = cur
         if byte_len(next.hostname) == 0 {
             next.hostname = next.alias
@@ -645,7 +644,6 @@ pub fn parse_ssh_config_text(content: String) -> Vec[SshConfigHostEntry] {
         ei = ei + 1
     }
 
-    active_indices.destroy()
     return entries
 }
 
@@ -794,6 +792,37 @@ pub const SSH_CFG_MAX_INCLUDE_DEPTH: i64 = 8
 pub const SSH_CFG_MAX_VISITED_FILES: i64 = 64
 pub const SSH_CFG_MAX_EXPANDED_BYTES: i64 = 262144
 
+// One traversal owns one budget. The loader supplies canonical paths so
+// different spellings of the same file cannot bypass cycle detection.
+pub struct SshIncludeGuard {
+    visited: Vec[String],
+    expanded: i64,
+}
+
+impl SshIncludeGuard {
+    pub fn create() -> SshIncludeGuard {
+        return SshIncludeGuard { visited: Vec[String].new(), expanded: 0 }
+    }
+
+    pub fn admit(mut self, canonical: String, depth: i64, size: i64) -> bool {
+        if canonical == "" || depth < 0 || depth > SSH_CFG_MAX_INCLUDE_DEPTH ||
+            size < 0 || size > SSH_CFG_MAX_EXPANDED_BYTES - self.expanded ||
+            self.visited.len() >= SSH_CFG_MAX_VISITED_FILES ||
+            ssh_vec_contains_path(self.visited, canonical) {
+            return false
+        }
+        self.visited.push(canonical)
+        self.expanded = self.expanded + size
+        return true
+    }
+
+    pub fn includes(mut self, canonical: String, depth: i64, content: String) -> Option[Vec[String]] {
+        if !self.admit(canonical, depth, byte_len(content)) { return None }
+        return Some(extract_ssh_config_includes(content))
+    }
+
+}
+
 // Constant-time byte comparison (no early exit on mismatch).
 pub fn ssh_constant_time_eq(a: String, b: String) -> bool {
     let alen = byte_len(a)
@@ -815,7 +844,7 @@ pub fn evaluate_askpass_request_policy(
     received_token: String,
     prompt: String,
 ) -> (u32, u32) {
-    if !ssh_constant_time_eq(expected_token, received_token) {
+    if expected_token == "" || !ssh_constant_time_eq(expected_token, received_token) {
         return (SSH_ASKPASS_POLICY_AUTH_REJECTED, SSH_PROMPT_KIND_UNKNOWN)
     }
     let kind = classify_ssh_askpass_prompt(prompt)
@@ -937,14 +966,14 @@ fn ssh_str_lt(a: String, b: String) -> bool {
     return alen < blen
 }
 
-pub fn ssh_sort_strings_inplace(items: Vec[String]) -> void {
+pub fn ssh_sort_strings_inplace(mut items: Vec[String]) -> void {
     let n = items.len()
     let mut i: i64 = 1
     while i < n {
-        let key = items.get(i) ?? { break }
+        let key = items.index_get(i)
         let mut j = i - 1
         while j >= 0 {
-            let cur = items.get(j) ?? { break }
+            let cur = items.index_get(j)
             if ssh_str_lt(key, cur) {
                 items.set(j + 1, cur)
                 j = j - 1
@@ -966,7 +995,6 @@ pub fn ssh_parse_include_line(line: String) -> Option[Vec[String]] {
     }
     let toks = ssh_cfg_split_tokens(val)
     if toks.len() == 0 {
-        toks.destroy()
         return None
     }
     return Some(toks)
@@ -977,7 +1005,7 @@ pub fn ssh_filter_and_sort_glob_entries(
     dir_part: String,
     base_pat: String,
 ) -> Vec[String] {
-    let out = Vec[String].new()
+    let mut out = Vec[String].new()
     let n = byte_len(dir_entries_newline_sep)
     let mut pos: i64 = 0
     while pos < n {
@@ -1002,7 +1030,7 @@ pub fn ssh_filter_and_sort_glob_entries(
 pub fn ssh_vec_contains_path(visited: Vec[String], canon: String) -> bool {
     let mut i: i64 = 0
     while i < visited.len() {
-        let cur = visited.get(i) ?? { break }
+        let cur = visited.index_get(i)
         if cur == canon { return true }
         i = i + 1
     }
@@ -1068,7 +1096,7 @@ pub fn build_remote_mux_stdio_ssh_argv(
         return Err(TransportError.UnsafeArgumentRejected)
     }
 
-    let args = Vec[String].with_capacity(24)
+    let mut args = Vec[String].with_capacity(24)
     args.push("ssh")
     args.push("-T")
     args.push("-o")
@@ -1150,7 +1178,28 @@ pub struct RemoteMuxReconnectController {
     pub reattach_count: u32 = 0,
 }
 
+pub struct SshTelemetry {
+    pub rtt_ms: Gauge,
+    pub attempt: Gauge,
+    pub reconnects: Counter,
+}
+
 impl RemoteMuxReconnectController {
+    pub fn snapshot(self) -> Result[SshTelemetry, ObsErr] {
+        let mut rtt = Gauge.create("ssh_rtt_ms")?
+        let mut attempt = Gauge.create("ssh_reconnect_attempt")?
+        let mut reconnects = Counter.create("ssh_reconnects_total")?
+        let ms: i64 = if self.last_pong_rtt_ms > 9223372036854775807 {
+            9223372036854775807
+        } else { builtin.bitcast[i64](self.last_pong_rtt_ms) }
+        return Ok(SshTelemetry {
+            rtt_ms: rtt.set(ms),
+            attempt: attempt.set(self.reconnect_attempt as i64),
+            reconnects: reconnects.add(self.reattach_count as i64)?,
+        })
+    }
+
+
     pub fn create(has_remote_mux_daemon: bool) -> RemoteMuxReconnectController {
         return RemoteMuxReconnectController {
             has_remote_mux_daemon: has_remote_mux_daemon,
@@ -1239,7 +1288,7 @@ impl RemoteMuxReconnectController {
 
     pub fn check_ping_timeout(mut self, now_ms: u64, timeout_ms: u64) -> bool {
         if !self.ping_inflight { return false }
-        if now_ms < self.last_ping_sent_ms + timeout_ms {
+        if now_ms < self.last_ping_sent_ms || now_ms - self.last_ping_sent_ms < timeout_ms {
             return false
         }
         self.dead_tunnel_timeouts = self.dead_tunnel_timeouts + 1
