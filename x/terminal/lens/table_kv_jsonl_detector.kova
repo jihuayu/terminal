@@ -7,6 +7,7 @@
 
 package x.terminal.lens.table_kv_jsonl_detector
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import x.terminal.core.raw_mem.{RawBuf}
 import x.terminal.lens.logical_line_unwrapper.{LogicalLineSpan, UnwrappedBuffer}
@@ -166,36 +167,37 @@ fn is_iso_timestamp_span(ptr: usize, len: usize) -> bool {
         byte_ptr_at(ptr, 9) >= 48 && byte_ptr_at(ptr, 9) <= 57
 }
 
-fn infer_column_types(mut ds: DetectedDataset) -> DetectedDataset {
-    if ds.col_count == 0 || ds.row_count == 0 { return ds }
-    let sample_rows: u32 = if ds.row_count < 32 { ds.row_count } else { 32 }
-    let mut c: u32 = 0
-    while c < ds.col_count {
-        let mut all_num = true
-        let mut all_ts = true
-        let mut saw_non_empty = false
-        let mut r: u32 = 0
-        while r < sample_rows {
-            let sp = ds.cells.index_get(((r * ds.col_count) + c) as i64)
-            if sp.len > 0 {
-                saw_non_empty = true
-                let p = ds.pool.ptr.wrapping_add(sp.off as usize)
-                if !is_number_span(p, sp.len as usize) { all_num = false }
-                if !is_iso_timestamp_span(p, sp.len as usize) { all_ts = false }
+impl DetectedDataset {
+    fn infer_column_types(mut self) {
+        if self.col_count == 0 || self.row_count == 0 { return }
+        let sample_rows: u32 = if self.row_count < 32 { self.row_count } else { 32 }
+        let mut c: u32 = 0
+        while c < self.col_count {
+            let mut all_num = true
+            let mut all_ts = true
+            let mut saw_non_empty = false
+            let mut r: u32 = 0
+            while r < sample_rows {
+                let sp = self.cells.index_get(((r * self.col_count) + c) as i64)
+                if sp.len > 0 {
+                    saw_non_empty = true
+                    let p = self.pool.ptr.wrapping_add(sp.off as usize)
+                    if !is_number_span(p, sp.len as usize) { all_num = false }
+                    if !is_iso_timestamp_span(p, sp.len as usize) { all_ts = false }
+                }
+                r = r + 1
             }
-            r = r + 1
+            let ctype: u32 = if saw_non_empty && all_num {
+                COL_TYPE_NUMBER
+            } else if saw_non_empty && all_ts {
+                COL_TYPE_TIMESTAMP
+            } else {
+                COL_TYPE_STRING
+            }
+            self.col_types.push(ctype)
+            c = c + 1
         }
-        let ctype: u32 = if saw_non_empty && all_num {
-            COL_TYPE_NUMBER
-        } else if saw_non_empty && all_ts {
-            COL_TYPE_TIMESTAMP
-        } else {
-            COL_TYPE_STRING
-        }
-        ds.col_types.push(ctype)
-        c = c + 1
     }
-    return ds
 }
 
 // ============================================================================
@@ -318,7 +320,8 @@ fn try_parse_sql_vertical_cards(buf: UnwrappedBuffer) -> DetectedDataset {
         ds.destroy()
         return DetectedDataset.empty()
     }
-    return infer_column_types(ds)
+    ds.infer_column_types()
+    return ds
 }
 
 // ============================================================================
@@ -377,56 +380,52 @@ fn count_pipe_separators(ptr: usize, start: usize, end: usize) -> u32 {
     return cnt
 }
 
-@io
-fn split_pipe_row(
-    ptr: usize,
-    start: usize,
-    end: usize,
-    mut pool: RawBuf,
-    mut out_spans: Vec[CellSpan],
-) -> (RawBuf, Vec[CellSpan], u32) {
-    let (mut s, mut e) = trim_span(ptr, start, end)
-    // Strip leading '|' or '│'
-    if s < e && byte_ptr_at(ptr, s) == 124 {
-        s = s + 1
-    } else if (s + 2) < e && byte_ptr_at(ptr, s) == 0xe2 && byte_ptr_at(ptr, s + 1) == 0x94 && byte_ptr_at(ptr, s + 2) == 0x82 {
-        s = s + 3
-    }
-    // Strip trailing '|' or '│'
-    if e > s && byte_ptr_at(ptr, e - 1) == 124 {
-        e = e - 1
-    } else if e >= (s + 3) && byte_ptr_at(ptr, e - 3) == 0xe2 && byte_ptr_at(ptr, e - 2) == 0x94 && byte_ptr_at(ptr, e - 1) == 0x82 {
-        e = e - 3
-    }
-
-    let mut cols: u32 = 0
-    let mut seg_start = s
-    let mut i = s
-    while i < e {
-        let b = byte_ptr_at(ptr, i)
-        if b == 124 {
-            let (p2, sp) = push_pool_span(pool, ptr, seg_start, i)
-            pool = p2
-            out_spans.push(sp)
-            cols = cols + 1
-            i = i + 1
-            seg_start = i
-        } else if b == 0xe2 && (i + 2) < e && byte_ptr_at(ptr, i + 1) == 0x94 && byte_ptr_at(ptr, i + 2) == 0x82 {
-            let (p2, sp) = push_pool_span(pool, ptr, seg_start, i)
-            pool = p2
-            out_spans.push(sp)
-            cols = cols + 1
-            i = i + 3
-            seg_start = i
-        } else {
-            i = i + 1
+impl DetectedDataset {
+    @io
+    fn split_pipe_row(mut self, ptr: usize, start: usize, end: usize, header: bool) -> u32 {
+        let (mut s, mut e) = trim_span(ptr, start, end)
+        // Strip leading '|' or '│'
+        if s < e && byte_ptr_at(ptr, s) == 124 {
+            s = s + 1
+        } else if (s + 2) < e && byte_ptr_at(ptr, s) == 0xe2 && byte_ptr_at(ptr, s + 1) == 0x94 && byte_ptr_at(ptr, s + 2) == 0x82 {
+            s = s + 3
         }
+        // Strip trailing '|' or '│'
+        if e > s && byte_ptr_at(ptr, e - 1) == 124 {
+            e = e - 1
+        } else if e >= (s + 3) && byte_ptr_at(ptr, e - 3) == 0xe2 && byte_ptr_at(ptr, e - 2) == 0x94 && byte_ptr_at(ptr, e - 1) == 0x82 {
+            e = e - 3
+        }
+
+        let mut cols: u32 = 0
+        let mut seg_start = s
+        let mut i = s
+        while i < e {
+            let b = byte_ptr_at(ptr, i)
+            if b == 124 {
+                let (p2, sp) = push_pool_span(self.pool, ptr, seg_start, i)
+                self.pool = p2
+                if header { self.headers.push(sp) } else { self.cells.push(sp) }
+                cols = cols + 1
+                i = i + 1
+                seg_start = i
+            } else if b == 0xe2 && (i + 2) < e && byte_ptr_at(ptr, i + 1) == 0x94 && byte_ptr_at(ptr, i + 2) == 0x82 {
+                let (p2, sp) = push_pool_span(self.pool, ptr, seg_start, i)
+                self.pool = p2
+                if header { self.headers.push(sp) } else { self.cells.push(sp) }
+                cols = cols + 1
+                i = i + 3
+                seg_start = i
+            } else {
+                i = i + 1
+            }
+        }
+        let (p3, sp_last) = push_pool_span(self.pool, ptr, seg_start, e)
+        self.pool = p3
+        if header { self.headers.push(sp_last) } else { self.cells.push(sp_last) }
+        cols = cols + 1
+        return cols
     }
-    let (p3, sp_last) = push_pool_span(pool, ptr, seg_start, e)
-    pool = p3
-    out_spans.push(sp_last)
-    cols = cols + 1
-    return (pool, out_spans, cols)
 }
 
 @io
@@ -458,9 +457,7 @@ fn try_parse_sql_box_table(buf: UnwrappedBuffer) -> DetectedDataset {
     ds.dialect = DIALECT_SQL_BOX_TABLE
 
     let hln = buf.lines.index_get(header_idx)
-    let (p1, hdrs, ncols) = split_pipe_row(bptr, hln.start_off, hln.start_off + hln.len, ds.pool, ds.headers)
-    ds.pool = p1
-    ds.headers = hdrs
+    let ncols = ds.split_pipe_row(bptr, hln.start_off, hln.start_off + hln.len, true)
     ds.col_count = ncols
     if ncols < 2 {
         ds.destroy()
@@ -480,9 +477,7 @@ fn try_parse_sql_box_table(buf: UnwrappedBuffer) -> DetectedDataset {
         }
         if count_pipe_separators(bptr, ls, le) >= 1 {
             let before_len = ds.cells.len()
-            let (p2, cells2, rcols) = split_pipe_row(bptr, ls, le, ds.pool, ds.cells)
-            ds.pool = p2
-            ds.cells = cells2
+            let rcols = ds.split_pipe_row(bptr, ls, le, false)
             if rcols == ncols {
                 ds.row_count = ds.row_count + 1
             } else {
@@ -519,7 +514,8 @@ fn try_parse_sql_box_table(buf: UnwrappedBuffer) -> DetectedDataset {
         ds.destroy()
         return DetectedDataset.empty()
     }
-    return infer_column_types(ds)
+    ds.infer_column_types()
+    return ds
 }
 
 // ============================================================================
@@ -691,7 +687,8 @@ fn try_parse_jsonl_table(buf: UnwrappedBuffer) -> DetectedDataset {
         i = i + 1
     }
 
-    return infer_column_types(ds)
+    ds.infer_column_types()
+    return ds
 }
 
 @io
@@ -842,7 +839,8 @@ fn try_parse_redis_kv_stream(buf: UnwrappedBuffer) -> DetectedDataset {
             }
             i = i + 1
         }
-        return infer_column_types(ds)
+        ds.infer_column_types()
+        return ds
     }
 
     // Mode B: Redis/Kvrocks INFO "key:value" stream (>= 3 lines)
@@ -900,7 +898,8 @@ fn try_parse_redis_kv_stream(buf: UnwrappedBuffer) -> DetectedDataset {
             }
             i = i + 1
         }
-        return infer_column_types(ds)
+        ds.infer_column_types()
+        return ds
     }
 
     return DetectedDataset.empty()
@@ -933,4 +932,78 @@ pub fn detect_structured_dataset(buf: UnwrappedBuffer) -> DetectedDataset {
     d5.destroy()
 
     return DetectedDataset.empty()
+}
+
+pub enum GridKind { Table, KV, JSONL }
+
+/// Owned snapshot. Confidence is the fraction of logical input lines
+/// represented by records, excluding headers and separators from the numerator.
+pub struct DetectedGridTable {
+    pub headers: Vec[String],
+    pub rows: Vec[Vec[String]],
+    pub kind: GridKind,
+    pub confidence: f64,
+}
+
+fn cell_text(pool: RawBuf, span: CellSpan) -> Option[String] {
+    let off = span.off as usize
+    let len = span.len as usize
+    if off > pool.len || len > pool.len - off { return None }
+    let mut bytes = Bytes.with_capacity(span.len as i64)
+    let mut i: usize = 0
+    while i < len {
+        if let Err(_) = bytes.push_byte(byte_ptr_at(pool.ptr, off + i)) { return None }
+        i = i + 1
+    }
+    if let Ok(text) = bytes.to_string() { return Some(text) }
+    return None
+}
+
+impl DetectedDataset {
+    pub fn grid(self, line_count: i64) -> Option[DetectedGridTable] {
+        if self.dialect == DIALECT_NONE || self.dialect == DIALECT_JSON_TREE ||
+            self.row_count == 0 || self.col_count == 0 || line_count <= 0 { return None }
+        let cols = self.col_count as i64
+        let count = self.row_count as i64
+        if self.headers.len() != cols || self.cells.len() / cols < count { return None }
+        let kind = if self.dialect == DIALECT_JSONL_TABLE { GridKind.JSONL }
+            else if self.dialect == DIALECT_REDIS_KV_STREAM { GridKind.KV }
+            else { GridKind.Table }
+        let mut table = DetectedGridTable {
+            headers: Vec[String].with_capacity(cols),
+            rows: Vec[Vec[String]].with_capacity(count),
+            kind: kind,
+            confidence: if count >= line_count { 1.0 } else {
+                builtin.lossy_to[f64](count) / builtin.lossy_to[f64](line_count)
+            },
+        }
+        let mut c: i64 = 0
+        while c < cols {
+            if let Some(text) = cell_text(self.pool, self.headers.index_get(c)) {
+                table.headers.push(text)
+            } else { return None }
+            c = c + 1
+        }
+        let mut r: i64 = 0
+        while r < count {
+            let mut row = Vec[String].with_capacity(cols)
+            c = 0
+            while c < cols {
+                if let Some(text) = cell_text(self.pool, self.cells.index_get(r * cols + c)) {
+                    row.push(text)
+                } else { return None }
+                c = c + 1
+            }
+            table.rows.push(move row)
+            r = r + 1
+        }
+        return Some(move table)
+    }
+}
+
+@io
+pub fn detect_grid_table(buf: UnwrappedBuffer) -> Option[DetectedGridTable] {
+    let ds = detect_structured_dataset(buf)
+    defer ds.destroy()
+    return ds.grid(buf.lines.len())
 }
