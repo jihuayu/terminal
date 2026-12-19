@@ -8,9 +8,8 @@ package x.terminal.lens.logical_line_unwrapper
 import std.collections.{Vec}
 import x.terminal.core.raw_mem.{
     ATTR_WIDE_CONT, RawBuf, VtCellC,
-    encode_utf8_to_ptr, kova_pty_pal_calloc, kova_pty_pal_free,
+    encode_utf8_to_ptr,
 }
-import x.terminal.core.vt_engine.{VtSessionObj, plane_phys_row}
 
 pub const LENS_MODE_RAW: u32 = 0
 pub const LENS_MODE_LENS: u32 = 1
@@ -27,6 +26,9 @@ pub struct UnwrappedBuffer {
     pub bytes: RawBuf,
     pub lines: Vec[LogicalLineSpan],
     pub truncated_by_cap: bool,
+    start: usize = 0,
+    physical: u32 = 0,
+    limit: i64 = 10000,
 }
 
 impl UnwrappedBuffer {
@@ -42,7 +44,6 @@ impl UnwrappedBuffer {
     pub fn destroy(self) -> void {
         let mut b = self.bytes
         b.destroy()
-        self.lines.destroy()
     }
 }
 
@@ -56,7 +57,7 @@ pub fn should_trigger_auto_lens(is_alternate_screen: bool, block_closed: bool, i
 }
 
 @io
-fn append_cells_utf8(cells_ptr: usize, cols: u32, tmp4: usize, mut out: RawBuf) -> RawBuf {
+pub fn append_cells_utf8(cells_ptr: usize, cols: u32, tmp4: usize, mut out: RawBuf) -> RawBuf {
     if cells_ptr == 0 || cols == 0 || tmp4 == 0 { return out }
     let mut c: u32 = 0
     unsafe {
@@ -93,132 +94,46 @@ fn trim_trailing_spaces_in_buf(mut buf: RawBuf, line_start: usize) -> RawBuf {
     return buf
 }
 
-/// Read-only non-destructive unwrapping of ScrollbackArena + Primary screen logical lines.
-/// Never mutates VtSessionObj or VtCellC buffers.
-@io
-pub fn unwrap_session_logical_lines(session_ptr: usize, max_logical_lines: u32) -> UnwrappedBuffer {
-    if session_ptr == 0 {
-        return UnwrappedBuffer.empty()
-    }
-    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
-    // Strict TUI guardrail: zero overhead in alternate screen (nvim/btop/less)
-    if s.use_alternate || s.cols == 0 || s.rows == 0 {
-        return UnwrappedBuffer.empty()
+// A continuation keeps the preceding row's spaces. Trim only at a hard
+// boundary, including the final row of a snapshot.
+impl UnwrappedBuffer {
+    pub fn create(cap: u32) -> UnwrappedBuffer {
+        let mut output = UnwrappedBuffer.empty()
+        if cap > 0 { output.limit = cap as i64 }
+        return output
     }
 
-    let cap_lines: u32 = if max_logical_lines > 0 { max_logical_lines } else { LENS_DEFAULT_MAX_LINES }
-    let mut bytes = RawBuf.empty()
-    let mut lines = Vec[LogicalLineSpan].new()
-    let mut truncated = false
+    @io
+    fn flush(mut self) {
+        if self.physical == 0 { return }
+        self.bytes = trim_trailing_spaces_in_buf(self.bytes, self.start)
+        self.lines.push(LogicalLineSpan {
+            start_off: self.start, len: self.bytes.len - self.start, physical_rows: self.physical,
+        })
+        let _ = self.bytes.push_u8(10)
+        self.start = self.bytes.len
+        self.physical = 0
+    }
 
-    let scratch_cells = unsafe { kova_pty_pal_calloc(s.cols as usize, builtin.bitcast[usize](sizeof[VtCellC]())) }
-    let tmp4 = unsafe { kova_pty_pal_calloc(8, 1) }
-    if scratch_cells == 0 || tmp4 == 0 {
-        unsafe {
-            if scratch_cells != 0 { kova_pty_pal_free(scratch_cells) }
-            if tmp4 != 0 { kova_pty_pal_free(tmp4) }
+    @io
+    pub fn begin_row(mut self, wrapped: bool) -> bool {
+        if !wrapped { self.flush() }
+        if self.lines.len() >= self.limit {
+            self.truncated_by_cap = true
+            return false
         }
-        return UnwrappedBuffer.empty()
+        self.physical = self.physical + 1
+        return true
     }
 
-    let mut cur_start: usize = 0
-    let mut cur_phys: u32 = 0
-    let mut have_open = false
-
-    // 1. Walk scrollback rows (oldest -> newest), using fast direct slab UTF-8 pointer when compressed
-    let sb = s.sb
-    let sb_len = sb.lines_len
-    let mut start_sb: usize = 0
-    if sb_len > (cap_lines as usize) * 2 {
-        start_sb = sb_len - ((cap_lines as usize) * 2)
-        truncated = true
+    @io
+    pub fn push_row(mut self, text: String, wrapped: bool) -> bool {
+        if !self.begin_row(wrapped) { return false }
+        return self.bytes.append_lit(text)
     }
 
-    let mut si: usize = start_sb
-    while si < sb_len {
-        let row_meta = sb.get_meta(si)
-        let wrapped = (row_meta.wrapped_prev != 0) && have_open
-        if !wrapped {
-            if have_open {
-                bytes = trim_trailing_spaces_in_buf(bytes, cur_start)
-                let llen = bytes.len - cur_start
-                lines.push(LogicalLineSpan { start_off: cur_start, len: llen, physical_rows: cur_phys })
-                let _ = bytes.push_u8(10)
-                if builtin.truncate[u32](lines.len()) >= cap_lines {
-                    truncated = true
-                    have_open = false
-                    break
-                }
-            }
-            cur_start = bytes.len
-            cur_phys = 0
-            have_open = true
-        }
-        cur_phys = cur_phys + 1
-        if row_meta.compressed != 0 {
-            let (uptr, _) = sb.get_slab_row_ptrs(row_meta)
-            let ulen = row_meta.utf8_len as usize
-            if uptr != 0 && ulen > 0 {
-                let _ = bytes.append_bytes(uptr, ulen)
-            }
-        } else {
-            let got = sb.materialize_row(si, scratch_cells, s.cols as usize)
-            if got > 0 {
-                bytes = append_cells_utf8(scratch_cells, builtin.truncate[u32](got), tmp4, bytes)
-            }
-        }
-        si = si + 1
-    }
-
-    // 2. Walk active primary screen rows (0 .. rows - 1) via plane_phys_row
-    if !truncated {
-        let mut r: u32 = 0
-        while r < s.rows {
-            let phys_r = plane_phys_row(s.primary, r)
-            let wflag: u8 = if s.primary.row_wrapped_prev_ptr != 0 {
-                unsafe { ptr_load[u8](builtin.bitcast[i64](s.primary.row_wrapped_prev_ptr), phys_r as i64) }
-            } else {
-                0
-            }
-            let wrapped = (wflag != 0) && have_open
-            if !wrapped {
-                if have_open {
-                    bytes = trim_trailing_spaces_in_buf(bytes, cur_start)
-                    let llen = bytes.len - cur_start
-                    lines.push(LogicalLineSpan { start_off: cur_start, len: llen, physical_rows: cur_phys })
-                    let _ = bytes.push_u8(10)
-                    if builtin.truncate[u32](lines.len()) >= cap_lines {
-                        truncated = true
-                        have_open = false
-                        break
-                    }
-                }
-                cur_start = bytes.len
-                cur_phys = 0
-                have_open = true
-            }
-            cur_phys = cur_phys + 1
-            let row_ptr = s.primary.cells_ptr.wrapping_add(((phys_r * s.cols) as usize) * builtin.bitcast[usize](sizeof[VtCellC]()))
-            bytes = append_cells_utf8(row_ptr, s.cols, tmp4, bytes)
-            r = r + 1
-        }
-    }
-
-    if have_open {
-        bytes = trim_trailing_spaces_in_buf(bytes, cur_start)
-        let llen = bytes.len - cur_start
-        lines.push(LogicalLineSpan { start_off: cur_start, len: llen, physical_rows: cur_phys })
-        let _ = bytes.push_u8(10)
-    }
-
-    unsafe {
-        kova_pty_pal_free(scratch_cells)
-        kova_pty_pal_free(tmp4)
-    }
-
-    return UnwrappedBuffer {
-        bytes: bytes,
-        lines: lines,
-        truncated_by_cap: truncated,
+    @io
+    pub fn finish(mut self) {
+        self.flush()
     }
 }

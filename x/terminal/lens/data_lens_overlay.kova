@@ -7,10 +7,11 @@
 package x.terminal.lens.data_lens_overlay
 
 import std.collections.{Vec}
-import x.terminal.core.raw_mem.{RawBuf, kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.vt_engine.{VtSessionObj, plane_phys_row}
+import x.terminal.core.raw_mem.{VtCellC, RawBuf, kova_pty_pal_calloc, kova_pty_pal_free}
 import x.terminal.lens.logical_line_unwrapper.{
     LENS_DEFAULT_MAX_LINES, LENS_MODE_LENS, LENS_MODE_RAW,
-    unwrap_session_logical_lines,
+    UnwrappedBuffer, append_cells_utf8,
 }
 import x.terminal.lens.table_kv_jsonl_detector.{
     COL_TYPE_NUMBER, COL_TYPE_STRING, COL_TYPE_TIMESTAMP,
@@ -131,11 +132,11 @@ fn compare_rows_by_col(
     col: u32,
     asc: bool,
 ) -> i32 {
-    let sp_a = ds.cells.get(((row_a * ds.col_count) + col) as i64) ?? { CellSpan { off: 0, len: 0 } }
-    let sp_b = ds.cells.get(((row_b * ds.col_count) + col) as i64) ?? { CellSpan { off: 0, len: 0 } }
+    let sp_a = ds.cells.index_get(((row_a * ds.col_count) + col) as i64)
+    let sp_b = ds.cells.index_get(((row_b * ds.col_count) + col) as i64)
     let pa = ds.pool.ptr.wrapping_add(sp_a.off as usize)
     let pb = ds.pool.ptr.wrapping_add(sp_b.off as usize)
-    let ctype = ds.col_types.get(col as i64) ?? { COL_TYPE_STRING }
+    let ctype = ds.col_types.index_get(col as i64)
 
     let mut cmp: i32 = 0
     if ctype == COL_TYPE_NUMBER {
@@ -177,8 +178,8 @@ fn sort_visible_rows(ds: DetectedDataset, mut rows: Vec[u32], col: u32, asc: boo
             let mut b = mid
             let mut dst = left
             while a < mid && b < right {
-                let ra = rows.get(a) ?? { 0 }
-                let rb = rows.get(b) ?? { 0 }
+                let ra = rows.index_get(a)
+                let rb = rows.index_get(b)
                 if compare_rows_by_col(ds, ra, rb, col, asc) <= 0 {
                     tmp.set(dst, ra)
                     a = a + 1
@@ -189,13 +190,13 @@ fn sort_visible_rows(ds: DetectedDataset, mut rows: Vec[u32], col: u32, asc: boo
                 dst = dst + 1
             }
             while a < mid {
-                let ra = rows.get(a) ?? { 0 }
+                let ra = rows.index_get(a)
                 tmp.set(dst, ra)
                 a = a + 1
                 dst = dst + 1
             }
             while b < right {
-                let rb = rows.get(b) ?? { 0 }
+                let rb = rows.index_get(b)
                 tmp.set(dst, rb)
                 b = b + 1
                 dst = dst + 1
@@ -204,13 +205,12 @@ fn sort_visible_rows(ds: DetectedDataset, mut rows: Vec[u32], col: u32, asc: boo
         }
         i = 0
         while i < n {
-            let v = tmp.get(i) ?? { 0 }
+            let v = tmp.index_get(i)
             rows.set(i, v)
             i = i + 1
         }
         width = width * 2
     }
-    tmp.destroy()
     return rows
 }
 
@@ -223,7 +223,7 @@ fn rebuild_visible_rows(mut st: DataLensStateObj) -> DataLensStateObj {
         let total = st.dataset.tree_nodes.len()
         let mut i: i64 = 0
         while i < total {
-            let nd = st.dataset.tree_nodes.get(i) ?? { break }
+            let nd = st.dataset.tree_nodes.index_get(i)
             let mut keep = true
             if has_filter {
                 let kp = st.dataset.pool.ptr.wrapping_add(nd.key_off as usize)
@@ -243,7 +243,7 @@ fn rebuild_visible_rows(mut st: DataLensStateObj) -> DataLensStateObj {
         if has_filter {
             let mut c: u32 = 0
             while c < st.dataset.col_count {
-                let sp = st.dataset.cells.get(((r * st.dataset.col_count) + c) as i64) ?? { CellSpan { off: 0, len: 0 } }
+                let sp = st.dataset.cells.index_get(((r * st.dataset.col_count) + c) as i64)
                 if sp.len > 0 {
                     let cp = st.dataset.pool.ptr.wrapping_add(sp.off as usize)
                     if contains_ci(cp, sp.len as usize, st.filter_buf.ptr, st.filter_buf.len) {
@@ -266,12 +266,12 @@ fn rebuild_visible_rows(mut st: DataLensStateObj) -> DataLensStateObj {
 
 fn compute_col_autofit_px(ds: DetectedDataset, col: u32) -> u32 {
     if col >= ds.col_count { return 80 }
-    let h = ds.headers.get(col as i64) ?? { CellSpan { off: 0, len: 0 } }
+    let h = ds.headers.index_get(col as i64)
     let mut max_chars: u32 = h.len
     let sample_rows: u32 = if ds.row_count < 256 { ds.row_count } else { 256 }
     let mut r: u32 = 0
     while r < sample_rows {
-        let sp = ds.cells.get(((r * ds.col_count) + col) as i64) ?? { CellSpan { off: 0, len: 0 } }
+        let sp = ds.cells.index_get(((r * ds.col_count) + col) as i64)
         if sp.len > max_chars { max_chars = sp.len }
         r = r + 1
     }
@@ -309,14 +309,89 @@ pub fn data_lens_destroy_obj(p: usize) -> void {
     if p == 0 { return }
     let st = unsafe { ptr_load[DataLensStateObj](builtin.bitcast[i64](p), 0) }
     let ds = st.dataset
-    let cw = st.col_widths
-    let vr = st.visible_rows
     let mut fb = st.filter_buf
     ds.destroy()
-    cw.destroy()
-    vr.destroy()
     fb.destroy()
     unsafe { kova_pty_pal_free(p) }
+}
+
+/// Read-only non-destructive unwrapping of ScrollbackArena + Primary screen logical lines.
+/// Never mutates VtSessionObj or VtCellC buffers.
+@io
+pub fn unwrap_session_logical_lines(session_ptr: usize, max_logical_lines: u32) -> UnwrappedBuffer {
+    if session_ptr == 0 {
+        return UnwrappedBuffer.empty()
+    }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](session_ptr), 0) }
+    // Strict TUI guardrail: zero overhead in alternate screen (nvim/btop/less)
+    if s.use_alternate || s.cols == 0 || s.rows == 0 {
+        return UnwrappedBuffer.empty()
+    }
+
+    let cap_lines: u32 = if max_logical_lines > 0 { max_logical_lines } else { LENS_DEFAULT_MAX_LINES }
+    let mut builder = UnwrappedBuffer.create(cap_lines)
+
+    let scratch_cells = unsafe { kova_pty_pal_calloc(s.cols as usize, builtin.bitcast[usize](sizeof[VtCellC]())) }
+    let tmp4 = unsafe { kova_pty_pal_calloc(8, 1) }
+    if scratch_cells == 0 || tmp4 == 0 {
+        unsafe {
+            if scratch_cells != 0 { kova_pty_pal_free(scratch_cells) }
+            if tmp4 != 0 { kova_pty_pal_free(tmp4) }
+        }
+        return UnwrappedBuffer.empty()
+    }
+
+    // 1. Walk scrollback rows (oldest -> newest), using fast direct slab UTF-8 pointer when compressed
+    let sb = s.sb
+    let sb_len = sb.lines_len
+    let mut start_sb: usize = 0
+    if sb_len > (cap_lines as usize) * 2 {
+        start_sb = sb_len - ((cap_lines as usize) * 2)
+        builder.truncated_by_cap = true
+    }
+
+    let mut si: usize = start_sb
+    while si < sb_len {
+        let row_meta = sb.get_meta(si)
+        if !builder.begin_row(row_meta.wrapped_prev != 0) { break }
+        if row_meta.compressed != 0 {
+            let (uptr, _) = sb.get_slab_row_ptrs(row_meta)
+            let ulen = row_meta.utf8_len as usize
+            if uptr != 0 && ulen > 0 {
+                let _ = builder.bytes.append_bytes(uptr, ulen)
+            }
+        } else {
+            let got = sb.materialize_row(si, scratch_cells, s.cols as usize)
+            if got > 0 {
+                builder.bytes = append_cells_utf8(scratch_cells, builtin.truncate[u32](got), tmp4, builder.bytes)
+            }
+        }
+        si = si + 1
+    }
+
+    // 2. Walk active primary screen rows (0 .. rows - 1) via plane_phys_row
+    if builder.lines.len() < (cap_lines as i64) {
+        let mut r: u32 = 0
+        while r < s.rows {
+            let phys_r = plane_phys_row(s.primary, r)
+            let wflag: u8 = if s.primary.row_wrapped_prev_ptr != 0 {
+                unsafe { ptr_load[u8](builtin.bitcast[i64](s.primary.row_wrapped_prev_ptr), phys_r as i64) }
+            } else {
+                0
+            }
+            if !builder.begin_row(wflag != 0) { break }
+            let row_ptr = s.primary.cells_ptr.wrapping_add(((phys_r * s.cols) as usize) * builtin.bitcast[usize](sizeof[VtCellC]()))
+            builder.bytes = append_cells_utf8(row_ptr, s.cols, tmp4, builder.bytes)
+            r = r + 1
+        }
+    }
+
+    unsafe {
+        kova_pty_pal_free(scratch_cells)
+        kova_pty_pal_free(tmp4)
+    }
+    builder.finish()
+    return builder
 }
 
 /// Non-destructive scan of VtSessionObj -> unwrap logical lines -> detect 4 dialects -> build virtualized view.
@@ -486,7 +561,7 @@ pub fn data_lens_export_rawbuf(lens_ptr: usize, format: u32) -> RawBuf {
         let mut c: u32 = 0
         while c < ds.col_count {
             if c > 0 { let _ = out.push_u8(delim) }
-            let h = ds.headers.get(c as i64) ?? { CellSpan { off: 0, len: 0 } }
+            let h = ds.headers.index_get(c as i64)
             let hp = ds.pool.ptr.wrapping_add(h.off as usize)
             if format == EXPORT_CSV { out = append_csv_escaped(out, hp, h.len as usize) }
             else if h.len > 0 { let _ = out.append_bytes(hp, h.len as usize) }
@@ -495,11 +570,11 @@ pub fn data_lens_export_rawbuf(lens_ptr: usize, format: u32) -> RawBuf {
         let _ = out.push_u8(10)
         let mut vi: i64 = 0
         while vi < nvis {
-            let r = st.visible_rows.get(vi) ?? { 0 }
+            let r = st.visible_rows.index_get(vi)
             c = 0
             while c < ds.col_count {
                 if c > 0 { let _ = out.push_u8(delim) }
-                let sp = ds.cells.get(((r * ds.col_count) + c) as i64) ?? { CellSpan { off: 0, len: 0 } }
+                let sp = ds.cells.index_get(((r * ds.col_count) + c) as i64)
                 let cp = ds.pool.ptr.wrapping_add(sp.off as usize)
                 if format == EXPORT_CSV { out = append_csv_escaped(out, cp, sp.len as usize) }
                 else if sp.len > 0 { let _ = out.append_bytes(cp, sp.len as usize) }
@@ -515,7 +590,7 @@ pub fn data_lens_export_rawbuf(lens_ptr: usize, format: u32) -> RawBuf {
         let _ = out.append_lit("|")
         let mut c: u32 = 0
         while c < ds.col_count {
-            let h = ds.headers.get(c as i64) ?? { CellSpan { off: 0, len: 0 } }
+            let h = ds.headers.index_get(c as i64)
             let _ = out.append_lit(" ")
             if h.len > 0 { let _ = out.append_bytes(ds.pool.ptr.wrapping_add(h.off as usize), h.len as usize) }
             let _ = out.append_lit(" |")
@@ -530,11 +605,11 @@ pub fn data_lens_export_rawbuf(lens_ptr: usize, format: u32) -> RawBuf {
         let _ = out.push_u8(10)
         let mut vi: i64 = 0
         while vi < nvis {
-            let r = st.visible_rows.get(vi) ?? { 0 }
+            let r = st.visible_rows.index_get(vi)
             let _ = out.append_lit("|")
             c = 0
             while c < ds.col_count {
-                let sp = ds.cells.get(((r * ds.col_count) + c) as i64) ?? { CellSpan { off: 0, len: 0 } }
+                let sp = ds.cells.index_get(((r * ds.col_count) + c) as i64)
                 let _ = out.append_lit(" ")
                 if sp.len > 0 { let _ = out.append_bytes(ds.pool.ptr.wrapping_add(sp.off as usize), sp.len as usize) }
                 let _ = out.append_lit(" |")
@@ -551,15 +626,15 @@ pub fn data_lens_export_rawbuf(lens_ptr: usize, format: u32) -> RawBuf {
         let mut vi: i64 = 0
         while vi < nvis {
             if vi > 0 { let _ = out.push_u8(44) }
-            let r = st.visible_rows.get(vi) ?? { 0 }
+            let r = st.visible_rows.index_get(vi)
             let _ = out.push_u8(123) // '{'
             let mut c: u32 = 0
             while c < ds.col_count {
                 if c > 0 { let _ = out.push_u8(44) }
-                let h = ds.headers.get(c as i64) ?? { CellSpan { off: 0, len: 0 } }
+                let h = ds.headers.index_get(c as i64)
                 out = append_json_escaped(out, ds.pool.ptr.wrapping_add(h.off as usize), h.len as usize)
                 let _ = out.push_u8(58)
-                let sp = ds.cells.get(((r * ds.col_count) + c) as i64) ?? { CellSpan { off: 0, len: 0 } }
+                let sp = ds.cells.index_get(((r * ds.col_count) + c) as i64)
                 out = append_json_escaped(out, ds.pool.ptr.wrapping_add(sp.off as usize), sp.len as usize)
                 c = c + 1
             }
@@ -573,12 +648,12 @@ pub fn data_lens_export_rawbuf(lens_ptr: usize, format: u32) -> RawBuf {
     if format == EXPORT_SQL_INSERT {
         let mut vi: i64 = 0
         while vi < nvis {
-            let r = st.visible_rows.get(vi) ?? { 0 }
+            let r = st.visible_rows.index_get(vi)
             let _ = out.append_lit("INSERT INTO lens_export (")
             let mut c: u32 = 0
             while c < ds.col_count {
                 if c > 0 { let _ = out.append_lit(", ") }
-                let h = ds.headers.get(c as i64) ?? { CellSpan { off: 0, len: 0 } }
+                let h = ds.headers.index_get(c as i64)
                 if h.len > 0 { let _ = out.append_bytes(ds.pool.ptr.wrapping_add(h.off as usize), h.len as usize) }
                 c = c + 1
             }
@@ -586,8 +661,8 @@ pub fn data_lens_export_rawbuf(lens_ptr: usize, format: u32) -> RawBuf {
             c = 0
             while c < ds.col_count {
                 if c > 0 { let _ = out.append_lit(", ") }
-                let sp = ds.cells.get(((r * ds.col_count) + c) as i64) ?? { CellSpan { off: 0, len: 0 } }
-                let ctype = ds.col_types.get(c as i64) ?? { COL_TYPE_STRING }
+                let sp = ds.cells.index_get(((r * ds.col_count) + c) as i64)
+                let ctype = ds.col_types.index_get(c as i64)
                 out = append_sql_quoted(out, ds.pool.ptr.wrapping_add(sp.off as usize), sp.len as usize, ctype == COL_TYPE_NUMBER)
                 c = c + 1
             }
