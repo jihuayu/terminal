@@ -70,9 +70,16 @@ function(_kova_terminal_link_dir _target _link)
     endif()
 endfunction()
 _kova_terminal_link_dir("${KOVA_UI_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/deps/kova-ui")
-_kova_terminal_link_dir("${KOVA_UI_DIR}/x/ui" "${CMAKE_CURRENT_SOURCE_DIR}/x/ui")
-_kova_terminal_link_dir("${KOVA_UI_DIR}/x/infra" "${CMAKE_CURRENT_SOURCE_DIR}/x/infra")
-_kova_terminal_link_dir("${KOVA_UI_DIR}/x/pal" "${CMAKE_CURRENT_SOURCE_DIR}/x/pal")
+foreach(_package ui infra pal dev app)
+    _kova_terminal_link_dir("${KOVA_UI_DIR}/x/${_package}" "${CMAKE_CURRENT_SOURCE_DIR}/x/${_package}")
+endforeach()
+
+option(KOVA_TERMINAL_ENABLE_OBS "Enable lightweight Kova observability" ON)
+if(KOVA_TERMINAL_ENABLE_OBS)
+    set(KOVA_TERMINAL_OBS_FLAG --obs=lite)
+else()
+    set(KOVA_TERMINAL_OBS_FLAG --obs=off)
+endif()
 
 set(_saved_build_testing "${BUILD_TESTING}")
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -122,7 +129,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
         "${KOVA_TERMINAL_KOVA_BIN}" build
         "${CMAKE_CURRENT_SOURCE_DIR}/x/terminal/ffi/c_abi_exports.kova"
-        --emit-obj --export-only --release
+        --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
         -o "${KOVA_TERMINAL_PURE_OBJ}"
     DEPENDS ${KOVA_TERMINAL_PURE_SOURCES}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -162,7 +169,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
         "${KOVA_TERMINAL_KOVA_BIN}" build
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
-        --emit-obj --export-only --release
+        --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
         -o "${KOVA_TERMINAL_APP_OBJ}"
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal/main.kova"
@@ -206,7 +213,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
         "${KOVA_TERMINAL_KOVA_BIN}" build
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_mux/main.kova"
-        --emit-obj --export-only --release
+        --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
         -o "${KOVA_TERMINAL_MUX_OBJ}"
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_mux/main.kova"
@@ -230,7 +237,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
         "${KOVA_TERMINAL_KOVA_BIN}" build
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_report/main.kova"
-        --emit-obj --export-only --release
+        --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
         -o "${KOVA_TERMINAL_VISUAL_REPORT_OBJ}"
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_report/main.kova"
@@ -262,7 +269,7 @@ if(BUILD_TESTING)
             COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-${_target}"
                 "${KOVA_TERMINAL_KOVA_BIN}" build
                 "${CMAKE_CURRENT_SOURCE_DIR}/${_kova_src}"
-                --emit-obj --export-only --release
+                --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
                 -o "${_obj}"
             DEPENDS
                 "${CMAKE_CURRENT_SOURCE_DIR}/${_kova_src}"
@@ -399,7 +406,7 @@ if(BUILD_TESTING)
         COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache"
             "${KOVA_TERMINAL_KOVA_BIN}" build
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/soak/terminal_soak_workload.kova"
-            --emit-obj --export-only --release
+            --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
             -o "${KOVA_TERMINAL_SOAK_OBJ}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/soak/terminal_soak_workload.kova"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
