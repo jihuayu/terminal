@@ -78,6 +78,12 @@ else()
     set(KOVA_TERMINAL_OBS_FLAG --obs=off)
 endif()
 
+option(
+    KOVA_TERMINAL_ENABLE_DESKTOP_HOST
+    "Build the macOS desktop host (NSWindow/Canvas surface)"
+    OFF
+)
+
 # Only the mux embeds a Kova object in a native executable. Resolve the
 # matching runtime directly from the compiler, including source-tree builds.
 execute_process(
@@ -124,10 +130,11 @@ file(GLOB_RECURSE KOVA_TERMINAL_PURE_SOURCES CONFIGURE_DEPENDS
 # Standalone v2 commands compile the public UI modules directly.
 function(terminal_kova_command target output source)
     set(binary "${CMAKE_CURRENT_BINARY_DIR}/${output}${CMAKE_EXECUTABLE_SUFFIX}")
+    set(kova_link_args ${ARGN})
     add_custom_command(
         OUTPUT "${binary}"
         COMMAND "${KOVA_TERMINAL_KOVA_BIN}" build "${source}"
-            --release ${KOVA_TERMINAL_OBS_FLAG} -o "${binary}"
+            --release ${KOVA_TERMINAL_OBS_FLAG} ${kova_link_args} -o "${binary}"
         DEPENDS "${source}" cmd/kova_terminal/standalone.kova ${KOVA_TERMINAL_PURE_SOURCES}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         VERBATIM
@@ -136,6 +143,32 @@ function(terminal_kova_command target output source)
     set(${target}_BIN "${binary}" PARENT_SCOPE)
 endfunction()
 terminal_kova_command(kova_terminal_cli kova-terminal cmd/kova_terminal/main.kova)
+
+if(KOVA_TERMINAL_ENABLE_DESKTOP_HOST AND APPLE)
+    # Future waves add x/terminal/app/* and x/terminal/surface/*, with real PTY via include/kova/pal/kova_pty_pal.h (kova_pty_pal_*).
+    terminal_kova_command(kova_terminal_desktop kova-terminal-desktop cmd/kova_terminal/main.kova
+        "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
+        "--link-lib=-framework"
+        "--link-lib=Cocoa"
+        "--link-lib=-framework"
+        "--link-lib=Metal"
+        "--link-lib=-framework"
+        "--link-lib=QuartzCore"
+    )
+
+    # The generated Kova command has no native source list yet. Keep its host
+    # link contract ready for the native desktop implementation in a later wave.
+    add_library(kova_terminal_desktop_link INTERFACE)
+    target_link_libraries(kova_terminal_desktop_link INTERFACE
+        kova_terminal
+        kova_terminal_pal
+        "-framework Cocoa"
+        "-framework Metal"
+        "-framework QuartzCore"
+    )
+    add_dependencies(kova_terminal_desktop kova_terminal_desktop_link)
+    add_dependencies(kova_terminal_desktop kova_terminal_pal)
+endif()
 
 # 3b. Standalone OpenSSH SSH_ASKPASS IPC helper binary (TERMINA-18).
 add_executable(kova_ssh_askpass_helper src/pal/ssh_askpass_helper_main.c)
