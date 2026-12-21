@@ -87,9 +87,32 @@ option(
 # Only the mux embeds a Kova object in a native executable. Resolve the
 # matching runtime directly from the compiler, including source-tree builds.
 execute_process(
-    COMMAND "${KOVA_TERMINAL_KOVA_BIN}" print-link-args --emit-obj-runtime --json
-    OUTPUT_VARIABLE runtime_json COMMAND_ERROR_IS_FATAL ANY
+    COMMAND "${KOVA_TERMINAL_KOVA_BIN}" print-link-args --help
+    RESULT_VARIABLE kova_print_link_args_help_result
+    OUTPUT_VARIABLE kova_print_link_args_help_output
+    ERROR_VARIABLE kova_print_link_args_help_error
 )
+if(NOT "${kova_print_link_args_help_result}" STREQUAL "0")
+    message(FATAL_ERROR
+        "kova print-link-args is unavailable (result: ${kova_print_link_args_help_result}). "
+        "This project requires kova nightly 0.5.0, which provides the print-link-args subcommand. "
+        "Install the required kova nightly or pass -DKOVA_TERMINAL_KOVA_BIN=/path/to/kova.\n"
+        "${kova_print_link_args_help_error}${kova_print_link_args_help_output}"
+    )
+endif()
+execute_process(
+    COMMAND "${KOVA_TERMINAL_KOVA_BIN}" print-link-args --emit-obj-runtime --json
+    RESULT_VARIABLE kova_print_link_args_result
+    OUTPUT_VARIABLE runtime_json
+    ERROR_VARIABLE kova_print_link_args_error
+)
+if(NOT "${kova_print_link_args_result}" STREQUAL "0")
+    message(FATAL_ERROR
+        "kova print-link-args --emit-obj-runtime --json failed (result: ${kova_print_link_args_result}). "
+        "This project requires kova nightly 0.5.0 with a working print-link-args subcommand.\n"
+        "${kova_print_link_args_error}"
+    )
+endif()
 string(JSON runtime_count LENGTH "${runtime_json}" args)
 math(EXPR runtime_last "${runtime_count} - 1")
 foreach(index RANGE ${runtime_last})
