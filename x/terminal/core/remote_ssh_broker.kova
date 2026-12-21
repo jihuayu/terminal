@@ -11,6 +11,7 @@ import std.obs.{Gauge, Counter, ObsErr}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice}
+import x.terminal.core.raw_mem.{kova_pal_pty_spawn, kova_pty_pal_calloc, kova_pty_pal_free, memcpy}
 
 pub const SSH_PROMPT_KIND_UNKNOWN: u32 = 0
 pub const SSH_PROMPT_KIND_HOST_KEY_FIRST_TIME: u32 = 1
@@ -81,7 +82,7 @@ pub struct SshLaunchSpec {
     pub port: u16 = 0,
     pub identity_file: String = "",
     pub proxy_jump: String = "",
-    pub strict_host_key_mode: SshStrictHostKeyMode = SshStrictHostKeyMode.AcceptNew,
+    pub strict_host_key_mode: SshStrictHostKeyMode = SshStrictHostKeyMode.StrictYes,
     pub interactive_auth: bool = true,
     pub forward_agent: bool = false,
     pub server_alive_interval_sec: u16 = 30,
@@ -267,6 +268,60 @@ pub fn build_interactive_ssh_argv(spec: SshLaunchSpec) -> Result[Vec[String], Tr
         args.push(spec.host)
     }
     return Ok(args)
+}
+
+fn ssh_alloc_cstr(value: String) -> usize {
+    let n = byte_len(value)
+    let p = unsafe { kova_pty_pal_calloc(1, builtin.lossy_to[usize](n + 1)) }
+    if p == 0 { return 0 }
+    unsafe {
+        let _ = memcpy(p, builtin.addr(value.as_bytes().as_ptr()), builtin.lossy_to[usize](n))
+        ptr_store[u8](builtin.bitcast[i64](p), builtin.bitcast[i64](n), 0)
+    }
+    return p
+}
+
+// Spawns the system OpenSSH client through the PTY PAL. The caller must wait
+// for the SSH process to complete StrictHostKeyChecking and authentication
+// before publishing Connected.
+@io
+pub fn spawn_ssh_pty(spec: SshLaunchSpec, cols: u16, rows: u16) -> Result[usize, TransportError] {
+    let args = build_interactive_ssh_argv(spec)?
+    let argv = unsafe {
+        kova_pty_pal_calloc(
+            builtin.lossy_to[usize](args.len() + 1),
+            builtin.bitcast[usize](8),
+        )
+    }
+    if argv == 0 { return Err(TransportError.UnsafeArgumentRejected) }
+    let mut i: i64 = 0
+    while i < args.len() {
+        let p = ssh_alloc_cstr(args.index_get(i))
+        if p == 0 {
+            let mut j: i64 = 0
+            while j < i {
+                let old = unsafe { ptr_load[usize](builtin.bitcast[i64](argv), j) }
+                if old != 0 { unsafe { kova_pty_pal_free(old) } }
+                j += 1
+            }
+            unsafe { kova_pty_pal_free(argv) }
+            return Err(TransportError.UnsafeArgumentRejected)
+        }
+        unsafe { ptr_store[usize](builtin.bitcast[i64](argv), i, p) }
+        i += 1
+    }
+    unsafe { ptr_store[usize](builtin.bitcast[i64](argv), i, 0) }
+    let prog = unsafe { ptr_load[usize](builtin.bitcast[i64](argv), 0) }
+    let pty = unsafe { kova_pal_pty_spawn(prog, argv, cols, rows) }
+    i = 0
+    while i < args.len() {
+        let p = unsafe { ptr_load[usize](builtin.bitcast[i64](argv), i) }
+        if p != 0 { unsafe { kova_pty_pal_free(p) } }
+        i += 1
+    }
+    unsafe { kova_pty_pal_free(argv) }
+    if pty == 0 { return Err(TransportError.AuthenticationRejected) }
+    return Ok(pty)
 }
 
 // TERMINA-18: Classify OpenSSH interactive prompts.
@@ -657,7 +712,7 @@ pub fn ssh_config_entry_to_launch_spec(entry: SshConfigHostEntry) -> SshLaunchSp
         port: entry.port,
         identity_file: entry.identity_file,
         proxy_jump: entry.proxy_jump,
-        strict_host_key_mode: SshStrictHostKeyMode.AcceptNew,
+        strict_host_key_mode: SshStrictHostKeyMode.StrictYes,
         interactive_auth: true,
         forward_agent: entry.forward_agent,
         server_alive_interval_sec: 30,
@@ -677,6 +732,9 @@ pub struct PtyTransportSession {
     pub connection_generation: u64 = 0,
     pub broker_live_session_token: u64 = 0,
     pub remote_has_shell_markers: bool = false,
+    pub pty_handle: usize = 0,
+    pub host_key_verified: bool = false,
+    pub last_error: String = "",
 }
 
 impl PtyTransportSession {
@@ -690,6 +748,33 @@ impl PtyTransportSession {
         self.broker_live_session_token = broker_token
         self.remote_has_shell_markers = has_shell_markers
         self.tx_pending_bytes = 0
+    }
+
+    pub fn begin_remote_pty(mut self, pty: usize) -> Result[void, TransportError] {
+        if pty == 0 { return Err(TransportError.AuthenticationRejected) }
+        self.state = TransportConnectionState.Connecting
+        self.pty_handle = pty
+        self.host_key_verified = false
+        self.broker_live_session_token = 0
+        return Ok(void)
+    }
+
+    pub fn complete_remote_connect(
+        mut self,
+        broker_token: u64,
+        has_shell_markers: bool,
+        host_key_verified: bool,
+    ) -> Result[void, TransportError] {
+        if self.pty_handle == 0 || !host_key_verified {
+            self.state = TransportConnectionState.HostKeyFailed
+            self.host_key_verified = false
+            self.broker_live_session_token = 0
+            self.last_error = "StrictHostKey verification failed"
+            return Err(TransportError.HostKeyVerificationFailed)
+        }
+        self.host_key_verified = true
+        self.complete_connect(broker_token, has_shell_markers)
+        return Ok(void)
     }
 
     pub fn fail_auth(mut self) -> TransportError {
@@ -1002,12 +1087,17 @@ pub fn ssh_parse_include_line(line: String) -> Option[Vec[String]] {
     return Some(toks)
 }
 
+fn ssh_join_path(dir_part: String, name: String) -> String {
+    return dir_part + "/" + name
+}
+
 pub fn ssh_filter_and_sort_glob_entries(
     dir_entries_newline_sep: String,
     dir_part: String,
     base_pat: String,
 ) -> Vec[String] {
     let mut out = Vec[String].new()
+    let prefix = dir_part + "/"
     let n = byte_len(dir_entries_newline_sep)
     let mut pos: i64 = 0
     while pos < n {
@@ -1021,7 +1111,7 @@ pub fn ssh_filter_and_sort_glob_entries(
         }
         if byte_len(name) > 0 && byte_at(name, 0) != 46 {
             if ssh_glob_match(base_pat, name) {
-                out.push(dir_part + "/" + name)
+                out.push(prefix + name)
             }
         }
     }

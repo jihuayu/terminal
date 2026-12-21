@@ -3,16 +3,24 @@ package x.terminal.core.session_v2
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import x.terminal.core.types.{Cell}
+import x.terminal.core.types.{Cell, SEARCH_COMPLETED}
 import std.bytes.bytesize.{ByteSize}
 import std.mem.scope_arena.{ScopeArena, RetainPolicy, ScopeSlice}
 import std.task.{TaskMgr, TaskScope}
 import std.time.{Deadline}
 import x.terminal.core.obs_metrics.{TerminalObsMetrics, TerminalObsSnapshot, start_feed_span}
 import x.terminal.core.pty_actor.{PtyActorState}
-import x.terminal.core.raw_mem.{kova_pal_pty_destroy, kova_pal_pty_read, kova_pal_pty_write, VtCellC}
+import x.terminal.core.raw_mem.{
+    kova_pal_pty_destroy, kova_pal_pty_read, kova_pal_pty_write, kova_pal_pty_is_echo_enabled,
+    VtCellC,
+}
 import x.terminal.core.vt_engine.{
     CommandBlockRaw, VtSessionObj, vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, plane_phys_row,
+}
+import x.terminal.core.recording_snapshot.{SnapshotRestoreError, kvts_bytes}
+import x.terminal.core.scrollback_arena.{
+    search_create_from_store, search_destroy_obj, search_first_result_row, search_result_count,
+    search_tick_obj,
 }
 
 pub enum SessionError { InvalidSize, Allocation, Queue, Feed, Pty, Task }
@@ -55,11 +63,14 @@ pub struct TerminalSessionV2 {
     tx: Option[ScopeSlice[u8]] = None,
     tx_tag: u64 = 0,
     pending_tag: u64 = 0,
+    search_handle: usize = 0,
+    search_generation: u64 = 0,
 }
 
 impl Drop for TerminalSessionV2 {
     @io
     fn drop(move self) -> void {
+        if self.search_handle != 0 { search_destroy_obj(self.search_handle) }
         if self.pty != 0 { unsafe { kova_pal_pty_destroy(self.pty) } }
         vt_session_destroy_obj(self.engine)
         let mut parse = move self.parse_arena
@@ -90,6 +101,63 @@ impl TerminalSessionV2 {
     pub fn snapshot(self) -> TerminalObsSnapshot { return self.metrics.snapshot() }
 
     pub fn render_prometheus(self) -> String { return self.metrics.render_prometheus() }
+
+    pub fn kvts_snapshot(self, owner_uid: u32) -> Result[Bytes, SnapshotRestoreError] {
+        return kvts_bytes(self.engine, owner_uid)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn echo_enabled(self) -> bool {
+        if self.pty == 0 { return true }
+        return unsafe { kova_pal_pty_is_echo_enabled(self.pty) }
+    }
+
+    @io
+    pub fn adopt_pty(mut self, next_pty: usize) -> bool {
+        if next_pty == 0 { return false }
+        if self.pty != 0 { unsafe { kova_pal_pty_destroy(self.pty) } }
+        self.pty = next_pty
+        self.tx = None
+        self.staged = None
+        return true
+    }
+
+    @io
+    pub fn begin_scrollback_search(mut self, query: []u8, generation: u64) -> bool {
+        if self.search_handle != 0 {
+            search_destroy_obj(self.search_handle)
+            self.search_handle = 0
+        }
+        if query.len() == 0 { return true }
+        let s = self.state()
+        let q = search_create_from_store(
+            self.engine,
+            s.sb,
+            s.primary.cells_ptr,
+            s.cols,
+            s.rows,
+            s.primary.ring_top,
+            builtin.addr(query.as_ptr()),
+            builtin.lossy_to[usize](query.len()),
+        )
+        if q == 0 { return false }
+        self.search_handle = q
+        self.search_generation = generation
+        return true
+    }
+
+    @io
+    pub fn tick_scrollback_search(mut self, max_rows: u32) -> (u32, u64, i64) {
+        if self.search_handle == 0 { return (SEARCH_COMPLETED, 0, -1) }
+        let status = search_tick_obj(self.search_handle, self.state().sb, max_rows)
+        return (
+            status,
+            search_result_count(self.search_handle),
+            search_first_result_row(self.search_handle),
+        )
+    }
 
     fn state(self) -> VtSessionObj {
         return unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](self.engine), 0) }
