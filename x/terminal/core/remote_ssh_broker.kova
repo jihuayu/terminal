@@ -103,7 +103,14 @@ pub struct BrokerPtyIssuer {
 impl Drop for BrokerPtyHandle {
     @io
     fn drop(move self) -> void {
-        if self.pty != 0 { unsafe { kova_pal_pty_destroy(self.pty) } }
+        if self.pty != 0 {
+            unsafe { kova_pal_pty_destroy(self.pty) }
+            if self.broker_id != 0 {
+                let counter_ptr = builtin.bitcast[i64](self.broker_id)
+                let destroyed = unsafe { ptr_load[u64](counter_ptr, 0) }
+                unsafe { ptr_store[u64](counter_ptr, 0, destroyed + 1) }
+            }
+        }
         if self.nonce != 0 {
             unsafe { kova_pty_pal_free(builtin.bitcast[usize](self.nonce)) }
         }
@@ -808,6 +815,7 @@ pub struct PtyTransportSnapshot {
     observation_ptr: usize,
     observation_len: usize,
     last_error: String,
+    state_digest: u64,
 }
 
 impl Drop for PtyTransportSnapshot {
@@ -825,15 +833,17 @@ impl Drop for PtyTransportSession {
         if self.observation_ptr != 0 {
             unsafe { kova_pty_pal_free(self.observation_ptr) }
         }
-        if self.broker_id != 0 {
-            unsafe { kova_pty_pal_free(builtin.bitcast[usize](self.broker_id)) }
-        }
+        // The broker identity remains allocated so stale issuers and handles
+        // cannot match a later broker after allocator reuse.
     }
 }
 
 @io
 pub fn new_pty_transport_session(kind: TransportBackendKind) -> Result[PtyTransportSession, TransportError] {
-    let broker_id = unsafe { kova_pty_pal_calloc(1, 1) }
+    // The identity allocation is intentionally retained. Issuers and handles
+    // may outlive this session, so freeing it would make a stale broker_id
+    // eligible for allocator reuse in a later session.
+    let broker_id = unsafe { kova_pty_pal_calloc(1, 8) }
     if broker_id == 0 { return Err(TransportError.AuthenticationRejected) }
     return Ok(PtyTransportSession {
         kind: kind,
@@ -844,6 +854,61 @@ pub fn new_pty_transport_session(kind: TransportBackendKind) -> Result[PtyTransp
 impl PtyTransportSession {
     pub fn broker_issuer(self) -> BrokerPtyIssuer {
         return BrokerPtyIssuer { broker_id: self.broker_id }
+    }
+
+    pub fn broker_pty_destroy_count(self) -> u64 {
+        if self.broker_id == 0 { return 0 }
+        return unsafe { ptr_load[u64](builtin.bitcast[i64](self.broker_id), 0) }
+    }
+
+    pub fn remote_pty_state_digest(self) -> u64 {
+        let mut digest: u64 = 1469598103934665603
+        let kind_code: u64 = if self.kind == TransportBackendKind.LocalPosixOrConPty {
+            1
+        } else if self.kind == TransportBackendKind.SystemSshConnector {
+            2
+        } else {
+            3
+        }
+        let state_code: u64 = if self.state == TransportConnectionState.Disconnected {
+            1
+        } else if self.state == TransportConnectionState.Connecting {
+            2
+        } else if self.state == TransportConnectionState.Connected {
+            3
+        } else if self.state == TransportConnectionState.Backpressured {
+            4
+        } else if self.state == TransportConnectionState.AuthFailed {
+            5
+        } else if self.state == TransportConnectionState.HostKeyFailed {
+            6
+        } else if self.state == TransportConnectionState.RemoteEofDisconnected {
+            7
+        } else {
+            8
+        }
+        digest = (digest ^ kind_code).wrapping_mul(1099511628211)
+        digest = (digest ^ state_code).wrapping_mul(1099511628211)
+        digest = (digest ^ builtin.bitcast[u64](self.pty_handle)).wrapping_mul(1099511628211)
+        digest = (digest ^ if self.host_key_verified { 1 } else { 0 }).wrapping_mul(1099511628211)
+        digest = (digest ^ if self.remote_authenticated { 1 } else { 0 }).wrapping_mul(1099511628211)
+        digest = (digest ^ if self.remote_shell_ready { 1 } else { 0 }).wrapping_mul(1099511628211)
+        digest = (digest ^ builtin.bitcast[u64](self.pending_remote_capability.bound_pty)).wrapping_mul(1099511628211)
+        digest = (digest ^ builtin.bitcast[u64](self.pending_remote_capability.nonce)).wrapping_mul(1099511628211)
+        digest = (digest ^ if self.pending_remote_capability.consumed { 1 } else { 0 }).wrapping_mul(1099511628211)
+        digest = (digest ^ builtin.bitcast[u64](self.live_broker_capability.bound_pty)).wrapping_mul(1099511628211)
+        digest = (digest ^ builtin.bitcast[u64](self.live_broker_capability.nonce)).wrapping_mul(1099511628211)
+        digest = (digest ^ if self.live_broker_capability.consumed { 1 } else { 0 }).wrapping_mul(1099511628211)
+        digest = (digest ^ builtin.bitcast[u64](self.observation_ptr)).wrapping_mul(1099511628211)
+        digest = (digest ^ builtin.bitcast[u64](self.observation_len)).wrapping_mul(1099511628211)
+        let mut i: i64 = 0
+        let error_len = byte_len(self.last_error)
+        while i < error_len {
+            digest = (digest ^ builtin.lossy_to[u64](builtin.truncate[u8](byte_at(self.last_error, i))))
+                .wrapping_mul(1099511628211)
+            i += 1
+        }
+        return (digest ^ builtin.bitcast[u64](error_len)).wrapping_mul(1099511628211)
     }
 
     pub fn begin_connect(mut self) {
@@ -866,10 +931,12 @@ impl PtyTransportSession {
         if handle.pty == 0 || handle.broker_id == 0 ||
             handle.broker_id != self.broker_id ||
             !unsafe { kova_pty_pal_query_tty_flags(handle.pty, 0) } {
+            handle.drop()
             return Err(TransportError.AuthenticationRejected)
         }
         let observation_ptr = unsafe { kova_pty_pal_calloc(1, REMOTE_OBSERVATION_BYTES) }
         if observation_ptr == 0 {
+            handle.drop()
             return Err(TransportError.AuthenticationRejected)
         }
         let pty = handle.pty
@@ -890,6 +957,7 @@ impl PtyTransportSession {
         self.observation_len = 0
         handle.pty = 0
         handle.nonce = 0
+        handle.drop()
         return Ok(pty)
     }
 
@@ -999,6 +1067,7 @@ impl PtyTransportSession {
 
     @io
     pub fn take_remote_pty_snapshot(mut self) -> PtyTransportSnapshot {
+        let state_digest = self.remote_pty_state_digest()
         let pending = move self.pending_remote_capability
         let live = move self.live_broker_capability
         let observation_ptr = self.observation_ptr
@@ -1021,11 +1090,13 @@ impl PtyTransportSession {
             observation_ptr: observation_ptr,
             observation_len: observation_len,
             last_error: move last_error,
+            state_digest: state_digest,
         }
     }
 
     @io
-    pub fn abort_remote_pty(mut self, mut snapshot: PtyTransportSnapshot) {
+    pub fn abort_remote_pty(mut self, mut snapshot: PtyTransportSnapshot) -> bool {
+        let expected_digest = snapshot.state_digest
         self.pending_remote_capability = RemotePtyCapability {}
         self.live_broker_capability = RemotePtyCapability {}
         if self.observation_ptr != 0 {
@@ -1045,6 +1116,7 @@ impl PtyTransportSession {
         snapshot.observation_ptr = 0
         snapshot.pending_remote_capability = RemotePtyCapability {}
         snapshot.live_broker_capability = RemotePtyCapability {}
+        return self.remote_pty_state_digest() == expected_digest
     }
 
     pub fn fail_auth(mut self) -> TransportError {
