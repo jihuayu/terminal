@@ -13,7 +13,7 @@ import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice}
 import x.terminal.core.raw_mem.{
     kova_pal_pty_spawn, kova_pty_pal_calloc, kova_pty_pal_free,
-    kova_pty_pal_query_tty_flags, ascii_contains_ci, memcpy,
+    kova_pty_pal_query_tty_flags, ascii_contains_ci, memcpy, memmove,
 }
 
 pub const SSH_PROMPT_KIND_UNKNOWN: u32 = 0
@@ -22,6 +22,7 @@ pub const SSH_PROMPT_KIND_HOST_KEY_TAMPERING: u32 = 2
 pub const SSH_PROMPT_KIND_PASSWORD: u32 = 3
 pub const SSH_PROMPT_KIND_PASSPHRASE: u32 = 4
 pub const SSH_PROMPT_KIND_OTP_2FA: u32 = 5
+const REMOTE_OBSERVATION_BYTES: usize = 2048
 
 pub enum TransportBackendKind {
     LocalPosixOrConPty,
@@ -752,8 +753,19 @@ pub struct PtyTransportSession {
     remote_authenticated: bool = false,
     remote_shell_ready: bool = false,
     pending_remote_capability: RemotePtyCapability,
-    live_broker_capability: bool = false,
+    live_broker_capability: RemotePtyCapability = RemotePtyCapability {},
+    observation_ptr: usize = 0,
+    observation_len: usize = 0,
     last_error: String = "",
+}
+
+impl Drop for PtyTransportSession {
+    @io
+    fn drop(move self) {
+        if self.observation_ptr != 0 {
+            unsafe { kova_pty_pal_free(self.observation_ptr) }
+        }
+    }
 }
 
 impl PtyTransportSession {
@@ -761,10 +773,13 @@ impl PtyTransportSession {
         self.state = TransportConnectionState.Connecting
     }
 
-    pub fn complete_connect(mut self) {
+    pub fn complete_local_connect(mut self) {
+        if self.kind != TransportBackendKind.LocalPosixOrConPty {
+            return
+        }
         self.state = TransportConnectionState.Connected
         self.connection_generation = self.connection_generation + 1
-        self.live_broker_capability = false
+        self.live_broker_capability = RemotePtyCapability {}
         self.remote_has_shell_markers = true
         self.tx_pending_bytes = 0
     }
@@ -777,6 +792,11 @@ impl PtyTransportSession {
         }
         let nonce = unsafe { kova_pty_pal_calloc(1, 1) }
         if nonce == 0 { return Err(TransportError.AuthenticationRejected) }
+        let observation_ptr = unsafe { kova_pty_pal_calloc(1, REMOTE_OBSERVATION_BYTES) }
+        if observation_ptr == 0 {
+            unsafe { kova_pty_pal_free(nonce) }
+            return Err(TransportError.AuthenticationRejected)
+        }
         self.state = TransportConnectionState.Connecting
         self.pty_handle = pty
         self.host_key_verified = false
@@ -785,30 +805,88 @@ impl PtyTransportSession {
         self.pending_remote_capability = RemotePtyCapability {
             bound_pty: pty, nonce: nonce, consumed: false,
         }
-        self.live_broker_capability = false
+        self.live_broker_capability = RemotePtyCapability {}
+        if self.observation_ptr != 0 {
+            unsafe { kova_pty_pal_free(self.observation_ptr) }
+        }
+        self.observation_ptr = observation_ptr
+        self.observation_len = 0
         return Ok(void)
     }
 
+    @io
+    fn append_remote_observation(mut self, data: []u8) -> bool {
+        if self.observation_ptr == 0 { return false }
+        let incoming = builtin.lossy_to[usize](data.len())
+        if incoming == 0 { return true }
+        let source = builtin.addr(data.as_ptr())
+        if incoming >= REMOTE_OBSERVATION_BYTES {
+            unsafe {
+                let _ = memcpy(
+                    self.observation_ptr,
+                    source.wrapping_add(incoming - REMOTE_OBSERVATION_BYTES),
+                    REMOTE_OBSERVATION_BYTES,
+                )
+            }
+            self.observation_len = REMOTE_OBSERVATION_BYTES
+            return true
+        }
+        let total = self.observation_len + incoming
+        if total > REMOTE_OBSERVATION_BYTES {
+            let discarded = total - REMOTE_OBSERVATION_BYTES
+            let retained = self.observation_len - discarded
+            unsafe {
+                let _ = memmove(
+                    self.observation_ptr,
+                    self.observation_ptr.wrapping_add(discarded),
+                    retained,
+                )
+            }
+            self.observation_len = retained
+        }
+        unsafe {
+            let _ = memcpy(
+                self.observation_ptr.wrapping_add(self.observation_len),
+                source,
+                incoming,
+            )
+        }
+        self.observation_len = self.observation_len + incoming
+        return true
+    }
+
     fn complete_remote_attestation(mut self) -> Result[void, TransportError] {
-        if self.state != TransportConnectionState.Connecting ||
+        if self.kind != TransportBackendKind.RemoteSessionBroker ||
+            self.state != TransportConnectionState.Connecting ||
             self.pty_handle == 0 || self.pending_remote_capability.bound_pty != self.pty_handle ||
             self.pending_remote_capability.nonce == 0 || self.pending_remote_capability.consumed ||
             !unsafe { kova_pty_pal_query_tty_flags(self.pty_handle, 0) } {
             self.state = TransportConnectionState.AuthFailed
-            self.live_broker_capability = false
+            self.pending_remote_capability = RemotePtyCapability {}
+            self.live_broker_capability = RemotePtyCapability {}
             self.last_error = "SSH broker attestation failed"
             return Err(TransportError.AuthenticationRejected)
         }
-        unsafe { kova_pty_pal_free(self.pending_remote_capability.nonce) }
-        self.pending_remote_capability.nonce = 0
-        self.pending_remote_capability.consumed = true
+        let live_nonce = unsafe { kova_pty_pal_calloc(1, 1) }
+        if live_nonce == 0 {
+            self.state = TransportConnectionState.AuthFailed
+            self.pending_remote_capability = RemotePtyCapability {}
+            self.live_broker_capability = RemotePtyCapability {}
+            self.last_error = "SSH broker capability allocation failed"
+            return Err(TransportError.AuthenticationRejected)
+        }
+        let bound_pty = self.pty_handle
+        self.pending_remote_capability = RemotePtyCapability {}
+        self.live_broker_capability = RemotePtyCapability {
+            bound_pty: bound_pty, nonce: live_nonce, consumed: false,
+        }
         self.host_key_verified = true
         self.remote_authenticated = true
         self.remote_shell_ready = true
-        self.live_broker_capability = true
         self.remote_has_shell_markers = true
-        self.complete_connect()
-        self.live_broker_capability = true
+        self.state = TransportConnectionState.Connected
+        self.connection_generation = self.connection_generation + 1
+        self.tx_pending_bytes = 0
         return Ok(void)
     }
 
@@ -819,17 +897,21 @@ impl PtyTransportSession {
             self.state != TransportConnectionState.Connecting {
             return Ok(false)
         }
-        let address = builtin.addr(data.as_ptr())
-        let size = builtin.lossy_to[usize](data.len())
+        if !self.append_remote_observation(data) {
+            self.state = TransportConnectionState.AuthFailed
+            self.last_error = "SSH output observation buffer unavailable"
+            return Err(TransportError.AuthenticationRejected)
+        }
+        let address = self.observation_ptr
+        let size = self.observation_len
         if unsafe { ascii_contains_ci(address, size, "Host key verification failed") } ||
             unsafe { ascii_contains_ci(address, size, "REMOTE HOST IDENTIFICATION HAS CHANGED") } ||
             unsafe { ascii_contains_ci(address, size, "MITM") } {
             self.fail_host_key()
             return Err(TransportError.HostKeyVerificationFailed)
         }
-        if !(data.len() > 0 && (
-            unsafe { ascii_contains_ci(address, size, "\x1b]133;A") } ||
-            unsafe { ascii_contains_ci(address, size, "\x1b]133;B") })) {
+        if !(unsafe { ascii_contains_ci(address, size, "\x1b]133;A") } ||
+            unsafe { ascii_contains_ci(address, size, "\x1b]133;B") }) {
             return Ok(false)
         }
         self.complete_remote_attestation()?
@@ -838,34 +920,43 @@ impl PtyTransportSession {
 
     pub fn abort_remote_pty(mut self) {
         self.pending_remote_capability = RemotePtyCapability {}
+        self.live_broker_capability = RemotePtyCapability {}
         self.pty_handle = 0
         self.state = TransportConnectionState.Disconnected
-        self.live_broker_capability = false
         self.remote_has_shell_markers = false
+        if self.observation_ptr != 0 {
+            unsafe { kova_pty_pal_free(self.observation_ptr) }
+            self.observation_ptr = 0
+        }
+        self.observation_len = 0
     }
 
     pub fn fail_auth(mut self) -> TransportError {
         self.state = TransportConnectionState.AuthFailed
-        self.live_broker_capability = false
+        self.pending_remote_capability = RemotePtyCapability {}
+        self.live_broker_capability = RemotePtyCapability {}
         return TransportError.AuthenticationRejected
     }
 
     pub fn fail_host_key(mut self) -> TransportError {
         self.state = TransportConnectionState.HostKeyFailed
-        self.live_broker_capability = false
+        self.pending_remote_capability = RemotePtyCapability {}
+        self.live_broker_capability = RemotePtyCapability {}
         return TransportError.HostKeyVerificationFailed
     }
 
     pub fn on_remote_eof(mut self, broker_keeps_process_alive: bool) {
         self.state = TransportConnectionState.RemoteEofDisconnected
         if !broker_keeps_process_alive {
-            self.live_broker_capability = false
+            self.live_broker_capability = RemotePtyCapability {}
         }
     }
 
     pub fn cancel_connection(mut self) {
         self.state = TransportConnectionState.Canceled
         self.tx_pending_bytes = 0
+        self.pending_remote_capability = RemotePtyCapability {}
+        self.live_broker_capability = RemotePtyCapability {}
     }
 
     pub fn send_resize(mut self, new_cols: u16, new_rows: u16) -> Result[u64, TransportError] {
@@ -911,7 +1002,15 @@ impl PtyTransportSession {
     // Resumption requires the still-live broker capability and its bound PTY.
     pub fn reconnect(mut self) -> Result[ReconnectOutcome, TransportError] {
         if self.kind == TransportBackendKind.RemoteSessionBroker {
-            if !self.live_broker_capability ||
+            if self.state == TransportConnectionState.Canceled ||
+                self.state == TransportConnectionState.HostKeyFailed ||
+                self.state == TransportConnectionState.AuthFailed ||
+                self.state == TransportConnectionState.Disconnected ||
+                self.state == TransportConnectionState.Connecting ||
+                self.live_broker_capability.bound_pty == 0 ||
+                self.live_broker_capability.nonce == 0 ||
+                self.live_broker_capability.consumed ||
+                self.live_broker_capability.bound_pty != self.pty_handle ||
                 self.pty_handle == 0 ||
                 !unsafe { kova_pty_pal_query_tty_flags(self.pty_handle, 0) } {
                 return Err(TransportError.BrokerResumeTokenMissingOrExpired)
@@ -922,7 +1021,7 @@ impl PtyTransportSession {
         }
         self.state = TransportConnectionState.Connected
         self.connection_generation = self.connection_generation + 1
-        self.live_broker_capability = false
+        self.live_broker_capability = RemotePtyCapability {}
         return Ok(ReconnectOutcome.FreshTransportNewProcess)
     }
 
