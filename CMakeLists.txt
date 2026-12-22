@@ -255,8 +255,7 @@ if(BUILD_TESTING)
         NAME kova_terminal_ssh_e01_cabi
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test --sanitize=mem
-            "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
-            "tests/ssh/test_ssh_e01_cabi.kova"
+            "tests/test_terminal_v2_e2e_pipeline.kova"
     )
     set_tests_properties(kova_terminal_ssh_e01_cabi PROPERTIES
         TIMEOUT 300 LABELS "ssh;transport;recording"
