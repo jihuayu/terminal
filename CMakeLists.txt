@@ -126,8 +126,12 @@ add_library(kova_terminal_pal STATIC
     src/pal/pty_pal_win32.c
     src/pal/ssh_askpass_pal.c
     src/pal/mux_ipc_pal.c
+    "${KOVA_UI_DIR}/src/pal/sys_pal.c"
 )
-target_include_directories(kova_terminal_pal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(kova_terminal_pal PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${KOVA_UI_DIR}/include"
+)
 set_target_properties(kova_terminal_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(UNIX)
     find_package(Threads REQUIRED)
@@ -251,6 +255,7 @@ if(BUILD_TESTING)
         NAME kova_terminal_ssh_e01_cabi
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test --sanitize=mem
+            "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
             "tests/ssh/test_ssh_e01_cabi.kova"
     )
     set_tests_properties(kova_terminal_ssh_e01_cabi PROPERTIES
