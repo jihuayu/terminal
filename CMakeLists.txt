@@ -247,6 +247,18 @@ if(BUILD_TESTING)
         )
         set_tests_properties(kova_terminal_v2_${suite} PROPERTIES TIMEOUT 300 LABELS "v2")
     endforeach()
+    add_test(
+        NAME kova_terminal_ssh_e01_cabi
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test --sanitize=mem
+            "tests/ssh/test_ssh_e01_cabi.kova"
+    )
+    set_tests_properties(kova_terminal_ssh_e01_cabi PROPERTIES
+        TIMEOUT 300 LABELS "ssh;transport;recording"
+    )
+    set_tests_properties(kova_terminal_v2_e2e_pipeline PROPERTIES
+        LABELS "v2;transport;scrollback;recording"
+    )
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(NAME kova_terminal_layers
