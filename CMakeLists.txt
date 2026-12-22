@@ -173,29 +173,14 @@ set(KOVA_TERMINAL_ECHO_PAL_C "${CMAKE_CURRENT_BINARY_DIR}/terminal_echo_pal.c")
 file(WRITE "${KOVA_TERMINAL_ECHO_PAL_C}" [=[
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdatomic.h>
-#include <stddef.h>
-#define KOVA_WIN32_PTY_SPSC_CAP 262144u
-struct kova_pal_pty {
-    HPCON hpc;
-    HANDLE pipe_in_write, pipe_out_read, child_proc, reader_thread;
-    DWORD child_pid;
-    _Atomic uint32_t rx_head, rx_tail;
-    _Atomic bool rx_eof, stop_flag;
-    bool child_done, exited;
-    int32_t exit_code;
-    uint8_t rx_ring[KOVA_WIN32_PTY_SPSC_CAP];
-};
+#include "kova/pal/kova_pty_pal.h"
 bool kova_pal_pty_is_echo_enabled(const void* raw) {
-    if (!raw) return false;
-    const struct kova_pal_pty* pty = (const struct kova_pal_pty*)raw;
-    DWORD mode = 0;
-    return pty->pipe_in_write != NULL &&
-        GetConsoleMode(pty->pipe_in_write, &mode) &&
-        (mode & ENABLE_ECHO_INPUT) != 0;
+    uint32_t flags = 0u;
+    return raw != NULL &&
+        kova_pty_pal_query_tty_flags((const kova_pal_pty_t*)raw, &flags) &&
+        (flags & KOVA_TTY_FLAG_ECHO) != 0u;
 }
 #else
 #include <stdbool.h>
@@ -211,6 +196,16 @@ bool kova_pal_pty_is_echo_enabled(const void* raw) {
 #endif
 ]=])
 add_library(kova_terminal_echo_pal STATIC "${KOVA_TERMINAL_ECHO_PAL_C}")
+target_include_directories(kova_terminal_echo_pal PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+if(WIN32)
+    set(KOVA_TERMINAL_ECHO_PAL_PLATFORM_LINK_ARGS
+        "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
+    )
+else()
+    set(KOVA_TERMINAL_ECHO_PAL_PLATFORM_LINK_ARGS)
+endif()
 add_library(kova_terminal_ssh_e01_shim STATIC tests/ssh/ssh_e01_cb_shim.c)
 target_include_directories(kova_terminal_ssh_e01_shim PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -244,8 +239,12 @@ void kova_vt_snapshot_serialize(void) {}
 ]=])
 add_library(kova_terminal_ssh_e01_stubs STATIC "${KOVA_TERMINAL_SSH_E01_STUB_C}")
 terminal_kova_command(kova_terminal_cli kova-terminal cmd/kova_terminal/main.kova
-    "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>")
+    "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>"
+    ${KOVA_TERMINAL_ECHO_PAL_PLATFORM_LINK_ARGS})
 add_dependencies(kova_terminal_cli kova_terminal_echo_pal)
+if(WIN32)
+    add_dependencies(kova_terminal_cli kova_terminal_pal)
+endif()
 
 if(KOVA_TERMINAL_ENABLE_DESKTOP_HOST AND APPLE)
     # Future waves add x/terminal/app/* and x/terminal/surface/*, with real PTY via include/kova/pal/kova_pty_pal.h (kova_pty_pal_*).
@@ -306,8 +305,12 @@ set_target_properties(kova_terminal_mux PROPERTIES OUTPUT_NAME "kova-terminal-mu
 target_link_libraries(kova_terminal_mux PRIVATE kova_terminal)
 
 terminal_kova_command(kova_terminal_visual_report kova-terminal-visual-report cmd/kova_terminal_report/main.kova
-    "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>")
+    "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>"
+    ${KOVA_TERMINAL_ECHO_PAL_PLATFORM_LINK_ARGS})
 add_dependencies(kova_terminal_visual_report kova_terminal_echo_pal)
+if(WIN32)
+    add_dependencies(kova_terminal_visual_report kova_terminal_pal)
+endif()
 
 option(
     KOVA_TERMINAL_ENABLE_DOCKER_TUI_TESTS
