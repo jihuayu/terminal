@@ -172,8 +172,31 @@ endfunction()
 set(KOVA_TERMINAL_ECHO_PAL_C "${CMAKE_CURRENT_BINARY_DIR}/terminal_echo_pal.c")
 file(WRITE "${KOVA_TERMINAL_ECHO_PAL_C}" [=[
 #if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <stdbool.h>
-bool kova_pal_pty_is_echo_enabled(const void* pty) { return pty != 0; }
+#include <stdint.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#define KOVA_WIN32_PTY_SPSC_CAP 262144u
+struct kova_pal_pty {
+    HPCON hpc;
+    HANDLE pipe_in_write, pipe_out_read, child_proc, reader_thread;
+    DWORD child_pid;
+    _Atomic uint32_t rx_head, rx_tail;
+    _Atomic bool rx_eof, stop_flag;
+    bool child_done, exited;
+    int32_t exit_code;
+    uint8_t rx_ring[KOVA_WIN32_PTY_SPSC_CAP];
+};
+bool kova_pal_pty_is_echo_enabled(const void* raw) {
+    if (!raw) return false;
+    const struct kova_pal_pty* pty = (const struct kova_pal_pty*)raw;
+    DWORD mode = 0;
+    return pty->pipe_in_write != NULL &&
+        GetConsoleMode(pty->pipe_in_write, &mode) &&
+        (mode & ENABLE_ECHO_INPUT) != 0;
+}
 #else
 #include <stdbool.h>
 #include <termios.h>
