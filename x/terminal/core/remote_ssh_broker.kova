@@ -72,17 +72,11 @@ pub enum SshAuthPromptKind {
     Otp2faChallenge,
 }
 
-// Private broker capability bound to one verified PTY and one allocation-owned nonce.
+// Private broker capability bound to one verified PTY and one broker-issued nonce.
 struct RemotePtyCapability {
     bound_pty: usize = 0,
     nonce: usize = 0,
     consumed: bool = false,
-}
-
-impl Drop for RemotePtyCapability {
-    fn drop(move self) -> void {
-        if self.nonce != 0 { unsafe { kova_pty_pal_free(self.nonce) } }
-    }
 }
 
 // The broker is the only code that can construct this owning PTY handle.
@@ -96,8 +90,35 @@ pub struct BrokerPtyHandle {
 
 // The issuer keeps the broker identity opaque to callers. It has no public
 // constructor or public fields and can only be obtained from a transport.
+@unique
 pub struct BrokerPtyIssuer {
     broker_id: u64,
+}
+
+fn retain_broker_identity(broker_id: u64) {
+    if broker_id == 0 { return }
+    let identity = builtin.bitcast[i64](broker_id)
+    let refs = unsafe { ptr_load[u64](identity, 0) }
+    unsafe { ptr_store[u64](identity, 0, refs + 1) }
+}
+
+@io
+fn release_broker_identity(broker_id: u64) {
+    if broker_id == 0 { return }
+    let identity = builtin.bitcast[i64](broker_id)
+    let refs = unsafe { ptr_load[u64](identity, 0) }
+    if refs <= 1 {
+        unsafe { kova_pty_pal_free(builtin.bitcast[usize](broker_id)) }
+    } else {
+        unsafe { ptr_store[u64](identity, 0, refs - 1) }
+    }
+}
+
+impl Drop for BrokerPtyIssuer {
+    @io
+    fn drop(move self) {
+        release_broker_identity(self.broker_id)
+    }
 }
 
 impl Drop for BrokerPtyHandle {
@@ -107,13 +128,11 @@ impl Drop for BrokerPtyHandle {
             unsafe { kova_pal_pty_destroy(self.pty) }
             if self.broker_id != 0 {
                 let counter_ptr = builtin.bitcast[i64](self.broker_id)
-                let destroyed = unsafe { ptr_load[u64](counter_ptr, 0) }
-                unsafe { ptr_store[u64](counter_ptr, 0, destroyed + 1) }
+                let destroyed = unsafe { ptr_load[u64](counter_ptr, 1) }
+                unsafe { ptr_store[u64](counter_ptr, 1, destroyed + 1) }
             }
         }
-        if self.nonce != 0 {
-            unsafe { kova_pty_pal_free(builtin.bitcast[usize](self.nonce)) }
-        }
+        release_broker_identity(self.broker_id)
     }
 }
 
@@ -372,15 +391,11 @@ pub fn spawn_ssh_pty(
     }
     unsafe { kova_pty_pal_free(argv) }
     if pty == 0 { return Err(TransportError.AuthenticationRejected) }
-    let nonce = unsafe { kova_pty_pal_calloc(1, 1) }
-    if nonce == 0 {
-        unsafe { kova_pal_pty_destroy(pty) }
-        return Err(TransportError.AuthenticationRejected)
-    }
+    retain_broker_identity(issuer.broker_id)
     return Ok(BrokerPtyHandle {
         pty: pty,
         broker_id: issuer.broker_id,
-        nonce: builtin.bitcast[u64](nonce),
+        nonce: builtin.bitcast[u64](pty),
     })
 }
 
@@ -819,11 +834,9 @@ pub struct PtyTransportSnapshot {
 }
 
 impl Drop for PtyTransportSnapshot {
-    @io
     fn drop(move self) {
-        if self.observation_ptr != 0 {
-            unsafe { kova_pty_pal_free(self.observation_ptr) }
-        }
+        // Snapshot fields are borrowed until abort or commit. Dropping an
+        // abandoned snapshot must leave the transport untouched.
     }
 }
 
@@ -833,18 +846,16 @@ impl Drop for PtyTransportSession {
         if self.observation_ptr != 0 {
             unsafe { kova_pty_pal_free(self.observation_ptr) }
         }
-        // The broker identity remains allocated so stale issuers and handles
-        // cannot match a later broker after allocator reuse.
+        release_broker_identity(self.broker_id)
     }
 }
 
 @io
 pub fn new_pty_transport_session(kind: TransportBackendKind) -> Result[PtyTransportSession, TransportError] {
-    // The identity allocation is intentionally retained. Issuers and handles
-    // may outlive this session, so freeing it would make a stale broker_id
-    // eligible for allocator reuse in a later session.
-    let broker_id = unsafe { kova_pty_pal_calloc(1, 8) }
+    // The identity block is shared by the session, issuers, and handles.
+    let broker_id = unsafe { kova_pty_pal_calloc(2, 8) }
     if broker_id == 0 { return Err(TransportError.AuthenticationRejected) }
+    unsafe { ptr_store[u64](builtin.bitcast[i64](broker_id), 0, 1) }
     return Ok(PtyTransportSession {
         kind: kind,
         broker_id: builtin.bitcast[u64](broker_id),
@@ -853,12 +864,13 @@ pub fn new_pty_transport_session(kind: TransportBackendKind) -> Result[PtyTransp
 
 impl PtyTransportSession {
     pub fn broker_issuer(self) -> BrokerPtyIssuer {
+        retain_broker_identity(self.broker_id)
         return BrokerPtyIssuer { broker_id: self.broker_id }
     }
 
     pub fn broker_pty_destroy_count(self) -> u64 {
         if self.broker_id == 0 { return 0 }
-        return unsafe { ptr_load[u64](builtin.bitcast[i64](self.broker_id), 0) }
+        return unsafe { ptr_load[u64](builtin.bitcast[i64](self.broker_id), 1) }
     }
 
     pub fn remote_pty_state_digest(self) -> u64 {
@@ -950,9 +962,6 @@ impl PtyTransportSession {
             bound_pty: pty, nonce: builtin.bitcast[usize](nonce), consumed: false,
         }
         self.live_broker_capability = RemotePtyCapability {}
-        if self.observation_ptr != 0 {
-            unsafe { kova_pty_pal_free(self.observation_ptr) }
-        }
         self.observation_ptr = observation_ptr
         self.observation_len = 0
         handle.pty = 0
@@ -1014,18 +1023,10 @@ impl PtyTransportSession {
             self.last_error = "SSH broker attestation failed"
             return Err(TransportError.AuthenticationRejected)
         }
-        let live_nonce = unsafe { kova_pty_pal_calloc(1, 1) }
-        if live_nonce == 0 {
-            self.state = TransportConnectionState.AuthFailed
-            self.pending_remote_capability = RemotePtyCapability {}
-            self.live_broker_capability = RemotePtyCapability {}
-            self.last_error = "SSH broker capability allocation failed"
-            return Err(TransportError.AuthenticationRejected)
-        }
         let bound_pty = self.pty_handle
         self.pending_remote_capability = RemotePtyCapability {}
         self.live_broker_capability = RemotePtyCapability {
-            bound_pty: bound_pty, nonce: live_nonce, consumed: false,
+            bound_pty: bound_pty, nonce: bound_pty, consumed: false,
         }
         self.host_key_verified = true
         self.remote_authenticated = true
@@ -1068,16 +1069,6 @@ impl PtyTransportSession {
     @io
     pub fn take_remote_pty_snapshot(mut self) -> PtyTransportSnapshot {
         let state_digest = self.remote_pty_state_digest()
-        let pending = move self.pending_remote_capability
-        let live = move self.live_broker_capability
-        let observation_ptr = self.observation_ptr
-        let observation_len = self.observation_len
-        let last_error = move self.last_error
-        self.pending_remote_capability = RemotePtyCapability {}
-        self.live_broker_capability = RemotePtyCapability {}
-        self.observation_ptr = 0
-        self.observation_len = 0
-        self.last_error = ""
         return PtyTransportSnapshot {
             kind: self.kind,
             state: self.state,
@@ -1085,13 +1076,21 @@ impl PtyTransportSession {
             host_key_verified: self.host_key_verified,
             remote_authenticated: self.remote_authenticated,
             remote_shell_ready: self.remote_shell_ready,
-            pending_remote_capability: pending,
-            live_broker_capability: live,
-            observation_ptr: observation_ptr,
-            observation_len: observation_len,
-            last_error: move last_error,
+            pending_remote_capability: self.pending_remote_capability,
+            live_broker_capability: self.live_broker_capability,
+            observation_ptr: self.observation_ptr,
+            observation_len: self.observation_len,
+            last_error: byte_slice(self.last_error, 0, byte_len(self.last_error)),
             state_digest: state_digest,
         }
+    }
+
+    @io
+    pub fn commit_remote_pty(mut self, mut snapshot: PtyTransportSnapshot) {
+        if snapshot.observation_ptr != 0 && snapshot.observation_ptr != self.observation_ptr {
+            unsafe { kova_pty_pal_free(snapshot.observation_ptr) }
+        }
+        snapshot.observation_ptr = 0
     }
 
     @io
@@ -1099,7 +1098,7 @@ impl PtyTransportSession {
         let expected_digest = snapshot.state_digest
         self.pending_remote_capability = RemotePtyCapability {}
         self.live_broker_capability = RemotePtyCapability {}
-        if self.observation_ptr != 0 {
+        if self.observation_ptr != 0 && self.observation_ptr != snapshot.observation_ptr {
             unsafe { kova_pty_pal_free(self.observation_ptr) }
         }
         self.kind = snapshot.kind
@@ -1108,14 +1107,11 @@ impl PtyTransportSession {
         self.host_key_verified = snapshot.host_key_verified
         self.remote_authenticated = snapshot.remote_authenticated
         self.remote_shell_ready = snapshot.remote_shell_ready
-        self.pending_remote_capability = move snapshot.pending_remote_capability
-        self.live_broker_capability = move snapshot.live_broker_capability
+        self.pending_remote_capability = snapshot.pending_remote_capability
+        self.live_broker_capability = snapshot.live_broker_capability
         self.observation_ptr = snapshot.observation_ptr
         self.observation_len = snapshot.observation_len
         self.last_error = move snapshot.last_error
-        snapshot.observation_ptr = 0
-        snapshot.pending_remote_capability = RemotePtyCapability {}
-        snapshot.live_broker_capability = RemotePtyCapability {}
         return self.remote_pty_state_digest() == expected_digest
     }
 
