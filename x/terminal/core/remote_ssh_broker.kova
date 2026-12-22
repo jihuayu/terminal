@@ -13,7 +13,7 @@ import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice}
 import x.terminal.core.raw_mem.{
     kova_pal_pty_spawn, kova_pty_pal_calloc, kova_pty_pal_free,
-    kova_pty_pal_query_tty_flags, memcpy,
+    kova_pty_pal_query_tty_flags, ascii_contains_ci, memcpy,
 }
 
 pub const SSH_PROMPT_KIND_UNKNOWN: u32 = 0
@@ -69,6 +69,19 @@ pub enum SshAuthPromptKind {
     Password,
     PrivateKeyPassphrase,
     Otp2faChallenge,
+}
+
+// Private broker capability bound to one verified PTY and one allocation-owned nonce.
+struct RemotePtyCapability {
+    bound_pty: usize = 0,
+    nonce: usize = 0,
+    consumed: bool = false,
+}
+
+impl Drop for RemotePtyCapability {
+    fn drop(move self) -> void {
+        if self.nonce != 0 { unsafe { kova_pty_pal_free(self.nonce) } }
+    }
 }
 
 pub struct SshConnectorSpec {
@@ -733,14 +746,13 @@ pub struct PtyTransportSession {
     pub rx_total_bytes: u64 = 0,
     pub resize_epoch: u64 = 0,
     pub connection_generation: u64 = 0,
-    pub broker_live_session_token: u64 = 0,
     pub remote_has_shell_markers: bool = false,
     pty_handle: usize = 0,
     host_key_verified: bool = false,
     remote_authenticated: bool = false,
     remote_shell_ready: bool = false,
-    expected_broker_attestation: u64 = 0,
-    observed_broker_attestation: u64 = 0,
+    pending_remote_capability: RemotePtyCapability,
+    live_broker_capability: bool = false,
     last_error: String = "",
 }
 
@@ -749,73 +761,105 @@ impl PtyTransportSession {
         self.state = TransportConnectionState.Connecting
     }
 
-    pub fn complete_connect(mut self, broker_token: u64, has_shell_markers: bool) {
+    pub fn complete_connect(mut self) {
         self.state = TransportConnectionState.Connected
         self.connection_generation = self.connection_generation + 1
-        self.broker_live_session_token = broker_token
-        self.remote_has_shell_markers = has_shell_markers
+        self.live_broker_capability = false
+        self.remote_has_shell_markers = true
         self.tx_pending_bytes = 0
     }
 
     @io
-    pub fn begin_remote_pty(mut self, pty: usize, broker_token: u64) -> Result[void, TransportError] {
-        if pty == 0 || broker_token == 0 ||
+    pub fn begin_remote_pty(mut self, pty: usize) -> Result[void, TransportError] {
+        if pty == 0 ||
             !unsafe { kova_pty_pal_query_tty_flags(pty, 0) } {
             return Err(TransportError.AuthenticationRejected)
         }
+        let nonce = unsafe { kova_pty_pal_calloc(1, 1) }
+        if nonce == 0 { return Err(TransportError.AuthenticationRejected) }
         self.state = TransportConnectionState.Connecting
         self.pty_handle = pty
         self.host_key_verified = false
         self.remote_authenticated = false
         self.remote_shell_ready = false
-        self.expected_broker_attestation = broker_token
-        self.observed_broker_attestation = 0
-        self.broker_live_session_token = 0
+        self.pending_remote_capability = RemotePtyCapability {
+            bound_pty: pty, nonce: nonce, consumed: false,
+        }
+        self.live_broker_capability = false
         return Ok(void)
     }
 
-    // The broker supplies one opaque attestation after completing the
-    // StrictHostKey, authentication, and shell-readiness checks.
-    pub fn complete_remote_connect(
-        mut self,
-        broker_token: u64,
-    ) -> Result[void, TransportError] {
-        if self.pty_handle == 0 || broker_token == 0 ||
-            self.observed_broker_attestation != 0 ||
-            broker_token != self.expected_broker_attestation {
+    fn complete_remote_attestation(mut self) -> Result[void, TransportError] {
+        if self.state != TransportConnectionState.Connecting ||
+            self.pty_handle == 0 || self.pending_remote_capability.bound_pty != self.pty_handle ||
+            self.pending_remote_capability.nonce == 0 || self.pending_remote_capability.consumed ||
+            !unsafe { kova_pty_pal_query_tty_flags(self.pty_handle, 0) } {
             self.state = TransportConnectionState.AuthFailed
-            self.broker_live_session_token = 0
-            self.expected_broker_attestation = 0
+            self.live_broker_capability = false
             self.last_error = "SSH broker attestation failed"
             return Err(TransportError.AuthenticationRejected)
         }
-        self.observed_broker_attestation = broker_token
-        self.expected_broker_attestation = 0
+        unsafe { kova_pty_pal_free(self.pending_remote_capability.nonce) }
+        self.pending_remote_capability.nonce = 0
+        self.pending_remote_capability.consumed = true
         self.host_key_verified = true
         self.remote_authenticated = true
         self.remote_shell_ready = true
-        self.broker_live_session_token = broker_token
+        self.live_broker_capability = true
         self.remote_has_shell_markers = true
-        self.complete_connect(self.broker_live_session_token, true)
+        self.complete_connect()
+        self.live_broker_capability = true
         return Ok(void)
+    }
+
+    // Only bytes observed from the bound PTY can attest the remote shell.
+    @io
+    pub fn observe_remote_output(mut self, data: []u8) -> Result[bool, TransportError] {
+        if self.kind != TransportBackendKind.RemoteSessionBroker ||
+            self.state != TransportConnectionState.Connecting {
+            return Ok(false)
+        }
+        let address = builtin.addr(data.as_ptr())
+        let size = builtin.lossy_to[usize](data.len())
+        if unsafe { ascii_contains_ci(address, size, "Host key verification failed") } ||
+            unsafe { ascii_contains_ci(address, size, "REMOTE HOST IDENTIFICATION HAS CHANGED") } ||
+            unsafe { ascii_contains_ci(address, size, "MITM") } {
+            self.fail_host_key()
+            return Err(TransportError.HostKeyVerificationFailed)
+        }
+        if !(data.len() > 0 && (
+            unsafe { ascii_contains_ci(address, size, "\x1b]133;A") } ||
+            unsafe { ascii_contains_ci(address, size, "\x1b]133;B") })) {
+            return Ok(false)
+        }
+        self.complete_remote_attestation()?
+        return Ok(true)
+    }
+
+    pub fn abort_remote_pty(mut self) {
+        self.pending_remote_capability = RemotePtyCapability {}
+        self.pty_handle = 0
+        self.state = TransportConnectionState.Disconnected
+        self.live_broker_capability = false
+        self.remote_has_shell_markers = false
     }
 
     pub fn fail_auth(mut self) -> TransportError {
         self.state = TransportConnectionState.AuthFailed
-        self.broker_live_session_token = 0
+        self.live_broker_capability = false
         return TransportError.AuthenticationRejected
     }
 
     pub fn fail_host_key(mut self) -> TransportError {
         self.state = TransportConnectionState.HostKeyFailed
-        self.broker_live_session_token = 0
+        self.live_broker_capability = false
         return TransportError.HostKeyVerificationFailed
     }
 
     pub fn on_remote_eof(mut self, broker_keeps_process_alive: bool) {
         self.state = TransportConnectionState.RemoteEofDisconnected
         if !broker_keeps_process_alive {
-            self.broker_live_session_token = 0
+            self.live_broker_capability = false
         }
     }
 
@@ -863,13 +907,13 @@ impl PtyTransportSession {
         }
     }
 
-    // Never conflates a dropped SSH socket with live process recovery:
-    // ResumedLiveBrokerProcess requires RemoteSessionBroker AND a matching non-zero live broker token!
-    pub fn reconnect(mut self, requested_broker_token: u64) -> Result[ReconnectOutcome, TransportError] {
-        if requested_broker_token != 0 {
-            if self.kind != TransportBackendKind.RemoteSessionBroker ||
-                self.broker_live_session_token == 0 ||
-                self.broker_live_session_token != requested_broker_token {
+    // Never conflates a dropped SSH socket with live process recovery.
+    // Resumption requires the still-live broker capability and its bound PTY.
+    pub fn reconnect(mut self) -> Result[ReconnectOutcome, TransportError] {
+        if self.kind == TransportBackendKind.RemoteSessionBroker {
+            if !self.live_broker_capability ||
+                self.pty_handle == 0 ||
+                !unsafe { kova_pty_pal_query_tty_flags(self.pty_handle, 0) } {
                 return Err(TransportError.BrokerResumeTokenMissingOrExpired)
             }
             self.state = TransportConnectionState.Connected
@@ -878,7 +922,7 @@ impl PtyTransportSession {
         }
         self.state = TransportConnectionState.Connected
         self.connection_generation = self.connection_generation + 1
-        self.broker_live_session_token = 0
+        self.live_broker_capability = false
         return Ok(ReconnectOutcome.FreshTransportNewProcess)
     }
 

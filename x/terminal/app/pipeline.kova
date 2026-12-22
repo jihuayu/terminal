@@ -8,10 +8,11 @@ import x.terminal.app.dev_bridge.{TerminalDevBridge, HotReloadReport, HotReloadP
 import x.terminal.app.dev_env.{TerminalRunEnv}
 import x.terminal.app.keymap.{KeyDispatchOutcome}
 import x.terminal.app.workbench.{TerminalWorkbench, ObsFrameSample}
-import x.terminal.core.raw_mem.{ext_decor_ul_style}
+import x.terminal.core.raw_mem.{ext_decor_ul_style, kova_pal_pty_destroy}
 import x.terminal.core.session_v2.{TerminalSessionV2, VisibleRow, CommandOutput}
 import x.terminal.core.remote_ssh_broker.{
-    PtyTransportSession, TransportBackendKind, SshLaunchSpec, SshStrictHostKeyMode,
+    PtyTransportSession, TransportBackendKind, TransportConnectionState,
+    SshLaunchSpec, SshStrictHostKeyMode,
     RemoteMuxReconnectController,
     build_interactive_ssh_argv, spawn_ssh_pty,
 }
@@ -108,7 +109,7 @@ impl TerminalPipeline {
         let client = daemon.attach_local()
         let mut transport = PtyTransportSession { kind: TransportBackendKind.LocalPosixOrConPty }
         transport.begin_connect()
-        transport.complete_connect(0, true)
+        transport.complete_connect()
         return Ok(TerminalPipeline {
             client: move client, daemon: move daemon, session: move session,
             workbench: move wb, scene: move scene, surface: move surface,
@@ -140,6 +141,21 @@ impl TerminalPipeline {
 
     @io
     pub fn feed(mut self, data: []u8, now_ms: u64) -> Result[void, String] {
+        let remote_observation = self.transport.observe_remote_output(data) catch {
+            if self.transport.state == TransportConnectionState.HostKeyFailed {
+                let _ = self.workbench.set_active_transport_status(
+                    "host-key-failed", "StrictHostKey verification failed", 0,
+                )
+            } else {
+                let _ = self.workbench.set_active_transport_status(
+                    "failed", "SSH authentication or shell readiness failed", 0,
+                )
+            }
+            false
+        }
+        if remote_observation {
+            let _ = self.workbench.set_active_transport_status("connected", "", 0)
+        }
         let _ = self.session.refresh_transport_echo()
         self.session.feed(data, now_ms) catch { return Err("VT feed failed") }
         let _ = self.session.refresh_transport_echo()
@@ -152,7 +168,7 @@ impl TerminalPipeline {
     }
 
     @io
-    pub fn connect_remote_ssh(mut self, spec: SshLaunchSpec, broker_token: u64) -> Result[void, String] {
+    pub fn connect_remote_ssh(mut self, spec: SshLaunchSpec) -> Result[void, String] {
         let mut strict_spec = spec
         strict_spec.strict_host_key_mode = SshStrictHostKeyMode.StrictYes
         let _argv = build_interactive_ssh_argv(strict_spec) catch {
@@ -168,18 +184,22 @@ impl TerminalPipeline {
             )
             return Err("unable to start SSH transport")
         }
-        if !self.session.adopt_pty(remote_pty) {
-            let _ = self.workbench.set_active_transport_status(
-                "failed", "unable to attach SSH transport", 0,
-            )
-            return Err("unable to attach SSH transport")
-        }
         self.transport.kind = TransportBackendKind.RemoteSessionBroker
-        self.transport.begin_remote_pty(remote_pty, broker_token) catch {
+        self.transport.begin_remote_pty(remote_pty) catch {
+            self.transport.abort_remote_pty()
+            unsafe { kova_pal_pty_destroy(remote_pty) }
             let _ = self.workbench.set_active_transport_status(
                 "failed", "invalid SSH transport", 0,
             )
             return Err("invalid SSH transport")
+        }
+        if !self.session.adopt_pty(remote_pty) {
+            self.transport.abort_remote_pty()
+            unsafe { kova_pal_pty_destroy(remote_pty) }
+            let _ = self.workbench.set_active_transport_status(
+                "failed", "unable to attach SSH transport", 0,
+            )
+            return Err("unable to attach SSH transport")
         }
         self.reconnect.begin_connect()
         let _ = self.workbench.app.set_pane_ssh_host(
@@ -193,28 +213,9 @@ impl TerminalPipeline {
     }
 
     @io
-    pub fn complete_remote_ssh(
-        mut self,
-        broker_token: u64,
-    ) -> Result[void, String] {
-        self.transport.complete_remote_connect(broker_token) catch {
-            let _ = self.fail_remote_host_key()
-            return Err("SSH authentication or shell readiness failed")
-        }
-        let _ = self.workbench.set_active_transport_status("connected", "", 0)
-        return Ok(void)
-    }
-
-    @io
-    pub fn retry_remote_ssh(mut self, broker_token: u64) -> Result[void, String] {
-        if broker_token == 0 {
-            let _ = self.workbench.set_active_transport_status(
-                "retrying", "SSH reconnect requires a live broker session", 1,
-            )
-            return Err("SSH reconnect requires a live broker session")
-        }
+    pub fn retry_remote_ssh(mut self) -> Result[void, String] {
         let attempt = self.reconnect.reconnect_attempt + 1
-        let result = self.transport.reconnect(broker_token) catch {
+        let result = self.transport.reconnect() catch {
             self.reconnect.on_reconnect_attempt_failed()
             let _ = self.workbench.app.set_pane_transport_status(
                 mut self.workbench.rt, self.workbench.app.active_pane_id,
