@@ -169,7 +169,60 @@ function(terminal_kova_command target output source)
     add_custom_target(${target} ALL DEPENDS "${binary}")
     set(${target}_BIN "${binary}" PARENT_SCOPE)
 endfunction()
-terminal_kova_command(kova_terminal_cli kova-terminal cmd/kova_terminal/main.kova)
+set(KOVA_TERMINAL_ECHO_PAL_C "${CMAKE_CURRENT_BINARY_DIR}/terminal_echo_pal.c")
+file(WRITE "${KOVA_TERMINAL_ECHO_PAL_C}" [=[
+#if defined(_WIN32)
+#include <stdbool.h>
+bool kova_pal_pty_is_echo_enabled(const void* pty) { return pty != 0; }
+#else
+#include <stdbool.h>
+#include <termios.h>
+struct kova_pty_prefix { int master_fd; };
+bool kova_pal_pty_is_echo_enabled(const void* raw) {
+    if (!raw) return false;
+    const struct kova_pty_prefix* pty = (const struct kova_pty_prefix*)raw;
+    struct termios tio;
+    if (tcgetattr(pty->master_fd, &tio) != 0) return false;
+    return (tio.c_lflag & ECHO) != 0;
+}
+#endif
+]=])
+add_library(kova_terminal_echo_pal STATIC "${KOVA_TERMINAL_ECHO_PAL_C}")
+add_library(kova_terminal_ssh_e01_shim STATIC tests/ssh/ssh_e01_cb_shim.c)
+target_include_directories(kova_terminal_ssh_e01_shim PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(kova_terminal_ssh_e01_shim PRIVATE kova_terminal_pal)
+set(KOVA_TERMINAL_SSH_E01_STUB_C "${CMAKE_CURRENT_BINARY_DIR}/terminal_ssh_e01_stubs.c")
+file(WRITE "${KOVA_TERMINAL_SSH_E01_STUB_C}" [=[
+void kova_pty_actor_destroy(void) {}
+void kova_pty_actor_has_exited(void) {}
+void kova_pty_actor_pump(void) {}
+void kova_pty_actor_resize(void) {}
+void kova_pty_actor_vt_session(void) {}
+void kova_ssh_classify_askpass_prompt(void) {}
+void kova_ssh_config_discover_file(void) {}
+void kova_ssh_format_interactive_command(void) {}
+void kova_ssh_is_host_key_tampering_blocked(void) {}
+void kova_ssh_probe_system_version(void) {}
+void kova_ssh_pty_actor_spawn_interactive(void) {}
+void kova_ssh_secure_zero(void) {}
+void kova_vt_recorder_create(void) {}
+void kova_vt_recorder_destroy(void) {}
+void kova_vt_recorder_export_jsonl(void) {}
+void kova_vt_recorder_record(void) {}
+void kova_vt_recorder_set_enabled(void) {}
+void kova_vt_session_read_row(void) {}
+void kova_vt_session_read_scrollback_row(void) {}
+void kova_vt_session_scrollback_stats(void) {}
+void kova_vt_session_shell_phase(void) {}
+void kova_vt_session_snapshot_state(void) {}
+void kova_vt_snapshot_serialize(void) {}
+]=])
+add_library(kova_terminal_ssh_e01_stubs STATIC "${KOVA_TERMINAL_SSH_E01_STUB_C}")
+terminal_kova_command(kova_terminal_cli kova-terminal cmd/kova_terminal/main.kova
+    "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>")
+add_dependencies(kova_terminal_cli kova_terminal_echo_pal)
 
 if(KOVA_TERMINAL_ENABLE_DESKTOP_HOST AND APPLE)
     # Future waves add x/terminal/app/* and x/terminal/surface/*, with real PTY via include/kova/pal/kova_pty_pal.h (kova_pty_pal_*).
@@ -229,7 +282,9 @@ add_executable(kova_terminal_mux
 set_target_properties(kova_terminal_mux PROPERTIES OUTPUT_NAME "kova-terminal-mux")
 target_link_libraries(kova_terminal_mux PRIVATE kova_terminal)
 
-terminal_kova_command(kova_terminal_visual_report kova-terminal-visual-report cmd/kova_terminal_report/main.kova)
+terminal_kova_command(kova_terminal_visual_report kova-terminal-visual-report cmd/kova_terminal_report/main.kova
+    "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>")
+add_dependencies(kova_terminal_visual_report kova_terminal_echo_pal)
 
 option(
     KOVA_TERMINAL_ENABLE_DOCKER_TUI_TESTS
@@ -255,8 +310,13 @@ if(BUILD_TESTING)
         NAME kova_terminal_ssh_e01_cabi
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test --sanitize=mem
-            "tests/test_terminal_v2_e2e_pipeline.kova"
+            --link-lib=$<TARGET_FILE:kova_terminal_ssh_e01_shim>
+            --link-lib=$<TARGET_FILE:kova_terminal_ssh_e01_stubs>
+            --link-lib=$<TARGET_FILE:kova_terminal_pal>
+            "tests/ssh/test_ssh_e01_cabi.kova"
     )
+    add_dependencies(kova_terminal_ssh_e01_shim kova_terminal_pal)
+    add_dependencies(kova_terminal_ssh_e01_stubs kova_terminal_pal)
     set_tests_properties(kova_terminal_ssh_e01_cabi PROPERTIES
         TIMEOUT 300 LABELS "ssh;transport;recording"
     )

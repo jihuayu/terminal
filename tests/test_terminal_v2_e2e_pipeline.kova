@@ -1,10 +1,11 @@
 package tests.test_terminal_v2_e2e_pipeline
 
 import x.terminal.app.dev_env.{TerminalV2LaunchOptions, default_run_env}
+import std.bytes.{Bytes}
 import x.infra.render.{RectF}
 import std.fmt.{fmt_i64}
 import std.text.{contains}
-import x.terminal.core.scrollback_search.{IncrementalSearchTask, count_search_matches}
+import x.terminal.core.scrollback_search.{count_search_matches}
 import x.terminal.core.recording_snapshot.{OptInSessionRecorder, RecordedEventKind, kvts_crc32_matches}
 import x.terminal.core.remote_ssh_broker.{
     SshAuthPromptKind, SshLaunchSpec, SshStrictHostKeyMode, TransportError,
@@ -22,8 +23,8 @@ import x.terminal.surface.canvas_surface.{TerminalSurfaceConfig}
 import x.terminal.surface.virtual_ax.{row_ax_key}
 import x.ui.runtime.event_router.{KEY_MOD_CTRL, KEY_MOD_NONE}
 
-extern "c" fn calloc(n: usize, size: usize) -> usize
-extern "c" fn free(p: usize) -> void
+extern "C" fn calloc(n: usize, size: usize) -> usize
+extern "C" fn free(p: usize) -> void
 
 @export
 @io
@@ -55,6 +56,11 @@ pub fn kova_pal_pty_write(pty: usize, src: usize, n: usize) -> i64 {
     assert_eq(n, 1)
     assert_eq(unsafe { ptr_load[u8](builtin.bitcast[i64](src), 0) }, 3)
     return 1
+}
+@export
+pub fn kova_pal_pty_is_echo_enabled(pty: usize) -> bool {
+    let slot = builtin.bitcast[i64](pty)
+    return unsafe { ptr_load[u32](slot, 0) } < 2
 }
 @export
 pub fn kova_pal_mux_conn_close(p: usize) { assert(false) }
@@ -182,17 +188,57 @@ fn verify_jsonl(mut p: TerminalPipeline, tag: u64, checksum: u64) {
 }
 
 @test("terminal scrollback search stays incremental at 100k lines")
+@io
 fn test_scrollback_search_100k_incremental() {
-    let mut task = IncrementalSearchTask.start(7, 100000)
-    let mut chunk: u64 = 0
-    while chunk < 100 {
-        let status = task.tick(1000, if chunk == 99 { 1 } else { 0 })
-        let _ = status
-        chunk += 1
+    let opts = TerminalV2LaunchOptions {}
+    let config = TerminalSurfaceConfig {
+        surface_id: 19, bounds: RectF { x: 0.0, y: 0.0, w: 652.0, h: 216.0 },
+        obs_config: TerminalSurfaceObsConfig { capacity: 64, enabled: false },
     }
-    assert_eq(task.scanned_lines, 100000)
-    assert_eq(task.match_count, 1)
-    assert_eq(count_search_matches("prefix needle needle suffix", "NEEDLE", false), 2)
+    let slot = unsafe { calloc(1, 4) }
+    let mut p = TerminalPipeline.create(default_run_env(opts), contract(19), config,
+        opts.theme_mode, opts.density, opts.locale, opts.platform_style, slot) catch err {
+        assert_msg(false, err)
+        return
+    }
+    p.session.set_scrollback_limit(100000)
+    let mut bulk = Bytes.with_capacity(2400000)
+    let mut line: u64 = 0
+    while line < 100000 {
+        let payload = if line == 99999 {
+            "scrollback-needle-final-line\r\n"
+        } else {
+            "scrollback filler line\r\n"
+        }
+        let _ = bulk.append(payload.as_bytes()) catch {
+            assert(false)
+            return
+        }
+        line += 1
+    }
+    p.feed(bulk.as_slice(), 100) catch err {
+        assert_msg(false, err)
+        return
+    }
+    let _ = p.update_search("needle") catch err {
+        assert_msg(false, err)
+        return
+    }
+    let mut ticks: u32 = 0
+    while ticks < 240 {
+        let _ = p.advance_search() catch err {
+            assert_msg(false, err)
+            return
+        }
+        ticks += 1
+    }
+    println("[SEARCH100K] matches=" + fmt_i64(p.workbench.app.search.total_matches) +
+        " row=" + fmt_i64(p.workbench.app.search.active_absolute_row as i64))
+    assert_msg(p.workbench.app.search.total_matches == 1, "100k search must publish one real match")
+    assert_msg(p.workbench.app.search.active_absolute_row >= 99980, "100k search must publish final absolute row")
+    assert_msg(count_search_matches("prefix needle needle suffix", "NEEDLE", false) == 2,
+        "case-insensitive search helper must count both matches")
+    unsafe { ptr_store[u32](builtin.bitcast[i64](slot), 0, 2) }
 }
 
 @test("terminal recording redacts hidden echo and keeps opt-in state")
@@ -209,13 +255,19 @@ fn test_recording_redaction() {
         return
     }
     assert_eq(rec.events.index_get(1).payload_text, "raw-output")
-    rec.set_sensitive_echo_hidden(true)
-    let _ = rec.append_event(3, RecordedEventKind.PtyOutputBytes, "secret-password") catch {
+    let _ = rec.append_event(3, RecordedEventKind.UserKeystrokeInput, "typed-command") catch {
         assert(false)
         return
     }
-    assert_eq(rec.events.index_get(2).payload_text, "[REDACTED]")
-    assert(rec.events.index_get(2).redacted)
+    assert_eq(rec.events.index_get(2).payload_text, "typed-command")
+    assert(!rec.events.index_get(2).redacted)
+    rec.set_sensitive_echo_hidden(true)
+    let _ = rec.append_event(4, RecordedEventKind.PtyOutputBytes, "secret-password") catch {
+        assert(false)
+        return
+    }
+    assert_eq(rec.events.index_get(3).payload_text, "[REDACTED]")
+    assert(rec.events.index_get(3).redacted)
     rec.destroy()
 }
 

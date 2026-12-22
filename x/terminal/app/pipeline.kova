@@ -16,10 +16,10 @@ import x.terminal.core.remote_ssh_broker.{
     build_interactive_ssh_argv, spawn_ssh_pty,
 }
 import x.terminal.core.scrollback_search.{
-    IncrementalSearchTask, search_matches_at_bytes,
+    IncrementalSearchTask, SearchTaskStatus, search_matches_at_bytes,
 }
 import x.terminal.core.recording_snapshot.{OptInSessionRecorder, RecordedEventKind, SnapshotRestoreError}
-import x.terminal.core.types.{SHELL_PHASE_FINISHED}
+import x.terminal.core.types.{SHELL_PHASE_FINISHED, SEARCH_CANCELED}
 import x.terminal.lens.logical_line_unwrapper.{UnwrappedBuffer}
 import x.terminal.lens.table_kv_jsonl_detector.{DetectedGridTable, GridKind, detect_grid_table}
 import x.terminal.mux.kmux_v2.{KmuxDaemonState, KmuxSessionHandle}
@@ -27,6 +27,7 @@ import x.terminal.surface.canvas_surface.{TerminalCanvasSurface, TerminalSurface
 import x.terminal.surface.frame_model.{
     TerminalFrameInput, TerminalRowModel, CellExtDecor, CursorModel, Osc133CommandBlock,
     decode_cell_ext_decor, extract_cells_plain_text,
+    utf8_byte_offset_to_cell,
 }
 import x.terminal.surface.virtual_ax.{TerminalVirtualAxProjection}
 import x.ui.kit.workspace_ux_v2.{ShortcutPlatformStyle}
@@ -126,6 +127,7 @@ impl TerminalPipeline {
             .PassthroughToPty { key_code, mods, session_id } => {
                 if session_id != self.client.session_id { return Err("inactive PTY attachment") }
                 let _ = self.session.write_key(encoded) catch { return Err("PTY write failed") }
+                let _ = self.session.refresh_transport_echo()
                 self.recorder.set_sensitive_echo_hidden(!self.session.echo_enabled())
                 let _ = self.recorder.append_event_bytes(
                     now_ms, RecordedEventKind.UserKeystrokeInput, encoded,
@@ -138,7 +140,9 @@ impl TerminalPipeline {
 
     @io
     pub fn feed(mut self, data: []u8, now_ms: u64) -> Result[void, String] {
+        let _ = self.session.refresh_transport_echo()
         self.session.feed(data, now_ms) catch { return Err("VT feed failed") }
+        let _ = self.session.refresh_transport_echo()
         self.recorder.set_sensitive_echo_hidden(!self.session.echo_enabled())
         let _ = self.recorder.append_event_bytes(
             now_ms, RecordedEventKind.PtyOutputBytes, data,
@@ -192,17 +196,33 @@ impl TerminalPipeline {
     @io
     pub fn complete_remote_ssh(
         mut self,
-        broker_token: u64,
-        host_key_verified: bool,
-        has_shell_markers: bool,
+        _broker_token: u64,
+        _host_key_verified: bool,
+        _has_shell_markers: bool,
     ) -> Result[void, String] {
-        self.transport.complete_remote_connect(
-            broker_token, has_shell_markers, host_key_verified,
-        ) catch {
+        self.transport.complete_remote_connect(0, false, false) catch {
             let _ = self.fail_remote_host_key()
-            return Err("StrictHostKey verification failed")
+            return Err("SSH authentication or shell readiness failed")
         }
         let _ = self.workbench.set_active_transport_status("connected", "", 0)
+        return Ok(void)
+    }
+
+    // Called by the PTY/broker bridge after it has observed each handshake
+    // phase. Completion remains impossible through UI-supplied booleans.
+    pub fn observe_remote_ssh_handshake(
+        mut self,
+        broker_token: u64,
+        host_key_verified: bool,
+        authenticated: bool,
+        shell_ready: bool,
+    ) -> Result[void, String] {
+        self.transport.observe_remote_handshake(
+            broker_token, host_key_verified, authenticated, shell_ready,
+        ) catch {
+            let _ = self.fail_remote_host_key()
+            return Err("SSH handshake verification failed")
+        }
         return Ok(void)
     }
 
@@ -255,7 +275,9 @@ impl TerminalPipeline {
         } else {
             screen.top + builtin.bitcast[u64](first_row)
         }
-        let task = IncrementalSearchTask.start(generation, screen.top + screen.rows.len() as u64)
+        let mut task = IncrementalSearchTask.start(generation, screen.top + screen.rows.len() as u64)
+        task.search_handle = self.session.search_handle_id()
+        let _ = task.tick(512, matches)
         self.search_task = Some(task)
         if !self.workbench.set_search_result(query, matches as i64, first_abs) {
             return Err("search state update failed")
@@ -263,6 +285,40 @@ impl TerminalPipeline {
         let _ = self.workbench.app.set_pane_scroll_offset(
             self.workbench.app.active_pane_id, builtin.truncate[u32](first_abs),
         )
+        return Ok(matches)
+    }
+
+    // One cooperative tick per frame. The task and the session handle share
+    // the same generation, so stale work cannot publish a newer query.
+    pub fn advance_search(mut self) -> Result[u64, String] {
+        let mut task = self.search_task ?? { return Ok(0) }
+        if task.status != SearchTaskStatus.Running {
+            return Ok(task.match_count)
+        }
+        if task.query_generation != self.workbench.app.search.search_generation ||
+            task.search_handle != self.session.search_handle_id() {
+            task.cancel()
+            self.search_task = Some(task)
+            return Err("stale scrollback search generation")
+        }
+        let previous = task.match_count
+        let (status, matches, first_row) = self.session.tick_scrollback_search(512)
+        if status == SEARCH_CANCELED {
+            task.cancel()
+            self.search_task = Some(task)
+            return Err("scrollback search canceled")
+        }
+        let delta = if matches >= previous { matches - previous } else { 0 }
+        let _ = task.tick(512, delta)
+        self.search_task = Some(task)
+        let screen = self.session.visible_screen() ?? { return Err("synchronized output pending") }
+        let first_abs: u64 = if first_row < 0 {
+            let distance = builtin.bitcast[u64](-first_row)
+            if distance > screen.top { builtin.to[u64](0) } else { screen.top - distance }
+        } else {
+            screen.top + builtin.bitcast[u64](first_row)
+        }
+        let _ = self.workbench.set_search_progress(matches as i64, first_abs)
         return Ok(matches)
     }
 
@@ -293,6 +349,13 @@ impl TerminalPipeline {
 
     @io
     pub fn render_frame(mut self, now_ns: u64, elapsed_ns: u64, p99_us: u64) -> Result[PipelineFrame, String] {
+        if self.workbench.search_query_dirty {
+            let query = self.workbench.app.search.query
+            self.workbench.search_query_dirty = false
+            let _ = self.update_search(query)?
+        } else {
+            let _ = self.advance_search()?
+        }
         let mut screen = self.session.visible_screen() ?? { return Err("synchronized output pending") }
         let metrics = self.session.snapshot()
         let height = builtin.truncate[u32](screen.rows.len())
@@ -373,13 +436,19 @@ fn project_row(mut row: VisibleRow, y: u32, top: u64, output_block: Option[Comma
         let mut offset: i64 = 0
         while offset + query_len as i64 <= text.as_bytes().len() as i64 {
             if search_matches_at_bytes(text.as_bytes(), search_query, offset, search_case_sensitive) {
-                let mut j: i64 = 0
                 let mut ds = decor.as_mut_slice()
                 let mut cells = row.cells.as_mut_slice()
-                while j < query_len as i64 && offset + j < ds.len() {
-                    ds[(offset + j) as usize].search_match = true
-                    cells[(offset + j) as usize].bg_rgb = 0xffd166
-                    j += 1
+                let start_cell = utf8_byte_offset_to_cell(cells, offset)
+                let end_cell = utf8_byte_offset_to_cell(cells, offset + query_len as i64)
+                let mut cell_i = start_cell
+                while cell_i < end_cell && cell_i < ds.len() {
+                    ds[cell_i as usize].search_match = true
+                    cells[cell_i as usize].bg_rgb = 0xffd166
+                    if cell_i + 1 < cells.len() && (cells[(cell_i + 1) as usize].attrs & 32) != 0 {
+                        ds[(cell_i + 1) as usize].search_match = true
+                        cells[(cell_i + 1) as usize].bg_rgb = 0xffd166
+                    }
+                    cell_i += 1
                 }
                 offset += query_len as i64
             } else {
