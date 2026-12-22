@@ -248,6 +248,11 @@ void kova_vt_session_snapshot_state(void) {}
 void kova_vt_snapshot_serialize(void) {}
 ]=])
 add_library(kova_terminal_ssh_e01_stubs STATIC "${KOVA_TERMINAL_SSH_E01_STUB_C}")
+set(KOVA_TERMINAL_MUX_TEST_STUB_C "${CMAKE_CURRENT_BINARY_DIR}/terminal_mux_test_stubs.c")
+file(WRITE "${KOVA_TERMINAL_MUX_TEST_STUB_C}" [=[
+void kova_pal_pty_destroy(void* pty) { (void)pty; }
+]=])
+add_library(kova_terminal_mux_test_stubs STATIC "${KOVA_TERMINAL_MUX_TEST_STUB_C}")
 terminal_kova_command(kova_terminal_cli kova-terminal cmd/kova_terminal/main.kova
     "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>"
     ${KOVA_TERMINAL_ECHO_PAL_PLATFORM_LINK_ARGS})
@@ -298,10 +303,12 @@ add_custom_command(
         "${KOVA_TERMINAL_KOVA_BIN}" build
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_mux/main.kova"
         --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
+        "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
         -o "${KOVA_TERMINAL_MUX_OBJ}"
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/cmd/kova_terminal_mux/main.kova"
         ${KOVA_TERMINAL_PURE_SOURCES}
+        kova_terminal_pal
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     VERBATIM
 )
@@ -334,10 +341,16 @@ if(BUILD_TESTING)
         dev_isolation core_vt core_obs mux_ssh_lens
         surface_ui app_workbench dev_hotreload e2e_pipeline
     )
+        set(KOVA_TERMINAL_V2_TEST_LINK_ARGS)
+        if(suite STREQUAL "mux_ssh_lens")
+            set(KOVA_TERMINAL_V2_TEST_LINK_ARGS
+                "--link-lib=$<TARGET_FILE:kova_terminal_mux_test_stubs>")
+        endif()
         add_test(
             NAME kova_terminal_v2_${suite}
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
             COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test --sanitize=mem
+                ${KOVA_TERMINAL_V2_TEST_LINK_ARGS}
                 "tests/test_terminal_v2_${suite}.kova"
         )
         set_tests_properties(kova_terminal_v2_${suite} PROPERTIES TIMEOUT 300 LABELS "v2")
