@@ -75,27 +75,34 @@ impl Drop for TerminalPipeline {
 }
 
 impl TerminalPipeline {
-    // The PTY transfers only after all fallible UI setup has succeeded.
+    // Takes ownership of a non-zero PTY immediately and destroys it on any
+    // initialization failure so callers cannot leak the handle or child process.
     @io
     pub fn create(
         env: TerminalRunEnv, contract: ArtifactContract, config: TerminalSurfaceConfig,
         theme: ThemeMode, density: DensityMode, locale: String, style: ShortcutPlatformStyle,
         pty: usize,
     ) -> Result[TerminalPipeline, String] {
-        let mut wb = TerminalWorkbench.create(theme, density, locale, style)?
+        let mut wb = TerminalWorkbench.create(theme, density, locale, style) catch err {
+            if pty != 0 { unsafe { kova_pal_pty_destroy(pty) } }
+            return Err(err)
+        }
         let mut scene = SceneGraph.new()
         let _ = wb.mount_to_scene(mut scene) catch err {
             wb.destroy()
+            if pty != 0 { unsafe { kova_pal_pty_destroy(pty) } }
             return Err(err)
         }
         let mut surface = TerminalCanvasSurface.new(config) catch {
             wb.destroy()
+            if pty != 0 { unsafe { kova_pal_pty_destroy(pty) } }
             return Err("surface allocation failed")
         }
         let grid = surface.grid_geometry()
         if grid.cols > 1024 || grid.rows > 512 {
             surface.destroy()
             wb.destroy()
+            if pty != 0 { unsafe { kova_pal_pty_destroy(pty) } }
             return Err("surface exceeds VT limits")
         }
         let mut session = TerminalSessionV2.create(
@@ -103,6 +110,7 @@ impl TerminalPipeline {
         ) catch {
             surface.destroy()
             wb.destroy()
+            if pty != 0 { unsafe { kova_pal_pty_destroy(pty) } }
             return Err("VT allocation failed")
         }
         session.set_shell_integration(true)
@@ -111,6 +119,9 @@ impl TerminalPipeline {
         let mut transport = new_pty_transport_session(TransportBackendKind.LocalPosixOrConPty) catch {
             surface.destroy()
             wb.destroy()
+            let _ = move client
+            let _ = move session
+            let _ = move daemon
             return Err("transport allocation failed")
         }
         transport.begin_connect()
@@ -414,6 +425,8 @@ impl TerminalPipeline {
     ) -> Result[bool, String] {
         if width_px <= 0.0 || height_px <= 0.0 { return Ok(false) }
         let scale = if dpi_scale > 0.0 { dpi_scale } else { 1.0 }
+        let prev_bounds = self.surface.bounds()
+        let prev_dpi = self.surface.metrics().dpi_scale
         let logical_w = width_px / scale
         let logical_h = height_px / scale
         let decision = self.surface.propose_resize(
@@ -428,9 +441,16 @@ impl TerminalPipeline {
             let cols = builtin.truncate[u16](committed.geometry.cols)
             let rows = builtin.truncate[u16](committed.geometry.rows)
             if !self.session.resize(cols, rows) {
-                return Err("VT resize failed")
+                let _ = self.surface.propose_resize(prev_bounds, prev_dpi, now_ms + 64)
+                let _ = self.surface.flush_pending_resize(now_ms + 96)
+                return Err("VT/PTY resize failed")
             }
-            let _ = self.transport.send_resize(cols, rows)
+            if self.transport.state == TransportConnectionState.Connected ||
+                self.transport.state == TransportConnectionState.Backpressured {
+                let _ = self.transport.send_resize(cols, rows) catch {
+                    return Err("transport resize failed")
+                }
+            }
             return Ok(true)
         }
         return Ok(false)

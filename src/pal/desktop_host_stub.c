@@ -345,8 +345,8 @@ bool kova_desktop_canvas_save_png(const kova_desktop_canvas_t* c, const uint8_t*
 
     free(zbuf);
     free(raw);
-    fclose(fp);
-    return ok;
+    bool closed = (fclose(fp) == 0);
+    return ok && closed;
 }
 
 bool kova_desktop_window_supported(void) { return false; }
@@ -401,8 +401,13 @@ void* kova_desktop_spawn_shell_pty(const uint8_t* shell_utf8, size_t shell_len,
         if (!shell) return NULL;
         memcpy(shell, shell_utf8, shell_len);
     } else {
+#if defined(_WIN32)
+        const char* env_shell = getenv("COMSPEC");
+        const char* fallback = (env_shell && env_shell[0] != '\0') ? env_shell : "cmd.exe";
+#else
         const char* env_shell = getenv("SHELL");
         const char* fallback = (env_shell && env_shell[0] != '\0') ? env_shell : "/bin/sh";
+#endif
         size_t flen = strlen(fallback);
         shell = (char*)calloc(1, flen + 1);
         if (!shell) return NULL;
@@ -416,7 +421,11 @@ void* kova_desktop_spawn_shell_pty(const uint8_t* shell_utf8, size_t shell_len,
         cmd = (char*)calloc(1, cmd_len + 1);
         if (!cmd) { free(shell); return NULL; }
         memcpy(cmd, cmd_utf8, cmd_len);
+#if defined(_WIN32)
+        argv[1] = "/C";
+#else
         argv[1] = "-c";
+#endif
         argv[2] = cmd;
         argv[3] = NULL;
     } else {

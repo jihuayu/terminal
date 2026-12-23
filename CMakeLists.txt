@@ -78,15 +78,10 @@ else()
     set(KOVA_TERMINAL_OBS_FLAG --obs=off)
 endif()
 
-if(APPLE)
-    set(KOVA_TERMINAL_DESKTOP_DEFAULT ON)
-else()
-    set(KOVA_TERMINAL_DESKTOP_DEFAULT OFF)
-endif()
 option(
     KOVA_TERMINAL_ENABLE_DESKTOP_HOST
-    "Build the native macOS desktop host (Cocoa NSWindow + CoreGraphics/CoreText surface)"
-    ${KOVA_TERMINAL_DESKTOP_DEFAULT}
+    "Build the kova-terminal-desktop host executable (native Cocoa NSWindow on macOS, headless pixel runner on POSIX)"
+    ON
 )
 
 # Only the mux embeds a Kova object in a native executable. Resolve the
@@ -319,18 +314,20 @@ target_include_directories(kova_terminal_desktop_pal PUBLIC
 )
 set_target_properties(kova_terminal_desktop_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-terminal_kova_command(kova_terminal_desktop kova-terminal-desktop cmd/kova_terminal/desktop_main.kova
-    ${KOVA_TERMINAL_DESKTOP_LINK_ARGS})
-add_dependencies(kova_terminal_desktop kova_terminal_desktop_pal kova_terminal_pal)
+if(KOVA_TERMINAL_ENABLE_DESKTOP_HOST)
+    terminal_kova_command(kova_terminal_desktop kova-terminal-desktop cmd/kova_terminal/desktop_main.kova
+        ${KOVA_TERMINAL_DESKTOP_LINK_ARGS})
+    add_dependencies(kova_terminal_desktop kova_terminal_desktop_pal kova_terminal_pal)
 
-if(KOVA_TERMINAL_ENABLE_DESKTOP_HOST AND APPLE)
-    add_library(kova_terminal_desktop_link INTERFACE)
-    target_link_libraries(kova_terminal_desktop_link INTERFACE
-        kova_terminal
-        kova_terminal_desktop_pal
-        kova_terminal_pal
-    )
-    add_dependencies(kova_terminal_desktop kova_terminal_desktop_link)
+    if(APPLE)
+        add_library(kova_terminal_desktop_link INTERFACE)
+        target_link_libraries(kova_terminal_desktop_link INTERFACE
+            kova_terminal
+            kova_terminal_desktop_pal
+            kova_terminal_pal
+        )
+        add_dependencies(kova_terminal_desktop kova_terminal_desktop_link)
+    endif()
 endif()
 
 # 3b. Standalone OpenSSH SSH_ASKPASS IPC helper binary (TERMINA-18).
@@ -424,16 +421,29 @@ if(BUILD_TESTING)
 
     add_test(NAME kova_terminal_cli_smoke COMMAND "${kova_terminal_cli_BIN}" --version)
     add_test(NAME kova_terminal_cli_headless_smoke COMMAND "${kova_terminal_cli_BIN}" --smoke)
-    add_test(NAME kova_terminal_desktop_version COMMAND "${kova_terminal_desktop_BIN}" --version)
-    add_test(NAME kova_terminal_desktop_smoke COMMAND "${kova_terminal_desktop_BIN}" --smoke)
-    add_test(
-        NAME kova_terminal_desktop_headless_png
-        COMMAND "${kova_terminal_desktop_BIN}" --headless
-            --cmd "printf '\\033[38;2;30;190;150mKova Terminal v2 Desktop\\033[0m\\r\\n'"
-            --width 652 --height 420
-            --screenshot "${CMAKE_CURRENT_BINARY_DIR}/desktop-headless-smoke.png"
-            --auto-exit-ms 1000
-    )
+    if(KOVA_TERMINAL_ENABLE_DESKTOP_HOST)
+        add_test(NAME kova_terminal_desktop_version COMMAND "${kova_terminal_desktop_BIN}" --version)
+        add_test(NAME kova_terminal_desktop_smoke COMMAND "${kova_terminal_desktop_BIN}" --smoke)
+        if(WIN32)
+            add_test(
+                NAME kova_terminal_desktop_headless_png
+                COMMAND "${kova_terminal_desktop_BIN}" --headless
+                    --cmd "echo Kova Terminal v2 Desktop"
+                    --width 652 --height 420
+                    --screenshot "${CMAKE_CURRENT_BINARY_DIR}/desktop-headless-smoke.png"
+                    --auto-exit-ms 1000
+            )
+        else()
+            add_test(
+                NAME kova_terminal_desktop_headless_png
+                COMMAND "${kova_terminal_desktop_BIN}" --headless
+                    --cmd "printf '\\033[38;2;30;190;150mKova Terminal v2 Desktop\\033[0m\\r\\n'"
+                    --width 652 --height 420
+                    --screenshot "${CMAKE_CURRENT_BINARY_DIR}/desktop-headless-smoke.png"
+                    --auto-exit-ms 1000
+            )
+        endif()
+    endif()
     add_executable(kova_terminal_desktop_pal_test tests/cli/test_desktop_host_pal.c)
     target_link_libraries(kova_terminal_desktop_pal_test PRIVATE kova_terminal_desktop_pal kova_terminal_pal)
     add_test(NAME kova_terminal_desktop_pal_unit COMMAND $<TARGET_FILE:kova_terminal_desktop_pal_test>)
