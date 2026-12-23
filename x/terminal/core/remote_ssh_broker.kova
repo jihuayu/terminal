@@ -72,15 +72,14 @@ pub enum SshAuthPromptKind {
     Otp2faChallenge,
 }
 
-// Private broker capability bound to one verified PTY. `nonce` is derived from
-// the PTY handle pointer in `begin_remote_pty` (`builtin.bitcast[usize](nonce)`);
-// its source is `spawn_ssh_pty`'s `builtin.bitcast[u64](pty)`, so it has no
-// independent allocation. Its validation duplicates `bound_pty`, since both
-// values come from the same PTY. This capability owns no releasable resource
-// and therefore has no Drop; adding one would free a PTY.
+// Private broker capability bound to one verified PTY. `nonce` is minted
+// independently from the broker identity's monotonic sequence slot (`slot[2]`)
+// and guaranteed distinct from both `0` and `bound_pty`, so its validation is
+// independent of the PTY pointer address. This capability owns no releasable
+// resource and therefore has no Drop; adding one would free a PTY.
 struct RemotePtyCapability {
     bound_pty: usize = 0,
-    nonce: usize = 0,
+    nonce: u64 = 0,
     consumed: bool = false,
 }
 
@@ -105,6 +104,22 @@ fn retain_broker_identity(broker_id: u64) {
     let identity = builtin.bitcast[i64](broker_id)
     let refs = unsafe { ptr_load[u64](identity, 0) }
     unsafe { ptr_store[u64](identity, 0, refs + 1) }
+}
+
+fn next_broker_nonce(broker_id: u64, bound_pty: usize) -> u64 {
+    if broker_id == 0 { return 0 }
+    let identity = builtin.bitcast[i64](broker_id)
+    let seq = unsafe { ptr_load[u64](identity, 2) } + 1
+    unsafe { ptr_store[u64](identity, 2, seq) }
+    let mut x = (broker_id ^ seq.wrapping_mul(0x517cc1b727220a95)).wrapping_mul(0x2545f4914f6cdd1d)
+    x = (x ^ (x >> 30)).wrapping_mul(1099511628211)
+    x = x ^ (x >> 27)
+    let pty_u64 = builtin.bitcast[u64](bound_pty)
+    if x == 0 || x == pty_u64 {
+        x = (x ^ 0x517cc1b727220a95) | 1
+        if x == pty_u64 { x = x ^ 2 }
+    }
+    return x
 }
 
 @io
@@ -396,11 +411,16 @@ pub fn spawn_ssh_pty(
     }
     unsafe { kova_pty_pal_free(argv) }
     if pty == 0 { return Err(TransportError.AuthenticationRejected) }
+    let nonce = next_broker_nonce(issuer.broker_id, pty)
+    if nonce == 0 {
+        unsafe { kova_pal_pty_destroy(pty) }
+        return Err(TransportError.AuthenticationRejected)
+    }
     retain_broker_identity(issuer.broker_id)
     return Ok(BrokerPtyHandle {
         pty: pty,
         broker_id: issuer.broker_id,
-        nonce: builtin.bitcast[u64](pty),
+        nonce: nonce,
     })
 }
 
@@ -860,8 +880,10 @@ pub fn new_pty_transport_session(kind: TransportBackendKind) -> Result[PtyTransp
     // The identity block is shared by the session, issuers, and handles. Slot
     // [0] is the refcount read and written by retain_broker_identity and
     // release_broker_identity. Slot [1] is the PTY destroy counter incremented
-    // by BrokerPtyHandle::drop and read by broker_pty_destroy_count. Because
-    // the same block stores the destroy counter, the final destroy count stays
+    // by BrokerPtyHandle::drop and read by broker_pty_destroy_count. Slot [2]
+    // is the monotonic per-broker nonce sequence used by next_broker_nonce to
+    // mint capability nonces independent of PTY pointer addresses. Because the
+    // same block stores the destroy counter, the final destroy count stays
     // readable after a handle has dropped.
     //
     // Only the last release_broker_identity that brings the refcount to zero
@@ -870,7 +892,7 @@ pub fn new_pty_transport_session(kind: TransportBackendKind) -> Result[PtyTransp
     // retains one for its handle. This prevents both premature and duplicate
     // frees.
     //
-    // Each PtyTransportSession allocates exactly one 16-byte block. It is
+    // Each PtyTransportSession allocates exactly one 24-byte block. It is
     // reclaimed after the session and all of its issuers and handles drop, so
     // the upper bound is the number of simultaneously live sessions (and
     // their handles), not the number of panes created over the process life.
@@ -880,7 +902,7 @@ pub fn new_pty_transport_session(kind: TransportBackendKind) -> Result[PtyTransp
     // std/mem/audit only counts Kova allocator allocations and frees. Thus
     // --sanitize=mem cannot see a leak here; correctness comes from this
     // refcount contract and broker_identity_refcount() assertions.
-    let broker_id = unsafe { kova_pty_pal_calloc(2, 8) }
+    let broker_id = unsafe { kova_pty_pal_calloc(3, 8) }
     if broker_id == 0 { return Err(TransportError.AuthenticationRejected) }
     unsafe { ptr_store[u64](builtin.bitcast[i64](broker_id), 0, 1) }
     return Ok(PtyTransportSession {
@@ -904,6 +926,14 @@ impl PtyTransportSession {
     pub fn broker_pty_destroy_count(self) -> u64 {
         if self.broker_id == 0 { return 0 }
         return unsafe { ptr_load[u64](builtin.bitcast[i64](self.broker_id), 1) }
+    }
+
+    pub fn pending_capability_nonce(self) -> u64 {
+        return self.pending_remote_capability.nonce
+    }
+
+    pub fn live_capability_nonce(self) -> u64 {
+        return self.live_broker_capability.nonce
     }
 
     pub fn remote_pty_state_digest(self) -> u64 {
@@ -939,10 +969,10 @@ impl PtyTransportSession {
         digest = (digest ^ if self.remote_authenticated { 1 } else { 0 }).wrapping_mul(1099511628211)
         digest = (digest ^ if self.remote_shell_ready { 1 } else { 0 }).wrapping_mul(1099511628211)
         digest = (digest ^ builtin.bitcast[u64](self.pending_remote_capability.bound_pty)).wrapping_mul(1099511628211)
-        digest = (digest ^ builtin.bitcast[u64](self.pending_remote_capability.nonce)).wrapping_mul(1099511628211)
+        digest = (digest ^ self.pending_remote_capability.nonce).wrapping_mul(1099511628211)
         digest = (digest ^ if self.pending_remote_capability.consumed { 1 } else { 0 }).wrapping_mul(1099511628211)
         digest = (digest ^ builtin.bitcast[u64](self.live_broker_capability.bound_pty)).wrapping_mul(1099511628211)
-        digest = (digest ^ builtin.bitcast[u64](self.live_broker_capability.nonce)).wrapping_mul(1099511628211)
+        digest = (digest ^ self.live_broker_capability.nonce).wrapping_mul(1099511628211)
         digest = (digest ^ if self.live_broker_capability.consumed { 1 } else { 0 }).wrapping_mul(1099511628211)
         digest = (digest ^ builtin.bitcast[u64](self.observation_ptr)).wrapping_mul(1099511628211)
         digest = (digest ^ builtin.bitcast[u64](self.observation_len)).wrapping_mul(1099511628211)
@@ -975,11 +1005,16 @@ impl PtyTransportSession {
     pub fn begin_remote_pty(mut self, mut handle: BrokerPtyHandle) -> Result[usize, TransportError] {
         if self.pty_handle != 0 || handle.pty == 0 || handle.broker_id == 0 ||
             handle.broker_id != self.broker_id ||
+            handle.nonce == 0 || handle.nonce == builtin.bitcast[u64](handle.pty) ||
             !unsafe { kova_pty_pal_query_tty_flags(handle.pty, 0) } {
             handle.drop()
             return Err(TransportError.AuthenticationRejected)
         }
-        let observation_ptr = unsafe { kova_pty_pal_calloc(1, REMOTE_OBSERVATION_BYTES) }
+        let observation_ptr = if self.observation_ptr != 0 {
+            self.observation_ptr
+        } else {
+            unsafe { kova_pty_pal_calloc(1, REMOTE_OBSERVATION_BYTES) }
+        }
         if observation_ptr == 0 {
             handle.drop()
             return Err(TransportError.AuthenticationRejected)
@@ -992,7 +1027,7 @@ impl PtyTransportSession {
         self.remote_authenticated = false
         self.remote_shell_ready = false
         self.pending_remote_capability = RemotePtyCapability {
-            bound_pty: pty, nonce: builtin.bitcast[usize](nonce), consumed: false,
+            bound_pty: pty, nonce: nonce, consumed: false,
         }
         self.live_broker_capability = RemotePtyCapability {}
         self.observation_ptr = observation_ptr
@@ -1048,18 +1083,30 @@ impl PtyTransportSession {
         if self.kind != TransportBackendKind.RemoteSessionBroker ||
             self.state != TransportConnectionState.Connecting ||
             self.pty_handle == 0 || self.pending_remote_capability.bound_pty != self.pty_handle ||
-            self.pending_remote_capability.nonce == 0 || self.pending_remote_capability.consumed ||
+            self.pending_remote_capability.nonce == 0 ||
+            self.pending_remote_capability.nonce == builtin.bitcast[u64](self.pty_handle) ||
+            self.pending_remote_capability.consumed ||
             !unsafe { kova_pty_pal_query_tty_flags(self.pty_handle, 0) } {
             self.state = TransportConnectionState.AuthFailed
+            self.pty_handle = 0
+            self.host_key_verified = false
+            self.remote_authenticated = false
+            self.remote_shell_ready = false
             self.pending_remote_capability = RemotePtyCapability {}
             self.live_broker_capability = RemotePtyCapability {}
+            self.observation_len = 0
             self.last_error = "SSH broker attestation failed"
             return Err(TransportError.AuthenticationRejected)
         }
         let bound_pty = self.pty_handle
+        let pending_nonce = self.pending_remote_capability.nonce
+        let mut live_nonce = next_broker_nonce(self.broker_id, bound_pty)
+        if live_nonce == pending_nonce {
+            live_nonce = next_broker_nonce(self.broker_id, bound_pty)
+        }
         self.pending_remote_capability = RemotePtyCapability {}
         self.live_broker_capability = RemotePtyCapability {
-            bound_pty: bound_pty, nonce: bound_pty, consumed: false,
+            bound_pty: bound_pty, nonce: live_nonce, consumed: false,
         }
         self.host_key_verified = true
         self.remote_authenticated = true
@@ -1150,30 +1197,51 @@ impl PtyTransportSession {
 
     pub fn fail_auth(mut self) -> TransportError {
         self.state = TransportConnectionState.AuthFailed
+        self.pty_handle = 0
+        self.host_key_verified = false
+        self.remote_authenticated = false
+        self.remote_shell_ready = false
         self.pending_remote_capability = RemotePtyCapability {}
         self.live_broker_capability = RemotePtyCapability {}
+        self.observation_len = 0
         return TransportError.AuthenticationRejected
     }
 
     pub fn fail_host_key(mut self) -> TransportError {
         self.state = TransportConnectionState.HostKeyFailed
+        self.pty_handle = 0
+        self.host_key_verified = false
+        self.remote_authenticated = false
+        self.remote_shell_ready = false
         self.pending_remote_capability = RemotePtyCapability {}
         self.live_broker_capability = RemotePtyCapability {}
+        self.observation_len = 0
         return TransportError.HostKeyVerificationFailed
     }
 
     pub fn on_remote_eof(mut self, broker_keeps_process_alive: bool) {
         self.state = TransportConnectionState.RemoteEofDisconnected
         if !broker_keeps_process_alive {
+            self.pty_handle = 0
+            self.host_key_verified = false
+            self.remote_authenticated = false
+            self.remote_shell_ready = false
+            self.pending_remote_capability = RemotePtyCapability {}
             self.live_broker_capability = RemotePtyCapability {}
+            self.observation_len = 0
         }
     }
 
     pub fn cancel_connection(mut self) {
         self.state = TransportConnectionState.Canceled
         self.tx_pending_bytes = 0
+        self.pty_handle = 0
+        self.host_key_verified = false
+        self.remote_authenticated = false
+        self.remote_shell_ready = false
         self.pending_remote_capability = RemotePtyCapability {}
         self.live_broker_capability = RemotePtyCapability {}
+        self.observation_len = 0
     }
 
     pub fn send_resize(mut self, new_cols: u16, new_rows: u16) -> Result[u64, TransportError] {
@@ -1226,6 +1294,7 @@ impl PtyTransportSession {
                 self.state == TransportConnectionState.Connecting ||
                 self.live_broker_capability.bound_pty == 0 ||
                 self.live_broker_capability.nonce == 0 ||
+                self.live_broker_capability.nonce == builtin.bitcast[u64](self.pty_handle) ||
                 self.live_broker_capability.consumed ||
                 self.live_broker_capability.bound_pty != self.pty_handle ||
                 self.pty_handle == 0 ||
