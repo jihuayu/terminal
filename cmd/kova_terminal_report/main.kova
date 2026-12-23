@@ -1,15 +1,21 @@
-//! Headless v2 display-list previews and replayable VT input.
+//! Visual preview report generator: renders v2 DisplayList checkpoints + live POSIX PTY
+//! into genuine pixel-rendered PNG screenshots (CoreGraphics/CoreText on macOS, software RGBA8
+//! on Linux/Win), SVG vector previews, VT replay JSONL, report.md, and self-contained report.html.
 package cmd.kova_terminal_report
 
-import cmd.kova_terminal.standalone.{kova_pty_pal_calloc}
-import x.terminal.app.bootstrap.{bootstrap}
+import std.bytes.bytesize.{ByteSize}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.fs.{OsFs, path_dirname, path_basename, path_join}
 import std.os.{args}
 import std.text.{byte_at, byte_len}
 import x.pal.sys.{sb_byte, sb_finish, sb_new, sb_str, ptr_to_string_len}
+import x.terminal.app.bootstrap.{bootstrap}
+import x.terminal.app.desktop_host.{
+    DesktopHostConfig, kova_desktop_canvas_create, kova_desktop_canvas_destroy,
+    kova_desktop_window_supported, rasterize_display_list, run_desktop_host, save_canvas_png,
+}
 import x.terminal.app.dev_env.{TerminalV2LaunchOptions}
-import x.terminal.testing.visual_report.{VtReplayJsonlBuilder, format_hex_u64}
+import x.terminal.testing.visual_report.{VtReplayJsonlBuilder, base64_encode_bytes, format_hex_u64}
 import x.ui.scene.display_list.{DisplayList}
 
 fn px(n: f32) -> String { return fmt_i64(builtin.lossy_to[i64](n + 0.5)) }
@@ -34,6 +40,7 @@ fn escape(text: String) -> String {
         if b == 38 { sb_str(buf, "&amp;") }
         else if b == 60 { sb_str(buf, "&lt;") }
         else if b == 62 { sb_str(buf, "&gt;") }
+        else if b == 34 { sb_str(buf, "&quot;") }
         else { sb_byte(buf, builtin.truncate[u8](b)) }
         i += 1
     }
@@ -41,9 +48,11 @@ fn escape(text: String) -> String {
 }
 
 fn preview(list: DisplayList, width: f32, height: f32) -> String {
+    let w = px(width)
+    let h = px(height)
     let buf = sb_new()
-    sb_str(buf, "<svg xmlns='http://www.w3.org/2000/svg' width='" + px(width) +
-        "' height='" + px(height) + "' font-family='monospace' xml:space='preserve'>\n")
+    sb_str(buf, "<svg xmlns='http://www.w3.org/2000/svg' width='" + w + "' height='" + h +
+        "' viewBox='0 0 " + w + " " + h + "' font-family='monospace' xml:space='preserve'>\n")
     let mut i: i64 = 0
     while i < list.op_count() {
         let op = list.get_op(i) ?? { break }
@@ -64,22 +73,157 @@ fn preview(list: DisplayList, width: f32, height: f32) -> String {
 }
 
 @io
-fn checkpoint(fs: OsFs, name: String, text: String) -> Result[String, String] {
+fn read_png_base64(fs: OsFs, filename: String) -> String {
+    let raw = fs.read_bytes(filename, ByteSize.b(16777216)) catch { return "" }
+    let slice = raw.as_slice()
+    if slice.len() == 0 { return "" }
+    let mut b64 = base64_encode_bytes(builtin.addr(slice.as_ptr()), builtin.lossy_to[usize](slice.len()))
+    defer b64.destroy()
+    return ptr_to_string_len(b64.ptr, b64.len)
+}
+
+struct CheckpointResult {
+    md: String,
+    html_card: String,
+}
+
+@io
+fn checkpoint(
+    fs: OsFs, dir: String, name: String, title: String, desc: String, text: String,
+) -> Result[CheckpointResult, String] {
     let mut app = bootstrap(TerminalV2LaunchOptions {})?
     app.feed(text.as_bytes(), 1)?
     let frame = app.render_frame(1000000, 0, 0)?
     let bounds = app.surface.bounds()
     let out = frame.render
     if out.frame_checksum == 0 || frame.ax.row_node_count == 0 { return Err("empty terminal frame") }
+
     let svg = preview(out.display_list, bounds.w, bounds.h)
-    fs.write_all(name + ".svg", svg) catch { return Err("cannot write preview") }
+    fs.write_all(name + ".svg", svg) catch { return Err("cannot write preview svg") }
+
+    // Rasterize real pixels via native CoreGraphics/CoreText (macOS) or software RGBA8 (Linux/Win).
+    let scale: f32 = if unsafe { kova_desktop_window_supported() } { 2.0 } else { 1.0 }
+    let px_w = builtin.lossy_to[u32](bounds.w * scale + 0.5)
+    let px_h = builtin.lossy_to[u32](bounds.h * scale + 0.5)
+    let canvas = unsafe { kova_desktop_canvas_create(px_w, px_h, scale) }
+    if canvas == 0 { return Err("cannot allocate desktop raster canvas") }
+    let _ = rasterize_display_list(canvas, out.display_list, 0x0d1117ff)
+    let png_path = path_join(dir, name + ".png")
+    let saved = save_canvas_png(canvas, png_path)
+    unsafe { kova_desktop_canvas_destroy(canvas) }
+    if !saved { return Err("cannot write rendered PNG screenshot") }
+
     let mut replay = VtReplayJsonlBuilder.new(name, out.cols, out.rows)
     defer replay.destroy()
     replay.record_vt_lit(1, text)
-    fs.write_all(name + ".jsonl", ptr_to_string_len(replay.buf.ptr, replay.buf.len)) catch { return Err("cannot write replay") }
-    return Ok("## " + name + "\n\n![" + name + "](" + name + ".svg)\n\n[VT replay](" + name +
-        ".jsonl) · Frame checksum " + format_hex_u64(out.frame_checksum) +
-        " · AX rows " + fmt_u64(frame.ax.row_node_count as u64) + "\n\n")
+    let jsonl = ptr_to_string_len(replay.buf.ptr, replay.buf.len)
+    fs.write_all(name + ".jsonl", jsonl) catch { return Err("cannot write replay") }
+
+    let png_b64 = read_png_base64(fs, name + ".png")
+    let ck_hex = format_hex_u64(out.frame_checksum)
+    let ax_rows = fmt_u64(frame.ax.row_node_count as u64)
+
+    let md = "## " + name + "\n\n![" + name + "](" + name + ".png)\n\n" +
+        "[SVG](" + name + ".svg) · [VT replay](" + name + ".jsonl) · Frame checksum " +
+        ck_hex + " · AX rows " + ax_rows + "\n\n"
+
+    let card = sb_new()
+    sb_str(card, "<article class='card'>\n<header class='card-head'><div><h3>")
+    sb_str(card, escape(title) + " <code>" + escape(name) + "</code></h3><p class='desc'>")
+    sb_str(card, escape(desc) + "</p></div><div class='badges'>")
+    sb_str(card, "<span class='badge ok'>PNG " + fmt_u64(px_w as u64) + "x" + fmt_u64(px_h as u64) + "</span>")
+    sb_str(card, "<span class='badge'>Checksum <code>" + ck_hex + "</code></span>")
+    sb_str(card, "<span class='badge'>AX Rows <code>" + ax_rows + "</code></span>")
+    sb_str(card, "</div></header>\n<div class='stage'>")
+    sb_str(card, "<div class='view-png'><img alt='" + escape(name) + " screenshot' src='data:image/png;base64,")
+    sb_str(card, png_b64)
+    sb_str(card, "'/></div><div class='view-svg' hidden>")
+    sb_str(card, svg)
+    sb_str(card, "</div></div>\n<details class='replay'><summary>VT Replay JSONL</summary><pre>")
+    sb_str(card, escape(jsonl))
+    sb_str(card, "</pre></details>\n</article>\n")
+
+    return Ok(CheckpointResult { md: md, html_card: sb_finish(card) })
+}
+
+@io
+fn live_pty_checkpoint(fs: OsFs, dir: String) -> Result[CheckpointResult, String] {
+    let png_path = path_join(dir, "live_pty.png")
+    let cmd = "printf '\\033]133;A\\007\\033[1;36mkova-v2@desktop\\033[0m:\\033[1;34m~/terminal\\033[0m$ \\033]133;B\\007uname -sm\\r\\n\\033]133;C\\007'; uname -sm; printf '\\033[38;2;56;211;153m[OK]\\033[0m Live POSIX PTY -> VT -> DisplayList -> Native Pixel Rasterizer\\r\\n\\033[38;2;251;191;36mCJK/Emoji:\\033[0m 终端实时输出 🚀  |  SSH Broker + Search + Recording\\r\\n\\033]133;D;0\\007'"
+    let summary = run_desktop_host(DesktopHostConfig {
+        title: "Kova Terminal v2 Live PTY",
+        cmd: cmd,
+        width_px: 652,
+        height_px: 420,
+        scale: if unsafe { kova_desktop_window_supported() } { 2.0 } else { 1.0 },
+        headless: true,
+        screenshot_path: png_path,
+        auto_exit_ms: 1200,
+    })?
+    if !summary.screenshot_saved {
+        return Err("live PTY screenshot not saved")
+    }
+    let png_b64 = read_png_base64(fs, "live_pty.png")
+    let ck_hex = format_hex_u64(summary.last_checksum)
+    let md = "## live_pty\n\n![live_pty](live_pty.png)\n\n" +
+        "Live POSIX PTY · Frames " + fmt_u64(summary.frames_rendered) +
+        " · Bytes " + fmt_u64(summary.bytes_received) +
+        " · Frame checksum " + ck_hex + "\n\n"
+
+    let card = sb_new()
+    sb_str(card, "<article class='card featured'>\n<header class='card-head'><div><h3>")
+    sb_str(card, "Live POSIX PTY Shell Capture <code>live_pty</code></h3><p class='desc'>")
+    sb_str(card, "Real POSIX PTY child process pumped through TerminalPipeline and rasterized to PNG.")
+    sb_str(card, "</p></div><div class='badges'>")
+    sb_str(card, "<span class='badge ok'>LIVE PTY</span>")
+    sb_str(card, "<span class='badge'>Bytes <code>" + fmt_u64(summary.bytes_received) + "</code></span>")
+    sb_str(card, "<span class='badge'>Frames <code>" + fmt_u64(summary.frames_rendered) + "</code></span>")
+    sb_str(card, "<span class='badge'>Checksum <code>" + ck_hex + "</code></span>")
+    sb_str(card, "</div></header>\n<div class='stage'>")
+    sb_str(card, "<div class='view-png'><img alt='live_pty screenshot' src='data:image/png;base64,")
+    sb_str(card, png_b64)
+    sb_str(card, "'/></div></div>\n</article>\n")
+    return Ok(CheckpointResult { md: md, html_card: sb_finish(card) })
+}
+
+fn build_html_document(cards: String, backend_label: String) -> String {
+    let h = sb_new()
+    sb_str(h, "<!doctype html>\n<html lang='zh-CN' data-theme='dark'>\n<head>\n")
+    sb_str(h, "<meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>\n")
+    sb_str(h, "<title>Kova Terminal v2 — Real Pixel Visual Preview Report</title>\n<style>\n")
+    sb_str(h, ":root,[data-theme='dark']{--bg:#0b0f14;--panel:#111822;--border:#223042;--ink:#e6edf3;--muted:#8b9bb0;--ok:#34d399;--accent:#38bdf8}\n")
+    sb_str(h, "[data-theme='light']{--bg:#f6f8fa;--panel:#ffffff;--border:#d0d7de;--ink:#1f2328;--muted:#57606a;--ok:#047857;--accent:#0969da}\n")
+    sb_str(h, "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI',sans-serif;padding:24px}\n")
+    sb_str(h, ".wrap{max-width:1380px;margin:0 auto}.hero{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:20px 24px;margin-bottom:20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px}\n")
+    sb_str(h, ".hero h1{margin:0 0 6px;font-size:22px}.hero p{margin:0;color:var(--muted);font-size:13.5px}\n")
+    sb_str(h, ".controls{display:flex;gap:8px;flex-wrap:wrap}button{background:var(--bg);color:var(--ink);border:1px solid var(--border);border-radius:8px;padding:6px 12px;font-size:12.5px;cursor:pointer}\n")
+    sb_str(h, "button.active{border-color:var(--accent);color:var(--accent)}code{font-family:ui-monospace,'SF Mono',Menlo,monospace;font-size:0.9em;background:rgba(127,127,127,0.14);padding:1px 6px;border-radius:5px}\n")
+    sb_str(h, ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(560px,1fr));gap:18px}\n")
+    sb_str(h, ".card{background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}\n")
+    sb_str(h, ".card.featured{grid-column:1/-1;border-color:var(--accent)}\n")
+    sb_str(h, ".card-head{padding:14px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}\n")
+    sb_str(h, ".card-head h3{margin:0;font-size:15px}.desc{margin:4px 0 0;font-size:12.5px;color:var(--muted)}\n")
+    sb_str(h, ".badges{display:flex;gap:6px;flex-wrap:wrap}.badge{font-size:11.5px;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:2px 9px}\n")
+    sb_str(h, ".badge.ok{color:var(--ok);border-color:var(--ok)}\n")
+    sb_str(h, ".stage{padding:16px;background:#06080b;display:flex;justify-content:center;align-items:center}\n")
+    sb_str(h, ".stage img,.stage svg{width:100%;max-width:720px;height:auto;border-radius:8px;border:1px solid #1f2b3a;box-shadow:0 10px 30px rgba(0,0,0,0.45)}\n")
+    sb_str(h, ".replay{border-top:1px solid var(--border);padding:10px 16px;font-size:12px;color:var(--muted)}.replay pre{margin:8px 0 0;padding:10px;background:#090d12;color:#c9d1d9;border-radius:8px;overflow-x:auto}\n")
+    sb_str(h, "@media(max-width:640px){.grid{grid-template-columns:1fr}}\n</style>\n</head>\n<body>\n<div class='wrap'>\n")
+    sb_str(h, "<section class='hero'><div><h1>Kova Terminal v2 — Real Pixel Visual Preview Report</h1>")
+    sb_str(h, "<p>Rasterizer: <code>" + escape(backend_label) + "</code> · 7 checkpoints (1 Live POSIX PTY + 6 VT DisplayList scenes) · 100% self-contained single-file HTML.</p></div>")
+    sb_str(h, "<div class='controls'><button id='btn-png' class='active' onclick=\"setMode('png')\">PNG Screenshots</button>")
+    sb_str(h, "<button id='btn-svg' onclick=\"setMode('svg')\">SVG DisplayList</button>")
+    sb_str(h, "<button onclick='toggleTheme()'>Toggle Theme</button></div></section>\n")
+    sb_str(h, "<section class='grid'>\n")
+    sb_str(h, cards)
+    sb_str(h, "</section>\n</div>\n<script>\n")
+    sb_str(h, "function setMode(m){document.querySelectorAll('.view-png').forEach(e=>e.hidden=(m!=='png'));")
+    sb_str(h, "document.querySelectorAll('.view-svg').forEach(e=>e.hidden=(m!=='svg'));")
+    sb_str(h, "document.getElementById('btn-png').classList.toggle('active',m==='png');")
+    sb_str(h, "document.getElementById('btn-svg').classList.toggle('active',m==='svg');}\n")
+    sb_str(h, "function toggleTheme(){const r=document.documentElement;r.dataset.theme=r.dataset.theme==='dark'?'light':'dark';}\n")
+    sb_str(h, "</script>\n</body>\n</html>\n")
+    return sb_finish(h)
 }
 
 @io
@@ -99,15 +243,47 @@ fn report(dir: String) -> Result[void, String] {
         base = if parent == "" { "." } else { parent }
     }
     let fs = OsFs.new(dir) catch { return Err("cannot open report directory") }
-    let buf = sb_new()
-    sb_str(buf, "# Terminal v2\n\nSVG previews of display-list text and rectangles. Fonts depend on the viewer.\n\n")
-    sb_str(buf, checkpoint(fs, "truecolor", "\x1b[38;2;30;190;150mKova 界 🌍\x1b[0m")?)
-    sb_str(buf, checkpoint(fs, "decorations", "\x1b[4:3mcurly\x1b[0m  \x1b[9mstrike\x1b[0m")?)
-    sb_str(buf, checkpoint(fs, "command", "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07src  tests\r\n\x1b]133;D;0\x07")?)
-    sb_str(buf, checkpoint(fs, "positioning", "top\x1b[12;16Hmiddle\x1b[24;1Hbottom")?)
-    sb_str(buf, checkpoint(fs, "alternate", "primary\x1b[?1049halternate screen")?)
-    sb_str(buf, checkpoint(fs, "table", "id | name\r\n---+-----\r\n1  | alpha")?)
-    fs.write_all("report.md", sb_finish(buf)) catch { return Err("cannot write report") }
+    let md_buf = sb_new()
+    let html_cards = sb_new()
+    sb_str(md_buf, "# Terminal v2 Visual Evidence Report\n\nReal pixel PNG screenshots + SVG DisplayList previews + replayable VT JSONL. See `report.html` for interactive single-file preview.\n\n")
+
+    let live = live_pty_checkpoint(fs, dir)?
+    sb_str(md_buf, live.md)
+    sb_str(html_cards, live.html_card)
+
+    let c1 = checkpoint(fs, dir, "truecolor", "TrueColor / CJK / Emoji", "24-bit RGB foreground + double-width CJK + Emoji", "\x1b[38;2;30;190;150mKova 界 🌍\x1b[0m")?
+    sb_str(md_buf, c1.md)
+    sb_str(html_cards, c1.html_card)
+
+    let c2 = checkpoint(fs, dir, "decorations", "Rich SGR Decorations", "Undercurl (4:3) + Strikethrough (SGR 9)", "\x1b[4:3mcurly\x1b[0m  \x1b[9mstrike\x1b[0m")?
+    sb_str(md_buf, c2.md)
+    sb_str(html_cards, c2.html_card)
+
+    let c3 = checkpoint(fs, dir, "command", "OSC 133 Command Blocks", "Prompt / Input / Output / Exit shell integration markers", "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07src  tests\r\n\x1b]133;D;0\x07")?
+    sb_str(md_buf, c3.md)
+    sb_str(html_cards, c3.html_card)
+
+    let c4 = checkpoint(fs, dir, "positioning", "Cursor Positioning (CUP)", "Absolute row/col addressing top / middle / bottom", "top\x1b[12;16Hmiddle\x1b[24;1Hbottom")?
+    sb_str(md_buf, c4.md)
+    sb_str(html_cards, c4.html_card)
+
+    let c5 = checkpoint(fs, dir, "alternate", "Alternate Screen (?1049h)", "Primary to alternate screen buffer switch", "primary\x1b[?1049halternate screen")?
+    sb_str(md_buf, c5.md)
+    sb_str(html_cards, c5.html_card)
+
+    let c6 = checkpoint(fs, dir, "table", "Structured Table Output", "Monospace grid table alignment", "id | name\r\n---+-----\r\n1  | alpha")?
+    sb_str(md_buf, c6.md)
+    sb_str(html_cards, c6.html_card)
+
+    fs.write_all("report.md", sb_finish(md_buf)) catch { return Err("cannot write report.md") }
+    let backend = if unsafe { kova_desktop_window_supported() } {
+        "macOS CoreGraphics + CoreText (2x Retina PNG)"
+    } else {
+        "Cross-Platform Software RGBA8 PNG"
+    }
+    fs.write_all("report.html", build_html_document(sb_finish(html_cards), backend)) catch {
+        return Err("cannot write report.html")
+    }
     return Ok(void)
 }
 

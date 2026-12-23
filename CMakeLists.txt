@@ -78,10 +78,15 @@ else()
     set(KOVA_TERMINAL_OBS_FLAG --obs=off)
 endif()
 
+if(APPLE)
+    set(KOVA_TERMINAL_DESKTOP_DEFAULT ON)
+else()
+    set(KOVA_TERMINAL_DESKTOP_DEFAULT OFF)
+endif()
 option(
     KOVA_TERMINAL_ENABLE_DESKTOP_HOST
-    "Build the macOS desktop host (NSWindow/Canvas surface)"
-    OFF
+    "Build the native macOS desktop host (Cocoa NSWindow + CoreGraphics/CoreText surface)"
+    ${KOVA_TERMINAL_DESKTOP_DEFAULT}
 )
 
 # Only the mux embeds a Kova object in a native executable. Resolve the
@@ -163,6 +168,8 @@ function(terminal_kova_command target output source)
         COMMAND "${KOVA_TERMINAL_KOVA_BIN}" build "${source}"
             --release ${KOVA_TERMINAL_OBS_FLAG} ${kova_link_args} -o "${binary}"
         DEPENDS "${source}" cmd/kova_terminal/standalone.kova ${KOVA_TERMINAL_PURE_SOURCES}
+            src/pal/desktop_host_macos.m src/pal/desktop_host_stub.c
+            src/pal/pty_pal_posix.c src/pal/pty_pal_win32.c
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         VERBATIM
     )
@@ -261,30 +268,69 @@ if(WIN32)
     add_dependencies(kova_terminal_cli kova_terminal_pal)
 endif()
 
-if(KOVA_TERMINAL_ENABLE_DESKTOP_HOST AND APPLE)
-    # Future waves add x/terminal/app/* and x/terminal/surface/*, with real PTY via include/kova/pal/kova_pty_pal.h (kova_pty_pal_*).
-    terminal_kova_command(kova_terminal_desktop kova-terminal-desktop cmd/kova_terminal/main.kova
-        "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
-        "--link-lib=-framework"
-        "--link-lib=Cocoa"
-        "--link-lib=-framework"
-        "--link-lib=Metal"
-        "--link-lib=-framework"
-        "--link-lib=QuartzCore"
+# Native desktop host PAL (Cocoa + CoreGraphics/CoreText on macOS; software RGBA8 + PNG on Linux/Win).
+if(APPLE)
+    enable_language(OBJC)
+    add_library(kova_terminal_desktop_pal STATIC
+        src/pal/desktop_host_macos.m
     )
+    target_compile_options(kova_terminal_desktop_pal PRIVATE -fobjc-arc)
+    target_link_libraries(kova_terminal_desktop_pal PUBLIC
+        kova_terminal_pal
+        "-framework Cocoa"
+        "-framework CoreGraphics"
+        "-framework CoreText"
+        "-framework ImageIO"
+        "-framework QuartzCore"
+        "-framework UniformTypeIdentifiers"
+    )
+    set(KOVA_TERMINAL_DESKTOP_LINK_ARGS
+        "--link-lib=$<TARGET_FILE:kova_terminal_desktop_pal>"
+        "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
+        "--link-lib=-framework" "--link-lib=Cocoa"
+        "--link-lib=-framework" "--link-lib=CoreGraphics"
+        "--link-lib=-framework" "--link-lib=CoreText"
+        "--link-lib=-framework" "--link-lib=ImageIO"
+        "--link-lib=-framework" "--link-lib=QuartzCore"
+        "--link-lib=-framework" "--link-lib=UniformTypeIdentifiers"
+    )
+else()
+    add_library(kova_terminal_desktop_pal STATIC
+        src/pal/desktop_host_stub.c
+    )
+    target_link_libraries(kova_terminal_desktop_pal PUBLIC kova_terminal_pal)
+    if(UNIX)
+        target_link_libraries(kova_terminal_desktop_pal PUBLIC m)
+        set(KOVA_TERMINAL_DESKTOP_LINK_ARGS
+            "--link-lib=$<TARGET_FILE:kova_terminal_desktop_pal>"
+            "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
+            "--link-lib=-lutil"
+            "--link-lib=-lm"
+        )
+    else()
+        set(KOVA_TERMINAL_DESKTOP_LINK_ARGS
+            "--link-lib=$<TARGET_FILE:kova_terminal_desktop_pal>"
+            "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
+        )
+    endif()
+endif()
+target_include_directories(kova_terminal_desktop_pal PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+set_target_properties(kova_terminal_desktop_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-    # The generated Kova command has no native source list yet. Keep its host
-    # link contract ready for the native desktop implementation in a later wave.
+terminal_kova_command(kova_terminal_desktop kova-terminal-desktop cmd/kova_terminal/desktop_main.kova
+    ${KOVA_TERMINAL_DESKTOP_LINK_ARGS})
+add_dependencies(kova_terminal_desktop kova_terminal_desktop_pal kova_terminal_pal)
+
+if(KOVA_TERMINAL_ENABLE_DESKTOP_HOST AND APPLE)
     add_library(kova_terminal_desktop_link INTERFACE)
     target_link_libraries(kova_terminal_desktop_link INTERFACE
         kova_terminal
+        kova_terminal_desktop_pal
         kova_terminal_pal
-        "-framework Cocoa"
-        "-framework Metal"
-        "-framework QuartzCore"
     )
     add_dependencies(kova_terminal_desktop kova_terminal_desktop_link)
-    add_dependencies(kova_terminal_desktop kova_terminal_pal)
 endif()
 
 # 3b. Standalone OpenSSH SSH_ASKPASS IPC helper binary (TERMINA-18).
@@ -322,12 +368,8 @@ set_target_properties(kova_terminal_mux PROPERTIES OUTPUT_NAME "kova-terminal-mu
 target_link_libraries(kova_terminal_mux PRIVATE kova_terminal)
 
 terminal_kova_command(kova_terminal_visual_report kova-terminal-visual-report cmd/kova_terminal_report/main.kova
-    "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>"
-    ${KOVA_TERMINAL_ECHO_PAL_PLATFORM_LINK_ARGS})
-add_dependencies(kova_terminal_visual_report kova_terminal_echo_pal)
-if(WIN32)
-    add_dependencies(kova_terminal_visual_report kova_terminal_pal)
-endif()
+    ${KOVA_TERMINAL_DESKTOP_LINK_ARGS})
+add_dependencies(kova_terminal_visual_report kova_terminal_desktop_pal kova_terminal_pal)
 
 option(
     KOVA_TERMINAL_ENABLE_DOCKER_TUI_TESTS
@@ -382,6 +424,19 @@ if(BUILD_TESTING)
 
     add_test(NAME kova_terminal_cli_smoke COMMAND "${kova_terminal_cli_BIN}" --version)
     add_test(NAME kova_terminal_cli_headless_smoke COMMAND "${kova_terminal_cli_BIN}" --smoke)
+    add_test(NAME kova_terminal_desktop_version COMMAND "${kova_terminal_desktop_BIN}" --version)
+    add_test(NAME kova_terminal_desktop_smoke COMMAND "${kova_terminal_desktop_BIN}" --smoke)
+    add_test(
+        NAME kova_terminal_desktop_headless_png
+        COMMAND "${kova_terminal_desktop_BIN}" --headless
+            --cmd "printf '\\033[38;2;30;190;150mKova Terminal v2 Desktop\\033[0m\\r\\n'"
+            --width 652 --height 420
+            --screenshot "${CMAKE_CURRENT_BINARY_DIR}/desktop-headless-smoke.png"
+            --auto-exit-ms 1000
+    )
+    add_executable(kova_terminal_desktop_pal_test tests/cli/test_desktop_host_pal.c)
+    target_link_libraries(kova_terminal_desktop_pal_test PRIVATE kova_terminal_desktop_pal kova_terminal_pal)
+    add_test(NAME kova_terminal_desktop_pal_unit COMMAND $<TARGET_FILE:kova_terminal_desktop_pal_test>)
     add_test(
         NAME kova_terminal_visual_report_tests
         COMMAND "${kova_terminal_visual_report_BIN}"

@@ -12,4 +12,4 @@ if [[ ! -x "${BIN}" ]]; then
 fi
 
 "${BIN}" --out-dir "${OUT_DIR}"
-echo "Visual evidence report ready: ${OUT_DIR}/report.md"
+echo "Visual evidence report ready: ${OUT_DIR}/report.html (and ${OUT_DIR}/report.md)"
