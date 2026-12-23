@@ -1,9 +1,18 @@
 package tests.test_terminal_v2_e2e_pipeline
 
 import x.terminal.app.dev_env.{TerminalV2LaunchOptions, default_run_env}
+import std.bytes.{Bytes}
 import x.infra.render.{RectF}
 import std.fmt.{fmt_i64}
 import std.text.{contains}
+import x.terminal.core.scrollback_search.{count_search_matches}
+import x.terminal.core.recording_snapshot.{OptInSessionRecorder, RecordedEventKind, kvts_crc32_matches}
+import x.terminal.core.remote_ssh_broker.{
+    SshAuthPromptKind, SshLaunchSpec, SshStrictHostKeyMode, TransportError,
+    BrokerPtyIssuer, PtyTransportSession, TransportBackendKind, TransportConnectionState,
+    new_pty_transport_session,
+    build_interactive_ssh_argv, is_host_key_tampering_blocked, spawn_ssh_pty,
+}
 import x.dev.fast_refresh.{ArtifactContract}
 import x.dev.hot_reload_state.{VAULT_FORMAT}
 import x.terminal.app.dev_bridge.{HotReloadDisposition, TERMINAL_SNAPSHOT_SCHEMA_HASH, encode_workbench_snapshot}
@@ -16,8 +25,8 @@ import x.terminal.surface.canvas_surface.{TerminalSurfaceConfig}
 import x.terminal.surface.virtual_ax.{row_ax_key}
 import x.ui.runtime.event_router.{KEY_MOD_CTRL, KEY_MOD_NONE}
 
-extern "c" fn calloc(n: usize, size: usize) -> usize
-extern "c" fn free(p: usize) -> void
+extern "C" fn calloc(n: usize, size: usize) -> usize
+extern "C" fn free(p: usize) -> void
 
 @export
 @io
@@ -25,6 +34,46 @@ pub fn kova_pty_pal_calloc(n: usize, size: usize) -> usize { return unsafe { cal
 @export
 @io
 pub fn kova_pty_pal_free(p: usize) -> void { unsafe { free(p) } }
+
+@io
+fn reject_foreign_broker_handle(
+    mut target: PtyTransportSession, issuer: BrokerPtyIssuer,
+) -> PtyTransportSession {
+    let handle = spawn_ssh_pty(
+        SshLaunchSpec { host: "127.0.0.1", user: "fixture", port: 2222 },
+        80, 24, issuer,
+    ) catch {
+        return target
+    }
+    let _ = target.begin_remote_pty(move handle)
+    return target
+}
+
+fn abandon_remote_snapshot(mut target: PtyTransportSession) -> PtyTransportSession {
+    let snapshot = target.take_remote_pty_snapshot()
+    let _ = snapshot
+    return target
+}
+@export
+pub fn kova_pty_pal_query_tty_flags(pty: usize, flags_out: usize) -> bool {
+    if pty < 4096 { return false }
+    let state = unsafe { ptr_load[u32](builtin.bitcast[i64](pty), 0) }
+    if flags_out != 0 { unsafe { ptr_store[u32](builtin.bitcast[i64](flags_out), 0, 4) } }
+    return state == 2
+}
+@export
+@io
+pub fn kova_pal_pty_spawn(prog: usize, argv: usize, cols: u16, rows: u16) -> usize {
+    let _ = prog
+    let _ = argv
+    let _ = cols
+    let _ = rows
+    let pty = unsafe { calloc(1, 4) }
+    if pty != 0 {
+        unsafe { ptr_store[u32](builtin.bitcast[i64](pty), 0, 2) }
+    }
+    return pty
+}
 @export
 pub fn kova_pal_mono_font_destroy(font: usize) -> void { assert(font == 0) }
 @export
@@ -37,7 +86,8 @@ pub fn kova_pal_graphics_free(p: usize) -> void { unsafe { free(p) } }
 @export
 pub fn kova_pal_pty_destroy(pty: usize) {
     let slot = builtin.bitcast[i64](pty)
-    assert_eq(unsafe { ptr_load[u32](slot, 0) }, 2)
+    let state = unsafe { ptr_load[u32](slot, 0) }
+    assert(state == 1 || state == 2)
     unsafe { ptr_store[u32](slot, 0, 3) }
 }
 @export
@@ -49,6 +99,11 @@ pub fn kova_pal_pty_write(pty: usize, src: usize, n: usize) -> i64 {
     assert_eq(n, 1)
     assert_eq(unsafe { ptr_load[u8](builtin.bitcast[i64](src), 0) }, 3)
     return 1
+}
+@export
+pub fn kova_pal_pty_is_echo_enabled(pty: usize) -> bool {
+    let slot = builtin.bitcast[i64](pty)
+    return unsafe { ptr_load[u32](slot, 0) } < 2
 }
 @export
 pub fn kova_pal_mux_conn_close(p: usize) { assert(false) }
@@ -167,6 +222,304 @@ fn verify_jsonl(mut p: TerminalPipeline, tag: u64, checksum: u64) {
     assert_eq(p.workbench.datalens_row_count, 2)
     let _ = p.workbench.datalens_grid.select_cell(1, 1)
     assert(contains(p.workbench.export_datalens_csv(128) catch { "" }, "b"))
+    let snapshot = p.export_recording_snapshot(1000) catch err {
+        assert_msg(false, "KVTS export failed")
+        return
+    }
+    assert(snapshot.len() > 40)
+    assert(kvts_crc32_matches(snapshot.as_slice()))
+}
+
+@test("terminal scrollback search stays incremental at 100k lines")
+@io
+fn test_scrollback_search_100k_incremental() {
+    let opts = TerminalV2LaunchOptions {}
+    let config = TerminalSurfaceConfig {
+        surface_id: 19, bounds: RectF { x: 0.0, y: 0.0, w: 652.0, h: 216.0 },
+        obs_config: TerminalSurfaceObsConfig { capacity: 64, enabled: false },
+    }
+    let slot = unsafe { calloc(1, 4) }
+    let mut p = TerminalPipeline.create(default_run_env(opts), contract(19), config,
+        opts.theme_mode, opts.density, opts.locale, opts.platform_style, slot) catch err {
+        assert_msg(false, err)
+        return
+    }
+    p.session.set_scrollback_limit(100000)
+    let mut bulk = Bytes.with_capacity(2400000)
+    let mut line: u64 = 0
+    while line < 100000 {
+        let payload = if line == 99999 {
+            "scrollback-needle-final-line\r\n"
+        } else {
+            "scrollback filler line\r\n"
+        }
+        let _ = bulk.append(payload.as_bytes()) catch {
+            assert(false)
+            return
+        }
+        line += 1
+    }
+    p.feed(bulk.as_slice(), 100) catch err {
+        assert_msg(false, err)
+        return
+    }
+    let _ = p.update_search("needle") catch err {
+        assert_msg(false, err)
+        return
+    }
+    let mut ticks: u32 = 0
+    while ticks < 240 {
+        let _ = p.advance_search() catch err {
+            assert_msg(false, err)
+            return
+        }
+        ticks += 1
+    }
+    println("[SEARCH100K] matches=" + fmt_i64(p.workbench.app.search.total_matches) +
+        " row=" + fmt_i64(p.workbench.app.search.active_absolute_row as i64))
+    assert_msg(p.workbench.app.search.total_matches == 1, "100k search must publish one real match")
+    assert_msg(p.workbench.app.search.active_absolute_row >= 99980, "100k search must publish final absolute row")
+    assert_msg(count_search_matches("prefix needle needle suffix", "NEEDLE", false) == 2,
+        "case-insensitive search helper must count both matches")
+    unsafe { ptr_store[u32](builtin.bitcast[i64](slot), 0, 2) }
+}
+
+@test("terminal recording redacts hidden echo and keeps opt-in state")
+fn test_recording_redaction() {
+    let mut rec = OptInSessionRecorder.create(builtin.to[u64](4096))
+    rec.set_enabled(true)
+    let _ = rec.append_event(1, RecordedEventKind.PtyOutputBytes, "visible-output") catch {
+        assert(false)
+        return
+    }
+    assert_eq(rec.events.index_get(0).payload_text, "visible-output")
+    let _ = rec.append_event_bytes(2, RecordedEventKind.PtyOutputBytes, "raw-output".as_bytes()) catch {
+        assert(false)
+        return
+    }
+    assert_eq(rec.events.index_get(1).payload_text, "raw-output")
+    let _ = rec.append_event(3, RecordedEventKind.UserKeystrokeInput, "typed-command") catch {
+        assert(false)
+        return
+    }
+    assert_eq(rec.events.index_get(2).payload_text, "typed-command")
+    assert(!rec.events.index_get(2).redacted)
+    rec.set_sensitive_echo_hidden(true)
+    let _ = rec.append_event(4, RecordedEventKind.PtyOutputBytes, "secret-password") catch {
+        assert(false)
+        return
+    }
+    assert_eq(rec.events.index_get(3).payload_text, "[REDACTED]")
+    assert(rec.events.index_get(3).redacted)
+    rec.destroy()
+}
+
+@test("SSH broker preserves StrictHostKey and rejects option injection")
+fn test_ssh_broker_contract() {
+    let argv = build_interactive_ssh_argv(SshLaunchSpec {
+        host: "127.0.0.1",
+        user: "fixture",
+        port: 2222,
+        strict_host_key_mode: SshStrictHostKeyMode.StrictYes,
+    }) catch err {
+        let _ = err
+        assert(false)
+        return
+    }
+    let mut strict_found = false
+    let mut endpoint_found = false
+    let mut i: i64 = 0
+    while i < argv.len() {
+        if argv.index_get(i) == "StrictHostKeyChecking=yes" { strict_found = true }
+        if argv.index_get(i) == "fixture@127.0.0.1" { endpoint_found = true }
+        i += 1
+    }
+    assert(strict_found && endpoint_found)
+    let rejected = build_interactive_ssh_argv(SshLaunchSpec {
+        host: "-oProxyCommand=evil",
+        user: "fixture",
+        strict_host_key_mode: SshStrictHostKeyMode.StrictYes,
+    }) catch err {
+        assert(err == TransportError.InvalidHostOrUser)
+        return
+    }
+    let _ = rejected
+    assert(false)
+}
+
+@test("SSH host-key tampering is hard blocked")
+fn test_ssh_host_key_policy() {
+    assert(is_host_key_tampering_blocked(SshAuthPromptKind.HostKeyMismatchTampering))
+}
+
+@test("SSH broker requires a live PTY and output evidence")
+fn test_ssh_broker_capability_and_evidence() {
+    let mut transport = new_pty_transport_session(TransportBackendKind.RemoteSessionBroker) catch {
+        assert(false)
+        return
+    }
+    assert_msg(transport.broker_identity_refcount() == 1,
+        "new broker session did not retain its identity")
+    let issuer = transport.broker_issuer()
+    assert_msg(transport.broker_identity_refcount() == 2,
+        "broker issuer did not retain the identity")
+    let destroy_count_before_adoption = transport.broker_pty_destroy_count()
+    let handle = spawn_ssh_pty(
+        SshLaunchSpec { host: "127.0.0.1", user: "fixture", port: 2222 },
+        80, 24, issuer,
+    ) catch {
+        assert(false)
+        return
+    }
+    assert_msg(transport.broker_identity_refcount() == 3,
+        "spawned broker handle did not retain the identity")
+    let pty = transport.begin_remote_pty(move handle) catch {
+        assert(false)
+        return
+    }
+    assert_msg(transport.broker_identity_refcount() == 2,
+        "broker handle adoption did not release its identity share")
+    assert_msg(transport.broker_pty_destroy_count() == destroy_count_before_adoption,
+        "successful broker handle adoption destroyed the PTY")
+    // The final 1 -> 0 -> free transition cannot be observed safely, so it is not asserted.
+    let mut foreign_transport = new_pty_transport_session(TransportBackendKind.RemoteSessionBroker) catch {
+        assert(false)
+        return
+    }
+    let foreign_snapshot_digest = foreign_transport.remote_pty_state_digest()
+    let destroy_count_before_rejection = transport.broker_pty_destroy_count()
+    let foreign_snapshot = foreign_transport.take_remote_pty_snapshot()
+    foreign_transport = reject_foreign_broker_handle(
+        move foreign_transport, transport.broker_issuer(),
+    )
+    assert_msg(transport.broker_pty_destroy_count() == destroy_count_before_rejection + 1,
+        "rejected broker handle was not destroyed")
+    assert_msg(foreign_transport.abort_remote_pty(foreign_snapshot),
+        "remote PTY snapshot did not restore")
+    assert_msg(foreign_transport.remote_pty_state_digest() == foreign_snapshot_digest,
+        "remote PTY snapshot digest changed")
+    assert(foreign_transport.state == TransportConnectionState.Disconnected)
+    let no_evidence = transport.observe_remote_output("remote output".as_bytes()) catch { false }
+    assert(!no_evidence)
+    assert(transport.state == TransportConnectionState.Connecting)
+    let split_marker = transport.observe_remote_output("\x1b]133;".as_bytes()) catch { false }
+    assert(!split_marker)
+    let connected = transport.observe_remote_output("A\x07".as_bytes()) catch { false }
+    assert(connected)
+    assert(transport.state == TransportConnectionState.Connected)
+    let replayed = transport.observe_remote_output("\x1b]133;A\x07".as_bytes()) catch { false }
+    assert(!replayed)
+    assert(transport.state == TransportConnectionState.Connected)
+    let connected_digest = transport.remote_pty_state_digest()
+    transport = abandon_remote_snapshot(move transport)
+    assert_msg(transport.remote_pty_state_digest() == connected_digest,
+        "abandoned snapshot changed the live transport")
+    assert(transport.state == TransportConnectionState.Connected)
+    unsafe { kova_pal_pty_destroy(pty) }
+
+    let mut host_transport = new_pty_transport_session(TransportBackendKind.RemoteSessionBroker) catch {
+        assert(false)
+        return
+    }
+    let host_handle = spawn_ssh_pty(
+        SshLaunchSpec { host: "127.0.0.1", user: "fixture", port: 2222 },
+        80, 24, host_transport.broker_issuer(),
+    ) catch {
+        assert(false)
+        return
+    }
+    let host_pty = host_transport.begin_remote_pty(move host_handle) catch {
+        assert(false)
+        return
+    }
+    let host_prefix = host_transport.observe_remote_output(
+        "Host key verification".as_bytes(),
+    ) catch { false }
+    assert(!host_prefix)
+    let host_failed = host_transport.observe_remote_output(" failed".as_bytes()) catch { false }
+    assert(!host_failed)
+    assert(host_transport.state == TransportConnectionState.HostKeyFailed)
+    unsafe { kova_pal_pty_destroy(host_pty) }
+
+    let mut canceled_transport = new_pty_transport_session(TransportBackendKind.RemoteSessionBroker) catch {
+        assert(false)
+        return
+    }
+    let canceled_handle = spawn_ssh_pty(
+        SshLaunchSpec { host: "127.0.0.1", user: "fixture", port: 2222 },
+        80, 24, canceled_transport.broker_issuer(),
+    ) catch {
+        assert(false)
+        return
+    }
+    let canceled_pty = canceled_transport.begin_remote_pty(move canceled_handle) catch {
+        assert(false)
+        return
+    }
+    canceled_transport.cancel_connection()
+    if let Ok(_) = canceled_transport.reconnect() {
+        assert(false)
+        return
+    }
+    assert(canceled_transport.state == TransportConnectionState.Canceled)
+    unsafe { kova_pal_pty_destroy(canceled_pty) }
+}
+
+@test("SSH pipeline rolls back rejected PTY before session adoption")
+@io
+fn test_ssh_pipeline_bind_failure_rolls_back() {
+    let opts = TerminalV2LaunchOptions {}
+    let config = TerminalSurfaceConfig {
+        surface_id: 7, bounds: RectF { x: 0.0, y: 0.0, w: 652.0, h: 216.0 },
+        obs_config: TerminalSurfaceObsConfig { capacity: 64, enabled: false },
+    }
+    let sink = unsafe { calloc(1, 4) }
+    unsafe { ptr_store[u32](builtin.bitcast[i64](sink), 0, 2) }
+    let mut p = TerminalPipeline.create(default_run_env(opts), contract(23), config,
+        opts.theme_mode, opts.density, opts.locale, opts.platform_style, sink) catch err {
+        assert_msg(false, err)
+        return
+    }
+    let existing_handle = spawn_ssh_pty(
+        SshLaunchSpec { host: "127.0.0.1", user: "fixture", port: 2222 },
+        80, 24, p.transport.broker_issuer(),
+    ) catch {
+        assert(false)
+        return
+    }
+    p.transport.kind = TransportBackendKind.RemoteSessionBroker
+    let existing_pty = p.transport.begin_remote_pty(move existing_handle) catch {
+        assert(false)
+        return
+    }
+    let existing_connected = p.transport.observe_remote_output(
+        "\x1b]133;A\x07\x1b]133;B\x07".as_bytes(),
+    ) catch { false }
+    assert_msg(existing_connected, "pre-connect remote attestation failed")
+    assert_msg(p.transport.state == TransportConnectionState.Connected,
+        "pre-connect transport did not become Connected")
+    let pre_connect_digest = p.transport.remote_pty_state_digest()
+    let destroy_count_before = p.transport.broker_pty_destroy_count()
+    let result = p.connect_remote_ssh(SshLaunchSpec {
+        host: "127.0.0.1",
+        user: "fixture",
+        port: 2222,
+        strict_host_key_mode: SshStrictHostKeyMode.StrictYes,
+    })
+    if let Ok(_) = result {
+        assert(false)
+        return
+    }
+    assert_msg(p.session.owns_pty(sink), "failed begin replaced session PTY")
+    assert_msg(p.transport.broker_pty_destroy_count() == destroy_count_before + 1,
+        "rejected begin did not destroy spawned PTY")
+    assert_msg(p.transport.remote_pty_state_digest() == pre_connect_digest,
+        "abort did not restore the complete pre-connect snapshot")
+    assert_msg(p.transport.kind == TransportBackendKind.RemoteSessionBroker,
+        "abort did not restore remote backend kind")
+    assert_msg(p.transport.state == TransportConnectionState.Connected,
+        "abort did not restore the pre-connect state")
+    unsafe { kova_pal_pty_destroy(existing_pty) }
 }
 
 @test("terminal pipeline reproduces the same VT frame across independent owners")

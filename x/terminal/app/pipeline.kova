@@ -2,14 +2,25 @@
 package x.terminal.app.pipeline
 
 import std.collections.{Vec}
+import std.bytes.{Bytes}
 import x.dev.fast_refresh.{ArtifactContract}
 import x.terminal.app.dev_bridge.{TerminalDevBridge, HotReloadReport, HotReloadPrepared, TERMINAL_SNAPSHOT_SCHEMA_HASH}
 import x.terminal.app.dev_env.{TerminalRunEnv}
 import x.terminal.app.keymap.{KeyDispatchOutcome}
 import x.terminal.app.workbench.{TerminalWorkbench, ObsFrameSample}
-import x.terminal.core.raw_mem.{ext_decor_ul_style}
+import x.terminal.core.raw_mem.{ext_decor_ul_style, kova_pal_pty_destroy}
 import x.terminal.core.session_v2.{TerminalSessionV2, VisibleRow, CommandOutput}
-import x.terminal.core.types.{SHELL_PHASE_FINISHED}
+import x.terminal.core.remote_ssh_broker.{
+    PtyTransportSession, TransportBackendKind, TransportConnectionState, new_pty_transport_session,
+    SshLaunchSpec, SshStrictHostKeyMode,
+    RemoteMuxReconnectController,
+    build_interactive_ssh_argv, spawn_ssh_pty,
+}
+import x.terminal.core.scrollback_search.{
+    IncrementalSearchTask, SearchTaskStatus, search_matches_at_bytes,
+}
+import x.terminal.core.recording_snapshot.{OptInSessionRecorder, RecordedEventKind, SnapshotRestoreError}
+import x.terminal.core.types.{SHELL_PHASE_FINISHED, SEARCH_CANCELED}
 import x.terminal.lens.logical_line_unwrapper.{UnwrappedBuffer}
 import x.terminal.lens.table_kv_jsonl_detector.{DetectedGridTable, GridKind, detect_grid_table}
 import x.terminal.mux.kmux_v2.{KmuxDaemonState, KmuxSessionHandle}
@@ -17,6 +28,7 @@ import x.terminal.surface.canvas_surface.{TerminalCanvasSurface, TerminalSurface
 import x.terminal.surface.frame_model.{
     TerminalFrameInput, TerminalRowModel, CellExtDecor, CursorModel, Osc133CommandBlock,
     decode_cell_ext_decor, extract_cells_plain_text,
+    utf8_byte_offset_to_cell,
 }
 import x.terminal.surface.virtual_ax.{TerminalVirtualAxProjection}
 import x.ui.kit.workspace_ux_v2.{ShortcutPlatformStyle}
@@ -39,6 +51,10 @@ pub struct TerminalPipeline {
     pub workbench: TerminalWorkbench,
     pub scene: SceneGraph,
     pub dev_bridge: TerminalDevBridge,
+    pub transport: PtyTransportSession,
+    pub reconnect: RemoteMuxReconnectController,
+    pub search_task: Option[IncrementalSearchTask] = None,
+    pub recorder: OptInSessionRecorder,
 }
 
 impl Drop for TerminalPipeline {
@@ -91,10 +107,20 @@ impl TerminalPipeline {
         session.set_shell_integration(true)
         let daemon = KmuxDaemonState.local(wb.app.active_session_id)
         let client = daemon.attach_local()
+        let mut transport = new_pty_transport_session(TransportBackendKind.LocalPosixOrConPty) catch {
+            surface.destroy()
+            wb.destroy()
+            return Err("transport allocation failed")
+        }
+        transport.begin_connect()
+        transport.complete_local_connect()
         return Ok(TerminalPipeline {
             client: move client, daemon: move daemon, session: move session,
             workbench: move wb, scene: move scene, surface: move surface,
             dev_bridge: TerminalDevBridge.new(env, contract),
+            transport: transport,
+            reconnect: RemoteMuxReconnectController.create(false),
+            recorder: OptInSessionRecorder.create(builtin.to[u64](8 * 1024 * 1024)),
         })
     }
 
@@ -106,6 +132,11 @@ impl TerminalPipeline {
             .PassthroughToPty { key_code, mods, session_id } => {
                 if session_id != self.client.session_id { return Err("inactive PTY attachment") }
                 let _ = self.session.write_key(encoded) catch { return Err("PTY write failed") }
+                let _ = self.session.refresh_transport_echo()
+                self.recorder.set_sensitive_echo_hidden(!self.session.echo_enabled())
+                let _ = self.recorder.append_event_bytes(
+                    now_ms, RecordedEventKind.UserKeystrokeInput, encoded,
+                )
             },
             _ => {},
         }
@@ -114,9 +145,181 @@ impl TerminalPipeline {
 
     @io
     pub fn feed(mut self, data: []u8, now_ms: u64) -> Result[void, String] {
+        let remote_observation = self.transport.observe_remote_output(data) catch {
+            if self.transport.state == TransportConnectionState.HostKeyFailed {
+                let _ = self.workbench.set_active_transport_status(
+                    "host-key-failed", "StrictHostKey verification failed", 0,
+                )
+            } else {
+                let _ = self.workbench.set_active_transport_status(
+                    "failed", "SSH authentication or shell readiness failed", 0,
+                )
+            }
+            false
+        }
+        if remote_observation {
+            let _ = self.workbench.set_active_transport_status("connected", "", 0)
+        }
+        let _ = self.session.refresh_transport_echo()
         self.session.feed(data, now_ms) catch { return Err("VT feed failed") }
+        let _ = self.session.refresh_transport_echo()
+        self.recorder.set_sensitive_echo_hidden(!self.session.echo_enabled())
+        let _ = self.recorder.append_event_bytes(
+            now_ms, RecordedEventKind.PtyOutputBytes, data,
+        )
         self.daemon.delivered(mut self.client, builtin.bitcast[u64](data.len()))
         return Ok(void)
+    }
+
+    @io
+    pub fn connect_remote_ssh(mut self, spec: SshLaunchSpec) -> Result[void, String] {
+        let mut strict_spec = spec
+        strict_spec.strict_host_key_mode = SshStrictHostKeyMode.StrictYes
+        let _argv = build_interactive_ssh_argv(strict_spec) catch {
+            let _ = self.workbench.app.set_pane_transport_status(
+                mut self.workbench.rt, self.workbench.app.active_pane_id,
+                "failed", "invalid SSH profile", 0,
+            )
+            return Err("invalid SSH profile")
+        }
+        let snapshot = self.transport.take_remote_pty_snapshot()
+        let handle = spawn_ssh_pty(
+            strict_spec, self.transport.cols, self.transport.rows, self.transport.broker_issuer(),
+        ) catch {
+            self.transport.abort_remote_pty(snapshot)
+            let _ = self.workbench.set_active_transport_status(
+                "failed", "unable to start SSH transport", 0,
+            )
+            return Err("unable to start SSH transport")
+        }
+        self.transport.kind = TransportBackendKind.RemoteSessionBroker
+        let remote_pty = self.transport.begin_remote_pty(move handle) catch {
+            self.transport.abort_remote_pty(snapshot)
+            let _ = self.workbench.set_active_transport_status(
+                "failed", "invalid SSH transport", 0,
+            )
+            return Err("invalid SSH transport")
+        }
+        if !self.session.adopt_pty(remote_pty) {
+            self.transport.abort_remote_pty(snapshot)
+            unsafe { kova_pal_pty_destroy(remote_pty) }
+            let _ = self.workbench.set_active_transport_status(
+                "failed", "unable to attach SSH transport", 0,
+            )
+            return Err("unable to attach SSH transport")
+        }
+        self.transport.commit_remote_pty(snapshot)
+        self.reconnect.begin_connect()
+        let _ = self.workbench.app.set_pane_ssh_host(
+            mut self.workbench.rt, self.workbench.app.active_pane_id,
+            strict_spec.user, strict_spec.host, false, 0,
+        )
+        let _ = self.workbench.set_active_transport_status(
+            "connecting", "SSH host-key and authentication pending", 0,
+        )
+        return Err("SSH handshake pending")
+    }
+
+    @io
+    pub fn retry_remote_ssh(mut self) -> Result[void, String] {
+        let attempt = self.reconnect.reconnect_attempt + 1
+        let result = self.transport.reconnect() catch {
+            self.reconnect.on_reconnect_attempt_failed()
+            let _ = self.workbench.app.set_pane_transport_status(
+                mut self.workbench.rt, self.workbench.app.active_pane_id,
+                "retrying", "SSH reconnect failed", attempt,
+            )
+            return Err("SSH reconnect failed")
+        }
+        let _ = result
+        let _ = self.workbench.app.set_pane_transport_status(
+            mut self.workbench.rt, self.workbench.app.active_pane_id,
+            "connected", "", 0,
+        )
+        return Ok(void)
+    }
+
+    @io
+    pub fn fail_remote_host_key(mut self) -> Result[void, String] {
+        let _ = self.transport.fail_host_key()
+        self.reconnect.on_transport_drop()
+        let _ = self.workbench.app.set_pane_transport_status(
+            mut self.workbench.rt, self.workbench.app.active_pane_id,
+            "host-key-failed", "StrictHostKey verification failed", 0,
+        )
+        return Err("StrictHostKey verification failed")
+    }
+
+    pub fn update_search(mut self, query: String) -> Result[u64, String] {
+        let generation = self.workbench.app.search.search_generation + 1
+        if !self.session.begin_scrollback_search(query.as_bytes(), generation) {
+            return Err("scrollback search allocation failed")
+        }
+        let (_status, matches, first_row) = self.session.tick_scrollback_search(512)
+        let screen = self.session.visible_screen() ?? { return Err("synchronized output pending") }
+        let first_abs: u64 = if first_row < 0 {
+            let distance = builtin.bitcast[u64](-first_row)
+            if distance > screen.top { builtin.to[u64](0) } else { screen.top - distance }
+        } else {
+            screen.top + builtin.bitcast[u64](first_row)
+        }
+        let mut task = IncrementalSearchTask.start(generation, screen.top + screen.rows.len() as u64)
+        task.search_handle = self.session.search_handle_id()
+        let _ = task.tick(512, matches)
+        self.search_task = Some(task)
+        if !self.workbench.set_search_result(query, matches as i64, first_abs) {
+            return Err("search state update failed")
+        }
+        let _ = self.workbench.app.set_pane_scroll_offset(
+            self.workbench.app.active_pane_id, builtin.truncate[u32](first_abs),
+        )
+        return Ok(matches)
+    }
+
+    // One cooperative tick per frame. The task and the session handle share
+    // the same generation, so stale work cannot publish a newer query.
+    pub fn advance_search(mut self) -> Result[u64, String] {
+        let mut task = self.search_task ?? { return Ok(0) }
+        if task.status != SearchTaskStatus.Running {
+            return Ok(task.match_count)
+        }
+        if task.query_generation != self.workbench.app.search.search_generation ||
+            task.search_handle != self.session.search_handle_id() {
+            task.cancel()
+            self.search_task = Some(task)
+            return Err("stale scrollback search generation")
+        }
+        let previous = task.match_count
+        let (status, matches, first_row) = self.session.tick_scrollback_search(512)
+        if status == SEARCH_CANCELED {
+            task.cancel()
+            self.search_task = Some(task)
+            return Err("scrollback search canceled")
+        }
+        let delta = if matches >= previous { matches - previous } else { 0 }
+        let _ = task.tick(512, delta)
+        self.search_task = Some(task)
+        let screen = self.session.visible_screen() ?? { return Err("synchronized output pending") }
+        let first_abs: u64 = if first_row < 0 {
+            let distance = builtin.bitcast[u64](-first_row)
+            if distance > screen.top { builtin.to[u64](0) } else { screen.top - distance }
+        } else {
+            screen.top + builtin.bitcast[u64](first_row)
+        }
+        let _ = self.workbench.set_search_progress(matches as i64, first_abs)
+        return Ok(matches)
+    }
+
+    pub fn set_recording_enabled(mut self, enabled: bool) { self.recorder.set_enabled(enabled) }
+
+    // The PTY PAL supplies this from its termios ECHO flag.
+    pub fn set_recording_echo_hidden(mut self, hidden: bool) {
+        self.session.set_transport_echo_hidden(hidden)
+        self.recorder.set_sensitive_echo_hidden(hidden)
+    }
+
+    pub fn export_recording_snapshot(self, owner_uid: u32) -> Result[Bytes, SnapshotRestoreError] {
+        return self.session.kvts_snapshot(owner_uid)
     }
 
     @io
@@ -134,6 +337,13 @@ impl TerminalPipeline {
 
     @io
     pub fn render_frame(mut self, now_ns: u64, elapsed_ns: u64, p99_us: u64) -> Result[PipelineFrame, String] {
+        if self.workbench.search_query_dirty {
+            let query = self.workbench.app.search.query
+            self.workbench.search_query_dirty = false
+            let _ = self.update_search(query)?
+        } else {
+            let _ = self.advance_search()?
+        }
         let mut screen = self.session.visible_screen() ?? { return Err("synchronized output pending") }
         let metrics = self.session.snapshot()
         let height = builtin.truncate[u32](screen.rows.len())
@@ -146,9 +356,14 @@ impl TerminalPipeline {
         defer lines.destroy()
         screen.rows.reverse()
         let mut y: u32 = 0
+        let search_query_bytes = self.workbench.app.search.query.as_bytes()
+        let search_case_sensitive = self.workbench.app.search.case_sensitive
         while y < height {
             let row = screen.rows.pop() ?? { return Err("missing VT row") }
-            let model = project_row(move row, y, screen.top, screen.output, self.bound_block, mut lines)?
+            let model = project_row(
+                move row, y, screen.top, screen.output, self.bound_block, mut lines,
+                search_query_bytes, search_case_sensitive,
+            )?
             frame.rows_data.push(move model)
             y += 1
         }
@@ -193,8 +408,9 @@ impl TerminalPipeline {
 }
 
 @io
-fn project_row(move row: VisibleRow, y: u32, top: u64, output_block: Option[CommandOutput],
-    bound_block: u64, mut lines: UnwrappedBuffer) -> Result[TerminalRowModel, String] {
+fn project_row(mut row: VisibleRow, y: u32, top: u64, output_block: Option[CommandOutput],
+    bound_block: u64, mut lines: UnwrappedBuffer, search_query: []u8,
+    search_case_sensitive: bool) -> Result[TerminalRowModel, String] {
     let mut decor = Vec[CellExtDecor].with_capacity(row.cells.len())
     let mut x: i64 = 0
     while x < row.cells.len() {
@@ -202,14 +418,41 @@ fn project_row(move row: VisibleRow, y: u32, top: u64, output_block: Option[Comm
         decor.push(decode_cell_ext_decor(bits, ext_decor_ul_style(bits), row.cells.index_get(x).reserved as u32))
         x += 1
     }
-    let text = extract_cells_plain_text(row.cells.as_slice())
+    let text = extract_cells_plain_text(row.cells.as_slice(), row.grapheme_table_ptr)
+    let query_len = search_query.len()
+    if query_len > 0 {
+        let mut offset: i64 = 0
+        while offset + query_len as i64 <= text.as_bytes().len() as i64 {
+            if search_matches_at_bytes(text.as_bytes(), search_query, offset, search_case_sensitive) {
+                let mut ds = decor.as_mut_slice()
+                let mut cells = row.cells.as_mut_slice()
+                let start_cell = utf8_byte_offset_to_cell(cells, row.grapheme_table_ptr, offset)
+                let end_cell = utf8_byte_offset_to_cell(cells, row.grapheme_table_ptr, offset + query_len as i64)
+                let mut cell_i = start_cell
+                while cell_i < end_cell && cell_i < ds.len() {
+                    ds[cell_i as usize].search_match = true
+                    cells[cell_i as usize].bg_rgb = 0xffd166
+                    if cell_i + 1 < cells.len() && (cells[(cell_i + 1) as usize].attrs & 32) != 0 {
+                        ds[(cell_i + 1) as usize].search_match = true
+                        cells[(cell_i + 1) as usize].bg_rgb = 0xffd166
+                    }
+                    cell_i += 1
+                }
+                offset += query_len as i64
+            } else {
+                offset += 1
+            }
+        }
+    }
     let mut block_id: u64 = 0
     if let Some(b) = output_block {
         if y >= b.first && y <= b.last {
             block_id = b.id
             if b.id != bound_block {
                 let start: i64 = if y == b.first { b.first_col as i64 } else { 0 }
-                let output = if start > 0 { extract_cells_plain_text(row.cells.as_slice()[start..]) } else { text }
+                let output = if start > 0 {
+                    extract_cells_plain_text(row.cells.as_slice()[start..], row.grapheme_table_ptr)
+                } else { text }
                 if !lines.push_row(output, y > b.first && row.wrapped) { return Err("output buffer full") }
             }
         }
