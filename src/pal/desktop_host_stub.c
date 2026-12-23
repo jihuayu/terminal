@@ -1,12 +1,12 @@
 /*
- * Cross-platform headless software RGBA8 rasterizer + PNG writer + POSIX PTY helper
- * for non-Apple targets (Linux / Windows). Keeps kova-terminal-desktop --headless
- * and kova-terminal-visual-report PNG screenshots working with zero external GUI deps.
+ * Thin Cross-Platform Software RGBA8 DisplayList Backend + PNG Writer + POSIX/Win32 PTY Helper
+ * for non-Apple targets (Linux / Windows). Maps 1:1 to `x.ui.scene.display_list.DisplayOp`.
  */
 
 #include "kova/pal/kova_desktop_host.h"
 #include "kova/pal/kova_pty_pal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +14,7 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#include <direct.h>
 #include <windows.h>
 #else
 #include <sys/stat.h>
@@ -34,7 +35,6 @@ __attribute__((weak)) void kova_pal_graphics_free(void* p) {
 }
 #endif
 
-/* Minimal 5x7 ASCII bitmap glyphs for readable headless software rasterization on Linux/Win. */
 static void glyph_5x7(uint8_t ch, uint8_t rows[7]) {
     memset(rows, 0, 7);
     if (ch >= 'a' && ch <= 'z') ch = (uint8_t)(ch - 'a' + 'A');
@@ -89,6 +89,7 @@ static void glyph_5x7(uint8_t ch, uint8_t rows[7]) {
 }
 
 typedef struct { int x0, y0, x1, y1; } clip_rect_t;
+typedef struct { float tx, ty, sx, sy; } xform_t;
 
 struct kova_desktop_canvas {
     uint32_t width_px;
@@ -97,12 +98,33 @@ struct kova_desktop_canvas {
     uint8_t* rgba;
     clip_rect_t clips[16];
     int clip_depth;
+    float opacities[16];
+    int opacity_depth;
+    xform_t xforms[16];
+    int xform_depth;
 };
 
 static clip_rect_t current_clip(const kova_desktop_canvas_t* c) {
     if (c->clip_depth > 0) return c->clips[c->clip_depth - 1];
     clip_rect_t full = {0, 0, (int)c->width_px, (int)c->height_px};
     return full;
+}
+
+static float current_opacity(const kova_desktop_canvas_t* c) {
+    float op = 1.0f;
+    for (int i = 0; i < c->opacity_depth; ++i) op *= c->opacities[i];
+    return op;
+}
+
+static xform_t current_xform(const kova_desktop_canvas_t* c) {
+    xform_t xf = {0.0f, 0.0f, 1.0f, 1.0f};
+    for (int i = 0; i < c->xform_depth; ++i) {
+        xf.tx += c->xforms[i].tx * xf.sx;
+        xf.ty += c->xforms[i].ty * xf.sy;
+        xf.sx *= c->xforms[i].sx;
+        xf.sy *= c->xforms[i].sy;
+    }
+    return xf;
 }
 
 static void blend_px(kova_desktop_canvas_t* c, int x, int y, uint32_t rgba) {
@@ -112,6 +134,8 @@ static void blend_px(kova_desktop_canvas_t* c, int x, int y, uint32_t rgba) {
     uint8_t g = (uint8_t)((rgba >> 16) & 0xffu);
     uint8_t b = (uint8_t)((rgba >> 8) & 0xffu);
     uint8_t a = (uint8_t)(rgba & 0xffu);
+    float op = current_opacity(c);
+    if (op < 0.999f) a = (uint8_t)roundf((float)a * op);
     uint8_t* p = c->rgba + ((size_t)y * (size_t)c->width_px + (size_t)x) * 4u;
     if (a == 255u) {
         p[0] = r; p[1] = g; p[2] = b; p[3] = 255u;
@@ -154,12 +178,16 @@ bool kova_desktop_canvas_resize(kova_desktop_canvas_t* c, uint32_t width_px, uin
     c->height_px = height_px;
     c->scale = scale;
     c->clip_depth = 0;
+    c->opacity_depth = 0;
+    c->xform_depth = 0;
     return true;
 }
 
 void kova_desktop_canvas_begin_frame(kova_desktop_canvas_t* c, uint32_t bg_rgba) {
     if (!c || !c->rgba) return;
     c->clip_depth = 0;
+    c->opacity_depth = 0;
+    c->xform_depth = 0;
     uint8_t r = (uint8_t)((bg_rgba >> 24) & 0xffu);
     uint8_t g = (uint8_t)((bg_rgba >> 16) & 0xffu);
     uint8_t b = (uint8_t)((bg_rgba >> 8) & 0xffu);
@@ -175,11 +203,16 @@ void kova_desktop_canvas_begin_frame(kova_desktop_canvas_t* c, uint32_t bg_rgba)
 
 void kova_desktop_canvas_push_clip(kova_desktop_canvas_t* c, float x, float y, float w, float h) {
     if (!c || c->clip_depth >= 16) return;
+    xform_t xf = current_xform(c);
+    float gx = xf.tx + x * xf.sx;
+    float gy = xf.ty + y * xf.sy;
+    float gw = w * xf.sx;
+    float gh = h * xf.sy;
     clip_rect_t prev = current_clip(c);
-    int nx0 = (int)floorf(x * c->scale);
-    int ny0 = (int)floorf(y * c->scale);
-    int nx1 = (int)ceilf((x + w) * c->scale);
-    int ny1 = (int)ceilf((y + h) * c->scale);
+    int nx0 = (int)floorf(gx * c->scale);
+    int ny0 = (int)floorf(gy * c->scale);
+    int nx1 = (int)ceilf((gx + gw) * c->scale);
+    int ny1 = (int)ceilf((gy + gh) * c->scale);
     if (nx0 < prev.x0) nx0 = prev.x0;
     if (ny0 < prev.y0) ny0 = prev.y0;
     if (nx1 > prev.x1) nx1 = prev.x1;
@@ -188,19 +221,84 @@ void kova_desktop_canvas_push_clip(kova_desktop_canvas_t* c, float x, float y, f
     c->clips[c->clip_depth++] = cl;
 }
 
+void kova_desktop_canvas_push_clip_rounded(kova_desktop_canvas_t* c, float x, float y, float w, float h, float radius) {
+    (void)radius;
+    kova_desktop_canvas_push_clip(c, x, y, w, h);
+}
+
 void kova_desktop_canvas_pop_clip(kova_desktop_canvas_t* c) {
     if (c && c->clip_depth > 0) c->clip_depth--;
 }
 
+void kova_desktop_canvas_push_opacity(kova_desktop_canvas_t* c, float opacity) {
+    if (!c || c->opacity_depth >= 16) return;
+    if (!isfinite(opacity)) opacity = 1.0f;
+    if (opacity < 0.0f) opacity = 0.0f;
+    if (opacity > 1.0f) opacity = 1.0f;
+    c->opacities[c->opacity_depth++] = opacity;
+}
+
+void kova_desktop_canvas_pop_opacity(kova_desktop_canvas_t* c) {
+    if (c && c->opacity_depth > 0) c->opacity_depth--;
+}
+
+void kova_desktop_canvas_push_transform(kova_desktop_canvas_t* c, float tx, float ty, float sx, float sy) {
+    if (!c || c->xform_depth >= 16) return;
+    xform_t xf = {tx, ty, sx, sy};
+    c->xforms[c->xform_depth++] = xf;
+}
+
+void kova_desktop_canvas_pop_transform(kova_desktop_canvas_t* c) {
+    if (c && c->xform_depth > 0) c->xform_depth--;
+}
+
+static bool point_in_rounded_rect(float px, float py, float x, float y, float w, float h, float r) {
+    if (px < x || py < y || px > x + w || py > y + h) return false;
+    if (r <= 0.0f) return true;
+    float cx = px < x + r ? (x + r) : (px > x + w - r ? (x + w - r) : px);
+    float cy = py < y + r ? (y + r) : (py > y + h - r ? (y + h - r) : py);
+    float dx = px - cx;
+    float dy = py - cy;
+    return (dx * dx + dy * dy) <= (r * r);
+}
+
 void kova_desktop_canvas_fill_rect(kova_desktop_canvas_t* c, float x, float y, float w, float h, uint32_t rgba) {
     if (!c || !c->rgba || w <= 0.0f || h <= 0.0f) return;
-    int x0 = (int)floorf(x * c->scale);
-    int y0 = (int)floorf(y * c->scale);
-    int x1 = (int)ceilf((x + w) * c->scale);
-    int y1 = (int)ceilf((y + h) * c->scale);
+    xform_t xf = current_xform(c);
+    float gx = xf.tx + x * xf.sx, gy = xf.ty + y * xf.sy;
+    float gw = w * xf.sx, gh = h * xf.sy;
+    int x0 = (int)floorf(gx * c->scale);
+    int y0 = (int)floorf(gy * c->scale);
+    int x1 = (int)ceilf((gx + gw) * c->scale);
+    int y1 = (int)ceilf((gy + gh) * c->scale);
     for (int py = y0; py < y1; ++py) {
         for (int px = x0; px < x1; ++px) {
             blend_px(c, px, py, rgba);
+        }
+    }
+}
+
+void kova_desktop_canvas_fill_rounded_rect(kova_desktop_canvas_t* c, float x, float y, float w, float h,
+                                           float radius, uint32_t rgba) {
+    if (!c || !c->rgba || w <= 0.0f || h <= 0.0f) return;
+    if (radius <= 0.01f) { kova_desktop_canvas_fill_rect(c, x, y, w, h, rgba); return; }
+    xform_t xf = current_xform(c);
+    float gx = xf.tx + x * xf.sx, gy = xf.ty + y * xf.sy;
+    float gw = w * xf.sx, gh = h * xf.sy;
+    float max_r = 0.5f * (gw < gh ? gw : gh);
+    float r = radius > max_r ? max_r : radius;
+    int x0 = (int)floorf(gx * c->scale);
+    int y0 = (int)floorf(gy * c->scale);
+    int x1 = (int)ceilf((gx + gw) * c->scale);
+    int y1 = (int)ceilf((gy + gh) * c->scale);
+    float inv_s = 1.0f / c->scale;
+    for (int py = y0; py < y1; ++py) {
+        float ly = ((float)py + 0.5f) * inv_s;
+        for (int px = x0; px < x1; ++px) {
+            float lx = ((float)px + 0.5f) * inv_s;
+            if (point_in_rounded_rect(lx, ly, gx, gy, gw, gh, r)) {
+                blend_px(c, px, py, rgba);
+            }
         }
     }
 }
@@ -214,16 +312,48 @@ void kova_desktop_canvas_stroke_rect(kova_desktop_canvas_t* c, float x, float y,
     kova_desktop_canvas_fill_rect(c, x + w - stroke_w, y, stroke_w, h, rgba);
 }
 
+void kova_desktop_canvas_stroke_rounded_rect(kova_desktop_canvas_t* c, float x, float y, float w, float h,
+                                             float radius, float stroke_w, uint32_t rgba) {
+    if (!c || !c->rgba || w <= 0.0f || h <= 0.0f || stroke_w <= 0.0f) return;
+    if (radius <= 0.01f) { kova_desktop_canvas_stroke_rect(c, x, y, w, h, stroke_w, rgba); return; }
+    xform_t xf = current_xform(c);
+    float gx = xf.tx + x * xf.sx, gy = xf.ty + y * xf.sy;
+    float gw = w * xf.sx, gh = h * xf.sy;
+    float max_r = 0.5f * (gw < gh ? gw : gh);
+    float r = radius > max_r ? max_r : radius;
+    float ix = gx + stroke_w, iy = gy + stroke_w;
+    float iw = gw - stroke_w * 2.0f, ih = gh - stroke_w * 2.0f;
+    float ir = r > stroke_w ? (r - stroke_w) : 0.0f;
+    int x0 = (int)floorf(gx * c->scale);
+    int y0 = (int)floorf(gy * c->scale);
+    int x1 = (int)ceilf((gx + gw) * c->scale);
+    int y1 = (int)ceilf((gy + gh) * c->scale);
+    float inv_s = 1.0f / c->scale;
+    for (int py = y0; py < y1; ++py) {
+        float ly = ((float)py + 0.5f) * inv_s;
+        for (int px = x0; px < x1; ++px) {
+            float lx = ((float)px + 0.5f) * inv_s;
+            if (point_in_rounded_rect(lx, ly, gx, gy, gw, gh, r)) {
+                bool in_inner = (iw > 0.0f && ih > 0.0f) && point_in_rounded_rect(lx, ly, ix, iy, iw, ih, ir);
+                if (!in_inner) blend_px(c, px, py, rgba);
+            }
+        }
+    }
+}
+
 void kova_desktop_canvas_draw_text(kova_desktop_canvas_t* c, float x, float y, float font_size,
                                    uint32_t rgba, const uint8_t* utf8, size_t len) {
     if (!c || !c->rgba || !utf8 || len == 0) return;
-    int pen_x = (int)roundf(x * c->scale);
-    int base_y = (int)roundf(y * c->scale);
-    int step = (int)fmaxf(6.0f, roundf(font_size * 0.62f * c->scale));
+    xform_t xf = current_xform(c);
+    float gx = xf.tx + x * xf.sx;
+    float gy = xf.ty + y * xf.sy;
+    int pen_x = (int)roundf(gx * c->scale);
+    int base_y = (int)roundf(gy * c->scale);
+    int step = (int)fmaxf(6.0f, roundf(font_size * (8.0f / 14.0f) * c->scale));
     int top_y = base_y - (int)roundf(font_size * 0.75f * c->scale);
     for (size_t i = 0; i < len; ++i) {
         uint8_t ch = utf8[i];
-        if ((ch & 0xc0u) == 0x80u) continue; /* skip UTF-8 continuation bytes */
+        if ((ch & 0xc0u) == 0x80u) continue;
         uint8_t rows[7];
         glyph_5x7(ch < 128u ? ch : '#', rows);
         for (int r = 0; r < 7; ++r) {
@@ -235,6 +365,17 @@ void kova_desktop_canvas_draw_text(kova_desktop_canvas_t* c, float x, float y, f
         }
         pen_x += step;
     }
+}
+
+float kova_desktop_canvas_measure_text(kova_desktop_canvas_t* c, float font_size,
+                                       const uint8_t* utf8, size_t len) {
+    (void)c;
+    if (!utf8 || len == 0) return 0.0f;
+    size_t chars = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if ((utf8[i] & 0xc0u) != 0x80u) chars++;
+    }
+    return (float)chars * font_size * (8.0f / 14.0f);
 }
 
 const uint8_t* kova_desktop_canvas_rgba_ptr(const kova_desktop_canvas_t* c) { return c ? c->rgba : NULL; }
@@ -277,12 +418,36 @@ static bool write_png_chunk(FILE* fp, const char type[4], const uint8_t* payload
            fwrite(crc_be, 1, 4, fp) == 4;
 }
 
+static void ensure_parent_dirs(const char* filepath) {
+    if (!filepath || !*filepath) return;
+    size_t len = strlen(filepath);
+    char* tmp = (char*)calloc(1, len + 1);
+    if (!tmp) return;
+    memcpy(tmp, filepath, len);
+    for (size_t i = 1; i < len; ++i) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+            if (tmp[0] != '\0') {
+#if defined(_WIN32)
+                (void)_mkdir(tmp);
+#else
+                (void)mkdir(tmp, 0755);
+#endif
+            }
+            tmp[i] = saved;
+        }
+    }
+    free(tmp);
+}
+
 bool kova_desktop_canvas_save_png(const kova_desktop_canvas_t* c, const uint8_t* path_utf8, size_t path_len) {
     if (!c || !c->rgba || c->width_px == 0 || c->height_px == 0 || !path_utf8 || path_len == 0) return false;
     char* path = (char*)calloc(1, path_len + 1);
     if (!path) return false;
     memcpy(path, path_utf8, path_len);
 
+    ensure_parent_dirs(path);
     FILE* fp = fopen(path, "wb");
     free(path);
     if (!fp) return false;
@@ -392,9 +557,134 @@ void kova_desktop_sleep_ms(uint32_t ms) {
 #endif
 }
 
-void* kova_desktop_spawn_shell_pty(const uint8_t* shell_utf8, size_t shell_len,
-                                   const uint8_t* cmd_utf8, size_t cmd_len,
-                                   uint16_t cols, uint16_t rows) {
+size_t kova_desktop_get_cwd(uint8_t* out_buf, size_t cap) {
+    if (!out_buf || cap == 0) return 0;
+    char tmp[4096];
+#if defined(_WIN32)
+    if (!_getcwd(tmp, sizeof(tmp))) return 0;
+#else
+    if (!getcwd(tmp, sizeof(tmp))) return 0;
+#endif
+    size_t n = strlen(tmp);
+    if (n > cap) n = cap;
+    memcpy(out_buf, tmp, n);
+    return n;
+}
+
+size_t kova_desktop_resolve_dir(const uint8_t* base_utf8, size_t base_len,
+                                const uint8_t* target_utf8, size_t target_len,
+                                uint8_t* out_buf, size_t cap) {
+    if (!out_buf || cap == 0 || !target_utf8 || target_len == 0) return 0;
+#if defined(_WIN32)
+    (void)base_utf8; (void)base_len;
+    size_t n = target_len < cap ? target_len : cap;
+    memcpy(out_buf, target_utf8, n);
+    return n;
+#else
+    char combined[PATH_MAX * 2];
+    char target[PATH_MAX];
+    if (target_len >= sizeof(target)) return 0;
+    memcpy(target, target_utf8, target_len);
+    target[target_len] = '\0';
+
+    if (target[0] == '~' && (target[1] == '\0' || target[1] == '/')) {
+        const char* home = getenv("HOME");
+        if (!home) return 0;
+        snprintf(combined, sizeof(combined), "%s%s", home, target + 1);
+    } else if (target[0] == '/') {
+        snprintf(combined, sizeof(combined), "%s", target);
+    } else if (base_utf8 && base_len > 0 && base_len < PATH_MAX) {
+        char base[PATH_MAX];
+        memcpy(base, base_utf8, base_len);
+        base[base_len] = '\0';
+        snprintf(combined, sizeof(combined), "%s/%s", base, target);
+    } else {
+        snprintf(combined, sizeof(combined), "%s", target);
+    }
+
+    char resolved[PATH_MAX];
+    if (!realpath(combined, resolved)) return 0;
+    struct stat st;
+    if (stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    size_t n = strlen(resolved);
+    if (n > cap) n = cap;
+    memcpy(out_buf, resolved, n);
+    return n;
+#endif
+}
+
+size_t kova_desktop_get_git_branch(const uint8_t* cwd_utf8, size_t cwd_len,
+                                   uint8_t* out_buf, size_t cap) {
+#if defined(_WIN32)
+    (void)cwd_utf8; (void)cwd_len; (void)out_buf; (void)cap;
+    return 0;
+#else
+    if (!cwd_utf8 || cwd_len == 0 || !out_buf || cap == 0) return 0;
+    char dir[PATH_MAX];
+    if (cwd_len >= sizeof(dir)) return 0;
+    memcpy(dir, cwd_utf8, cwd_len);
+    dir[cwd_len] = '\0';
+
+    for (int depth = 0; depth < 12; ++depth) {
+        char git_path[PATH_MAX];
+        snprintf(git_path, sizeof(git_path), "%s/.git", dir);
+        struct stat st;
+        if (stat(git_path, &st) == 0) {
+            char head_path[PATH_MAX];
+            if (S_ISDIR(st.st_mode)) {
+                snprintf(head_path, sizeof(head_path), "%s/HEAD", git_path);
+            } else {
+                FILE* gf = fopen(git_path, "r");
+                if (!gf) return 0;
+                char line[PATH_MAX];
+                bool got = (fgets(line, sizeof(line), gf) != NULL);
+                fclose(gf);
+                if (!got || strncmp(line, "gitdir:", 7) != 0) return 0;
+                char* p = line + 7;
+                while (*p == ' ' || *p == '\t') p++;
+                size_t pl = strlen(p);
+                while (pl > 0 && (p[pl - 1] == '\n' || p[pl - 1] == '\r')) p[--pl] = '\0';
+                if (p[0] == '/') {
+                    snprintf(head_path, sizeof(head_path), "%s/HEAD", p);
+                } else {
+                    snprintf(head_path, sizeof(head_path), "%s/%s/HEAD", dir, p);
+                }
+            }
+            FILE* hf = fopen(head_path, "r");
+            if (!hf) return 0;
+            char hline[512];
+            bool got = (fgets(hline, sizeof(hline), hf) != NULL);
+            fclose(hf);
+            if (!got) return 0;
+            size_t hl = strlen(hline);
+            while (hl > 0 && (hline[hl - 1] == '\n' || hline[hl - 1] == '\r')) hline[--hl] = '\0';
+            const char* branch = hline;
+            if (strncmp(hline, "ref: refs/heads/", 16) == 0) {
+                branch = hline + 16;
+            } else if (hl > 8) {
+                hline[8] = '\0';
+            }
+            size_t bl = strlen(branch);
+            if (bl > cap) bl = cap;
+            memcpy(out_buf, branch, bl);
+            return bl;
+        }
+        char* slash = strrchr(dir, '/');
+        if (!slash || slash == dir) break;
+        *slash = '\0';
+    }
+    return 0;
+#endif
+}
+
+void kova_desktop_copy_to_clipboard(const uint8_t* utf8, size_t len) {
+    (void)utf8; (void)len;
+}
+
+void* kova_desktop_spawn_shell_pty_in_dir(const uint8_t* shell_utf8, size_t shell_len,
+                                          const uint8_t* cmd_utf8, size_t cmd_len,
+                                          const uint8_t* cwd_utf8, size_t cwd_len,
+                                          uint16_t cols, uint16_t rows) {
     char* shell = NULL;
     if (shell_utf8 && shell_len > 0) {
         shell = (char*)calloc(1, shell_len + 1);
@@ -415,25 +705,54 @@ void* kova_desktop_spawn_shell_pty(const uint8_t* shell_utf8, size_t shell_len,
     }
 
     char* cmd = NULL;
-    const char* argv[4];
-    argv[0] = shell;
+    char* cwd = NULL;
     if (cmd_utf8 && cmd_len > 0) {
         cmd = (char*)calloc(1, cmd_len + 1);
         if (!cmd) { free(shell); return NULL; }
         memcpy(cmd, cmd_utf8, cmd_len);
+    }
+    if (cwd_utf8 && cwd_len > 0) {
+        cwd = (char*)calloc(1, cwd_len + 1);
+        if (!cwd) { free(cmd); free(shell); return NULL; }
+        memcpy(cwd, cwd_utf8, cwd_len);
+    }
+
+    const char* argv[7];
+    argv[0] = shell;
 #if defined(_WIN32)
+    if (cmd) {
         argv[1] = "/C";
-#else
-        argv[1] = "-c";
-#endif
         argv[2] = cmd;
         argv[3] = NULL;
     } else {
         argv[1] = NULL;
     }
+#else
+    if (cmd && cwd) {
+        argv[1] = "-c";
+        argv[2] = "cd -- \"$1\" && eval \"$2\"";
+        argv[3] = "_";
+        argv[4] = cwd;
+        argv[5] = cmd;
+        argv[6] = NULL;
+    } else if (cmd) {
+        argv[1] = "-c";
+        argv[2] = cmd;
+        argv[3] = NULL;
+    } else {
+        argv[1] = NULL;
+    }
+#endif
 
     kova_pal_pty_t* pty = kova_pal_pty_spawn(shell, argv, cols, rows);
+    free(cwd);
     free(cmd);
     free(shell);
     return (void*)pty;
+}
+
+void* kova_desktop_spawn_shell_pty(const uint8_t* shell_utf8, size_t shell_len,
+                                   const uint8_t* cmd_utf8, size_t cmd_len,
+                                   uint16_t cols, uint16_t rows) {
+    return kova_desktop_spawn_shell_pty_in_dir(shell_utf8, shell_len, cmd_utf8, cmd_len, NULL, 0, cols, rows);
 }

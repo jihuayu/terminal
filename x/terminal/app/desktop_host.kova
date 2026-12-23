@@ -1,93 +1,55 @@
-//! Native Desktop GUI Host & Pixel-Rasterizing Headless Capture Runner for Kova Terminal v2.
+//! Thin Native Desktop GUI Host & `kova-ui` DisplayList Rasterizer Driver for Kova Terminal v2.
 //!
-//! Connects `TerminalPipeline` (VT + Scrollback + DataLens + OBS + Workbench + POSIX PTY) to
-//! the native desktop PAL (`include/kova/pal/kova_desktop_host.h`):
-//!   - macOS: real Cocoa NSWindow + NSView (<NSTextInputClient>) + CoreGraphics/CoreText RGBA8
-//!     rasterizer + ImageIO PNG export.
-//!   - Linux/Windows: deterministic headless software RGBA8 rasterizer + stored-DEFLATE PNG export.
+//! Strictly bridges Layer 3 (`kova-ui` `SceneRenderer` -> `DisplayList` & `LayoutSnapshot.hit_test`)
+//! to Layer 4 (native Cocoa NSWindow / CoreGraphics / CoreText or software RGBA8 backend).
 
 package x.terminal.app.desktop_host
 
 import std.bytes.{Bytes}
+import std.collections.{HashMap}
 import std.text.{byte_len}
 import x.dev.fast_refresh.{ArtifactContract}
 import x.infra.render.{RectF}
+import x.terminal.app.desktop_pal.{
+    DESKTOP_EV_CLOSE, DESKTOP_EV_KEYDOWN, DESKTOP_EV_MOUSE_DOWN, DESKTOP_EV_MOUSE_MOVE,
+    DESKTOP_EV_RESIZE, DESKTOP_EV_TEXT, DESKTOP_EV_WHEEL, DESKTOP_MOD_ALT, DESKTOP_MOD_CTRL,
+    DESKTOP_MOD_SHIFT, DesktopEventC, kova_desktop_canvas_begin_frame,
+    kova_desktop_canvas_create, kova_desktop_canvas_destroy, kova_desktop_canvas_draw_text,
+    kova_desktop_canvas_fill_rect, kova_desktop_canvas_fill_rounded_rect,
+    kova_desktop_canvas_pop_clip, kova_desktop_canvas_pop_opacity,
+    kova_desktop_canvas_pop_transform, kova_desktop_canvas_push_clip,
+    kova_desktop_canvas_push_clip_rounded, kova_desktop_canvas_push_opacity,
+    kova_desktop_canvas_push_transform, kova_desktop_canvas_resize,
+    kova_desktop_canvas_rgba_ptr, kova_desktop_canvas_save_png,
+    kova_desktop_canvas_stroke_rect, kova_desktop_canvas_stroke_rounded_rect,
+    kova_desktop_monotonic_ms, kova_desktop_sleep_ms, kova_desktop_spawn_shell_pty,
+    kova_desktop_window_create, kova_desktop_window_destroy, kova_desktop_window_poll_event,
+    kova_desktop_window_poll_resize, kova_desktop_window_present_rgba,
+    kova_desktop_window_set_ime_caret_rect, kova_desktop_window_supported,
+    kova_desktop_window_wait_events,
+}
 import x.terminal.app.dev_bridge.{TERMINAL_SNAPSHOT_SCHEMA_HASH}
 import x.terminal.app.dev_env.{TerminalV2LaunchOptions, default_run_env}
 import x.terminal.app.pipeline.{TerminalPipeline}
+import x.terminal.app.warp_model.{WarpWorkspace}
+import x.terminal.app.warp_scene.{
+    NodeAction, build_warp_scene_frame, dispatch_warp_pointer_down,
+}
 import x.terminal.core.input_encoder.{VtModeFlags, encode_owner_key_sequence}
 import x.terminal.surface.canvas_surface.{TerminalSurfaceConfig}
 import x.terminal.surface.obs_recorder.{TerminalSurfaceObsConfig}
+import x.ui.layout.layout_contract.{LayoutSnapshot}
 import x.ui.scene.display_list.{DisplayList}
 
-pub const DESKTOP_EV_NONE: u32 = 0
-pub const DESKTOP_EV_KEYDOWN: u32 = 1
-pub const DESKTOP_EV_TEXT: u32 = 2
-pub const DESKTOP_EV_WHEEL: u32 = 3
-pub const DESKTOP_EV_RESIZE: u32 = 4
-pub const DESKTOP_EV_CLOSE: u32 = 5
-pub const DESKTOP_EV_FOCUS: u32 = 6
-
-pub const DESKTOP_MOD_SHIFT: u32 = 1
-pub const DESKTOP_MOD_CTRL: u32 = 2
-pub const DESKTOP_MOD_ALT: u32 = 4
-pub const DESKTOP_MOD_SUPER: u32 = 8
-
-@repr(c)
-pub struct DesktopEventC {
-    pub kind: u32 = 0,
-    pub key_code: u32 = 0,
-    pub mods: u32 = 0,
-    pub delta_x: i32 = 0,
-    pub delta_y: i32 = 0,
-    pub width_px: u32 = 0,
-    pub height_px: u32 = 0,
-    pub scale: f32 = 1.0,
-    pub utf8_len: u32 = 0,
-    pub utf8_bytes: [64]u8 = [0; 64],
-}
-
-pub extern "c" fn kova_desktop_canvas_create(width_px: u32, height_px: u32, scale: f32) -> usize
-pub extern "c" fn kova_desktop_canvas_destroy(canvas: usize) -> void
-pub extern "c" fn kova_desktop_canvas_resize(canvas: usize, width_px: u32, height_px: u32, scale: f32) -> bool
-pub extern "c" fn kova_desktop_canvas_begin_frame(canvas: usize, bg_rgba: u32) -> void
-pub extern "c" fn kova_desktop_canvas_push_clip(canvas: usize, x: f32, y: f32, w: f32, h: f32) -> void
-pub extern "c" fn kova_desktop_canvas_pop_clip(canvas: usize) -> void
-pub extern "c" fn kova_desktop_canvas_fill_rect(canvas: usize, x: f32, y: f32, w: f32, h: f32, rgba: u32) -> void
-pub extern "c" fn kova_desktop_canvas_stroke_rect(canvas: usize, x: f32, y: f32, w: f32, h: f32, stroke_w: f32, rgba: u32) -> void
-pub extern "c" fn kova_desktop_canvas_draw_text(canvas: usize, x: f32, y: f32, font_size: f32, rgba: u32, utf8: usize, len: usize) -> void
-pub extern "c" fn kova_desktop_canvas_rgba_ptr(canvas: usize) -> usize
-pub extern "c" fn kova_desktop_canvas_width(canvas: usize) -> u32
-pub extern "c" fn kova_desktop_canvas_height(canvas: usize) -> u32
-pub extern "c" fn kova_desktop_canvas_save_png(canvas: usize, path_utf8: usize, path_len: usize) -> bool
-
-pub extern "c" fn kova_desktop_window_supported() -> bool
-pub extern "c" fn kova_desktop_window_create(title_utf8: usize, title_len: usize, width_px: u32, height_px: u32) -> usize
-pub extern "c" fn kova_desktop_window_destroy(win: usize) -> void
-pub extern "c" fn kova_desktop_window_set_title(win: usize, title_utf8: usize, title_len: usize) -> void
-pub extern "c" fn kova_desktop_window_wait_events(win: usize, timeout_ms: u32) -> bool
-pub extern "c" fn kova_desktop_window_poll_event(win: usize, out_ev: usize) -> bool
-pub extern "c" fn kova_desktop_window_poll_resize(win: usize, out_w: usize, out_h: usize, out_scale: usize) -> bool
-pub extern "c" fn kova_desktop_window_present_rgba(win: usize, rgba: usize, width_px: u32, height_px: u32) -> bool
-pub extern "c" fn kova_desktop_window_set_ime_caret_rect(win: usize, x: f32, y: f32, w: f32, h: f32) -> void
-pub extern "c" fn kova_desktop_window_capture_png(win: usize, path_utf8: usize, path_len: usize) -> bool
-
-pub extern "c" fn kova_desktop_monotonic_ms() -> u64
-pub extern "c" fn kova_desktop_sleep_ms(ms: u32) -> void
-pub extern "c" fn kova_desktop_spawn_shell_pty(
-    shell_utf8: usize, shell_len: usize,
-    cmd_utf8: usize, cmd_len: usize,
-    cols: u16, rows: u16,
-) -> usize
-
 pub struct DesktopHostConfig {
-    pub title: String = "Kova Terminal v2",
+    pub title: String = "Kova Terminal — Warp Phase 1 (kova-ui)",
     pub shell: String = "",
     pub cmd: String = "",
-    pub width_px: u32 = 960,
-    pub height_px: u32 = 600,
+    pub width_px: u32 = 1280,
+    pub height_px: u32 = 800,
     pub scale: f32 = 2.0,
     pub headless: bool = false,
+    pub raw_vt_mode: bool = false,
     pub screenshot_path: String = "",
     pub auto_exit_ms: u64 = 0,
 }
@@ -100,6 +62,7 @@ pub struct DesktopHostSummary {
     pub used_native_window: bool = false,
 }
 
+/// Executes every standard `x.ui.scene.display_list.DisplayOp` on the thin native canvas.
 @io
 pub fn rasterize_display_list(canvas: usize, list: DisplayList, bg_rgba: u32) -> i64 {
     if canvas == 0 { return 0 }
@@ -110,20 +73,48 @@ pub fn rasterize_display_list(canvas: usize, list: DisplayList, bg_rgba: u32) ->
         let op = list.get_op(i) ?? { break }
         match op {
             .PushClip(c) => {
-                unsafe { kova_desktop_canvas_push_clip(canvas, c.x, c.y, c.width, c.height) }
+                if c.corner_radius > 0.01 {
+                    unsafe { kova_desktop_canvas_push_clip_rounded(canvas, c.x, c.y, c.width, c.height, c.corner_radius) }
+                } else {
+                    unsafe { kova_desktop_canvas_push_clip(canvas, c.x, c.y, c.width, c.height) }
+                }
             },
             .PopClip => {
                 unsafe { kova_desktop_canvas_pop_clip(canvas) }
             },
+            .PushOpacity(l) => {
+                unsafe { kova_desktop_canvas_push_opacity(canvas, l.opacity) }
+            },
+            .PopOpacity => {
+                unsafe { kova_desktop_canvas_pop_opacity(canvas) }
+            },
+            .PushTransform(l) => {
+                unsafe { kova_desktop_canvas_push_transform(canvas, l.translate_x, l.translate_y, l.scale_x, l.scale_y) }
+            },
+            .PopTransform => {
+                unsafe { kova_desktop_canvas_pop_transform(canvas) }
+            },
             .FillRect(r) => {
-                unsafe { kova_desktop_canvas_fill_rect(canvas, r.x, r.y, r.width, r.height, r.color_rgba) }
+                if r.corner_radius > 0.01 {
+                    unsafe { kova_desktop_canvas_fill_rounded_rect(canvas, r.x, r.y, r.width, r.height, r.corner_radius, r.color_rgba) }
+                } else {
+                    unsafe { kova_desktop_canvas_fill_rect(canvas, r.x, r.y, r.width, r.height, r.color_rgba) }
+                }
                 drawn += 1
             },
             .StrokeRect(r) => {
-                unsafe {
-                    kova_desktop_canvas_stroke_rect(
-                        canvas, r.x, r.y, r.width, r.height, r.stroke_width, r.color_rgba,
-                    )
+                if r.corner_radius > 0.01 {
+                    unsafe {
+                        kova_desktop_canvas_stroke_rounded_rect(
+                            canvas, r.x, r.y, r.width, r.height, r.corner_radius, r.stroke_width, r.color_rgba,
+                        )
+                    }
+                } else {
+                    unsafe {
+                        kova_desktop_canvas_stroke_rect(
+                            canvas, r.x, r.y, r.width, r.height, r.stroke_width, r.color_rgba,
+                        )
+                    }
                 }
                 drawn += 1
             },
@@ -140,7 +131,6 @@ pub fn rasterize_display_list(canvas: usize, list: DisplayList, bg_rgba: u32) ->
                     drawn += 1
                 }
             },
-            _ => {},
         }
         i += 1
     }
@@ -175,11 +165,191 @@ pub fn spawn_shell_pty(shell: String, cmd: String, cols: u16, rows: u16) -> usiz
     }
 }
 
+/// Runs the native Warp Phase 1 desktop terminal strictly through `kova-ui` `SceneRenderer` -> `DisplayList`.
+@io
+pub fn run_warp_desktop_host(cfg: DesktopHostConfig) -> Result[DesktopHostSummary, String] {
+    let logical_w = if cfg.width_px > 0 { cfg.width_px } else { 1280 }
+    let logical_h = if cfg.height_px > 0 { cfg.height_px } else { 800 }
+    let mut scale = if cfg.scale > 0.0 { cfg.scale } else { 1.0 }
+
+    let mut win: usize = 0
+    if !cfg.headless {
+        if !unsafe { kova_desktop_window_supported() } {
+            return Err("native desktop window is unsupported on this platform; pass --headless")
+        }
+        let title_bytes = cfg.title.as_bytes()
+        win = unsafe {
+            kova_desktop_window_create(
+                builtin.addr(title_bytes.as_ptr()),
+                builtin.lossy_to[usize](title_bytes.len()),
+                logical_w, logical_h,
+            )
+        }
+        if win == 0 {
+            return Err("failed to create native desktop window")
+        }
+    }
+
+    let mut cur_w_px: u32 = builtin.lossy_to[u32]((logical_w as f32) * scale + 0.5)
+    let mut cur_h_px: u32 = builtin.lossy_to[u32]((logical_h as f32) * scale + 0.5)
+    if win != 0 {
+        let mut rw: u32 = 0
+        let mut rh: u32 = 0
+        let mut rs: f32 = 1.0
+        let _ = unsafe {
+            kova_desktop_window_poll_resize(
+                win, builtin.addr(&rw), builtin.addr(&rh), builtin.addr(&rs),
+            )
+        }
+        if rw > 0 && rh > 0 {
+            cur_w_px = rw
+            cur_h_px = rh
+            if rs > 0.0 { scale = rs }
+        }
+    }
+
+    let canvas = unsafe { kova_desktop_canvas_create(cur_w_px, cur_h_px, scale) }
+    if canvas == 0 {
+        if win != 0 { unsafe { kova_desktop_window_destroy(win) } }
+        return Err("failed to create desktop pixel canvas")
+    }
+
+    let view_w = (cur_w_px as f32) / scale
+    let view_h = (cur_h_px as f32) / scale
+    let mut ws = WarpWorkspace.create(view_w, view_h, scale, win == 0)
+    if byte_len(cfg.shell) > 0 {
+        ws.set_shell(cfg.shell)
+    }
+
+    let start_ms = unsafe { kova_desktop_monotonic_ms() }
+    if byte_len(cfg.cmd) > 0 {
+        ws.submit_command(cfg.cmd, start_ms)
+    } else {
+        ws.submit_command("uname -sm && git status -sb", start_ms)
+    }
+
+    let effective_exit_ms = if cfg.auto_exit_ms > 0 {
+        cfg.auto_exit_ms
+    } else if cfg.headless {
+        1500
+    } else {
+        0
+    }
+
+    let mut summary = DesktopHostSummary { used_native_window: win != 0 }
+    let mut last_layout = LayoutSnapshot.new()
+    let mut last_actions = HashMap[u64, NodeAction].new()
+    let mut running = true
+    let mut dirty = true
+
+    while running {
+        let now_ms = unsafe { kova_desktop_monotonic_ms() }
+        let elapsed_ms = if now_ms >= start_ms { now_ms - start_ms } else { 0 }
+
+        if win != 0 {
+            if !unsafe { kova_desktop_window_wait_events(win, 10) } {
+                running = false
+            }
+            let mut rw: u32 = 0
+            let mut rh: u32 = 0
+            let mut rs: f32 = 1.0
+            if unsafe {
+                kova_desktop_window_poll_resize(
+                    win, builtin.addr(&rw), builtin.addr(&rh), builtin.addr(&rs),
+                )
+            } && rw > 0 && rh > 0 {
+                if rs > 0.0 { scale = rs }
+                if unsafe { kova_desktop_canvas_resize(canvas, rw, rh, scale) } {
+                    cur_w_px = rw
+                    cur_h_px = rh
+                    ws.width = (rw as f32) / scale
+                    ws.height = (rh as f32) / scale
+                    ws.scale = scale
+                    dirty = true
+                }
+            }
+            let mut ev = DesktopEventC {}
+            while unsafe { kova_desktop_window_poll_event(win, builtin.addr(&ev)) } {
+                if ev.kind == DESKTOP_EV_CLOSE {
+                    running = false
+                    break
+                } else if ev.kind == DESKTOP_EV_TEXT {
+                    ws.handle_text_event(ev)
+                    dirty = true
+                } else if ev.kind == DESKTOP_EV_KEYDOWN {
+                    let _ = ws.handle_key(ev.key_code, ev.mods, now_ms)
+                    dirty = true
+                } else if ev.kind == DESKTOP_EV_WHEEL {
+                    ws.handle_wheel(ev.delta_y)
+                    dirty = true
+                } else if ev.kind == DESKTOP_EV_MOUSE_MOVE {
+                    ws.hover_x = ev.mouse_x
+                    ws.hover_y = ev.mouse_y
+                    dirty = true
+                } else if ev.kind == DESKTOP_EV_MOUSE_DOWN {
+                    let _ = dispatch_warp_pointer_down(
+                        mut ws, mut last_layout, last_actions,
+                        ev.mouse_x, ev.mouse_y, ev.mouse_button, now_ms,
+                    )
+                    dirty = true
+                }
+            }
+        }
+
+        if ws.pump_ptys(now_ms) {
+            dirty = true
+        }
+
+        if dirty || summary.frames_rendered == 0 {
+            ws.frame_count += 1
+            if let Ok(frame) = build_warp_scene_frame(ws, canvas, now_ms) {
+                let bg = ws.theme().kit.canvas_rgba
+                let _ = rasterize_display_list(canvas, frame.display_list, bg)
+                ws.sync_active_scroll_bounds(frame.active_max_scroll)
+                last_layout = move frame.layout
+                last_actions = move frame.actions
+                summary.frames_rendered += 1
+                summary.bytes_received = ws.total_pty_bytes
+                summary.last_checksum = frame.stats.tape_digest
+                if win != 0 {
+                    let rgba_ptr = unsafe { kova_desktop_canvas_rgba_ptr(canvas) }
+                    let _ = unsafe {
+                        kova_desktop_window_present_rgba(win, rgba_ptr, cur_w_px, cur_h_px)
+                    }
+                    unsafe {
+                        kova_desktop_window_set_ime_caret_rect(win, frame.caret_x, frame.caret_y, 2.0, frame.caret_h)
+                    }
+                }
+            }
+            dirty = false
+        }
+
+        if effective_exit_ms > 0 && elapsed_ms >= effective_exit_ms {
+            running = false
+        }
+        if cfg.headless && !ws.has_running_pty() && elapsed_ms >= 220 {
+            running = false
+        }
+        if running && win == 0 {
+            unsafe { kova_desktop_sleep_ms(10) }
+        }
+    }
+
+    if byte_len(cfg.screenshot_path) > 0 {
+        summary.screenshot_saved = save_canvas_png(canvas, cfg.screenshot_path)
+    }
+
+    ws.destroy()
+    unsafe { kova_desktop_canvas_destroy(canvas) }
+    if win != 0 {
+        unsafe { kova_desktop_window_destroy(win) }
+    }
+    return Ok(summary)
+}
+
 @io
 fn dispatch_desktop_event(mut pipeline: TerminalPipeline, ev: DesktopEventC, now_ms: u64) -> bool {
-    if ev.kind == DESKTOP_EV_CLOSE {
-        return false
-    }
+    if ev.kind == DESKTOP_EV_CLOSE { return false }
     if ev.kind == DESKTOP_EV_TEXT && ev.utf8_len > 0 {
         let len: i64 = if (ev.utf8_len as i64) > 64 { 64 } else { ev.utf8_len as i64 }
         let mut buf = Bytes.with_capacity(len)
@@ -213,6 +383,10 @@ fn dispatch_desktop_event(mut pipeline: TerminalPipeline, ev: DesktopEventC, now
 
 @io
 pub fn run_desktop_host(cfg: DesktopHostConfig) -> Result[DesktopHostSummary, String] {
+    if !cfg.raw_vt_mode {
+        return run_warp_desktop_host(cfg)
+    }
+
     let logical_w = if cfg.width_px > 0 { cfg.width_px } else { 960 }
     let logical_h = if cfg.height_px > 0 { cfg.height_px } else { 600 }
     let mut scale = if cfg.scale > 0.0 { cfg.scale } else { 1.0 }
@@ -341,7 +515,6 @@ pub fn run_desktop_host(cfg: DesktopHostConfig) -> Result[DesktopHostSummary, St
             }
         }
 
-        // Drain non-blocking PTY output chunks into the VT pipeline.
         let mut reads: i64 = 0
         let mut pty_eof = false
         while reads < 16 {
@@ -356,7 +529,6 @@ pub fn run_desktop_host(cfg: DesktopHostConfig) -> Result[DesktopHostSummary, St
         }
 
         if dirty || summary.frames_rendered == 0 {
-            let t0 = unsafe { kova_desktop_monotonic_ms() }
             if let Ok(frame) = pipeline.render_frame(now_ms * 1000000, 1000000, 1000) {
                 let _ = rasterize_display_list(canvas, frame.render.display_list, 0x0d1117ff)
                 summary.frames_rendered = summary.frames_rendered + 1
@@ -370,7 +542,6 @@ pub fn run_desktop_host(cfg: DesktopHostConfig) -> Result[DesktopHostSummary, St
                     unsafe { kova_desktop_window_set_ime_caret_rect(win, ime.x, ime.y, ime.w, ime.h) }
                 }
             }
-            let _ = t0
             dirty = false
         }
 

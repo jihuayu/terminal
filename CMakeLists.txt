@@ -448,6 +448,14 @@ if(BUILD_TESTING)
     target_link_libraries(kova_terminal_desktop_pal_test PRIVATE kova_terminal_desktop_pal kova_terminal_pal)
     add_test(NAME kova_terminal_desktop_pal_unit COMMAND $<TARGET_FILE:kova_terminal_desktop_pal_test>)
     add_test(
+        NAME kova_terminal_v2_warp_ui
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test --sanitize=mem
+            ${KOVA_TERMINAL_DESKTOP_LINK_ARGS}
+            "tests/test_terminal_v2_warp_ui.kova"
+    )
+    set_tests_properties(kova_terminal_v2_warp_ui PROPERTIES TIMEOUT 300 LABELS "v2;warp")
+    add_test(
         NAME kova_terminal_visual_report_tests
         COMMAND "${kova_terminal_visual_report_BIN}"
             --out-dir "${CMAKE_CURRENT_BINARY_DIR}/visual-report-test-out"

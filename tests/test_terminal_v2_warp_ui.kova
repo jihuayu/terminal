@@ -1,0 +1,238 @@
+//! Pure-Kova + `kova-ui` Unit Tests for Warp Phase 1 Shell (`TERMINA-WARP-P1`).
+//!
+//! Verifies strict 4-layer architecture under `--sanitize=mem`:
+//!   - Syntax highlighter & ANSI SGR output parser
+//!   - `kova-ui` `CommandPaletteState` search & invoke
+//!   - `kova-ui` `KitSplitPane` single / vertical / horizontal / drawer layout
+//!   - `kova-ui` `OverlayPortalStack` ESC dismissal & `solve_portal_anchor`
+//!   - `kova-ui` `SceneGraph` + `LayoutSnapshot` + `SceneRenderer` -> `DisplayList`
+//!   - `kova-ui` `LayoutSnapshot.hit_test` + `resolve_ancestor_chain` click routing
+
+package tests.test_terminal_v2_warp_ui
+
+import x.terminal.app.desktop_pal.{
+    DESKTOP_MOD_CTRL, DESKTOP_MOD_SHIFT, DESKTOP_MOD_SUPER, VKEY_BACKSPACE, VKEY_DELETE,
+    VKEY_ENTER, VKEY_ESC, VKEY_LEFT, VKEY_RIGHT, VKEY_TAB, VKEY_UP, kova_desktop_sleep_ms,
+}
+import x.terminal.app.warp_model.{
+    SPLIT_HORIZONTAL, SPLIT_SINGLE, SPLIT_VERTICAL, SYN_CMD_OK, SYN_CMD_UNKNOWN, SYN_FLAG,
+    SYN_OP, SYN_STRING, SYN_SUBCMD, WARP_PANE_DRAWER, WARP_PANE_PRIMARY, WARP_PANE_SECONDARY,
+    WarpWorkspace, build_autocomplete_candidates, compute_ghost_suffix, parse_ansi_output,
+    tokenize_command_syntax,
+}
+import x.terminal.app.warp_scene.{build_warp_scene_frame, dispatch_warp_pointer_down}
+
+@test("warp syntax highlighter classifies commands, subcommands, flags, strings, and ops")
+fn test_warp_syntax_highlighter() {
+    let spans = tokenize_command_syntax("git commit -m \"feat: warp\" && bogus_cmd --flag")
+    let mut saw_cmd_ok = false
+    let mut saw_subcmd = false
+    let mut saw_flag = false
+    let mut saw_str = false
+    let mut saw_op = false
+    let mut saw_unknown = false
+    let mut i: i64 = 0
+    while i < spans.len() {
+        let sp = spans.index_get(i)
+        if sp.kind == SYN_CMD_OK && sp.text == "git" { saw_cmd_ok = true }
+        if sp.kind == SYN_SUBCMD && sp.text == "commit" { saw_subcmd = true }
+        if sp.kind == SYN_FLAG && sp.text == "-m" { saw_flag = true }
+        if sp.kind == SYN_STRING && sp.text == "\"feat: warp\"" { saw_str = true }
+        if sp.kind == SYN_OP && sp.text == "&&" { saw_op = true }
+        if sp.kind == SYN_CMD_UNKNOWN && sp.text == "bogus_cmd" { saw_unknown = true }
+        i += 1
+    }
+    assert(saw_cmd_ok && saw_subcmd && saw_flag && saw_str && saw_op && saw_unknown)
+}
+
+@test("warp ansi parser decodes 16-color, truecolor, bold, and strips osc133")
+fn test_warp_ansi_parser() {
+    let raw = "\x1b]133;C\x07\x1b[1;32mPASS\x1b[0m \x1b[38;2;56;189;248mKova\x1b[0m\r\nline2"
+    let parsed = parse_ansi_output(raw, true)
+    assert(parsed.line_plains.len() == 2)
+    assert(parsed.line_plains.index_get(0) == "PASS Kova")
+    assert(parsed.line_plains.index_get(1) == "line2")
+    assert(parsed.spans.len() >= 4)
+    assert(parsed.spans.index_get(0).bold)
+    assert(parsed.spans.index_get(0).fg_rgba == 0x4ade80ff)
+    assert(parsed.spans.index_get(2).fg_rgba == 0x38bdf8ff)
+}
+
+@io
+@test("warp workspace composes kova-ui CommandPaletteState, KitSplitPane, OverlayPortalStack, and SceneRenderer")
+fn test_warp_kova_ui_scene_and_interactions() {
+    let mut ws = WarpWorkspace.create_with_cwd("/Users/dev/terminal", "feat/warp", 1280.0, 800.0, 2.0, true)
+    ws.add_static_block(0, 0, "git status -sb", "\x1b[32m## feat/warp\x1b[0m\nM x/terminal/app/warp_scene.kova", 0, 12)
+    ws.add_static_block(0, 0, "ls /nope", "\x1b[31mls: /nope: No such file\x1b[0m", 1, 6)
+
+    let frame1 = build_warp_scene_frame(ws, 0, 1000) catch err { assert_msg(false, err); ws.destroy(); return }
+    let frame2 = build_warp_scene_frame(ws, 0, 1000) catch err { assert_msg(false, err); ws.destroy(); return }
+    assert_msg(frame1.stats.painted_nodes > 15, "painted_nodes")
+    assert_msg(frame1.display_list.op_count() > 25, "op_count")
+    assert_msg(frame1.stats.tape_digest != 0, "tape_digest nonzero")
+    assert_msg(frame1.stats.tape_digest == frame2.stats.tape_digest, "tape_digest deterministic")
+    assert_msg(frame1.blocks_drawn == 2, "blocks_drawn == 2")
+
+    // Autocomplete Tab flow + inline ghost
+    ws.insert_text_at_cursor("git st")
+    let ghost = compute_ghost_suffix("git st", ws.history)
+    assert_msg(ghost == "atus -sb", "ghost suffix")
+    let _ = ws.handle_key(VKEY_TAB, 0, 1010)
+    assert_msg(ws.autocomplete_open, "autocomplete_open")
+    let cands = build_autocomplete_candidates("git st")
+    assert_msg(cands.len() >= 2, "cands >= 2")
+    let frame_ac = build_warp_scene_frame(ws, 0, 1010) catch err { assert_msg(false, err); ws.destroy(); return }
+    assert_msg(frame_ac.stats.painted_nodes > frame1.stats.painted_nodes, "autocomplete painted nodes")
+    let _ = ws.handle_key(VKEY_TAB, 0, 1020)
+    assert_msg(!ws.autocomplete_open, "autocomplete closed")
+    assert_msg(ws.active_pane_copy().input_text == "git status -sb", "autocomplete accepted")
+
+    // Command Palette (Cmd+P) backed by x.ui.command_palette.CommandPaletteState
+    let _ = ws.handle_key(112, DESKTOP_MOD_SUPER, 1030)
+    assert_msg(ws.palette_open(), "palette open")
+    ws.insert_text_at_cursor("split")
+    let matches = ws.search_palette()
+    assert_msg(matches.len() >= 2, "palette matches")
+    let _ = ws.handle_key(VKEY_ENTER, 0, 1040)
+    assert_msg(!ws.palette_open(), "palette closed")
+    assert_msg(ws.tabs.index_get(0).split_mode == SPLIT_VERTICAL, "split vertical")
+    assert_msg(ws.tabs.index_get(0).pane1_id != 0, "pane1 created")
+
+    // Verify kova-ui KitSplitPane computed two side-by-side pane rects
+    let sl = ws.split_pane.compute_layout(0.0, 40.0, 1280.0, 760.0)
+    let r0 = sl.find_pane_rect(WARP_PANE_PRIMARY) ?? { assert_msg(false, "missing primary pane"); ws.destroy(); return }
+    let r1 = sl.find_pane_rect(WARP_PANE_SECONDARY) ?? { assert_msg(false, "missing secondary pane"); ws.destroy(); return }
+    assert_msg(r0.w > 300.0 && r1.w > 300.0 && r1.x > r0.x, "split pane rects")
+
+    // Toggle Warp Drive drawer (Cmd+Shift+I) and verify KitSplitPane allocates drawer rect
+    let _ = ws.handle_key(105, DESKTOP_MOD_SUPER | DESKTOP_MOD_SHIFT, 1050)
+    assert_msg(ws.drawer_open, "drawer open")
+    let sl2 = ws.split_pane.compute_layout(0.0, 40.0, 1280.0, 760.0)
+    let drw = sl2.find_pane_rect(WARP_PANE_DRAWER) ?? { assert_msg(false, "missing drawer pane"); ws.destroy(); return }
+    assert_msg(drw.w > 200.0, "drawer width")
+
+    // Block selection (Cmd+Up), Pin (Cmd+B), Fold (Cmd+L), Search (Cmd+F), ESC via OverlayPortalStack
+    ws.select_pane_slot(0)
+    let _ = ws.handle_key(VKEY_UP, DESKTOP_MOD_SUPER, 1060)
+    let _ = ws.handle_key(98, DESKTOP_MOD_SUPER, 1070)
+    let _ = ws.handle_key(108, DESKTOP_MOD_SUPER, 1080)
+    assert_msg(ws.blocks.index_get(1).bookmarked, "block bookmarked")
+    assert_msg(ws.blocks.index_get(1).folded, "block folded")
+
+    let _ = ws.handle_key(102, DESKTOP_MOD_SUPER, 1090)
+    assert_msg(ws.search_open, "search open")
+    ws.insert_text_at_cursor("git")
+    assert_msg(ws.count_search_matches() == 1, "search match count")
+    let _ = ws.handle_key(VKEY_ESC, 0, 1100)
+    assert_msg(!ws.search_open, "search closed by esc")
+
+    // Test kova-ui LayoutSnapshot.hit_test click on Theme chip at top-right (left click only; right click ignored!)
+    let frame_click = build_warp_scene_frame(ws, 0, 1110) catch err { assert_msg(false, err); ws.destroy(); return }
+    let mut lay = move frame_click.layout
+    assert_msg(ws.is_dark, "starts dark")
+    let right_clicked = dispatch_warp_pointer_down(mut ws, mut lay, frame_click.actions, 1250.0, 20.0, 1, 1115)
+    assert_msg(!right_clicked && ws.is_dark, "right click must not trigger actions")
+    let clicked = dispatch_warp_pointer_down(mut ws, mut lay, frame_click.actions, 1250.0, 20.0, 0, 1120)
+    assert_msg(clicked, "theme chip clicked")
+    assert_msg(!ws.is_dark, "toggled to light")
+
+    // Clicking inside palette modal query header must NOT dismiss it; clicking backdrop DOES dismiss it
+    let _ = ws.handle_key(112, DESKTOP_MOD_SUPER, 1122)
+    assert_msg(ws.palette_open(), "palette open for hit test")
+    let frame_pal = build_warp_scene_frame(ws, 0, 1124) catch err { assert_msg(false, err); ws.destroy(); return }
+    let mut lay_pal = move frame_pal.layout
+    let inside_click = dispatch_warp_pointer_down(mut ws, mut lay_pal, frame_pal.actions, 640.0, 96.0, 0, 1125)
+    assert_msg(inside_click && ws.palette_open(), "click inside modal keeps palette open")
+    let outside_click = dispatch_warp_pointer_down(mut ws, mut lay_pal, frame_pal.actions, 20.0, 500.0, 0, 1126)
+    assert_msg(outside_click && !ws.palette_open(), "click on backdrop closes palette")
+
+    // Horizontal split & return to single pane
+    let _ = ws.handle_key(100, DESKTOP_MOD_SUPER | DESKTOP_MOD_SHIFT, 1130)
+    assert_msg(ws.tabs.index_get(0).split_mode == SPLIT_HORIZONTAL, "split horizontal")
+    let _ = ws.handle_key(119, DESKTOP_MOD_SUPER | DESKTOP_MOD_SHIFT, 1140)
+    assert_msg(ws.tabs.index_get(0).split_mode == SPLIT_SINGLE, "split single")
+
+    ws.destroy()
+}
+
+@io
+@test("warp UTF-8 editing, shell label, scrollback, and live PTY lifecycle safety")
+fn test_warp_safety_regressions() {
+    let mut ws = WarpWorkspace.create_with_cwd("/tmp", "", 1280.0, 500.0, 1.0, true)
+    ws.set_shell("/bin/sh")
+    assert_msg(ws.shell_path == "/bin/sh" && ws.shell_name == "sh", "shell propagation")
+
+    // UTF-8 cursor navigation & deletion on multibyte CJK + emoji
+    ws.insert_text_at_cursor("a终🚀b")
+    let _ = ws.handle_key(VKEY_LEFT, 0, 10)
+    let _ = ws.handle_key(VKEY_LEFT, 0, 11)
+    let _ = ws.handle_key(VKEY_DELETE, 0, 12)
+    assert_msg(ws.active_pane_copy().input_text == "a终b", "utf8 delete removes single emoji")
+    let _ = ws.handle_key(VKEY_BACKSPACE, 0, 13)
+    assert_msg(ws.active_pane_copy().input_text == "ab", "utf8 backspace removes single CJK char")
+    let _ = ws.handle_key(VKEY_RIGHT, 0, 14)
+    ws.insert_text_at_cursor("!")
+    assert_msg(ws.active_pane_copy().input_text == "ab!", "utf8 cursor right + insert")
+
+    // Palette & search UTF-8 backspace
+    let _ = ws.handle_key(112, DESKTOP_MOD_SUPER, 15)
+    ws.insert_text_at_cursor("切")
+    let _ = ws.handle_key(VKEY_BACKSPACE, 0, 16)
+    assert_msg(ws.palette_query == "", "palette utf8 backspace")
+    let _ = ws.handle_key(VKEY_ESC, 0, 17)
+
+    // Scroll wheel immediately exits follow_bottom mode and scrolls upward
+    let mut i: i64 = 0
+    while i < 8 {
+        ws.add_static_block(0, 0, "echo line", "a\nb\nc\nd\ne", 0, 2)
+        i += 1
+    }
+    let f_scroll = build_warp_scene_frame(ws, 0, 20) catch err { assert_msg(false, err); ws.destroy(); return }
+    assert_msg(f_scroll.active_max_scroll > 50.0, "overflowing blocks have positive max_scroll")
+    ws.sync_active_scroll_bounds(f_scroll.active_max_scroll)
+    assert_msg(ws.active_pane_copy().follow_bottom, "starts following bottom")
+    ws.handle_wheel(3)
+    let p_after = ws.active_pane_copy()
+    assert_msg(!p_after.follow_bottom && p_after.scroll_y < f_scroll.active_max_scroll, "wheel scrolls up immediately")
+
+    // Live PTY: non-zero exit code reaped accurately (never fabricated as 0 on EOF)
+    ws.submit_command("ls /definitely-nonexistent-warp-test-path", 30)
+    let mut tries: i64 = 0
+    while ws.has_running_pty() && tries < 200 {
+        let _ = ws.pump_ptys(30 + builtin.bitcast[u64](tries * 10))
+        unsafe { kova_desktop_sleep_ms(10) }
+        tries += 1
+    }
+    assert_msg(!ws.has_running_pty(), "non-zero command reaped")
+    let err_blk = ws.blocks.index_get(ws.blocks.len() - 1)
+    assert_msg(!err_blk.running && err_blk.exit_code != 0, "real non-zero exit code preserved")
+
+    // Compound cd must NOT be swallowed by standalone cd fast-path
+    ws.submit_command("cd /tmp && echo warp_compound_ok", 500)
+    tries = 0
+    while ws.has_running_pty() && tries < 200 {
+        let _ = ws.pump_ptys(500 + builtin.bitcast[u64](tries * 10))
+        unsafe { kova_desktop_sleep_ms(10) }
+        tries += 1
+    }
+    let cmp_blk = ws.blocks.index_get(ws.blocks.len() - 1)
+    assert_msg(cmp_blk.exit_code == 0, "compound cd ran in real shell")
+
+    // Running PTY protection: clear keeps active block (no orphan), second submit is rejected, Ctrl+C interrupts cleanly
+    ws.submit_command("sleep 5", 1000)
+    assert_msg(ws.has_running_pty(), "sleep 5 started")
+    let running_blk_id = ws.active_pane_copy().active_block_id
+    let count_before_submit = ws.blocks.len()
+    ws.submit_command("echo blocked", 1010)
+    assert_msg(ws.blocks.len() == count_before_submit && ws.active_pane_copy().active_block_id == running_blk_id,
+        "second submit while running must not kill active PTY")
+    ws.submit_command("clear", 1020)
+    assert_msg(ws.has_running_pty() && ws.find_block_idx_by_id(running_blk_id) >= 0,
+        "clear preserves active running block instead of orphaning PTY")
+    let _ = ws.handle_key(99, DESKTOP_MOD_CTRL, 1030)
+    assert_msg(!ws.has_running_pty(), "Ctrl+C interrupts running PTY")
+    let int_bi = ws.find_block_idx_by_id(running_blk_id)
+    assert_msg(int_bi >= 0 && ws.blocks.index_get(int_bi).exit_code == 130, "Ctrl+C records exit 130")
+
+    ws.destroy()
+}

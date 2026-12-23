@@ -1,12 +1,15 @@
 /*
- * Native macOS Cocoa + CoreGraphics + CoreText Desktop Host PAL for Kova Terminal v2.
+ * Thin Native macOS Cocoa + CoreGraphics + CoreText DisplayList Backend for Kova Terminal v2.
  *
- * Provides:
- *   1. Real RGBA8 2D DisplayList canvas rasterization via CGBitmapContext + CoreText
- *      (Menlo/SF Mono with full system CJK & Emoji font cascade) and PNG export via ImageIO.
- *   2. Real AppKit NSWindow + NSView (<NSTextInputClient, NSWindowDelegate>) with keyboard,
- *      arrow/function/Ctrl/Cmd/IME forwarding, mouse wheel, Retina resize, and RGBA8 present.
- *   3. Real POSIX shell PTY spawning via kova_pal_pty_spawn.
+ * Strictly Layer 4 (Platform Host PAL):
+ *   1. Executes `x.ui.scene.display_list.DisplayOp` primitives (`PushClip` w/ corner_radius,
+ *      `PopClip`, `FillRect` w/ corner_radius, `StrokeRect` w/ corner_radius, `DrawTextRun`,
+ *      `PushOpacity`/`PopOpacity`, `PushTransform`/`PopTransform`) via CoreGraphics/CoreText.
+ *   2. Provides a platform text-measurement bridge (`kova_desktop_canvas_measure_text`) for
+ *      exact kova-ui layout box sizing.
+ *   3. Hosts an AppKit NSWindow + NSView (<NSTextInputClient, NSWindowDelegate>) forwarding
+ *      raw keyboard, IME, mouse click/hover/wheel, and Retina resize events back to kova-ui.
+ *   4. Provides OS PTY spawning, cwd/git metadata, clipboard, and ImageIO PNG export.
  */
 
 #import <Cocoa/Cocoa.h>
@@ -21,13 +24,14 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
-/* Provide weak graphics transfer shims when linking native desktop host without standalone.kova. */
 __attribute__((weak)) bool kova_pal_read_sandboxed_transfer(
     uint8_t mode, const void* path, size_t n, size_t max_bytes, void* buf, size_t* out_len) {
     (void)mode; (void)path; (void)n; (void)max_bytes; (void)buf;
@@ -50,6 +54,13 @@ static void unpack_rgba_f(uint32_t rgba, CGFloat out[4]) {
     out[3] = (rgba & 0xffu) / 255.0;
 }
 
+static CGFloat clamp_radius(float r, float w, float h) {
+    if (r < 0.0f) r = 0.0f;
+    float max_r = 0.5f * (w < h ? w : h);
+    if (r > max_r) r = max_r;
+    return (CGFloat)r;
+}
+
 static bool write_rgba_png(const uint8_t* rgba, uint32_t w, uint32_t h,
                            const uint8_t* path_utf8, size_t path_len) {
     if (!rgba || w == 0 || h == 0 || !path_utf8 || path_len == 0) return false;
@@ -60,7 +71,6 @@ static bool write_rgba_png(const uint8_t* rgba, uint32_t w, uint32_t h,
                                                 encoding:NSUTF8StringEncoding];
         if (!path || path.length == 0) return false;
 
-        /* Ensure parent directory exists. */
         NSString* parent = [path stringByDeletingLastPathComponent];
         if (parent.length > 0) {
             [[NSFileManager defaultManager] createDirectoryAtPath:parent
@@ -102,8 +112,15 @@ static bool write_rgba_png(const uint8_t* rgba, uint32_t w, uint32_t h,
 }
 
 /* ==========================================================================
- * 1. CoreGraphics + CoreText RGBA8 Canvas Rasterizer
+ * 1. CoreGraphics + CoreText DisplayList Canvas Backend
  * ========================================================================== */
+
+enum { KOVA_FONT_CACHE_CAP = 16 };
+
+typedef struct {
+    float size;
+    CTFontRef font;
+} font_cache_entry_t;
 
 struct kova_desktop_canvas {
     uint32_t width_px;
@@ -112,9 +129,9 @@ struct kova_desktop_canvas {
     uint8_t* rgba;
     CGColorSpaceRef color_space;
     CGContextRef ctx;
-    CTFontRef cached_font;
-    float cached_font_size;
-    int clip_depth;
+    font_cache_entry_t fonts[KOVA_FONT_CACHE_CAP];
+    int font_count;
+    int gstate_depth;
 };
 
 static bool canvas_allocate(kova_desktop_canvas_t* c, uint32_t w, uint32_t h, float scale) {
@@ -142,7 +159,6 @@ static bool canvas_allocate(kova_desktop_canvas_t* c, uint32_t w, uint32_t h, fl
         return false;
     }
 
-    /* Flip to top-left origin matching TerminalCanvasSurface DisplayList coordinates. */
     CGContextTranslateCTM(ctx, 0.0, (CGFloat)h);
     CGContextScaleCTM(ctx, (CGFloat)scale, -(CGFloat)scale);
     CGContextSetAllowsAntialiasing(ctx, true);
@@ -160,25 +176,28 @@ static bool canvas_allocate(kova_desktop_canvas_t* c, uint32_t w, uint32_t h, fl
     c->rgba = buf;
     c->color_space = cs;
     c->ctx = ctx;
-    c->clip_depth = 0;
+    c->gstate_depth = 0;
     return true;
 }
 
 static CTFontRef canvas_get_font(kova_desktop_canvas_t* c, float font_size) {
+    if (!c) return NULL;
     if (font_size <= 1.0f || !isfinite(font_size)) font_size = 13.0f;
-    if (c->cached_font && fabsf(c->cached_font_size - font_size) < 0.05f) {
-        return c->cached_font;
+    for (int i = 0; i < c->font_count; ++i) {
+        if (fabsf(c->fonts[i].size - font_size) < 0.05f) {
+            return c->fonts[i].font;
+        }
     }
-    if (c->cached_font) {
-        CFRelease(c->cached_font);
-        c->cached_font = NULL;
+
+    /* Crisp SF Mono / Menlo calibrated to TerminalCanvasSurface's 8.0px/14pt advance ratio
+     * so BOTH raw VT grids and kova-ui SceneGraph DisplayLists align with zero overlap. */
+    CTFontRef font = NULL;
+    NSFont* nsf = [NSFont monospacedSystemFontOfSize:(CGFloat)font_size weight:NSFontWeightRegular];
+    if (nsf) {
+        font = (CTFontRef)CFBridgingRetain(nsf);
+    } else {
+        font = CTFontCreateWithName(CFSTR("Menlo-Regular"), (CGFloat)font_size, NULL);
     }
-    CTFontRef font = CTFontCreateWithName(CFSTR("Menlo-Regular"), (CGFloat)font_size, NULL);
-    if (!font) {
-        font = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, (CGFloat)font_size, NULL);
-    }
-    /* Match TerminalCanvasSurface's cell advance (8.0px at 14.0pt) so adjacent
-     * colored runs on the same row never overlap horizontally. */
     if (font) {
         UniChar sample = 'M';
         CGGlyph glyph = 0;
@@ -196,8 +215,18 @@ static CTFontRef canvas_get_font(kova_desktop_canvas_t* c, float font_size) {
             }
         }
     }
-    c->cached_font = font;
-    c->cached_font_size = font_size;
+    if (!font) {
+        font = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, (CGFloat)font_size, NULL);
+    }
+    if (!font) return NULL;
+
+    if (c->font_count < KOVA_FONT_CACHE_CAP) {
+        c->fonts[c->font_count++] = (font_cache_entry_t){ font_size, font };
+    } else {
+        CFRelease(c->fonts[0].font);
+        memmove(&c->fonts[0], &c->fonts[1], sizeof(font_cache_entry_t) * (KOVA_FONT_CACHE_CAP - 1));
+        c->fonts[KOVA_FONT_CACHE_CAP - 1] = (font_cache_entry_t){ font_size, font };
+    }
     return font;
 }
 
@@ -213,7 +242,9 @@ kova_desktop_canvas_t* kova_desktop_canvas_create(uint32_t width_px, uint32_t he
 
 void kova_desktop_canvas_destroy(kova_desktop_canvas_t* c) {
     if (!c) return;
-    if (c->cached_font) CFRelease(c->cached_font);
+    for (int i = 0; i < c->font_count; ++i) {
+        if (c->fonts[i].font) CFRelease(c->fonts[i].font);
+    }
     if (c->ctx) CGContextRelease(c->ctx);
     if (c->color_space) CGColorSpaceRelease(c->color_space);
     free(c->rgba);
@@ -231,9 +262,9 @@ bool kova_desktop_canvas_resize(kova_desktop_canvas_t* c, uint32_t width_px, uin
 
 void kova_desktop_canvas_begin_frame(kova_desktop_canvas_t* c, uint32_t bg_rgba) {
     if (!c || !c->ctx) return;
-    while (c->clip_depth > 0) {
+    while (c->gstate_depth > 0) {
         CGContextRestoreGState(c->ctx);
-        c->clip_depth--;
+        c->gstate_depth--;
     }
     CGFloat comps[4];
     unpack_rgba_f(bg_rgba, comps);
@@ -246,14 +277,63 @@ void kova_desktop_canvas_begin_frame(kova_desktop_canvas_t* c, uint32_t bg_rgba)
 void kova_desktop_canvas_push_clip(kova_desktop_canvas_t* c, float x, float y, float w, float h) {
     if (!c || !c->ctx) return;
     CGContextSaveGState(c->ctx);
-    c->clip_depth++;
+    c->gstate_depth++;
     CGContextClipToRect(c->ctx, CGRectMake(x, y, w, h));
 }
 
+void kova_desktop_canvas_push_clip_rounded(kova_desktop_canvas_t* c, float x, float y, float w, float h, float radius) {
+    if (!c || !c->ctx) return;
+    if (radius <= 0.01f) {
+        kova_desktop_canvas_push_clip(c, x, y, w, h);
+        return;
+    }
+    CGContextSaveGState(c->ctx);
+    c->gstate_depth++;
+    CGFloat rad = clamp_radius(radius, w, h);
+    CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(x, y, w, h), rad, rad, NULL);
+    if (path) {
+        CGContextAddPath(c->ctx, path);
+        CGContextClip(c->ctx);
+        CGPathRelease(path);
+    }
+}
+
 void kova_desktop_canvas_pop_clip(kova_desktop_canvas_t* c) {
-    if (!c || !c->ctx || c->clip_depth <= 0) return;
+    if (!c || !c->ctx || c->gstate_depth <= 0) return;
     CGContextRestoreGState(c->ctx);
-    c->clip_depth--;
+    c->gstate_depth--;
+}
+
+void kova_desktop_canvas_push_opacity(kova_desktop_canvas_t* c, float opacity) {
+    if (!c || !c->ctx) return;
+    if (!isfinite(opacity)) opacity = 1.0f;
+    if (opacity < 0.0f) opacity = 0.0f;
+    if (opacity > 1.0f) opacity = 1.0f;
+    CGContextSaveGState(c->ctx);
+    c->gstate_depth++;
+    CGContextSetAlpha(c->ctx, (CGFloat)opacity);
+}
+
+void kova_desktop_canvas_pop_opacity(kova_desktop_canvas_t* c) {
+    if (!c || !c->ctx || c->gstate_depth <= 0) return;
+    CGContextRestoreGState(c->ctx);
+    c->gstate_depth--;
+}
+
+void kova_desktop_canvas_push_transform(kova_desktop_canvas_t* c, float tx, float ty, float sx, float sy) {
+    if (!c || !c->ctx) return;
+    CGContextSaveGState(c->ctx);
+    c->gstate_depth++;
+    CGContextTranslateCTM(c->ctx, (CGFloat)tx, (CGFloat)ty);
+    if (fabsf(sx - 1.0f) > 0.0001f || fabsf(sy - 1.0f) > 0.0001f) {
+        CGContextScaleCTM(c->ctx, (CGFloat)sx, (CGFloat)sy);
+    }
+}
+
+void kova_desktop_canvas_pop_transform(kova_desktop_canvas_t* c) {
+    if (!c || !c->ctx || c->gstate_depth <= 0) return;
+    CGContextRestoreGState(c->ctx);
+    c->gstate_depth--;
 }
 
 void kova_desktop_canvas_fill_rect(kova_desktop_canvas_t* c, float x, float y, float w, float h, uint32_t rgba) {
@@ -264,6 +344,24 @@ void kova_desktop_canvas_fill_rect(kova_desktop_canvas_t* c, float x, float y, f
     CGContextFillRect(c->ctx, CGRectMake(x, y, w, h));
 }
 
+void kova_desktop_canvas_fill_rounded_rect(kova_desktop_canvas_t* c, float x, float y, float w, float h,
+                                           float radius, uint32_t rgba) {
+    if (!c || !c->ctx || w <= 0.0f || h <= 0.0f) return;
+    if (radius <= 0.01f) {
+        kova_desktop_canvas_fill_rect(c, x, y, w, h, rgba);
+        return;
+    }
+    CGFloat rad = clamp_radius(radius, w, h);
+    CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(x, y, w, h), rad, rad, NULL);
+    if (!path) return;
+    CGFloat comps[4];
+    unpack_rgba_f(rgba, comps);
+    CGContextSetRGBFillColor(c->ctx, comps[0], comps[1], comps[2], comps[3]);
+    CGContextAddPath(c->ctx, path);
+    CGContextFillPath(c->ctx);
+    CGPathRelease(path);
+}
+
 void kova_desktop_canvas_stroke_rect(kova_desktop_canvas_t* c, float x, float y, float w, float h,
                                      float stroke_w, uint32_t rgba) {
     if (!c || !c->ctx || w <= 0.0f || h <= 0.0f || stroke_w <= 0.0f) return;
@@ -272,6 +370,29 @@ void kova_desktop_canvas_stroke_rect(kova_desktop_canvas_t* c, float x, float y,
     CGContextSetRGBStrokeColor(c->ctx, comps[0], comps[1], comps[2], comps[3]);
     CGContextSetLineWidth(c->ctx, stroke_w);
     CGContextStrokeRect(c->ctx, CGRectMake(x, y, w, h));
+}
+
+void kova_desktop_canvas_stroke_rounded_rect(kova_desktop_canvas_t* c, float x, float y, float w, float h,
+                                             float radius, float stroke_w, uint32_t rgba) {
+    if (!c || !c->ctx || w <= 0.0f || h <= 0.0f || stroke_w <= 0.0f) return;
+    if (radius <= 0.01f) {
+        kova_desktop_canvas_stroke_rect(c, x, y, w, h, stroke_w, rgba);
+        return;
+    }
+    float inset = stroke_w * 0.5f;
+    float rw = w - stroke_w;
+    float rh = h - stroke_w;
+    if (rw <= 0.0f || rh <= 0.0f) return;
+    CGFloat rad = clamp_radius(radius > inset ? (radius - inset) : 0.0f, rw, rh);
+    CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(x + inset, y + inset, rw, rh), rad, rad, NULL);
+    if (!path) return;
+    CGFloat comps[4];
+    unpack_rgba_f(rgba, comps);
+    CGContextSetRGBStrokeColor(c->ctx, comps[0], comps[1], comps[2], comps[3]);
+    CGContextSetLineWidth(c->ctx, stroke_w);
+    CGContextAddPath(c->ctx, path);
+    CGContextStrokePath(c->ctx);
+    CGPathRelease(path);
 }
 
 void kova_desktop_canvas_draw_text(kova_desktop_canvas_t* c, float x, float y, float font_size,
@@ -296,7 +417,6 @@ void kova_desktop_canvas_draw_text(kova_desktop_canvas_t* c, float x, float y, f
         CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr_str);
         if (line) {
             CGContextSaveGState(c->ctx);
-            /* Context Y is flipped downward; flip text matrix so glyphs draw upright at baseline y. */
             CGContextSetTextMatrix(c->ctx, CGAffineTransformMakeScale(1.0, -1.0));
             CGContextSetTextPosition(c->ctx, (CGFloat)x, (CGFloat)y);
             CTLineDraw(line, c->ctx);
@@ -304,6 +424,29 @@ void kova_desktop_canvas_draw_text(kova_desktop_canvas_t* c, float x, float y, f
             CFRelease(line);
         }
         CGColorRelease(color);
+    }
+}
+
+float kova_desktop_canvas_measure_text(kova_desktop_canvas_t* c, float font_size,
+                                       const uint8_t* utf8, size_t len) {
+    if (!c || !utf8 || len == 0) return 0.0f;
+    @autoreleasepool {
+        NSString* text = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+        if (!text || text.length == 0) return 0.0f;
+        CTFontRef font = canvas_get_font(c, font_size);
+        if (!font) return (float)len * font_size * (8.0f / 14.0f);
+        NSDictionary* attrs = @{
+            (__bridge NSString*)kCTFontAttributeName: (__bridge id)font,
+        };
+        NSAttributedString* attr_str = [[NSAttributedString alloc] initWithString:text attributes:attrs];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr_str);
+        float w = 0.0f;
+        if (line) {
+            double adv = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+            if (isfinite(adv) && adv > 0.0) w = (float)adv;
+            CFRelease(line);
+        }
+        return w;
     }
 }
 
@@ -325,7 +468,7 @@ bool kova_desktop_canvas_save_png(const kova_desktop_canvas_t* c, const uint8_t*
 }
 
 /* ==========================================================================
- * 2. Native macOS Cocoa Desktop Window Host (NSWindow + KovaTerminalView)
+ * 2. Native macOS Cocoa Desktop Window Host (NSWindow + KovaV2TerminalView)
  * ========================================================================== */
 
 enum { KOVA_DESKTOP_EV_CAP = 256 };
@@ -381,6 +524,7 @@ static uint32_t map_special_key(uint32_t ch) {
     NSString* marked_text;
     NSRange marked_sel;
     BOOL text_handled_in_key;
+    NSTrackingArea* tracking_area;
 }
 - (void)enqueueEvent:(kova_desktop_event_t)ev;
 - (void)refreshBackingSize;
@@ -391,6 +535,17 @@ static uint32_t map_special_key(uint32_t ch) {
 - (BOOL)isFlipped { return YES; }
 - (BOOL)isOpaque { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (tracking_area) {
+        [self removeTrackingArea:tracking_area];
+        tracking_area = nil;
+    }
+    NSTrackingAreaOptions opts = NSTrackingActiveInKeyWindow | NSTrackingMouseMoved | NSTrackingInVisibleRect;
+    tracking_area = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
+    [self addTrackingArea:tracking_area];
+}
 
 - (void)enqueueEvent:(kova_desktop_event_t)ev {
     uint32_t next = (tail + 1u) % KOVA_DESKTOP_EV_CAP;
@@ -460,7 +615,7 @@ static uint32_t map_special_key(uint32_t ch) {
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    [[NSColor colorWithSRGBRed:0.05 green:0.067 blue:0.09 alpha:1.0] setFill];
+    [[NSColor colorWithSRGBRed:0.051 green:0.063 blue:0.090 alpha:1.0] setFill];
     NSRectFill(self.bounds);
     if (frame_image) {
         [frame_image drawInRect:self.bounds
@@ -470,6 +625,36 @@ static uint32_t map_special_key(uint32_t ch) {
                  respectFlipped:YES
                           hints:nil];
     }
+}
+
+- (void)enqueueMouse:(NSEvent*)event kind:(uint32_t)kind button:(uint32_t)btn {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    kova_desktop_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = kind;
+    ev.mods = map_cocoa_mods(event.modifierFlags);
+    ev.mouse_x = (float)pt.x;
+    ev.mouse_y = (float)pt.y;
+    ev.mouse_button = btn;
+    [self enqueueEvent:ev];
+}
+
+- (void)mouseDown:(NSEvent*)event {
+    [self.window makeFirstResponder:self];
+    [self enqueueMouse:event kind:KOVA_DESKTOP_EV_MOUSE_DOWN button:0u];
+}
+
+- (void)mouseUp:(NSEvent*)event {
+    [self enqueueMouse:event kind:KOVA_DESKTOP_EV_MOUSE_UP button:0u];
+}
+
+- (void)rightMouseDown:(NSEvent*)event {
+    [self.window makeFirstResponder:self];
+    [self enqueueMouse:event kind:KOVA_DESKTOP_EV_MOUSE_DOWN button:1u];
+}
+
+- (void)mouseMoved:(NSEvent*)event {
+    [self enqueueMouse:event kind:KOVA_DESKTOP_EV_MOUSE_MOVE button:0u];
 }
 
 - (void)keyDown:(NSEvent*)event {
@@ -587,27 +772,33 @@ bool kova_desktop_window_supported(void) {
 
 kova_desktop_window_t* kova_desktop_window_create(const uint8_t* title_utf8, size_t title_len,
                                                   uint32_t width_px, uint32_t height_px) {
-    if (width_px == 0) width_px = 960;
-    if (height_px == 0) height_px = 600;
+    if (width_px == 0) width_px = 1280;
+    if (height_px == 0) height_px = 800;
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
-        NSString* title = @"Kova Terminal v2";
+        NSString* title = @"Kova Terminal";
         if (title_utf8 && title_len > 0) {
             NSString* parsed = [[NSString alloc] initWithBytes:title_utf8 length:title_len encoding:NSUTF8StringEncoding];
             if (parsed.length > 0) title = parsed;
         }
 
-        NSRect frame = NSMakeRect(120, 120, (CGFloat)width_px, (CGFloat)height_px);
+        NSRect frame = NSMakeRect(100, 100, (CGFloat)width_px, (CGFloat)height_px);
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+                                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
+                                  NSWindowStyleMaskFullSizeContentView;
         NSWindow* window = [[NSWindow alloc] initWithContentRect:frame
                                                        styleMask:style
                                                          backing:NSBackingStoreBuffered
                                                            defer:NO];
         if (!window) return NULL;
         [window setTitle:title];
+        [window setTitlebarAppearsTransparent:YES];
+        [window setTitleVisibility:NSWindowTitleHidden];
+        [window setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
+        [window setBackgroundColor:[NSColor colorWithSRGBRed:0.051 green:0.063 blue:0.090 alpha:1.0]];
+        [window setAcceptsMouseMovedEvents:YES];
         [window setReleasedWhenClosed:NO];
 
         KovaV2TerminalView* view = [[KovaV2TerminalView alloc] initWithFrame:NSMakeRect(0, 0, (CGFloat)width_px, (CGFloat)height_px)];
@@ -747,7 +938,7 @@ bool kova_desktop_window_capture_png(kova_desktop_window_t* win, const uint8_t* 
 }
 
 /* ==========================================================================
- * 3. Clock, Sleep, and Shell PTY Helpers
+ * 3. Clock, Sleep, Environment, Git Branch, Clipboard, and Shell PTY Helpers
  * ========================================================================== */
 
 uint64_t kova_desktop_monotonic_ms(void) {
@@ -764,9 +955,125 @@ void kova_desktop_sleep_ms(uint32_t ms) {
     nanosleep(&ts, NULL);
 }
 
-void* kova_desktop_spawn_shell_pty(const uint8_t* shell_utf8, size_t shell_len,
-                                   const uint8_t* cmd_utf8, size_t cmd_len,
-                                   uint16_t cols, uint16_t rows) {
+size_t kova_desktop_get_cwd(uint8_t* out_buf, size_t cap) {
+    if (!out_buf || cap == 0) return 0;
+    char tmp[PATH_MAX];
+    if (!getcwd(tmp, sizeof(tmp))) return 0;
+    size_t n = strlen(tmp);
+    if (n > cap) n = cap;
+    memcpy(out_buf, tmp, n);
+    return n;
+}
+
+size_t kova_desktop_resolve_dir(const uint8_t* base_utf8, size_t base_len,
+                                const uint8_t* target_utf8, size_t target_len,
+                                uint8_t* out_buf, size_t cap) {
+    if (!out_buf || cap == 0 || !target_utf8 || target_len == 0) return 0;
+    char combined[PATH_MAX * 2];
+    char target[PATH_MAX];
+    if (target_len >= sizeof(target)) return 0;
+    memcpy(target, target_utf8, target_len);
+    target[target_len] = '\0';
+
+    if (target[0] == '~' && (target[1] == '\0' || target[1] == '/')) {
+        const char* home = getenv("HOME");
+        if (!home) return 0;
+        snprintf(combined, sizeof(combined), "%s%s", home, target + 1);
+    } else if (target[0] == '/') {
+        snprintf(combined, sizeof(combined), "%s", target);
+    } else if (base_utf8 && base_len > 0 && base_len < PATH_MAX) {
+        char base[PATH_MAX];
+        memcpy(base, base_utf8, base_len);
+        base[base_len] = '\0';
+        snprintf(combined, sizeof(combined), "%s/%s", base, target);
+    } else {
+        snprintf(combined, sizeof(combined), "%s", target);
+    }
+
+    char resolved[PATH_MAX];
+    if (!realpath(combined, resolved)) return 0;
+    struct stat st;
+    if (stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    size_t n = strlen(resolved);
+    if (n > cap) n = cap;
+    memcpy(out_buf, resolved, n);
+    return n;
+}
+
+size_t kova_desktop_get_git_branch(const uint8_t* cwd_utf8, size_t cwd_len,
+                                   uint8_t* out_buf, size_t cap) {
+    if (!cwd_utf8 || cwd_len == 0 || !out_buf || cap == 0) return 0;
+    char dir[PATH_MAX];
+    if (cwd_len >= sizeof(dir)) return 0;
+    memcpy(dir, cwd_utf8, cwd_len);
+    dir[cwd_len] = '\0';
+
+    for (int depth = 0; depth < 12; ++depth) {
+        char git_path[PATH_MAX];
+        snprintf(git_path, sizeof(git_path), "%s/.git", dir);
+        struct stat st;
+        if (stat(git_path, &st) == 0) {
+            char head_path[PATH_MAX];
+            if (S_ISDIR(st.st_mode)) {
+                snprintf(head_path, sizeof(head_path), "%s/HEAD", git_path);
+            } else {
+                FILE* gf = fopen(git_path, "r");
+                if (!gf) return 0;
+                char line[PATH_MAX];
+                bool got = (fgets(line, sizeof(line), gf) != NULL);
+                fclose(gf);
+                if (!got || strncmp(line, "gitdir:", 7) != 0) return 0;
+                char* p = line + 7;
+                while (*p == ' ' || *p == '\t') p++;
+                size_t pl = strlen(p);
+                while (pl > 0 && (p[pl - 1] == '\n' || p[pl - 1] == '\r')) p[--pl] = '\0';
+                if (p[0] == '/') {
+                    snprintf(head_path, sizeof(head_path), "%s/HEAD", p);
+                } else {
+                    snprintf(head_path, sizeof(head_path), "%s/%s/HEAD", dir, p);
+                }
+            }
+            FILE* hf = fopen(head_path, "r");
+            if (!hf) return 0;
+            char hline[512];
+            bool got = (fgets(hline, sizeof(hline), hf) != NULL);
+            fclose(hf);
+            if (!got) return 0;
+            size_t hl = strlen(hline);
+            while (hl > 0 && (hline[hl - 1] == '\n' || hline[hl - 1] == '\r')) hline[--hl] = '\0';
+            const char* branch = hline;
+            if (strncmp(hline, "ref: refs/heads/", 16) == 0) {
+                branch = hline + 16;
+            } else if (hl > 8) {
+                hline[8] = '\0';
+            }
+            size_t bl = strlen(branch);
+            if (bl > cap) bl = cap;
+            memcpy(out_buf, branch, bl);
+            return bl;
+        }
+        char* slash = strrchr(dir, '/');
+        if (!slash || slash == dir) break;
+        *slash = '\0';
+    }
+    return 0;
+}
+
+void kova_desktop_copy_to_clipboard(const uint8_t* utf8, size_t len) {
+    if (!utf8 || len == 0) return;
+    @autoreleasepool {
+        NSString* s = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+        if (!s) return;
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:s forType:NSPasteboardTypeString];
+    }
+}
+
+void* kova_desktop_spawn_shell_pty_in_dir(const uint8_t* shell_utf8, size_t shell_len,
+                                          const uint8_t* cmd_utf8, size_t cmd_len,
+                                          const uint8_t* cwd_utf8, size_t cwd_len,
+                                          uint16_t cols, uint16_t rows) {
     char* shell = NULL;
     if (shell_utf8 && shell_len > 0) {
         shell = (char*)calloc(1, shell_len + 1);
@@ -780,15 +1087,28 @@ void* kova_desktop_spawn_shell_pty(const uint8_t* shell_utf8, size_t shell_len,
     }
 
     char* cmd = NULL;
-    const char* argv[4];
-    argv[0] = shell;
+    char* cwd = NULL;
     if (cmd_utf8 && cmd_len > 0) {
         cmd = (char*)calloc(1, cmd_len + 1);
-        if (!cmd) {
-            free(shell);
-            return NULL;
-        }
+        if (!cmd) { free(shell); return NULL; }
         memcpy(cmd, cmd_utf8, cmd_len);
+    }
+    if (cwd_utf8 && cwd_len > 0) {
+        cwd = (char*)calloc(1, cwd_len + 1);
+        if (!cwd) { free(cmd); free(shell); return NULL; }
+        memcpy(cwd, cwd_utf8, cwd_len);
+    }
+
+    const char* argv[7];
+    argv[0] = shell;
+    if (cmd && cwd) {
+        argv[1] = "-c";
+        argv[2] = "cd -- \"$1\" && eval \"$2\"";
+        argv[3] = "_";
+        argv[4] = cwd;
+        argv[5] = cmd;
+        argv[6] = NULL;
+    } else if (cmd) {
         argv[1] = "-c";
         argv[2] = cmd;
         argv[3] = NULL;
@@ -797,7 +1117,14 @@ void* kova_desktop_spawn_shell_pty(const uint8_t* shell_utf8, size_t shell_len,
     }
 
     kova_pal_pty_t* pty = kova_pal_pty_spawn(shell, argv, cols, rows);
+    free(cwd);
     free(cmd);
     free(shell);
     return (void*)pty;
+}
+
+void* kova_desktop_spawn_shell_pty(const uint8_t* shell_utf8, size_t shell_len,
+                                   const uint8_t* cmd_utf8, size_t cmd_len,
+                                   uint16_t cols, uint16_t rows) {
+    return kova_desktop_spawn_shell_pty_in_dir(shell_utf8, shell_len, cmd_utf8, cmd_len, NULL, 0, cols, rows);
 }

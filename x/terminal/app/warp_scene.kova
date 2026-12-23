@@ -1,0 +1,1269 @@
+//! Pure `kova-ui` SceneGraph + LayoutSnapshot + SceneRenderer Builder for Warp Phase 1.
+//!
+//! Strictly Layer 3 (`x.terminal.app`):
+//!   - Emits every Warp UI element into `x.ui.scene.retained_scene.SceneGraph` +
+//!     `x.ui.layout.layout_contract.LayoutSnapshot`.
+//!   - Uses `KitSplitPane.compute_layout`, `solve_portal_anchor`, and `CommandPaletteState.search`.
+//!   - Renders via `x.ui.scene.render_pipeline.SceneRenderer` -> `x.ui.scene.display_list.DisplayList`.
+//!   - Routes clicks via `LayoutSnapshot.hit_test` + `resolve_ancestor_chain`.
+//!   - Contains ZERO direct canvas/pixel drawing calls!
+
+package x.terminal.app.warp_scene
+
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, trim_ascii}
+import x.pal.sys.{sb_finish, sb_new, sb_str}
+import x.terminal.app.desktop_pal.{pal_measure_text}
+import x.terminal.app.warp_model.{
+    SPLIT_HORIZONTAL, SPLIT_SINGLE, SPLIT_VERTICAL, SYN_ARG, SYN_CMD_OK, SYN_CMD_UNKNOWN,
+    SYN_FLAG, SYN_OP, SYN_STRING, SYN_SUBCMD, WARP_PANE_DRAWER, WARP_PANE_PRIMARY,
+    WARP_PANE_SECONDARY, WarpBlock, WarpPane, WarpTheme, WarpWorkspace,
+    build_autocomplete_candidates, compute_ghost_suffix, parse_ansi_output, shorten_home_path,
+    str_contains_ci, str_slice, tokenize_command_syntax,
+}
+import x.ui.frame_arena.{FrameScratch, FrameScratchConfig}
+import x.ui.layout.layout_contract.{LayoutBoxC, LayoutSnapshot}
+import x.ui.runtime.event_router.{resolve_ancestor_chain}
+import x.ui.runtime.overlay_portal.{OverlayRect, solve_portal_anchor}
+import x.ui.scene.display_list.{DisplayList}
+import x.ui.scene.render_pipeline.{RenderFrameStats, RenderViewport, SceneRenderer}
+import x.ui.scene.retained_scene.{NodePaintStyle, SceneGraph, SceneNode}
+
+pub const ACT_NONE: u8 = 0
+pub const ACT_TAB: u8 = 1
+pub const ACT_TAB_CLOSE: u8 = 2
+pub const ACT_TAB_ADD: u8 = 3
+pub const ACT_TOOLBAR_SPLIT: u8 = 4
+pub const ACT_TOOLBAR_FIND: u8 = 5
+pub const ACT_TOOLBAR_PALETTE: u8 = 6
+pub const ACT_TOOLBAR_THEME: u8 = 7
+pub const ACT_TOOLBAR_DRAWER: u8 = 8
+pub const ACT_PANE: u8 = 9
+pub const ACT_BLOCK: u8 = 10
+pub const ACT_BLOCK_COPY: u8 = 11
+pub const ACT_BLOCK_BOOKMARK: u8 = 12
+pub const ACT_BLOCK_FOLD: u8 = 13
+pub const ACT_BLOCK_RERUN: u8 = 14
+pub const ACT_INPUT_RUN: u8 = 15
+pub const ACT_AUTOCOMPLETE_ITEM: u8 = 16
+pub const ACT_PALETTE_ITEM: u8 = 17
+pub const ACT_PALETTE_BACKDROP: u8 = 18
+pub const ACT_WORKFLOW_ITEM: u8 = 19
+pub const ACT_SEARCH_CLOSE: u8 = 20
+pub const ACT_CONSUME: u8 = 21
+
+pub struct NodeAction {
+    pub kind: u8 = 0,
+    pub arg0: i64 = 0,
+    pub arg1: u64 = 0,
+}
+
+pub struct WarpFrameOutput {
+    pub display_list: DisplayList,
+    pub layout: LayoutSnapshot,
+    pub actions: HashMap[u64, NodeAction],
+    pub stats: RenderFrameStats,
+    pub caret_x: f32,
+    pub caret_y: f32,
+    pub caret_h: f32,
+    pub blocks_drawn: i64,
+    pub active_max_scroll: f32 = 0.0,
+}
+
+const FLAG_VISIBLE: u32 = 1
+const FLAG_CLIP: u32 = 2
+const FLAG_NO_POINTER: u32 = 4
+
+struct SceneBuilder {
+    scene: SceneGraph,
+    layout: LayoutSnapshot,
+    actions: HashMap[u64, NodeAction],
+    next_node_id: u32,
+    measure_canvas: usize,
+}
+
+impl SceneBuilder {
+    fn new(measure_canvas: usize) -> SceneBuilder {
+        return SceneBuilder {
+            scene: SceneGraph.new(),
+            layout: LayoutSnapshot.new(),
+            actions: HashMap[u64, NodeAction].new(),
+            next_node_id: 1,
+            measure_canvas: measure_canvas,
+        }
+    }
+
+    @io
+    fn measure(self, font_size: f32, text: String) -> f32 {
+        return pal_measure_text(self.measure_canvas, font_size, text)
+    }
+
+    fn alloc_id(mut self) -> u32 {
+        let id = self.next_node_id
+        self.next_node_id += 1
+        return id
+    }
+
+    fn add_node(
+        mut self, parent: u32, x: f32, y: f32, w: f32, h: f32, z: i32,
+        clips: bool, interactive: bool, style: NodePaintStyle, action: NodeAction,
+    ) -> u32 {
+        let id = self.alloc_id()
+        let id64 = builtin.to[u64](id)
+        let pid64 = builtin.to[u64](parent)
+        let mut node = SceneNode.new(id64, pid64)
+        node.z_order = z
+        node.has_explicit_z = true
+        node.clips_children = clips
+        node.style = style
+        let _ = self.scene.insert_node(node)
+
+        let mut flags: u32 = FLAG_VISIBLE
+        if clips { flags = flags | FLAG_CLIP }
+        if !interactive { flags = flags | FLAG_NO_POINTER }
+        let safe_w: f32 = if w < 0.0 { 0.0 } else { w }
+        let safe_h: f32 = if h < 0.0 { 0.0 } else { h }
+        let _ = self.layout.push(LayoutBoxC {
+            node_id: id, parent_id: parent, flags: flags, z_index: z,
+            x: x, y: y, width: safe_w, height: safe_h,
+            content_x: x, content_y: y, content_width: safe_w, content_height: safe_h,
+        })
+        if action.kind != ACT_NONE {
+            let _ = self.actions.insert(id64, action)
+        }
+        return id
+    }
+
+    fn add_rect(
+        mut self, parent: u32, x: f32, y: f32, w: f32, h: f32, z: i32,
+        bg: u32, border: u32, border_w: f32, radius: f32,
+    ) -> u32 {
+        return self.add_node(
+            parent, x, y, w, h, z, false, false,
+            NodePaintStyle {
+                background_rgba: bg, border_rgba: border,
+                border_width: border_w, corner_radius: radius,
+            },
+            NodeAction {},
+        )
+    }
+
+    fn add_text(
+        mut self, parent: u32, x: f32, baseline_y: f32, w: f32, h: f32, z: i32,
+        font_size: f32, color: u32, text: String,
+    ) -> u32 {
+        if byte_len(text) == 0 { return 0 }
+        let box_y = baseline_y - font_size
+        let safe_w: f32 = if w < 4.0 { 4.0 } else { w }
+        let safe_h: f32 = if h < font_size + 4.0 { font_size + 4.0 } else { h }
+        return self.add_node(
+            parent, x, box_y, safe_w, safe_h, z, false, false,
+            NodePaintStyle {
+                text: text, text_color_rgba: color, font_size: font_size,
+                text_offset_x: 0.0, text_offset_y: font_size,
+            },
+            NodeAction {},
+        )
+    }
+
+    @io
+    fn add_pill(
+        mut self, parent: u32, x: f32, y: f32, h: f32, pad_x: f32, radius: f32, z: i32,
+        bg: u32, border: u32, fg: u32, font_size: f32, label: String, action: NodeAction,
+    ) -> f32 {
+        let tw = self.measure(font_size, label)
+        let w = tw + pad_x * 2.0
+        let baseline_off = (h + font_size * 0.70) * 0.5
+        let _ = self.add_node(
+            parent, x, y, w, h, z, false, action.kind != ACT_NONE,
+            NodePaintStyle {
+                background_rgba: bg,
+                border_rgba: border,
+                border_width: if border != 0 { 1.0 } else { 0.0 },
+                corner_radius: radius,
+                text: label,
+                text_color_rgba: fg,
+                font_size: font_size,
+                text_offset_x: pad_x,
+                text_offset_y: baseline_off,
+            },
+            action,
+        )
+        return w
+    }
+
+    fn add_elevation_shadow(mut self, parent: u32, x: f32, y: f32, w: f32, h: f32, radius: f32, z: i32) -> void {
+        let _ = self.add_rect(parent, x - 6.0, y + 6.0, w + 12.0, h + 10.0, z, 0x00000028, 0, 0.0, radius + 4.0)
+        let _ = self.add_rect(parent, x - 2.0, y + 3.0, w + 4.0, h + 4.0, z, 0x00000044, 0, 0.0, radius + 2.0)
+    }
+}
+
+fn pt_in(x: f32, y: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh
+}
+
+fn syntax_color(kind: u8, t: WarpTheme) -> u32 {
+    if kind == SYN_CMD_OK { return t.syn_cmd_ok }
+    if kind == SYN_CMD_UNKNOWN { return t.syn_cmd_unknown }
+    if kind == SYN_SUBCMD { return t.syn_subcmd }
+    if kind == SYN_FLAG { return t.syn_flag }
+    if kind == SYN_STRING { return t.syn_string }
+    if kind == SYN_OP { return t.syn_op }
+    return t.syn_arg
+}
+
+fn split_lines(text: String) -> Vec[String] {
+    let mut out = Vec[String].new()
+    let n = byte_len(text)
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(text, i) == 10 {
+            out.push(str_slice(text, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(str_slice(text, start, n))
+    return out
+}
+
+fn truncate_approx(text: String, max_chars: i64) -> String {
+    let n = byte_len(text)
+    if n <= max_chars || max_chars <= 3 { return text }
+    let mut cut = max_chars - 2
+    while cut > 0 && (byte_at(text, cut) & 0xc0) == 0x80 { cut -= 1 }
+    return str_slice(text, 0, cut) + ".."
+}
+
+@io
+fn emit_syntax_line(
+    mut b: SceneBuilder, parent: u32, x: f32, baseline_y: f32, max_x: f32,
+    font_size: f32, text: String, z: i32, t: WarpTheme,
+) -> f32 {
+    let spans = tokenize_command_syntax(text)
+    let mut pen_x = x
+    let mut i: i64 = 0
+    while i < spans.len() {
+        let sp = spans.index_get(i)
+        let w = b.measure(font_size, sp.text)
+        if pen_x < max_x {
+            let col = syntax_color(sp.kind, t)
+            let _ = b.add_text(parent, pen_x, baseline_y, w + 4.0, font_size + 4.0, z, font_size, col, sp.text)
+        }
+        pen_x += w
+        i += 1
+    }
+    return pen_x
+}
+
+// =============================================================================
+// 1. Titlebar + Tab Strip + Warp Toolbar
+// =============================================================================
+
+@io
+fn emit_titlebar(mut b: SceneBuilder, root: u32, ws: WarpWorkspace, t: WarpTheme) -> void {
+    let bar_h: f32 = 40.0
+    let bar = b.add_node(
+        root, 0.0, 0.0, ws.width, bar_h, 20, true, false,
+        NodePaintStyle { background_rgba: t.titlebar_bg }, NodeAction {},
+    )
+    let _ = b.add_rect(bar, 0.0, bar_h - 1.0, ws.width, 1.0, 21, t.kit.border_rgba, 0, 0.0, 0.0)
+
+    if ws.show_traffic_lights {
+        let _ = b.add_rect(bar, 14.0, 14.0, 12.0, 12.0, 22, 0xff5f56ff, 0, 0.0, 6.0)
+        let _ = b.add_rect(bar, 34.0, 14.0, 12.0, 12.0, 22, 0xffbd2eff, 0, 0.0, 6.0)
+        let _ = b.add_rect(bar, 54.0, 14.0, 12.0, 12.0, 22, 0x27c93fff, 0, 0.0, 6.0)
+    }
+
+    let chip_h: f32 = 24.0
+    let chip_y: f32 = 8.0
+    let chip_gap: f32 = 6.0
+    let mut rx: f32 = ws.width - 12.0
+
+    let theme_lbl = if ws.is_dark { "Dark" } else { "Light" }
+    let theme_w = b.measure(11.5, theme_lbl) + 18.0
+    rx -= theme_w
+    let _ = b.add_pill(
+        bar, rx, chip_y, chip_h, 9.0, 6.0, 23,
+        t.toolbar_chip_bg, t.kit.border_rgba, t.kit.muted_text_rgba, 11.5, theme_lbl,
+        NodeAction { kind: ACT_TOOLBAR_THEME },
+    )
+    rx -= chip_gap
+
+    let drive_w = b.measure(11.5, "Drive") + 18.0
+    rx -= drive_w
+    let _ = b.add_pill(
+        bar, rx, chip_y, chip_h, 9.0, 6.0, 23,
+        if ws.drawer_open { t.toolbar_chip_active_bg } else { t.toolbar_chip_bg },
+        if ws.drawer_open { t.kit.accent_rgba } else { t.kit.border_rgba },
+        if ws.drawer_open { t.kit.accent_rgba } else { t.kit.muted_text_rgba },
+        11.5, "Drive", NodeAction { kind: ACT_TOOLBAR_DRAWER },
+    )
+    rx -= chip_gap
+
+    let is_split = ws.tabs.len() > 0 && ws.tabs.index_get(ws.active_tab_idx).split_mode != SPLIT_SINGLE
+    let split_w = b.measure(11.5, "Split") + 18.0
+    rx -= split_w
+    let _ = b.add_pill(
+        bar, rx, chip_y, chip_h, 9.0, 6.0, 23,
+        if is_split { t.toolbar_chip_active_bg } else { t.toolbar_chip_bg },
+        if is_split { t.kit.accent_rgba } else { t.kit.border_rgba },
+        if is_split { t.kit.accent_rgba } else { t.kit.muted_text_rgba },
+        11.5, "Split", NodeAction { kind: ACT_TOOLBAR_SPLIT },
+    )
+    rx -= chip_gap
+
+    let find_w = b.measure(11.5, "Find") + 18.0
+    rx -= find_w
+    let _ = b.add_pill(
+        bar, rx, chip_y, chip_h, 9.0, 6.0, 23,
+        if ws.search_open { t.toolbar_chip_active_bg } else { t.toolbar_chip_bg },
+        if ws.search_open { t.kit.accent_rgba } else { t.kit.border_rgba },
+        if ws.search_open { t.kit.accent_rgba } else { t.kit.muted_text_rgba },
+        11.5, "Find", NodeAction { kind: ACT_TOOLBAR_FIND },
+    )
+    rx -= chip_gap
+
+    let pal_w = b.measure(11.5, "Cmd+P") + 18.0
+    rx -= pal_w
+    let _ = b.add_pill(
+        bar, rx, chip_y, chip_h, 9.0, 6.0, 23,
+        if ws.palette_open() { t.toolbar_chip_active_bg } else { t.toolbar_chip_bg },
+        if ws.palette_open() { t.kit.accent_rgba } else { t.kit.border_rgba },
+        if ws.palette_open() { t.kit.accent_rgba } else { t.kit.muted_text_rgba },
+        11.5, "Cmd+P", NodeAction { kind: ACT_TOOLBAR_PALETTE },
+    )
+
+    let tab_limit_x = rx - 14.0
+    let mut tx: f32 = 82.0
+    let tab_h: f32 = 28.0
+    let tab_y: f32 = 6.0
+
+    let mut ti: i64 = 0
+    while ti < ws.tabs.len() {
+        let tab = ws.tabs.index_get(ti)
+        let active = ti == ws.active_tab_idx
+        let lbl = truncate_approx(tab.title, 20)
+        let tw_raw = b.measure(12.0, lbl) + 46.0
+        let tab_w: f32 = if tw_raw < 124.0 { 124.0 } else if tw_raw > 210.0 { 210.0 } else { tw_raw }
+        if tx + tab_w + 30.0 > tab_limit_x { break }
+
+        let hov = pt_in(ws.hover_x, ws.hover_y, tx, tab_y, tab_w, tab_h)
+        let bg = if active { t.kit.raised_rgba } else if hov { t.tab_hover_bg } else { t.tab_inactive_bg }
+        let tab_node = b.add_node(
+            bar, tx, tab_y, tab_w, tab_h, 22, false, true,
+            NodePaintStyle {
+                background_rgba: bg,
+                border_rgba: if active { t.kit.border_rgba } else { 0 },
+                border_width: if active { 1.0 } else { 0.0 },
+                corner_radius: 7.0,
+                text: lbl,
+                text_color_rgba: if active { t.kit.text_rgba } else { t.kit.muted_text_rgba },
+                font_size: 12.0,
+                text_offset_x: 24.0,
+                text_offset_y: 18.0,
+            },
+            NodeAction { kind: ACT_TAB, arg0: ti },
+        )
+        let _ = b.add_rect(
+            tab_node, tx + 10.0, tab_y + 11.0, 6.0, 6.0, 23,
+            if active { t.kit.accent_rgba } else { t.kit.muted_text_rgba }, 0, 0.0, 3.0,
+        )
+        if ws.tabs.len() > 1 {
+            let _ = b.add_node(
+                tab_node, tx + tab_w - 22.0, tab_y + 4.0, 18.0, 20.0, 24, false, true,
+                NodePaintStyle {
+                    text: "x", text_color_rgba: t.kit.muted_text_rgba,
+                    font_size: 11.5, text_offset_x: 5.0, text_offset_y: 14.0,
+                },
+                NodeAction { kind: ACT_TAB_CLOSE, arg0: ti },
+            )
+        }
+        tx += tab_w + 6.0
+        ti += 1
+    }
+
+    if tx + 26.0 <= tab_limit_x {
+        let _ = b.add_node(
+            bar, tx, tab_y + 1.0, 26.0, 26.0, 22, false, true,
+            NodePaintStyle {
+                background_rgba: t.toolbar_chip_bg, border_rgba: t.kit.border_rgba,
+                border_width: 1.0, corner_radius: 6.0, text: "+",
+                text_color_rgba: t.kit.muted_text_rgba, font_size: 14.0,
+                text_offset_x: 8.5, text_offset_y: 18.0,
+            },
+            NodeAction { kind: ACT_TAB_ADD },
+        )
+    }
+}
+
+// =============================================================================
+// 2. Block Card Scene Subtree
+// =============================================================================
+
+const MAX_VISIBLE_BLOCK_LINES: i64 = 12
+
+fn compute_block_height(blk: WarpBlock, is_dark: bool) -> f32 {
+    let header_h: f32 = 52.0
+    if blk.folded { return header_h + 30.0 }
+    let parsed = parse_ansi_output(blk.raw_output, is_dark)
+    let n = parsed.line_plains.len()
+    if n == 0 {
+        if blk.running { return header_h + 30.0 }
+        return header_h + 8.0
+    }
+    let shown = if n > MAX_VISIBLE_BLOCK_LINES { MAX_VISIBLE_BLOCK_LINES + 1 } else { n }
+    return header_h + 10.0 + (shown as f32) * 18.0 + 8.0
+}
+
+@io
+fn emit_block_card(
+    mut b: SceneBuilder, parent: u32, blk: WarpBlock, pane_slot: i64,
+    x: f32, y: f32, w: f32, h: f32, selected: bool, hovered: bool, search_q: String, t: WarpTheme,
+) -> void {
+    let is_err = !blk.running && blk.exit_code != 0
+    let has_search_hit = byte_len(search_q) > 0 &&
+        (str_contains_ci(blk.command, search_q) || str_contains_ci(blk.raw_output, search_q))
+
+    let card_bg = if selected { t.block_selected_bg } else if is_err { t.block_error_bg } else { t.kit.surface_rgba }
+    let card_border = if selected {
+        t.kit.focus_ring_rgba
+    } else if has_search_hit {
+        t.warn_fg
+    } else if is_err {
+        t.block_error_border
+    } else {
+        t.kit.border_rgba
+    }
+
+    let card = b.add_node(
+        parent, x, y, w, h, 4, true, true,
+        NodePaintStyle {
+            background_rgba: card_bg, border_rgba: card_border,
+            border_width: if selected || has_search_hit { 1.5 } else { 1.0 },
+            corner_radius: 9.0,
+        },
+        NodeAction { kind: ACT_BLOCK, arg0: pane_slot, arg1: blk.id },
+    )
+
+    if is_err {
+        let _ = b.add_rect(card, x + 1.0, y + 4.0, 3.5, h - 8.0, 5, t.block_error_bar, 0, 0.0, 2.0)
+    } else if selected {
+        let _ = b.add_rect(card, x + 1.0, y + 4.0, 3.5, h - 8.0, 5, t.kit.accent_rgba, 0, 0.0, 2.0)
+    }
+
+    // Compute right-side status + pin + floating action pills FIRST so left metadata chips never collide!
+    let meta_y = y + 8.0
+    let mut rx = x + w - 12.0
+    let status_lbl = if blk.running {
+        "Running..."
+    } else if blk.exit_code == 0 {
+        "OK 0 · " + fmt_u64(blk.duration_ms) + "ms"
+    } else {
+        "ERR " + fmt_i64(blk.exit_code as i64) + " · " + fmt_u64(blk.duration_ms) + "ms"
+    }
+    let st_fg = if blk.running { t.kit.accent_rgba } else if blk.exit_code == 0 { t.ok_fg } else { t.err_fg }
+    let st_bg = if blk.running { t.accent_soft_bg } else if blk.exit_code == 0 { t.ok_bg } else { t.err_bg }
+    let st_w = b.measure(10.5, status_lbl) + 14.0
+    rx -= st_w
+    let _ = b.add_pill(card, rx, meta_y, 18.0, 7.0, 5.0, 6, st_bg, 0, st_fg, 10.5, status_lbl, NodeAction {})
+    rx -= 6.0
+
+    if blk.bookmarked {
+        let pin_w = b.measure(10.5, "Pinned") + 14.0
+        rx -= pin_w
+        let _ = b.add_pill(card, rx, meta_y, 18.0, 7.0, 5.0, 6, t.warn_bg, 0, t.warn_fg, 10.5, "Pinned", NodeAction {})
+        rx -= 6.0
+    }
+
+    if (selected || hovered) && w > 520.0 {
+        let act_y = meta_y - 1.0
+        let act_h: f32 = 20.0
+        let rerun_w = b.measure(10.5, "Re-run") + 14.0
+        rx -= rerun_w
+        let _ = b.add_pill(
+            card, rx, act_y, act_h, 7.0, 5.0, 8,
+            t.toolbar_chip_bg, t.kit.border_rgba, t.kit.text_rgba, 10.5, "Re-run",
+            NodeAction { kind: ACT_BLOCK_RERUN, arg0: pane_slot, arg1: blk.id },
+        )
+        rx -= 4.0
+
+        let fold_lbl = if blk.folded { "Expand" } else { "Fold" }
+        let fold_w = b.measure(10.5, fold_lbl) + 14.0
+        rx -= fold_w
+        let _ = b.add_pill(
+            card, rx, act_y, act_h, 7.0, 5.0, 8,
+            t.toolbar_chip_bg, t.kit.border_rgba, t.kit.text_rgba, 10.5, fold_lbl,
+            NodeAction { kind: ACT_BLOCK_FOLD, arg0: pane_slot, arg1: blk.id },
+        )
+        rx -= 4.0
+
+        let bm_lbl = if blk.bookmarked { "Unpin" } else { "Pin" }
+        let bm_w = b.measure(10.5, bm_lbl) + 14.0
+        rx -= bm_w
+        let _ = b.add_pill(
+            card, rx, act_y, act_h, 7.0, 5.0, 8,
+            if blk.bookmarked { t.warn_bg } else { t.toolbar_chip_bg },
+            if blk.bookmarked { t.warn_fg } else { t.kit.border_rgba },
+            if blk.bookmarked { t.warn_fg } else { t.kit.text_rgba },
+            10.5, bm_lbl, NodeAction { kind: ACT_BLOCK_BOOKMARK, arg0: pane_slot, arg1: blk.id },
+        )
+        rx -= 4.0
+
+        let cp_w = b.measure(10.5, "Copy") + 14.0
+        rx -= cp_w
+        let _ = b.add_pill(
+            card, rx, act_y, act_h, 7.0, 5.0, 8,
+            t.toolbar_chip_bg, t.kit.border_rgba, t.kit.text_rgba, 10.5, "Copy",
+            NodeAction { kind: ACT_BLOCK_COPY, arg0: pane_slot, arg1: blk.id },
+        )
+        rx -= 6.0
+    }
+
+    // Left context chips strictly bounded by `rx - 6.0` (guaranteed zero overlap at any split width)
+    let left_limit_x = rx - 6.0
+    let mut cx = x + 14.0
+    let dir_lbl = shorten_home_path(blk.cwd)
+    let dir_need = b.measure(10.5, dir_lbl) + 14.0
+    if cx + dir_need <= left_limit_x {
+        let dir_w = b.add_pill(
+            card, cx, meta_y, 18.0, 7.0, 5.0, 6,
+            t.path_bg, 0, t.path_fg, 10.5, dir_lbl, NodeAction {},
+        )
+        cx += dir_w + 6.0
+    } else if left_limit_x - cx > 54.0 {
+        let short_dir = truncate_approx(dir_lbl, 16)
+        let dir_w = b.add_pill(
+            card, cx, meta_y, 18.0, 7.0, 5.0, 6,
+            t.path_bg, 0, t.path_fg, 10.5, short_dir, NodeAction {},
+        )
+        cx += dir_w + 6.0
+    }
+
+    if byte_len(blk.git_branch) > 0 {
+        let br_lbl = "git:" + blk.git_branch
+        let br_need = b.measure(10.5, br_lbl) + 14.0
+        if cx + br_need <= left_limit_x {
+            let br_w = b.add_pill(
+                card, cx, meta_y, 18.0, 7.0, 5.0, 6,
+                t.git_bg, 0, t.git_fg, 10.5, br_lbl, NodeAction {},
+            )
+            cx += br_w + 8.0
+        }
+    }
+    let ts_need = b.measure(10.5, blk.timestamp)
+    if cx + ts_need <= left_limit_x {
+        let _ = b.add_text(card, cx, meta_y + 13.0, ts_need + 4.0, 16.0, 6, 10.5, t.kit.muted_text_rgba, blk.timestamp)
+    }
+
+    let cmd_y = y + 43.0
+    let _ = b.add_text(card, x + 14.0, cmd_y, 12.0, 17.0, 6, 13.0, if is_err { t.err_fg } else { t.kit.accent_rgba }, "$")
+    let cmd_lines = split_lines(blk.command)
+    let first_cmd = if cmd_lines.len() > 0 { cmd_lines.index_get(0) } else { blk.command }
+    let _ = emit_syntax_line(mut b, card, x + 28.0, cmd_y, x + w - 16.0, 13.0, first_cmd, 6, t)
+    let _ = b.add_rect(card, x + 12.0, y + 51.0, w - 24.0, 1.0, 5, t.block_header_sep, 0, 0.0, 0.0)
+
+    let body_top = y + 58.0
+    let parsed = parse_ansi_output(blk.raw_output, t.is_dark)
+    let line_count = parsed.line_plains.len()
+    if blk.folded {
+        let msg = "Collapsed output (" + fmt_i64(line_count) + " lines) -- press Cmd+L or click Expand"
+        let _ = b.add_text(card, x + 16.0, body_top + 14.0, w - 32.0, 17.0, 6, 11.5, t.kit.muted_text_rgba, msg)
+    } else if line_count == 0 && blk.running {
+        let _ = b.add_text(card, x + 16.0, body_top + 14.0, w - 32.0, 17.0, 6, 12.0, t.kit.muted_text_rgba, "Streaming live PTY output...")
+    } else {
+        let max_show = if line_count > MAX_VISIBLE_BLOCK_LINES { MAX_VISIBLE_BLOCK_LINES } else { line_count }
+        let mut li: i64 = 0
+        while li < max_show {
+            let plain = parsed.line_plains.index_get(li)
+            let ly = body_top + 14.0 + (li as f32) * 18.0
+            if byte_len(search_q) > 0 && str_contains_ci(plain, search_q) {
+                let _ = b.add_rect(card, x + 12.0, ly - 13.0, w - 24.0, 17.0, 5, t.search_match_bg, 0, 0.0, 4.0)
+            }
+            let mut pen_x = x + 16.0
+            let max_x = x + w - 16.0
+            let mut si: i64 = 0
+            while si < parsed.spans.len() {
+                let sp = parsed.spans.index_get(si)
+                if sp.line_idx == li {
+                    let col = if sp.fg_rgba != 0 { sp.fg_rgba } else { t.kit.text_rgba }
+                    let sw = b.measure(12.5, sp.text)
+                    if pen_x < max_x {
+                        let _ = b.add_text(card, pen_x, ly, sw + 4.0, 17.0, 6, 12.5, col, sp.text)
+                    }
+                    pen_x += sw
+                }
+                si += 1
+            }
+            li += 1
+        }
+        if line_count > MAX_VISIBLE_BLOCK_LINES {
+            let extra = line_count - MAX_VISIBLE_BLOCK_LINES
+            let more_y = body_top + 14.0 + (MAX_VISIBLE_BLOCK_LINES as f32) * 18.0
+            let _ = b.add_text(
+                card, x + 16.0, more_y, w - 32.0, 16.0, 6, 11.0, t.kit.muted_text_rgba,
+                "... +" + fmt_i64(extra) + " more lines",
+            )
+        }
+    }
+}
+
+// =============================================================================
+// 3. Pane Scene Subtree
+// =============================================================================
+
+@io
+fn emit_pane(
+    mut b: SceneBuilder, root: u32, ws: WarpWorkspace, pane: WarpPane, pane_slot: i64,
+    is_active_pane: bool, show_pane_header: bool,
+    px: f32, py: f32, pw: f32, ph: f32, t: WarpTheme,
+) -> (f32, f32, f32, i64, f32) {
+    let mut caret_x: f32 = px + 36.0
+    let mut caret_y: f32 = py + ph - 34.0
+    let caret_h: f32 = 17.0
+    let mut blocks_drawn: i64 = 0
+    let mut pane_max_scroll: f32 = 0.0
+
+    let pane_node = b.add_node(
+        root, px, py, pw, ph, 1, true, true,
+        NodePaintStyle { background_rgba: t.kit.canvas_rgba },
+        NodeAction { kind: ACT_PANE, arg0: pane_slot },
+    )
+
+    let mut stream_top = py
+    if show_pane_header {
+        let phdr_h: f32 = 24.0
+        let phdr = b.add_rect(pane_node, px, py, pw, phdr_h, 3, t.titlebar_bg, 0, 0.0, 0.0)
+        let _ = b.add_rect(phdr, px, py + phdr_h - 1.0, pw, 1.0, 4, t.kit.border_rgba, 0, 0.0, 0.0)
+        let hdr_lbl = shorten_home_path(pane.cwd) +
+            (if byte_len(pane.git_branch) > 0 { "  ·  " + pane.git_branch } else { "" })
+        let _ = b.add_text(
+            phdr, px + 12.0, py + 16.0, pw - 40.0, 16.0, 5, 11.0,
+            if is_active_pane { t.kit.text_rgba } else { t.kit.muted_text_rgba }, hdr_lbl,
+        )
+        if is_active_pane {
+            let _ = b.add_rect(phdr, px + pw - 22.0, py + 7.0, 12.0, 10.0, 6, t.kit.accent_rgba, 0, 0.0, 3.0)
+        }
+        stream_top += phdr_h
+    }
+
+    let input_lines = split_lines(pane.input_text)
+    let line_cnt = if input_lines.len() < 1 { 1 } else if input_lines.len() > 4 { 4 } else { input_lines.len() }
+    let input_box_h: f32 = 18.0 + (line_cnt as f32) * 20.0
+    let dock_h: f32 = 34.0 + input_box_h + 14.0
+    let dock_y: f32 = py + ph - dock_h
+
+    let stream_h = dock_y - stream_top
+    let block_idxs = ws.pane_blocks_indices(pane.id)
+    if stream_h > 20.0 {
+        let stream_node = b.add_node(
+            pane_node, px, stream_top, pw, stream_h, 2, true, false,
+            NodePaintStyle {}, NodeAction {},
+        )
+        if block_idxs.len() == 0 {
+            let empty_y = stream_top + stream_h * 0.45
+            let _ = b.add_text(stream_node, px + 26.0, empty_y, pw - 52.0, 20.0, 4, 15.0, t.kit.text_rgba, "Ready in " + shorten_home_path(pane.cwd))
+            let _ = b.add_text(
+                stream_node, px + 26.0, empty_y + 22.0, pw - 52.0, 18.0, 4, 12.0, t.kit.muted_text_rgba,
+                "Type a shell command below, press Tab for completions, or Cmd+P for Command Palette.",
+            )
+        } else {
+            let mut total_h: f32 = 14.0
+            let mut bi: i64 = 0
+            while bi < block_idxs.len() {
+                total_h += compute_block_height(ws.blocks.index_get(block_idxs.index_get(bi)), t.is_dark) + 10.0
+                bi += 1
+            }
+            let max_scroll = if total_h > stream_h { total_h - stream_h } else { 0.0 }
+            pane_max_scroll = max_scroll
+            let eff_scroll = if pane.follow_bottom {
+                max_scroll
+            } else if pane.scroll_y > max_scroll {
+                max_scroll
+            } else if pane.scroll_y < 0.0 {
+                0.0
+            } else {
+                pane.scroll_y
+            }
+
+            let search_q = if ws.search_open && is_active_pane { trim_ascii(ws.search_query) } else { "" }
+            let mut cur_y = stream_top + 12.0 - eff_scroll
+            let card_x = px + 14.0
+            let card_w = pw - 28.0
+            let mut i: i64 = 0
+            while i < block_idxs.len() {
+                let blk = ws.blocks.index_get(block_idxs.index_get(i))
+                let bh = compute_block_height(blk, t.is_dark)
+                if cur_y + bh >= stream_top - 4.0 && cur_y <= dock_y + 4.0 {
+                    let sel = is_active_pane && pane.selected_block_id == blk.id
+                    let hov = pt_in(ws.hover_x, ws.hover_y, card_x, cur_y, card_w, bh)
+                    emit_block_card(
+                        mut b, stream_node, blk, pane_slot,
+                        card_x, cur_y, card_w, bh, sel, hov, search_q, t,
+                    )
+                    blocks_drawn += 1
+                }
+                cur_y += bh + 10.0
+                i += 1
+            }
+        }
+
+        if ws.search_open && is_active_pane {
+            let sw: f32 = if pw > 340.0 { 296.0 } else { pw - 28.0 }
+            let sh: f32 = 34.0
+            let sx: f32 = px + pw - sw - 16.0
+            let sy: f32 = stream_top + 10.0
+            b.add_elevation_shadow(stream_node, sx, sy, sw, sh, 8.0, 30)
+            let find_box = b.add_node(
+                stream_node, sx, sy, sw, sh, 31, false, true,
+                NodePaintStyle {
+                    background_rgba: t.popover_bg, border_rgba: t.kit.accent_rgba,
+                    border_width: 1.2, corner_radius: 8.0,
+                },
+                NodeAction { kind: ACT_CONSUME },
+            )
+            let _ = b.add_text(find_box, sx + 10.0, sy + 21.5, 36.0, 16.0, 32, 11.5, t.kit.accent_rgba, "Find")
+            let q_disp = if byte_len(ws.search_query) > 0 { ws.search_query } else { "Search blocks..." }
+            let q_col = if byte_len(ws.search_query) > 0 { t.kit.text_rgba } else { t.kit.muted_text_rgba }
+            let _ = b.add_text(find_box, sx + 48.0, sy + 21.5, 160.0, 16.0, 32, 12.0, q_col, q_disp)
+            if byte_len(ws.search_query) > 0 {
+                let qw = b.measure(12.0, ws.search_query)
+                let _ = b.add_rect(find_box, sx + 49.0 + qw, sy + 9.0, 1.5, 16.0, 33, t.kit.accent_rgba, 0, 0.0, 0.0)
+            }
+            let total_m = ws.count_search_matches()
+            let cur_m = if total_m > 0 { (ws.search_match_idx % total_m) + 1 } else { 0 }
+            let m_lbl = fmt_i64(cur_m) + "/" + fmt_i64(total_m)
+            let mw = b.measure(11.0, m_lbl)
+            let _ = b.add_text(
+                find_box, sx + sw - mw - 30.0, sy + 21.0, mw + 4.0, 16.0, 32, 11.0,
+                if total_m > 0 { t.ok_fg } else { t.kit.muted_text_rgba }, m_lbl,
+            )
+            let _ = b.add_node(
+                find_box, sx + sw - 24.0, sy + 4.0, 20.0, 26.0, 33, false, true,
+                NodePaintStyle {
+                    text: "x", text_color_rgba: t.kit.muted_text_rgba,
+                    font_size: 12.0, text_offset_x: 6.0, text_offset_y: 17.0,
+                },
+                NodeAction { kind: ACT_SEARCH_CLOSE },
+            )
+        }
+    }
+
+    // Pinned Bottom Modern Input Editor Dock
+    let dock = b.add_node(
+        pane_node, px, dock_y, pw, dock_h, 10, false, false,
+        NodePaintStyle { background_rgba: t.input_dock_bg }, NodeAction {},
+    )
+    let _ = b.add_rect(dock, px, dock_y, pw, 1.0, 11, t.kit.border_rgba, 0, 0.0, 0.0)
+
+    let mut cx = px + 14.0
+    let chip_y = dock_y + 8.0
+    let dir_w = b.add_pill(
+        dock, cx, chip_y, 20.0, 8.0, 5.0, 12,
+        t.path_bg, 0, t.path_fg, 11.0, shorten_home_path(pane.cwd), NodeAction {},
+    )
+    cx += dir_w + 6.0
+    if byte_len(pane.git_branch) > 0 {
+        let br_w = b.add_pill(
+            dock, cx, chip_y, 20.0, 8.0, 5.0, 12,
+            t.git_bg, 0, t.git_fg, 11.0, "git:(" + pane.git_branch + ")", NodeAction {},
+        )
+        cx += br_w + 6.0
+    }
+    let sh_w = b.add_pill(
+        dock, cx, chip_y, 20.0, 7.0, 5.0, 12,
+        t.toolbar_chip_bg, t.kit.border_rgba, t.kit.muted_text_rgba, 10.5, ws.shell_name, NodeAction {},
+    )
+    cx += sh_w + 8.0
+
+    if pw > 560.0 {
+        let hint = "Tab Complete · Cmd+P Palette · Cmd+D Split · Shift+Enter Newline"
+        let hw = b.measure(10.5, hint)
+        if cx + hw < px + pw - 16.0 {
+            let _ = b.add_text(dock, px + pw - hw - 16.0, chip_y + 14.0, hw + 4.0, 16.0, 12, 10.5, t.kit.muted_text_rgba, hint)
+        }
+    }
+
+    let box_x = px + 14.0
+    let box_y = dock_y + 34.0
+    let box_w = pw - 28.0
+    let focused_input = is_active_pane && !ws.palette_open() && !ws.search_open
+    let input_box = b.add_node(
+        dock, box_x, box_y, box_w, input_box_h, 12, true, false,
+        NodePaintStyle {
+            background_rgba: t.input_box_bg,
+            border_rgba: if focused_input { t.kit.focus_ring_rgba } else { t.kit.border_rgba },
+            border_width: if focused_input { 1.5 } else { 1.0 },
+            corner_radius: 8.0,
+        },
+        NodeAction {},
+    )
+
+    let text_x = box_x + 28.0
+    let first_line_y = box_y + 23.0
+    let _ = b.add_text(input_box, box_x + 12.0, first_line_y, 12.0, 17.0, 13, 13.5, t.kit.accent_rgba, ">")
+
+    if byte_len(pane.input_text) == 0 {
+        let _ = b.add_text(input_box, text_x, first_line_y, box_w - 100.0, 17.0, 13, 13.0, t.syn_ghost, "Type a command or press Tab...")
+        if focused_input {
+            caret_x = text_x
+            caret_y = box_y + 10.0
+            let _ = b.add_rect(input_box, caret_x, caret_y, 2.0, caret_h, 14, t.kit.accent_rgba, 0, 0.0, 1.0)
+        }
+    } else {
+        let mut li: i64 = 0
+        let mut cur_line_end_x = text_x
+        while li < line_cnt {
+            let ln = input_lines.index_get(li)
+            let ly = first_line_y + (li as f32) * 20.0
+            let end_x = emit_syntax_line(mut b, input_box, text_x, ly, box_x + box_w - 64.0, 13.0, ln, 13, t)
+            if li == line_cnt - 1 { cur_line_end_x = end_x }
+            li += 1
+        }
+        if is_active_pane && line_cnt == 1 && pane.input_cursor == byte_len(pane.input_text) {
+            let ghost = compute_ghost_suffix(pane.input_text, ws.history)
+            if byte_len(ghost) > 0 {
+                let gw = b.measure(13.0, ghost)
+                let _ = b.add_text(input_box, cur_line_end_x, first_line_y, gw + 4.0, 17.0, 13, 13.0, t.syn_ghost, ghost)
+            }
+        }
+        if focused_input {
+            let prefix = str_slice(pane.input_text, 0, pane.input_cursor)
+            let p_lines = split_lines(prefix)
+            let p_row = if p_lines.len() > 0 { p_lines.len() - 1 } else { 0 }
+            let p_tail = if p_lines.len() > 0 { p_lines.index_get(p_row) } else { "" }
+            let dx = b.measure(13.0, p_tail)
+            caret_x = text_x + dx
+            caret_y = box_y + 10.0 + (p_row as f32) * 20.0
+            let _ = b.add_rect(input_box, caret_x, caret_y, 2.0, caret_h, 14, t.kit.accent_rgba, 0, 0.0, 1.0)
+        }
+    }
+
+    let run_w = b.measure(11.0, "Run") + 18.0
+    let run_x = box_x + box_w - run_w - 8.0
+    let run_y = box_y + (input_box_h - 22.0) * 0.5
+    let _ = b.add_pill(
+        input_box, run_x, run_y, 22.0, 9.0, 6.0, 15,
+        t.accent_soft_bg, t.kit.accent_rgba, t.kit.accent_rgba, 11.0, "Run",
+        NodeAction { kind: ACT_INPUT_RUN, arg0: pane_slot },
+    )
+
+    // Autocomplete Popover anchored via `kova-ui` `solve_portal_anchor`
+    if is_active_pane && ws.autocomplete_open && !ws.palette_open() {
+        let cands = build_autocomplete_candidates(pane.input_text)
+        if cands.len() > 0 {
+            let row_h: f32 = 30.0
+            let pop_w: f32 = if pw - 36.0 < 480.0 { pw - 36.0 } else { 480.0 }
+            let pop_h: f32 = 26.0 + (cands.len() as f32) * row_h + 6.0
+            let anchor = OverlayRect(box_x + 10.0, dock_y, box_w, dock_h)
+            let placed = solve_portal_anchor(anchor, pop_w, pop_h, ws.width, ws.height, false, 8.0)
+
+            b.add_elevation_shadow(root, placed.x, placed.y, placed.w, placed.h, 9.0, 40)
+            let pop = b.add_node(
+                root, placed.x, placed.y, placed.w, placed.h, 41, true, true,
+                NodePaintStyle {
+                    background_rgba: t.popover_bg, border_rgba: t.popover_border,
+                    border_width: 1.0, corner_radius: 9.0,
+                },
+                NodeAction {},
+            )
+            let _ = b.add_text(pop, placed.x + 12.0, placed.y + 17.5, placed.w - 24.0, 16.0, 42, 10.5, t.kit.muted_text_rgba, "AUTOCOMPLETE  ·  Tab / Enter to accept")
+
+            let mut ci: i64 = 0
+            while ci < cands.len() {
+                let item = cands.index_get(ci)
+                let ry = placed.y + 26.0 + (ci as f32) * row_h
+                let is_sel = ci == ws.autocomplete_idx
+                let row = b.add_node(
+                    pop, placed.x + 6.0, ry + 1.0, placed.w - 12.0, row_h - 2.0, 42, false, true,
+                    NodePaintStyle {
+                        background_rgba: if is_sel { t.kit.selected_rgba } else { 0 },
+                        corner_radius: 6.0,
+                    },
+                    NodeAction { kind: ACT_AUTOCOMPLETE_ITEM, arg0: ci },
+                )
+                if is_sel {
+                    let _ = b.add_rect(row, placed.x + 6.0, ry + 5.0, 3.0, row_h - 10.0, 43, t.kit.accent_rgba, 0, 0.0, 1.5)
+                }
+                let cat_w = b.add_pill(
+                    row, placed.x + 14.0, ry + 6.0, 18.0, 6.0, 4.0, 43,
+                    t.toolbar_chip_bg, 0, t.kit.accent_rgba, 10.0, item.category, NodeAction {},
+                )
+                let cmd_w = b.measure(12.0, item.text)
+                let _ = b.add_text(row, placed.x + 20.0 + cat_w, ry + 19.5, cmd_w + 4.0, 17.0, 43, 12.0, t.kit.text_rgba, item.text)
+                let desc_w = b.measure(10.5, item.desc)
+                if placed.x + 28.0 + cat_w + cmd_w + desc_w < placed.x + placed.w - 10.0 {
+                    let _ = b.add_text(row, placed.x + placed.w - desc_w - 12.0, ry + 19.0, desc_w + 4.0, 16.0, 43, 10.5, t.kit.muted_text_rgba, item.desc)
+                }
+                ci += 1
+            }
+        }
+    }
+
+    return (caret_x, caret_y, caret_h, blocks_drawn, pane_max_scroll)
+}
+
+// =============================================================================
+// 4. Warp Drive & Live Inspector Drawer
+// =============================================================================
+
+@io
+fn emit_drive_drawer(
+    mut b: SceneBuilder, root: u32, ws: WarpWorkspace,
+    dx: f32, dy: f32, dw: f32, dh: f32, t: WarpTheme,
+) -> void {
+    let drawer = b.add_node(
+        root, dx, dy, dw, dh, 15, true, false,
+        NodePaintStyle { background_rgba: t.drawer_bg }, NodeAction {},
+    )
+    let _ = b.add_rect(drawer, dx, dy, 1.0, dh, 16, t.kit.border_rgba, 0, 0.0, 0.0)
+
+    let mut cy = dy + 16.0
+    let _ = b.add_text(drawer, dx + 14.0, cy + 12.0, dw - 28.0, 16.0, 16, 11.5, t.kit.accent_rgba, "WARP DRIVE & INSPECTOR")
+    cy += 28.0
+
+    let _ = b.add_text(drawer, dx + 14.0, cy + 10.0, dw - 28.0, 15.0, 16, 10.5, t.kit.muted_text_rgba, "PINNED BLOCKS")
+    cy += 18.0
+
+    let mut pin_count: i64 = 0
+    let mut bi: i64 = 0
+    while bi < ws.blocks.len() {
+        let blk = ws.blocks.index_get(bi)
+        if blk.bookmarked && pin_count < 4 {
+            let pin_card = b.add_node(
+                drawer, dx + 12.0, cy, dw - 24.0, 38.0, 16, false, true,
+                NodePaintStyle {
+                    background_rgba: t.kit.surface_rgba, border_rgba: t.warn_fg,
+                    border_width: 1.0, corner_radius: 7.0,
+                },
+                NodeAction { kind: ACT_BLOCK_RERUN, arg0: 0, arg1: blk.id },
+            )
+            let _ = b.add_text(pin_card, dx + 20.0, cy + 16.0, dw - 40.0, 16.0, 17, 11.5, t.kit.text_rgba, truncate_approx(blk.command, 28))
+            let meta_sb = sb_new()
+            sb_str(meta_sb, blk.timestamp)
+            sb_str(meta_sb, "  ·  exit ")
+            sb_str(meta_sb, fmt_i64(blk.exit_code as i64))
+            let _ = b.add_text(
+                pin_card, dx + 20.0, cy + 31.0, dw - 40.0, 14.0, 17, 10.0, t.kit.muted_text_rgba,
+                sb_finish(meta_sb),
+            )
+            cy += 44.0
+            pin_count += 1
+        }
+        bi += 1
+    }
+    if pin_count == 0 {
+        let _ = b.add_text(drawer, dx + 14.0, cy + 12.0, dw - 28.0, 16.0, 16, 11.0, t.kit.muted_text_rgba, "Press Cmd+B on any block to pin.")
+        cy += 26.0
+    }
+
+    cy += 10.0
+    let _ = b.add_rect(drawer, dx + 14.0, cy, dw - 28.0, 1.0, 16, t.kit.border_rgba, 0, 0.0, 0.0)
+    cy += 16.0
+
+    let _ = b.add_text(drawer, dx + 14.0, cy + 10.0, dw - 28.0, 15.0, 16, 10.5, t.kit.muted_text_rgba, "SAVED WORKFLOWS (CLICK TO RUN)")
+    cy += 20.0
+    let mut wi: i64 = 0
+    while wi < ws.workflows.len() {
+        let wf = ws.workflows.index_get(wi)
+        let card_h: f32 = 46.0
+        let hov = pt_in(ws.hover_x, ws.hover_y, dx + 12.0, cy, dw - 24.0, card_h)
+        let wf_card = b.add_node(
+            drawer, dx + 12.0, cy, dw - 24.0, card_h, 16, false, true,
+            NodePaintStyle {
+                background_rgba: if hov { t.kit.selected_rgba } else { t.kit.surface_rgba },
+                border_rgba: t.kit.border_rgba, border_width: 1.0, corner_radius: 7.0,
+            },
+            NodeAction { kind: ACT_WORKFLOW_ITEM, arg0: wi },
+        )
+        let _ = b.add_text(wf_card, dx + 20.0, cy + 17.0, dw - 80.0, 16.0, 17, 11.5, t.kit.text_rgba, wf.title)
+        let tag_w = b.measure(9.5, wf.tag) + 10.0
+        let _ = b.add_pill(wf_card, dx + dw - 20.0 - tag_w, cy + 6.0, 16.0, 5.0, 4.0, 17, t.accent_soft_bg, 0, t.kit.accent_rgba, 9.5, wf.tag, NodeAction {})
+        let _ = b.add_text(wf_card, dx + 20.0, cy + 35.0, dw - 40.0, 15.0, 17, 11.0, t.kit.muted_text_rgba, truncate_approx(wf.cmd, 29))
+        cy += card_h + 8.0
+        wi += 1
+    }
+
+    cy += 8.0
+    let _ = b.add_rect(drawer, dx + 14.0, cy, dw - 28.0, 1.0, 16, t.kit.border_rgba, 0, 0.0, 0.0)
+    cy += 16.0
+
+    let _ = b.add_text(drawer, dx + 14.0, cy + 10.0, dw - 28.0, 15.0, 16, 10.5, t.kit.muted_text_rgba, "KOVA-UI SCENE TELEMETRY")
+    cy += 22.0
+    let _ = b.add_text(drawer, dx + 14.0, cy + 12.0, dw - 28.0, 16.0, 16, 11.0, t.kit.text_rgba, "Tabs / Panes : " + fmt_i64(ws.tabs.len()) + " / " + fmt_i64(ws.panes.len()))
+    let _ = b.add_text(drawer, dx + 14.0, cy + 30.0, dw - 28.0, 16.0, 16, 11.0, t.kit.text_rgba, "Blocks       : " + fmt_i64(ws.blocks.len()))
+    let _ = b.add_text(drawer, dx + 14.0, cy + 48.0, dw - 28.0, 16.0, 16, 11.0, t.kit.text_rgba, "PTY Bytes    : " + fmt_u64(ws.total_pty_bytes) + " B")
+    let _ = b.add_text(drawer, dx + 14.0, cy + 66.0, dw - 28.0, 16.0, 16, 11.0, t.kit.text_rgba, "Frames       : " + fmt_u64(ws.frame_count))
+    let _ = b.add_text(drawer, dx + 14.0, cy + 84.0, dw - 28.0, 16.0, 16, 11.0, t.ok_fg, "Engine       : kova-ui SceneGraph")
+}
+
+// =============================================================================
+// 5. Command Palette Modal Backed by `x.ui.command_palette.CommandPaletteState`
+// =============================================================================
+
+@io
+fn emit_command_palette(mut b: SceneBuilder, root: u32, ws: WarpWorkspace, t: WarpTheme) -> void {
+    let backdrop = b.add_node(
+        root, 0.0, 0.0, ws.width, ws.height, 80, false, true,
+        NodePaintStyle { background_rgba: t.backdrop_rgba },
+        NodeAction { kind: ACT_PALETTE_BACKDROP },
+    )
+    let items = ws.search_palette()
+    let show_n = if items.len() > 8 { 8 } else { items.len() }
+    let modal_w: f32 = if ws.width - 80.0 < 560.0 { ws.width - 80.0 } else { 560.0 }
+    let row_h: f32 = 34.0
+    let modal_h: f32 = 54.0 + (if show_n > 0 { (show_n as f32) * row_h } else { 42.0 }) + 12.0
+    let mx: f32 = (ws.width - modal_w) * 0.5
+    let my: f32 = 76.0
+
+    b.add_elevation_shadow(backdrop, mx, my, modal_w, modal_h, 12.0, 81)
+    let modal = b.add_node(
+        backdrop, mx, my, modal_w, modal_h, 82, true, true,
+        NodePaintStyle {
+            background_rgba: t.popover_bg, border_rgba: t.popover_border,
+            border_width: 1.2, corner_radius: 12.0,
+        },
+        NodeAction { kind: ACT_CONSUME },
+    )
+
+    let _ = b.add_text(modal, mx + 18.0, my + 32.0, 14.0, 18.0, 83, 14.5, t.kit.accent_rgba, ">")
+    if byte_len(ws.palette_query) == 0 {
+        let _ = b.add_text(modal, mx + 36.0, my + 31.5, modal_w - 110.0, 18.0, 83, 13.5, t.kit.muted_text_rgba, "Type a command or action...")
+        let _ = b.add_rect(modal, mx + 35.0, my + 17.0, 2.0, 19.0, 84, t.kit.accent_rgba, 0, 0.0, 1.0)
+    } else {
+        let qw = b.measure(13.5, ws.palette_query)
+        let _ = b.add_text(modal, mx + 36.0, my + 31.5, qw + 4.0, 18.0, 83, 13.5, t.kit.text_rgba, ws.palette_query)
+        let _ = b.add_rect(modal, mx + 37.0 + qw, my + 17.0, 2.0, 19.0, 84, t.kit.accent_rgba, 0, 0.0, 1.0)
+    }
+    let _ = b.add_pill(modal, mx + modal_w - 54.0, my + 16.0, 20.0, 7.0, 5.0, 83, t.toolbar_chip_bg, t.kit.border_rgba, t.kit.muted_text_rgba, 10.5, "ESC", NodeAction {})
+    let _ = b.add_rect(modal, mx, my + 48.0, modal_w, 1.0, 83, t.kit.border_rgba, 0, 0.0, 0.0)
+
+    if show_n == 0 {
+        let _ = b.add_text(modal, mx + 20.0, my + 74.0, modal_w - 40.0, 18.0, 83, 12.5, t.kit.muted_text_rgba, "No matching commands.")
+        return
+    }
+
+    let mut i: i64 = 0
+    while i < show_n {
+        let entry = items.index_get(i)
+        let ry = my + 54.0 + (i as f32) * row_h
+        let is_sel = i == ws.palette_idx
+        let row = b.add_node(
+            modal, mx + 8.0, ry + 1.0, modal_w - 16.0, row_h - 2.0, 83, false, true,
+            NodePaintStyle {
+                background_rgba: if is_sel { t.kit.selected_rgba } else { 0 },
+                corner_radius: 7.0,
+            },
+            NodeAction { kind: ACT_PALETTE_ITEM, arg0: i },
+        )
+        if is_sel {
+            let _ = b.add_rect(row, mx + 8.0, ry + 6.0, 3.0, row_h - 12.0, 84, t.kit.accent_rgba, 0, 0.0, 1.5)
+        }
+        let _ = b.add_text(row, mx + 22.0, ry + 21.5, modal_w - 150.0, 18.0, 84, 12.5, t.kit.text_rgba, entry.label)
+        if byte_len(entry.shortcut) > 0 {
+            let sc_w = b.measure(10.5, entry.shortcut) + 14.0
+            let _ = b.add_pill(
+                row, mx + modal_w - sc_w - 16.0, ry + 7.0, 20.0, 7.0, 5.0, 84,
+                t.toolbar_chip_bg, t.kit.border_rgba, t.kit.muted_text_rgba, 10.5, entry.shortcut, NodeAction {},
+            )
+        }
+        i += 1
+    }
+}
+
+// =============================================================================
+// 6. Master `kova-ui` SceneGraph -> SceneRenderer -> DisplayList Entrypoint
+// =============================================================================
+
+@io
+pub fn build_warp_scene_frame(ws: WarpWorkspace, measure_canvas: usize, now_ms: u64) -> Result[WarpFrameOutput, String] {
+    let t = ws.theme()
+    let mut b = SceneBuilder.new(measure_canvas)
+
+    let root = b.add_node(
+        0, 0.0, 0.0, ws.width, ws.height, 0, true, false,
+        NodePaintStyle { background_rgba: t.kit.canvas_rgba }, NodeAction {},
+    )
+
+    emit_titlebar(mut b, root, ws, t)
+
+    let work_y: f32 = 40.0
+    let work_h: f32 = ws.height - work_y
+    let split_layout = ws.split_pane.compute_layout(0.0, work_y, ws.width, work_h)
+
+    let mut caret_x: f32 = 40.0
+    let mut caret_y: f32 = ws.height - 40.0
+    let mut caret_h: f32 = 17.0
+    let mut blocks_drawn: i64 = 0
+    let mut active_max_scroll: f32 = 0.0
+
+    if ws.active_tab_idx >= 0 && ws.active_tab_idx < ws.tabs.len() {
+        let tab = ws.tabs.index_get(ws.active_tab_idx)
+        let active_slot = tab.active_pane_slot
+        let is_split = tab.split_mode != SPLIT_SINGLE && tab.pane1_id != 0
+
+        let p0_idx = ws.find_pane_idx_by_id(tab.pane0_id)
+        if p0_idx >= 0 {
+            if let Some(r0) = split_layout.find_pane_rect(WARP_PANE_PRIMARY) {
+                let (cx0, cy0, ch0, bd0, ms0) = emit_pane(
+                    mut b, root, ws, ws.panes.index_get(p0_idx), 0, active_slot == 0, is_split,
+                    r0.x, r0.y, r0.w, r0.h, t,
+                )
+                blocks_drawn += bd0
+                if active_slot == 0 {
+                    caret_x = cx0; caret_y = cy0; caret_h = ch0; active_max_scroll = ms0
+                }
+            }
+        }
+        if is_split {
+            let p1_idx = ws.find_pane_idx_by_id(tab.pane1_id)
+            if p1_idx >= 0 {
+                if let Some(r1) = split_layout.find_pane_rect(WARP_PANE_SECONDARY) {
+                    let (cx1, cy1, ch1, bd1, ms1) = emit_pane(
+                        mut b, root, ws, ws.panes.index_get(p1_idx), 1, active_slot == 1, true,
+                        r1.x, r1.y, r1.w, r1.h, t,
+                    )
+                    blocks_drawn += bd1
+                    if active_slot == 1 {
+                        caret_x = cx1; caret_y = cy1; caret_h = ch1; active_max_scroll = ms1
+                    }
+                }
+            }
+        }
+        let mut di: i64 = 0
+        while di < split_layout.divider_rects.len() {
+            let dr = split_layout.divider_rects.index_get(di)
+            let _ = b.add_rect(root, dr.x, dr.y, dr.w, dr.h, 18, t.kit.border_rgba, 0, 0.0, 0.0)
+            di += 1
+        }
+    }
+
+    if ws.drawer_open {
+        if let Some(drw) = split_layout.find_pane_rect(WARP_PANE_DRAWER) {
+            if drw.w > 20.0 {
+                emit_drive_drawer(mut b, root, ws, drw.x, drw.y, drw.w, drw.h, t)
+            }
+        }
+    }
+
+    if byte_len(ws.toast_text) > 0 && now_ms < ws.toast_until_ms && !ws.palette_open() {
+        let tw = b.measure(11.5, ws.toast_text) + 24.0
+        let tx = (ws.width - tw) * 0.5
+        let ty = ws.height - 118.0
+        b.add_elevation_shadow(root, tx, ty, tw, 26.0, 13.0, 60)
+        let _ = b.add_pill(root, tx, ty, 26.0, 12.0, 13.0, 61, t.popover_bg, t.kit.accent_rgba, t.kit.text_rgba, 11.5, ws.toast_text, NodeAction {})
+    }
+
+    if ws.palette_open() {
+        emit_command_palette(mut b, root, ws, t)
+    }
+
+    let mut scratch = FrameScratch.new(FrameScratchConfig {})
+    let renderer = SceneRenderer { initial_op_capacity: 512 }
+    let viewport = RenderViewport.new(0.0, 0.0, ws.width, ws.height)
+    let mut scene = move b.scene
+    let mut layout = move b.layout
+    let frame = renderer.render(mut scene, mut layout, viewport, mut scratch) catch {
+        return Err("kova-ui SceneRenderer failed to render DisplayList")
+    }
+
+    return Ok(WarpFrameOutput {
+        display_list: move frame.display_list,
+        layout: move layout,
+        actions: move b.actions,
+        stats: frame.stats,
+        caret_x: caret_x,
+        caret_y: caret_y,
+        caret_h: caret_h,
+        blocks_drawn: blocks_drawn,
+        active_max_scroll: active_max_scroll,
+    })
+}
+
+@io
+pub fn dispatch_warp_pointer_down(
+    mut ws: WarpWorkspace,
+    mut layout: LayoutSnapshot,
+    actions: HashMap[u64, NodeAction],
+    x: f32, y: f32, button: u32, now_ms: u64,
+) -> bool {
+    if button != 0 {
+        return false
+    }
+    let hit_u32 = layout.hit_test(x, y) ?? { return false }
+    let chain = resolve_ancestor_chain(mut layout, builtin.to[u64](hit_u32))
+    let mut idx = chain.len()
+    while idx > 0 {
+        idx -= 1
+        let nid = chain.index_get(idx)
+        if let Some(act_ref) = actions.get(nid) {
+            let act = act_ref[0]
+            if act.kind == ACT_CONSUME {
+                return true
+            }
+            if act.kind == ACT_PALETTE_ITEM {
+                let items = ws.search_palette()
+                if act.arg0 >= 0 && act.arg0 < items.len() {
+                    let entry = items.index_get(act.arg0)
+                    return ws.invoke_palette_registration(entry.registration, now_ms)
+                }
+                return true
+            }
+            if act.kind == ACT_PALETTE_BACKDROP {
+                ws.palette.close_palette()
+                ws.sync_portals()
+                return true
+            }
+            if act.kind == ACT_AUTOCOMPLETE_ITEM { ws.accept_autocomplete_idx(act.arg0); return true }
+            if act.kind == ACT_SEARCH_CLOSE {
+                ws.search_open = false
+                ws.search_query = ""
+                ws.sync_portals()
+                return true
+            }
+            if act.kind == ACT_TAB { ws.select_tab(act.arg0); return true }
+            if act.kind == ACT_TAB_CLOSE { ws.close_tab(act.arg0, now_ms); return true }
+            if act.kind == ACT_TAB_ADD { ws.add_tab(now_ms); return true }
+            if act.kind == ACT_TOOLBAR_SPLIT {
+                let cur = ws.tabs.index_get(ws.active_tab_idx).split_mode
+                let next = if cur == SPLIT_SINGLE { SPLIT_VERTICAL }
+                    else if cur == SPLIT_VERTICAL { SPLIT_HORIZONTAL }
+                    else { SPLIT_SINGLE }
+                ws.set_split_mode(next, now_ms)
+                return true
+            }
+            if act.kind == ACT_TOOLBAR_FIND { ws.execute_action_id("block.search", now_ms); return true }
+            if act.kind == ACT_TOOLBAR_PALETTE {
+                if ws.palette.palette_open() { ws.palette.close_palette() }
+                else { ws.palette.open_palette() }
+                ws.palette_query = ""
+                ws.palette_idx = 0
+                ws.sync_portals()
+                return true
+            }
+            if act.kind == ACT_TOOLBAR_THEME { ws.execute_action_id("theme.toggle", now_ms); return true }
+            if act.kind == ACT_TOOLBAR_DRAWER { ws.execute_action_id("drawer.toggle", now_ms); return true }
+            if act.kind == ACT_BLOCK_COPY { ws.select_pane_slot(act.arg0); ws.copy_block_command(act.arg1, now_ms); return true }
+            if act.kind == ACT_BLOCK_BOOKMARK { ws.select_pane_slot(act.arg0); ws.toggle_bookmark_block(act.arg1, now_ms); return true }
+            if act.kind == ACT_BLOCK_FOLD { ws.select_pane_slot(act.arg0); ws.toggle_fold_block(act.arg1, now_ms); return true }
+            if act.kind == ACT_BLOCK_RERUN { ws.select_pane_slot(act.arg0); ws.rerun_block(act.arg1, now_ms); return true }
+            if act.kind == ACT_BLOCK { ws.select_block_by_id(act.arg0, act.arg1); return true }
+            if act.kind == ACT_INPUT_RUN {
+                ws.select_pane_slot(act.arg0)
+                let cmd = ws.active_pane_copy().input_text
+                ws.submit_command(cmd, now_ms)
+                return true
+            }
+            if act.kind == ACT_WORKFLOW_ITEM {
+                if act.arg0 >= 0 && act.arg0 < ws.workflows.len() {
+                    ws.submit_command(ws.workflows.index_get(act.arg0).cmd, now_ms)
+                }
+                return true
+            }
+            if act.kind == ACT_PANE { ws.select_pane_slot(act.arg0); return true }
+        }
+    }
+    return false
+}

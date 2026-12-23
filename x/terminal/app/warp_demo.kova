@@ -1,0 +1,314 @@
+//! Deterministic Real-PTY Warp Phase 1 Interactive Demo & Video Frame Recorder.
+//!
+//! Renders every single frame through the genuine `kova-ui` pipeline:
+//!   `WarpWorkspace` -> `build_warp_scene_frame` (`SceneGraph` + `LayoutSnapshot` + `SceneRenderer`)
+//!   -> `DisplayList` -> `rasterize_display_list` (CoreGraphics/CoreText on macOS).
+
+package x.terminal.app.warp_demo
+
+import std.fmt.{fmt_u64}
+import std.fs.{path_join}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{sb_byte, sb_finish, sb_new, sb_str}
+import x.terminal.app.desktop_host.{rasterize_display_list, save_canvas_png}
+import x.terminal.app.desktop_pal.{
+    DESKTOP_MOD_SHIFT, DESKTOP_MOD_SUPER, VKEY_ENTER, VKEY_ESC, VKEY_TAB, VKEY_UP,
+    kova_desktop_canvas_create, kova_desktop_canvas_destroy, kova_desktop_monotonic_ms,
+    kova_desktop_sleep_ms, kova_desktop_window_supported,
+}
+import x.terminal.app.warp_model.{WarpWorkspace, str_slice}
+import x.terminal.app.warp_scene.{build_warp_scene_frame}
+
+pub struct WarpDemoSummary {
+    pub total_frames: u64 = 0,
+    pub showcase_count: u64 = 0,
+    pub total_pty_bytes: u64 = 0,
+    pub last_tape_digest: u64 = 0,
+    pub last_painted_nodes: i64 = 0,
+    pub hero_saved: bool = false,
+}
+
+fn pad4(n: u64) -> String {
+    let s = fmt_u64(n)
+    let len = byte_len(s)
+    let sb = sb_new()
+    let mut i: i64 = len
+    while i < 4 {
+        sb_byte(sb, 48)
+        i += 1
+    }
+    sb_str(sb, s)
+    return sb_finish(sb)
+}
+
+@io
+fn wait_pty_complete(mut ws: WarpWorkspace, max_wait_ms: u64) -> void {
+    let t0 = unsafe { kova_desktop_monotonic_ms() }
+    while ws.has_running_pty() {
+        let now = unsafe { kova_desktop_monotonic_ms() }
+        let _ = ws.pump_ptys(now)
+        if !ws.has_running_pty() { break }
+        if now >= t0 + max_wait_ms { break }
+        unsafe { kova_desktop_sleep_ms(12) }
+    }
+    let now2 = unsafe { kova_desktop_monotonic_ms() }
+    let _ = ws.pump_ptys(now2)
+}
+
+@io
+fn emit_frame(
+    canvas: usize,
+    mut ws: WarpWorkspace,
+    frames_dir: String,
+    frame_idx: u64,
+    now_ms: u64,
+    save_frames: bool,
+) -> Result[(u64, u64, i64), String] {
+    ws.frame_count += 1
+    let frame = build_warp_scene_frame(ws, canvas, now_ms)?
+    let digest = frame.stats.tape_digest
+    let painted = frame.stats.painted_nodes
+    let _ = rasterize_display_list(canvas, frame.display_list, ws.theme().kit.canvas_rgba)
+    if save_frames && byte_len(frames_dir) > 0 {
+        let fname = path_join(frames_dir, "frame_" + pad4(frame_idx) + ".png")
+        if !save_canvas_png(canvas, fname) {
+            return Err("failed to save video frame PNG: " + fname)
+        }
+    }
+    return Ok((frame_idx + 1, digest, painted))
+}
+
+@io
+fn hold_frames(
+    canvas: usize,
+    mut ws: WarpWorkspace,
+    frames_dir: String,
+    mut frame_idx: u64,
+    count: i64,
+    mut now_ms: u64,
+    save_frames: bool,
+) -> Result[(u64, u64, u64, i64), String] {
+    let mut digest: u64 = 0
+    let mut painted: i64 = 0
+    let mut i: i64 = 0
+    while i < count {
+        let (f2, d2, p2) = emit_frame(canvas, mut ws, frames_dir, frame_idx, now_ms, save_frames)?
+        frame_idx = f2
+        digest = d2
+        painted = p2
+        now_ms += 33
+        i += 1
+    }
+    return Ok((frame_idx, now_ms, digest, painted))
+}
+
+@io
+fn type_string_animated(
+    canvas: usize,
+    mut ws: WarpWorkspace,
+    text: String,
+    frames_dir: String,
+    mut frame_idx: u64,
+    mut now_ms: u64,
+    frames_per_char: i64,
+    save_frames: bool,
+) -> Result[(u64, u64), String] {
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    while i < n {
+        let mut next = i + 1
+        while next < n && (byte_at(text, next) & 0xc0) == 0x80 { next += 1 }
+        let ch = str_slice(text, i, next)
+        ws.insert_text_at_cursor(ch)
+        let (f2, t2, _d, _p) = hold_frames(canvas, mut ws, frames_dir, frame_idx, frames_per_char, now_ms, save_frames)?
+        frame_idx = f2
+        now_ms = t2
+        i = next
+    }
+    return Ok((frame_idx, now_ms))
+}
+
+@io
+fn save_retina_shot(ws: WarpWorkspace, now_ms: u64, out_path: String) -> Result[void, String] {
+    let scale: f32 = if unsafe { kova_desktop_window_supported() } { 2.0 } else { 1.0 }
+    let w_px = builtin.lossy_to[u32](ws.width * scale + 0.5)
+    let h_px = builtin.lossy_to[u32](ws.height * scale + 0.5)
+    let hi_canvas = unsafe { kova_desktop_canvas_create(w_px, h_px, scale) }
+    if hi_canvas == 0 { return Err("failed to allocate showcase canvas for " + out_path) }
+    let frame_res = build_warp_scene_frame(ws, hi_canvas, now_ms)
+    let mut saved = false
+    if let Ok(frame) = frame_res {
+        let _ = rasterize_display_list(hi_canvas, frame.display_list, ws.theme().kit.canvas_rgba)
+        saved = save_canvas_png(hi_canvas, out_path)
+    }
+    unsafe { kova_desktop_canvas_destroy(hi_canvas) }
+    if !saved { return Err("failed to render or save showcase PNG: " + out_path) }
+    return Ok(void)
+}
+
+@io
+fn run_warp_demo_acts(
+    canvas: usize,
+    mut ws: WarpWorkspace,
+    out_dir: String,
+    frames_dir: String,
+    save_video_frames: bool,
+) -> Result[WarpDemoSummary, String] {
+    let mut now_ms: u64 = unsafe { kova_desktop_monotonic_ms() }
+    let mut frame_idx: u64 = 0
+    let mut showcase_count: u64 = 0
+
+    // Seed second tab for authentic Warp multi-tab bar
+    ws.add_tab(now_ms)
+    ws.set_tab_title(1, "ssh: prod-edge")
+    ws.select_tab(0)
+    ws.toast_text = ""
+
+    // Initial real POSIX PTY block
+    ws.submit_command("uname -sm && echo \"Kova Terminal Warp Phase 1 (kova-ui SceneGraph) 🚀\"", now_ms)
+    wait_pty_complete(mut ws, 2000)
+
+    // --- ACT 1: Landing + Typing `git st` + Autocomplete Popover (`solve_portal_anchor`) + Real `git status -sb` ---
+    let (f1, t1, _d1, _p1) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 20, now_ms, save_video_frames)?
+    frame_idx = f1; now_ms = t1
+
+    let (f2, t2) = type_string_animated(canvas, mut ws, "git st", frames_dir, frame_idx, now_ms, 4, save_video_frames)?
+    frame_idx = f2; now_ms = t2
+
+    let _ = ws.handle_key(VKEY_TAB, 0, now_ms)
+    let (f3, t3, _d3, _p3) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 26, now_ms, save_video_frames)?
+    frame_idx = f3; now_ms = t3
+    save_retina_shot(ws, now_ms, path_join(out_dir, "warp_autocomplete.png"))?
+    showcase_count += 1
+
+    let _ = ws.handle_key(VKEY_TAB, 0, now_ms)
+    let (f4, t4, _d4, _p4) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 10, now_ms, save_video_frames)?
+    frame_idx = f4; now_ms = t4
+
+    let _ = ws.handle_key(VKEY_ENTER, 0, now_ms)
+    wait_pty_complete(mut ws, 2500)
+    let (f5, t5, _d5, _p5) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 24, now_ms, save_video_frames)?
+    frame_idx = f5; now_ms = t5
+
+    // --- ACT 2: Error Block Contrast + Git Log Block + HERO Full-Window Screenshot ---
+    let (f6, t6) = type_string_animated(canvas, mut ws, "ls /nonexistent-warp-path", frames_dir, frame_idx, now_ms, 2, save_video_frames)?
+    frame_idx = f6; now_ms = t6
+    let _ = ws.handle_key(VKEY_ENTER, 0, now_ms)
+    wait_pty_complete(mut ws, 2000)
+    let (f7, t7, _d7, _p7) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 26, now_ms, save_video_frames)?
+    frame_idx = f7; now_ms = t7
+
+    let (f8, t8) = type_string_animated(canvas, mut ws, "git log --oneline -n 4", frames_dir, frame_idx, now_ms, 2, save_video_frames)?
+    frame_idx = f8; now_ms = t8
+    let _ = ws.handle_key(VKEY_ENTER, 0, now_ms)
+    wait_pty_complete(mut ws, 2000)
+
+    ws.insert_text_at_cursor("ctest --test-dir ")
+    ws.toast_text = ""
+    let (f9, t9, _d9, _p9) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 26, now_ms, save_video_frames)?
+    frame_idx = f9; now_ms = t9
+    save_retina_shot(ws, now_ms, path_join(out_dir, "warp_main_hero.png"))?
+    showcase_count += 1
+
+    ws.clear_active_input()
+
+    // --- ACT 3: Block Navigation (Cmd+Up), Pin (Cmd+B), Fold/Expand (Cmd+L) ---
+    let _ = ws.handle_key(VKEY_UP, DESKTOP_MOD_SUPER, now_ms)
+    let (f10, t10, _d10, _p10) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 18, now_ms, save_video_frames)?
+    frame_idx = f10; now_ms = t10
+
+    let _ = ws.handle_key(98, DESKTOP_MOD_SUPER, now_ms)
+    let (f11, t11, _d11, _p11) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 20, now_ms, save_video_frames)?
+    frame_idx = f11; now_ms = t11
+
+    let _ = ws.handle_key(108, DESKTOP_MOD_SUPER, now_ms)
+    let (f12, t12, _d12, _p12) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 24, now_ms, save_video_frames)?
+    frame_idx = f12; now_ms = t12
+    save_retina_shot(ws, now_ms, path_join(out_dir, "warp_error_and_blocks.png"))?
+    showcase_count += 1
+
+    let _ = ws.handle_key(108, DESKTOP_MOD_SUPER, now_ms)
+    let (f13, t13, _d13, _p13) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 14, now_ms, save_video_frames)?
+    frame_idx = f13; now_ms = t13
+
+    // --- ACT 4: Command Palette (`CommandPaletteState`) -> Vertical Split (`KitSplitPane`) ---
+    let _ = ws.handle_key(112, DESKTOP_MOD_SUPER, now_ms)
+    let (f14, t14, _d14, _p14) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 14, now_ms, save_video_frames)?
+    frame_idx = f14; now_ms = t14
+
+    let (f15, t15) = type_string_animated(canvas, mut ws, "split", frames_dir, frame_idx, now_ms, 4, save_video_frames)?
+    frame_idx = f15; now_ms = t15
+    let (f16, t16, _d16, _p16) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 22, now_ms, save_video_frames)?
+    frame_idx = f16; now_ms = t16
+    save_retina_shot(ws, now_ms, path_join(out_dir, "warp_command_palette.png"))?
+    showcase_count += 1
+
+    let _ = ws.handle_key(VKEY_ENTER, 0, now_ms)
+    let (f17, t17, _d17, _p17) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 14, now_ms, save_video_frames)?
+    frame_idx = f17; now_ms = t17
+
+    let (f18, t18) = type_string_animated(canvas, mut ws, "ls -la x/terminal/app", frames_dir, frame_idx, now_ms, 2, save_video_frames)?
+    frame_idx = f18; now_ms = t18
+    let _ = ws.handle_key(VKEY_ENTER, 0, now_ms)
+    wait_pty_complete(mut ws, 2000)
+    let (f19, t19, _d19, _p19) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 28, now_ms, save_video_frames)?
+    frame_idx = f19; now_ms = t19
+    save_retina_shot(ws, now_ms, path_join(out_dir, "warp_split_panes.png"))?
+    showcase_count += 1
+
+    // --- ACT 5: Warp Drive Drawer (`KitSplitPane`) + Block Search (`Cmd+F`) ---
+    let _ = ws.handle_key(105, DESKTOP_MOD_SUPER | DESKTOP_MOD_SHIFT, now_ms)
+    ws.select_pane_slot(0)
+    let (f20, t20, _d20, _p20) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 18, now_ms, save_video_frames)?
+    frame_idx = f20; now_ms = t20
+
+    let _ = ws.handle_key(102, DESKTOP_MOD_SUPER, now_ms)
+    let (f21, t21) = type_string_animated(canvas, mut ws, "git", frames_dir, frame_idx, now_ms, 5, save_video_frames)?
+    frame_idx = f21; now_ms = t21
+    let (f22, t22, _d22, _p22) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 28, now_ms, save_video_frames)?
+    frame_idx = f22; now_ms = t22
+    save_retina_shot(ws, now_ms, path_join(out_dir, "warp_search_and_drive.png"))?
+    showcase_count += 1
+
+    let _ = ws.handle_key(VKEY_ESC, 0, now_ms)
+
+    // --- ACT 6: Theme Toggle (`Cmd+Shift+T`: Daylight Light <-> Obsidian Dark) ---
+    let _ = ws.handle_key(116, DESKTOP_MOD_SUPER | DESKTOP_MOD_SHIFT, now_ms)
+    let (f23, t23, _d23, _p23) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 30, now_ms, save_video_frames)?
+    frame_idx = f23; now_ms = t23
+    save_retina_shot(ws, now_ms, path_join(out_dir, "warp_light_theme.png"))?
+    showcase_count += 1
+
+    let _ = ws.handle_key(116, DESKTOP_MOD_SUPER | DESKTOP_MOD_SHIFT, now_ms)
+    let _ = ws.handle_key(105, DESKTOP_MOD_SUPER | DESKTOP_MOD_SHIFT, now_ms)
+    let (f24, _t24, d24, p24) = hold_frames(canvas, mut ws, frames_dir, frame_idx, 24, now_ms, save_video_frames)?
+    frame_idx = f24
+
+    return Ok(WarpDemoSummary {
+        total_frames: frame_idx,
+        showcase_count: showcase_count,
+        total_pty_bytes: ws.total_pty_bytes,
+        last_tape_digest: d24,
+        last_painted_nodes: p24,
+        hero_saved: true,
+    })
+}
+
+@io
+pub fn run_warp_interactive_demo(out_dir: String, save_video_frames: bool) -> Result[WarpDemoSummary, String] {
+    let logical_w: f32 = 1280.0
+    let logical_h: f32 = 800.0
+    let video_scale: f32 = if unsafe { kova_desktop_window_supported() } { 1.5 } else { 1.0 }
+    let vid_w_px = builtin.lossy_to[u32](logical_w * video_scale + 0.5)
+    let vid_h_px = builtin.lossy_to[u32](logical_h * video_scale + 0.5)
+
+    let canvas = unsafe { kova_desktop_canvas_create(vid_w_px, vid_h_px, video_scale) }
+    if canvas == 0 { return Err("failed to allocate demo video canvas") }
+
+    let frames_dir = path_join(out_dir, "frames")
+    let mut ws = WarpWorkspace.create(logical_w, logical_h, video_scale, true)
+    let res = run_warp_demo_acts(canvas, mut ws, out_dir, frames_dir, save_video_frames)
+    ws.destroy()
+    unsafe { kova_desktop_canvas_destroy(canvas) }
+    return res
+}
