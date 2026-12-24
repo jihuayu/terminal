@@ -3,16 +3,25 @@ package x.terminal.core.session_v2
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import x.terminal.core.types.{Cell, SEARCH_COMPLETED}
+import std.text.{byte_len}
+import x.pal.sys.{ptr_to_string_len, sb_byte, sb_finish, sb_new}
+import x.terminal.core.grapheme_table.{grapheme_entry_ptr, grapheme_entry_utf8_ptr, is_grapheme_handle}
+import x.terminal.core.types.{ATTR_HIDDEN, ATTR_WIDE_CONT, Cell, SEARCH_COMPLETED, SHELL_PHASE_COMMAND_IDLE}
 import std.bytes.bytesize.{ByteSize}
 import std.mem.scope_arena.{ScopeArena, RetainPolicy, ScopeSlice}
 import std.task.{TaskMgr, TaskScope}
 import std.time.{Deadline}
 import x.terminal.core.obs_metrics.{TerminalObsMetrics, TerminalObsSnapshot, start_feed_span}
 import x.terminal.core.pty_actor.{PtyActorState}
-import x.terminal.core.raw_mem.{kova_pal_pty_destroy, kova_pal_pty_read, kova_pal_pty_write, kova_pal_pty_is_echo_enabled, VtCellC}
+import x.terminal.core.raw_mem.{
+    RawBuf, VtCellC, kova_pal_pty_destroy, kova_pal_pty_is_echo_enabled, kova_pal_pty_poll_exit,
+    kova_pal_pty_read, kova_pal_pty_resize, kova_pal_pty_spawn_shell_integrated, kova_pal_pty_write,
+    kova_pty_pal_calloc, kova_pty_pal_free, kova_pty_pal_query_tty_flags,
+}
 import x.terminal.core.vt_engine.{
-    CommandBlockRaw, VtSessionObj, vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast, plane_phys_row,
+    CommandBlockRaw, VtSessionObj, plane_phys_row, vt_session_active_kitty_kbd_flags,
+    vt_session_active_modify_other_keys, vt_session_create_obj, vt_session_destroy_obj,
+    vt_session_feed_fast, vt_session_resize_obj,
 }
 import x.terminal.core.recording_snapshot.{SnapshotRestoreError, kvts_bytes}
 import x.terminal.core.scrollback_arena.{
@@ -37,6 +46,80 @@ pub struct CommandOutput {
     pub first_col: u32,
     pub last: u32,
     pub exit_code: i32,
+}
+
+/// Owned snapshot of one real OSC 133/633 `CommandBlockRaw` from `vt_engine`.
+/// Output cells stay in `ScrollbackStore` / `s.primary` (zero output string copies).
+pub struct BlockRecord {
+    pub block_id: u64,
+    pub cwd: String,
+    pub command: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub finished: bool,
+    pub collapsed: bool,
+    pub prompt_row: i32,
+    pub output_start_row: i32,
+    pub output_start_col: u32,
+    pub output_end_row: i32,
+    pub has_output_rows: bool,
+    pub line_count: i32,
+}
+
+fn rawbuf_to_string(b: RawBuf) -> String {
+    if b.ptr == 0 || b.len == 0 { return "" }
+    return ptr_to_string_len(b.ptr, b.len)
+}
+
+fn push_utf8_cp_sb(sb: x.pal.sys.StringBuffer, cp: u32) -> void {
+    if cp < 0x80 {
+        sb_byte(sb, builtin.truncate[u8](cp))
+    } else if cp < 0x800 {
+        sb_byte(sb, builtin.truncate[u8](0xc0 | (cp >> 6)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    } else if cp < 0x10000 {
+        sb_byte(sb, builtin.truncate[u8](0xe0 | (cp >> 12)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    } else {
+        sb_byte(sb, builtin.truncate[u8](0xf0 | (cp >> 18)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3f)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3f)))
+        sb_byte(sb, builtin.truncate[u8](0x80 | (cp & 0x3f)))
+    }
+}
+
+@io
+fn alloc_cstr(s: String) -> usize {
+    let n = byte_len(s)
+    if n <= 0 { return 0 }
+    let bytes = s.as_bytes()
+    let buf = unsafe { kova_pty_pal_calloc(1, builtin.lossy_to[usize](n + 1)) }
+    if buf == 0 { return 0 }
+    let mut i: i64 = 0
+    while i < n {
+        unsafe { ptr_store[u8](builtin.lossy_to[i64](buf), i, bytes[i as usize]) }
+        i += 1
+    }
+    return buf
+}
+
+@io
+pub fn spawn_integrated_shell_pty(
+    shell_prog: String,
+    cwd: String,
+    integration_dir: String,
+    cols: u16,
+    rows: u16,
+) -> usize {
+    let sh_p = alloc_cstr(shell_prog)
+    let cwd_p = alloc_cstr(cwd)
+    let dir_p = alloc_cstr(integration_dir)
+    let pty = unsafe { kova_pal_pty_spawn_shell_integrated(sh_p, cwd_p, dir_p, cols, rows) }
+    if sh_p != 0 { unsafe { kova_pty_pal_free(sh_p) } }
+    if cwd_p != 0 { unsafe { kova_pty_pal_free(cwd_p) } }
+    if dir_p != 0 { unsafe { kova_pty_pal_free(dir_p) } }
+    return pty
 }
 
 pub struct VisibleScreen {
@@ -64,11 +147,15 @@ pub struct TerminalSessionV2 {
     search_handle: usize = 0,
     search_generation: u64 = 0,
     transport_echo_hidden: bool = false,
+    tty_flag_buf: usize = 0,
+    pty_rx_buf: usize = 0,
 }
 
 impl Drop for TerminalSessionV2 {
     @io
     fn drop(move self) -> void {
+        if self.tty_flag_buf != 0 { unsafe { kova_pty_pal_free(self.tty_flag_buf) } }
+        if self.pty_rx_buf != 0 { unsafe { kova_pty_pal_free(self.pty_rx_buf) } }
         if self.search_handle != 0 { search_destroy_obj(self.search_handle) }
         if self.pty != 0 { unsafe { kova_pal_pty_destroy(self.pty) } }
         vt_session_destroy_obj(self.engine)
@@ -91,9 +178,12 @@ impl TerminalSessionV2 {
         let io = ScopeArena.named(131072, "terminal.io") catch { return Err(SessionError.Allocation) }
         let engine = vt_session_create_obj(cols as u32, rows as u32)
         if engine == 0 { return Err(SessionError.Allocation) }
+        let tty_flag_buf = unsafe { kova_pty_pal_calloc(1, 8) }
+        let pty_rx_buf = unsafe { kova_pty_pal_calloc(1, 32768) }
         return Ok(TerminalSessionV2 {
             engine: engine, pty: pty, actor: actor, metrics: metrics,
             parse_arena: move parse, io_arena: move io,
+            tty_flag_buf: tty_flag_buf, pty_rx_buf: pty_rx_buf,
         })
     }
 
@@ -122,6 +212,35 @@ impl TerminalSessionV2 {
         }
         self.transport_echo_hidden = !enabled
         return enabled
+    }
+
+    /// Distinguishes genuine password/secret no-echo prompts (`sudo`/`passwd`/`ssh` sets
+    /// `ICANON & ~ECHO`, or a running child sets `~ECHO` outside `SHELL_PHASE_COMMAND_IDLE`)
+    /// from interactive shell line editors (GNU readline / zsh zle run in `~ICANON & ~ECHO`
+    /// while sitting at the `OSC 133;B` `SHELL_PHASE_COMMAND_IDLE` prompt).
+    /// Fails CLOSED (`true`) if tty flag storage is unavailable, and never mutates
+    /// `transport_echo_hidden` for benign idle readline/zle states.
+    @io
+    pub fn is_secret_no_echo(self) -> bool {
+        if self.pty == 0 {
+            return self.transport_echo_hidden
+        }
+        if self.tty_flag_buf == 0 { return true }
+        let ok = unsafe { kova_pty_pal_query_tty_flags(self.pty, self.tty_flag_buf) }
+        let flags = if ok {
+            unsafe { ptr_load[u32](builtin.lossy_to[i64](self.tty_flag_buf), 0) }
+        } else {
+            0
+        }
+        if !ok || (flags & 4) == 0 {
+            return self.transport_echo_hidden
+        }
+        let echo_on = (flags & 1) != 0
+        let icanon_on = (flags & 2) != 0
+        if echo_on { return false }
+        if icanon_on { return true }
+        // Non-canonical + no-echo: safe only when shell explicitly signaled CommandInputIdle (`OSC 133;B`).
+        return self.shell_phase() != SHELL_PHASE_COMMAND_IDLE
     }
 
     // The PTY transport calls this whenever termios ECHO changes. Keeping the
@@ -198,7 +317,236 @@ impl TerminalSessionV2 {
     }
 
     pub fn shell_phase(self) -> u32 { return self.state().shell_phase }
+    pub fn shell_integration_enabled(self) -> bool { return self.state().shell_integration_opt_in }
     pub fn alternate(self) -> bool { return self.state().use_alternate }
+    pub fn cols(self) -> u32 { return self.state().cols }
+    pub fn rows(self) -> u32 { return self.state().rows }
+    pub fn scrollback_len(self) -> usize { return self.state().sb.lines_len }
+    pub fn frame_generation(self) -> u64 { return self.state().frame_generation }
+
+    pub fn scroll_seq(self) -> i64 {
+        let s = self.state()
+        let p = if s.use_alternate { s.alternate } else { s.primary }
+        return p.scroll_seq
+    }
+
+    pub fn cursor_pos(self) -> (u32, u32, bool) {
+        let s = self.state()
+        let p = if s.use_alternate { s.alternate } else { s.primary }
+        return (p.cursor_col, p.cursor_row, s.cursor_visible)
+    }
+
+    pub fn current_cwd(self) -> String {
+        return rawbuf_to_string(self.state().current_cwd)
+    }
+
+    pub fn vt_mode_flags(self) -> (bool, bool, u32, u8) {
+        let s = self.state()
+        return (
+            s.bracketed_paste,
+            s.app_cursor_keys,
+            vt_session_active_kitty_kbd_flags(s),
+            vt_session_active_modify_other_keys(s),
+        )
+    }
+
+    pub fn row_generation(self, visible_row: u32) -> u64 {
+        let s = self.state()
+        if visible_row >= s.rows || s.row_generations_ptr == 0 { return 0 }
+        return unsafe { ptr_load[u64](builtin.bitcast[i64](s.row_generations_ptr), visible_row as i64) }
+    }
+
+    pub fn grapheme_table_ptr(self) -> usize { return self.state().grapheme_table_ptr }
+
+    pub fn block_count(self) -> usize { return self.state().blocks_len }
+
+    pub fn block_at(self, idx: usize) -> Option[BlockRecord] {
+        let s = self.state()
+        if s.blocks_ptr == 0 || idx >= s.blocks_len { return None }
+        let b = unsafe { ptr_load[CommandBlockRaw](builtin.bitcast[i64](s.blocks_ptr), builtin.bitcast[i64](idx)) }
+        let eff_end: i32 = if !b.has_output_rows {
+            -1
+        } else if b.finished {
+            b.output_end_row
+        } else {
+            let cur_r = builtin.bitcast[i32](s.primary.cursor_row)
+            if cur_r >= b.output_start_row { cur_r } else { b.output_start_row }
+        }
+        let lc: i32 = if b.has_output_rows && eff_end >= b.output_start_row {
+            eff_end - b.output_start_row + 1
+        } else {
+            0
+        }
+        return Some(BlockRecord {
+            block_id: b.block_id,
+            cwd: rawbuf_to_string(b.cwd_buf),
+            command: rawbuf_to_string(b.cmd_buf),
+            exit_code: b.exit_code,
+            duration_ms: b.duration_ms,
+            finished: b.finished,
+            collapsed: b.collapsed,
+            prompt_row: b.prompt_row,
+            output_start_row: b.output_start_row,
+            output_start_col: b.output_start_col,
+            output_end_row: eff_end,
+            has_output_rows: b.has_output_rows,
+            line_count: lc,
+        })
+    }
+
+    pub fn toggle_block_collapsed(mut self, block_id: u64) -> bool {
+        let s = self.state()
+        if s.blocks_ptr == 0 || s.blocks_len == 0 { return false }
+        let mut i: usize = 0
+        while i < s.blocks_len {
+            let mut b = unsafe { ptr_load[CommandBlockRaw](builtin.bitcast[i64](s.blocks_ptr), builtin.bitcast[i64](i)) }
+            if b.block_id == block_id {
+                b.collapsed = !b.collapsed
+                unsafe { ptr_store[CommandBlockRaw](builtin.bitcast[i64](s.blocks_ptr), builtin.bitcast[i64](i), b) }
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Reads one logical row directly from `vt_engine` (`row_idx >= 0`: active primary plane;
+    /// `row_idx < 0`: `ScrollbackStore` compacted arena) into `out_cells_ptr` with zero string copies.
+    @io
+    pub fn read_logical_row_raw(self, row_idx: i32, out_cells_ptr: usize, max_cells: usize) -> usize {
+        if out_cells_ptr == 0 || max_cells == 0 { return 0 }
+        let s = self.state()
+        if row_idx >= 0 {
+            let r_u32 = builtin.bitcast[u32](row_idx)
+            if r_u32 >= s.rows { return 0 }
+            let plane = if s.use_alternate { s.alternate } else { s.primary }
+            let py = plane_phys_row(plane, r_u32)
+            let count: usize = if (s.cols as usize) < max_cells { s.cols as usize } else { max_cells }
+            let base = (py * s.cols) as usize
+            let mut x: usize = 0
+            while x < count {
+                let c = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](plane.cells_ptr), builtin.bitcast[i64](base + x)) }
+                unsafe { ptr_store[VtCellC](builtin.bitcast[i64](out_cells_ptr), builtin.bitcast[i64](x), c) }
+                x += 1
+            }
+            return count
+        }
+        let sb_len_i64 = builtin.bitcast[i64](s.sb.lines_len)
+        let idx_i64 = sb_len_i64 + (row_idx as i64)
+        if idx_i64 < 0 || idx_i64 >= sb_len_i64 { return 0 }
+        return s.sb.materialize_row(builtin.bitcast[usize](idx_i64), out_cells_ptr, max_cells)
+    }
+
+    /// Extracts plain UTF-8 text of any logical row (trimmed right spaces) for copy or prompt-line inspection.
+    @io
+    pub fn extract_logical_row_text(self, row_idx: i32) -> String {
+        let s = self.state()
+        let cols: usize = if s.cols > 0 { s.cols as usize } else { 80 }
+        let cell_sz = builtin.bitcast[usize](sizeof[VtCellC]())
+        let buf = unsafe { kova_pty_pal_calloc(cols, cell_sz) }
+        if buf == 0 { return "" }
+        let n = self.read_logical_row_raw(row_idx, buf, cols)
+        let mut last_non_space: usize = 0
+        let mut i: usize = 0
+        while i < n {
+            let c = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](buf), builtin.bitcast[i64](i)) }
+            if (c.attrs & ATTR_WIDE_CONT) == 0 && c.codepoint != 0 && c.codepoint != 32 {
+                last_non_space = i + 1
+            }
+            i += 1
+        }
+        let sb = sb_new()
+        let mut k: usize = 0
+        while k < last_non_space {
+            let c = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](buf), builtin.bitcast[i64](k)) }
+            if (c.attrs & ATTR_WIDE_CONT) == 0 {
+                if (c.attrs & ATTR_HIDDEN) != 0 {
+                    sb_byte(sb, 32)
+                } else if is_grapheme_handle(c.codepoint) && s.grapheme_table_ptr != 0 {
+                    let ep = grapheme_entry_ptr(s.grapheme_table_ptr, c.codepoint)
+                    if ep != 0 {
+                        let gn = unsafe { ptr_load[u8](builtin.bitcast[i64](ep), 0) } as usize
+                        let up = grapheme_entry_utf8_ptr(ep)
+                        let mut gi: usize = 0
+                        while gi < gn && gi < 64 {
+                            let b = unsafe { ptr_load[u8](builtin.bitcast[i64](up), builtin.bitcast[i64](gi)) }
+                            sb_byte(sb, b)
+                            gi += 1
+                        }
+                    }
+                } else {
+                    let cp: u32 = if c.codepoint == 0 { 32 } else { c.codepoint }
+                    push_utf8_cp_sb(sb, cp)
+                }
+            }
+            k += 1
+        }
+        unsafe { kova_pty_pal_free(buf) }
+        return sb_finish(sb)
+    }
+
+    @io
+    pub fn active_prompt_line_text(self) -> String {
+        let s = self.state()
+        let p = if s.use_alternate { s.alternate } else { s.primary }
+        return self.extract_logical_row_text(builtin.bitcast[i32](p.cursor_row))
+    }
+
+    @io
+    pub fn resize(mut self, cols: u16, rows: u16) -> bool {
+        if cols == 0 || rows == 0 || cols > 1024 || rows > 512 { return false }
+        let ok = vt_session_resize_obj(self.engine, cols as u32, rows as u32)
+        if !ok { return false }
+        if self.pty != 0 {
+            let _ = unsafe { kova_pal_pty_resize(self.pty, cols, rows) }
+        }
+        return true
+    }
+
+    @io
+    pub fn poll_exit(self) -> (bool, i32) {
+        if self.pty == 0 { return (false, 0) }
+        let box_p = unsafe { kova_pty_pal_calloc(1, 8) }
+        if box_p == 0 { return (false, 0) }
+        let exited = unsafe { kova_pal_pty_poll_exit(self.pty, box_p) }
+        let code = unsafe { ptr_load[i32](builtin.lossy_to[i64](box_p), 0) }
+        unsafe { kova_pty_pal_free(box_p) }
+        return (exited, code)
+    }
+
+    /// Low-latency non-blocking PTY drain for the 120Hz UI event loop (zero per-tick heap alloc when idle).
+    @io
+    pub fn poll_pty_nonblocking(mut self, now_ms: u64) -> Result[i64, SessionError] {
+        self.flush_staged(now_ms)?
+        let _ = self.flush_write()?
+        if self.pty == 0 { return Ok(0) }
+        if self.pty_rx_buf == 0 { return Err(SessionError.Allocation) }
+        let mut total: i64 = 0
+        let mut rounds: i64 = 0
+        while rounds < 8 {
+            let n = unsafe { kova_pal_pty_read(self.pty, self.pty_rx_buf, 32768) }
+            if n > 0 {
+                let mut buf = Bytes.try_with_capacity(n) catch { return Err(SessionError.Allocation) }
+                let dst = builtin.addr(buf.as_mut_ptr())
+                let mut bi: i64 = 0
+                while bi < n {
+                    let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](self.pty_rx_buf), bi) }
+                    unsafe { ptr_store[u8](builtin.lossy_to[i64](dst), bi, b) }
+                    bi += 1
+                }
+                buf.set_len(n)
+                self.feed(buf.as_slice(), now_ms)?
+                total += n
+            } else if n < 0 {
+                if total > 0 { return Ok(total) }
+                return Err(SessionError.Pty)
+            } else {
+                break
+            }
+            rounds += 1
+        }
+        return Ok(total)
+    }
 
     pub fn cell(self, col: u32, row: u32) -> Option[VtCellC] {
         let s = self.state()

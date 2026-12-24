@@ -14,6 +14,13 @@ kova_pal_pty_t* kova_pal_pty_spawn(const char* prog,
                                    const char* const* argv,
                                    uint16_t cols,
                                    uint16_t rows);
+/* Spawns a persistent interactive shell (zsh/bash/fish/sh) in optional `cwd` with
+ * automatic OSC 133/633/7 shell integration hook injection from `integration_dir`. */
+kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
+                                                    const char* cwd,
+                                                    const char* integration_dir,
+                                                    uint16_t cols,
+                                                    uint16_t rows);
 void kova_pal_pty_destroy(kova_pal_pty_t* pty);
 /* Non-blocking: >0 bytes read, 0 would-block/empty, <0 EOF or error */
 int64_t kova_pal_pty_read(kova_pal_pty_t* pty, uint8_t* out_buf, size_t max_len);

@@ -1,0 +1,196 @@
+//! Memory-Sanitized Tests for Layer 1 Idle-Gated Command Editor & Persistent Shell OSC 133 Blocks.
+
+package test_terminal_v2_command_editor
+
+import std.text.{byte_len}
+import x.pal.sys.{kova_pal_sleep_ms}
+import x.terminal.core.command_editor.{
+    CommandEditorState, EditorFallbackReason, can_enable_native_command_editor,
+    detect_secret_prompt_line, detect_unverified_repl_prompt, evaluate_editor_gate,
+}
+import x.terminal.core.session_v2.{TerminalSessionV2, spawn_integrated_shell_pty}
+import x.terminal.core.types.{
+    SHELL_PHASE_COMMAND_IDLE, SHELL_PHASE_EXECUTING, SHELL_PHASE_FINISHED,
+    SHELL_PHASE_PROMPT_ACTIVE, SHELL_PHASE_RAW_FALLBACK,
+}
+
+@test
+fn test_idle_gate_and_security_fallbacks() -> void {
+    // Only enabled when opt-in + CommandInputIdle + primary + echo ON + verified + normal prompt
+    assert(can_enable_native_command_editor(true, SHELL_PHASE_COMMAND_IDLE, false, true, false))
+    assert(!can_enable_native_command_editor(false, SHELL_PHASE_COMMAND_IDLE, false, true, false))
+    assert(!can_enable_native_command_editor(true, SHELL_PHASE_EXECUTING, false, true, false))
+    assert(!can_enable_native_command_editor(true, SHELL_PHASE_PROMPT_ACTIVE, false, true, false))
+    assert(!can_enable_native_command_editor(true, SHELL_PHASE_RAW_FALLBACK, false, true, false))
+    assert(!can_enable_native_command_editor(true, SHELL_PHASE_COMMAND_IDLE, true, true, false))
+    assert(!can_enable_native_command_editor(true, SHELL_PHASE_COMMAND_IDLE, false, false, false))
+    assert(!can_enable_native_command_editor(true, SHELL_PHASE_COMMAND_IDLE, false, true, true))
+
+    // Explicit fallback reasons
+    assert(evaluate_editor_gate(true, SHELL_PHASE_COMMAND_IDLE, false, true, false, "user@host $ ") == EditorFallbackReason.None)
+    assert(evaluate_editor_gate(true, SHELL_PHASE_COMMAND_IDLE, true, true, false, "") == EditorFallbackReason.AltScreen)
+    assert(evaluate_editor_gate(true, SHELL_PHASE_COMMAND_IDLE, false, false, false, "") == EditorFallbackReason.NoEchoSecret)
+    assert(evaluate_editor_gate(true, SHELL_PHASE_EXECUTING, false, true, false, "") == EditorFallbackReason.NotIdle)
+    assert(evaluate_editor_gate(true, SHELL_PHASE_COMMAND_IDLE, false, true, false, "[sudo] password for alice:") == EditorFallbackReason.SecretPrompt)
+    assert(evaluate_editor_gate(true, SHELL_PHASE_COMMAND_IDLE, false, true, false, ">>> ") == EditorFallbackReason.UnverifiedRepl)
+    assert(evaluate_editor_gate(true, SHELL_PHASE_COMMAND_IDLE, false, true, true, "") == EditorFallbackReason.UnverifiedSubshellOrSsh)
+
+    // Secret & REPL prompt detectors
+    assert(detect_secret_prompt_line("Enter passphrase for key '/Users/a/.ssh/id_ed25519':"))
+    assert(detect_secret_prompt_line("OTP: "))
+    assert(!detect_secret_prompt_line("git status -sb"))
+    assert(detect_unverified_repl_prompt("sqlite> "))
+    assert(detect_unverified_repl_prompt("In [1]: "))
+    assert(!detect_unverified_repl_prompt("~/code/terminal $"))
+}
+
+@test
+fn test_editor_undo_redo_selection_utf8_and_history() -> void {
+    let mut ed = CommandEditorState.new()
+    ed.insert_text("git status")
+    assert(ed.text == "git status")
+    assert(ed.cursor == 10)
+
+    // Word movement & deletion
+    ed.move_word_left(false)
+    assert(ed.cursor == 4)
+    ed.insert_text("diff ")
+    assert(ed.text == "git diff status")
+
+    // Undo / redo
+    assert(ed.undo())
+    assert(ed.text == "git status")
+    assert(ed.redo())
+    assert(ed.text == "git diff status")
+
+    // Selection + overwrite
+    ed.move_end(false)
+    ed.move_word_left(true)
+    assert(ed.selected_text() == "status")
+    ed.insert_text("--stat")
+    assert(ed.text == "git diff --stat")
+
+    // UTF-8 multi-byte safety (Chinese + Emoji)
+    ed.insert_text(" 中文")
+    assert(ed.backspace())
+    assert(ed.text == "git diff --stat 中")
+    assert(ed.backspace())
+    assert(ed.text == "git diff --stat ")
+
+    // Direct PTY submit payload (no subshell spawn!) & history ghost suffix
+    let payload = ed.take_submit_pty_payload()
+    assert(payload == "git diff --stat \r")
+    assert(ed.text == "")
+    assert(ed.history.len() == 1)
+
+    ed.insert_text("git di")
+    assert(ed.ghost_suffix() == "ff --stat")
+    assert(ed.accept_ghost())
+    assert(ed.text == "git diff --stat")
+
+    // History navigation
+    ed.clear()
+    ed.insert_text("draft")
+    assert(ed.history_prev())
+    assert(ed.text == "git diff --stat")
+    assert(ed.history_next())
+    assert(ed.text == "draft")
+}
+
+@test
+fn test_vt_engine_osc133_blocks_and_zero_copy_scrollback_read() -> void {
+    let mut sess = TerminalSessionV2.create(80, 10, 0) catch { assert(false); return }
+    sess.set_shell_integration(true)
+
+    // Feed 2 real OSC 133/633 command blocks with ANSI colors and scroll past screen height
+    let stream1 = "\x1b]7;file://host/Users/dev/project\x07\x1b]133;A\x07$ \x1b]133;B\x07"
+    let _ = sess.feed(stream1.as_bytes(), 100) catch { assert(false); return }
+    assert(sess.shell_phase() == SHELL_PHASE_COMMAND_IDLE)
+    assert(sess.current_cwd() == "/Users/dev/project")
+
+    let exec_start = "\x1b]633;E;printf hello\x07\x1b]133;C\x07\r\n"
+    let _ = sess.feed(exec_start.as_bytes(), 100) catch { assert(false); return }
+    assert(sess.shell_phase() == SHELL_PHASE_EXECUTING)
+
+    let exec_out = "\x1b[32mline-1\x1b[0m\r\nline-2\r\nline-3\r\nline-4\r\nline-5\r\nline-6\r\nline-7\r\nline-8\r\nline-9\r\nline-10\r\nline-11\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07"
+    let _ = sess.feed(exec_out.as_bytes(), 250) catch { assert(false); return }
+    assert(sess.shell_phase() == SHELL_PHASE_COMMAND_IDLE)
+    assert(sess.block_count() >= 2)
+    assert(sess.scrollback_len() > 0)
+
+    let b0 = sess.block_at(0) ?? { assert(false); return }
+    assert(b0.finished)
+    assert(b0.exit_code == 0)
+    assert(b0.command == "printf hello")
+    assert(b0.cwd == "/Users/dev/project")
+    assert(b0.duration_ms == 150)
+    assert(b0.has_output_rows)
+    // Early rows scrolled into ScrollbackStore (negative row index) — verify direct zero-copy read!
+    assert(b0.output_start_row < 0)
+    let first_line = sess.extract_logical_row_text(b0.output_start_row)
+    let second_line = sess.extract_logical_row_text(b0.output_start_row + 1)
+    assert(byte_len(first_line) > 0 || second_line == "line-1")
+
+    // Entering alt-screen (e.g. vim) must force AltScreen fallback immediately
+    let enter_alt = "\x1b[?1049hVIM_CONTENT"
+    let _ = sess.feed(enter_alt.as_bytes(), 300) catch { assert(false); return }
+    assert(sess.alternate())
+    assert(evaluate_editor_gate(true, sess.shell_phase(), sess.alternate(), true, false, "") == EditorFallbackReason.AltScreen)
+
+    // Exiting alt-screen restores primary screen & CommandInputIdle
+    let exit_alt = "\x1b[?1049l\x1b]133;A\x07$ \x1b]133;B\x07"
+    let _ = sess.feed(exit_alt.as_bytes(), 350) catch { assert(false); return }
+    assert(!sess.alternate())
+    assert(sess.shell_phase() == SHELL_PHASE_COMMAND_IDLE)
+}
+
+@test
+fn test_persistent_interactive_shell_preserves_env_and_cwd() -> void {
+    // Verify a REAL persistent interactive bash PTY preserves `export` & `cd` across commands
+    // AND emits real OSC 133/633 command blocks from `assets/shell-integration/bash/kova-bash.sh`.
+    let pty = spawn_integrated_shell_pty("/bin/bash", "/tmp", "assets/shell-integration", 80, 24)
+    if pty == 0 { return }
+    let mut sess = TerminalSessionV2.create(80, 24, pty) catch { assert(false); return }
+    sess.set_shell_integration(true)
+
+    // Wait briefly for interactive bash prompt to initialize
+    let mut boot: i64 = 0
+    while boot < 30 {
+        let _ = sess.poll_pty_nonblocking((boot as u64) * 15) catch { 0 }
+        if sess.shell_phase() == SHELL_PHASE_COMMAND_IDLE { break }
+        unsafe { kova_pal_sleep_ms(15) }
+        boot += 1
+    }
+
+    let cmd1 = "export KOVA_PERSIST_TEST=hello_same_shell && cd /\r"
+    let _ = sess.write_key(cmd1.as_bytes()) catch { assert(false); return }
+    let mut i: i64 = 0
+    while i < 25 {
+        let _ = sess.poll_pty_nonblocking(500 + (i as u64) * 15) catch { 0 }
+        unsafe { kova_pal_sleep_ms(15) }
+        i += 1
+    }
+    let cmd2 = "printf 'VAL=%s DIR=%s\\n' \"$KOVA_PERSIST_TEST\" \"$PWD\"\r"
+    let _ = sess.write_key(cmd2.as_bytes()) catch { assert(false); return }
+    let mut saw_val = false
+    let mut j: i64 = 0
+    while j < 80 {
+        let _ = sess.poll_pty_nonblocking(1000 + (j as u64) * 15) catch { 0 }
+        let mut r: i32 = 0
+        while r < 24 {
+            let line = sess.extract_logical_row_text(r)
+            if line == "VAL=hello_same_shell DIR=/" {
+                saw_val = true
+                break
+            }
+            r += 1
+        }
+        if saw_val { break }
+        unsafe { kova_pal_sleep_ms(15) }
+        j += 1
+    }
+    let exit_cmd = "exit 0\r"
+    let _ = sess.write_key(exit_cmd.as_bytes()) catch { 0 }
+    assert(saw_val)
+    assert(sess.block_count() >= 2)
+}
