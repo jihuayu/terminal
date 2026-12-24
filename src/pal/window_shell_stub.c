@@ -27,6 +27,7 @@ kova_win_shell_t* kova_win_create(const uint8_t* t, size_t tl, uint32_t w, uint3
 }
 void kova_win_destroy(kova_win_shell_t* win) { (void)win; }
 void kova_win_set_title(kova_win_shell_t* win, const uint8_t* t, size_t tl) { (void)win; (void)t; (void)tl; }
+void kova_win_sync_ui_tree(kova_win_shell_t* win, const kova_win_chrome_state_c_t* st) { (void)win; (void)st; }
 bool kova_win_wait_events(kova_win_shell_t* win, uint32_t ms) { (void)win; (void)ms; return false; }
 bool kova_win_poll_event(kova_win_shell_t* win, kova_win_event_c_t* ev) { (void)win; (void)ev; return false; }
 bool kova_win_poll_resize(kova_win_shell_t* win, uint32_t* w, uint32_t* h, float* s) {
@@ -35,6 +36,38 @@ bool kova_win_poll_resize(kova_win_shell_t* win, uint32_t* w, uint32_t* h, float
 bool kova_win_present_rgba(kova_win_shell_t* win, const uint8_t* rgba, uint32_t w, uint32_t h) {
     (void)win; (void)rgba; (void)w; (void)h; return false;
 }
+bool kova_win_present_rgba_dirty(kova_win_shell_t* win, const uint8_t* rgba, uint32_t w,
+                                 uint32_t h, uint32_t y0, uint32_t y1) {
+    (void)win; (void)rgba; (void)w; (void)h; (void)y0; (void)y1; return false;
+}
+bool kova_win_present_subrect_dirty(kova_win_shell_t* win, const uint8_t* rgba, uint32_t fw, uint32_t fh,
+                                    uint32_t sx, uint32_t sy, uint32_t rw, uint32_t rh, uint32_t y0, uint32_t y1) {
+    (void)win; (void)rgba; (void)fw; (void)fh; (void)sx; (void)sy; (void)rw; (void)rh; (void)y0; (void)y1; return false;
+}
+void kova_win_rgba_to_bgra_rows(const uint8_t* src_rgba, size_t src_stride, uint8_t* dst_bgra,
+                                size_t dst_stride, uint32_t width_px, uint32_t rows) {
+    if (!src_rgba || !dst_bgra || width_px == 0 || rows == 0) return;
+    if (width_px > UINT32_MAX / 4u) return;
+    size_t min_stride = (size_t)width_px * 4u;
+    if (src_stride < min_stride || dst_stride < min_stride) return;
+    for (uint32_t y = 0; y < rows; ++y) {
+        const uint8_t* sr = src_rgba + (size_t)y * src_stride;
+        uint8_t* dr = dst_bgra + (size_t)y * dst_stride;
+        for (uint32_t x = 0; x < width_px; ++x) {
+            size_t off = (size_t)x * 4u;
+            uint8_t r = sr[off + 0];
+            uint8_t g = sr[off + 1];
+            uint8_t b = sr[off + 2];
+            uint8_t a = sr[off + 3];
+            dr[off + 0] = b;
+            dr[off + 1] = g;
+            dr[off + 2] = r;
+            dr[off + 3] = a;
+        }
+    }
+}
+bool kova_win_uses_kova_ui_host(void) { return false; }
+uint32_t kova_win_host_scene_node_count(const kova_win_shell_t* win) { (void)win; return 0u; }
 void kova_win_set_ime_caret_rect(kova_win_shell_t* win, float x, float y, float w, float h) {
     (void)win; (void)x; (void)y; (void)w; (void)h;
 }

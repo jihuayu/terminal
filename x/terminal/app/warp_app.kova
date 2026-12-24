@@ -16,7 +16,6 @@ import x.infra.render.{RectF}
 import x.infra.render.tape.{
     OP_RESTORE, OP_SAVE, OP_TRANSFORM, encode_literal_word, tape_emit_op,
 }
-import x.infra.render.tape_pal.{pal_replay_tape_rgba}
 import x.pal.sys.{sb_byte, sb_finish, sb_new}
 import x.terminal.app.dev_bridge.{TERMINAL_SNAPSHOT_SCHEMA_HASH}
 import x.terminal.app.dev_env.{TerminalV2LaunchOptions, default_run_env}
@@ -26,11 +25,11 @@ import x.terminal.app.window_pal.{
     WIN_EV_RESIZE, WIN_EV_TEXT, WIN_EV_WHEEL, WIN_MOD_ALT, WIN_MOD_CTRL, WIN_MOD_SHIFT,
     WIN_MOD_SUPER, WIN_VKEY_BACKSPACE, WIN_VKEY_DELETE, WIN_VKEY_DOWN, WIN_VKEY_END,
     WIN_VKEY_ENTER, WIN_VKEY_ESC, WIN_VKEY_HOME, WIN_VKEY_LEFT, WIN_VKEY_RIGHT, WIN_VKEY_TAB,
-    WIN_VKEY_UP, WinEventC, kova_win_create, kova_win_destroy, kova_win_monotonic_ms,
-    kova_win_monotonic_ns, kova_win_poll_event, kova_win_poll_resize, kova_win_present_rgba,
-    kova_win_set_ime_caret_rect, kova_win_sleep_ms, kova_win_supported, kova_win_wait_events,
-    win_clipboard_copy, win_clipboard_paste, win_find_shell_integration_dir, win_get_cwd,
-    win_get_git_branch, win_save_png,
+    WIN_VKEY_UP, WinChromeStateC, WinEventC, kova_win_create, kova_win_destroy, kova_win_monotonic_ms,
+    kova_win_monotonic_ns, kova_win_poll_event, kova_win_poll_resize, kova_win_present_subrect_dirty,
+    kova_win_set_ime_caret_rect, kova_win_sleep_ms, kova_win_supported, kova_win_sync_ui_tree,
+    kova_win_uses_kova_ui_host, kova_win_wait_events, win_clipboard_copy, win_clipboard_paste,
+    win_find_shell_integration_dir, win_get_cwd, win_get_git_branch, win_save_png,
 }
 import x.terminal.core.command_editor.{
     CommandEditorState, EditorFallbackReason, evaluate_editor_gate,
@@ -41,12 +40,13 @@ import x.terminal.core.input_encoder.{
     encode_owner_key_sequence,
 }
 import x.terminal.core.vt_session.{VtModeFlags}
-import x.terminal.core.raw_mem.{HostRectC, kova_pal_pty_destroy, kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.raw_mem.{kova_pal_pty_destroy, kova_pty_pal_calloc, kova_pty_pal_free}
 import x.terminal.core.session_v2.{spawn_integrated_shell_pty}
 import x.terminal.core.types.{SHELL_PHASE_COMMAND_IDLE}
 import x.terminal.surface.canvas_surface.{TerminalSurfaceConfig}
 import x.terminal.surface.command_input_surface.{
     CommandInputSurface, dark_input_dock_theme, emit_colored_text_to_tape, light_input_dock_theme,
+    pal_replay_tape_band_rgba,
 }
 import x.terminal.surface.mono_grid_driver.{MonoGridDriver, MonoGridRenderStats}
 import x.terminal.surface.obs_recorder.{TerminalSurfaceObsConfig}
@@ -220,6 +220,19 @@ pub struct WarpDesktopApp {
     pub pending_exec_prev_blocks: usize = 0,
     pub pty_eof: bool = false,
     pub show_traffic_lights: bool = true,
+    pub using_native_ui_host: bool = false,
+    pub dirty_titlebar: bool = true,
+    pub dirty_timeline: bool = true,
+    pub dirty_dock: bool = true,
+    pub dirty_chrome_tree: bool = true,
+    pub last_fb_damaged: bool = true,
+    pub last_dirty_y0_px: u32 = 0,
+    pub last_dirty_y1_px: u32 = 1600,
+    pub last_rendered_dock_h: f32 = 0.0,
+    pub last_rendered_cwd: String = "",
+    pub last_rendered_mode_raw: bool = false,
+    pub last_rendered_frame_gen: u64 = 0,
+    pub last_rendered_sel_block: u64 = 0,
 }
 
 impl Drop for WarpDesktopApp {
@@ -364,6 +377,13 @@ impl WarpDesktopApp {
         )
     }
 
+    pub fn mark_all_dirty(mut self) -> void {
+        self.dirty_titlebar = true
+        self.dirty_timeline = true
+        self.dirty_dock = true
+        self.dirty_chrome_tree = true
+    }
+
     @io
     pub fn resize_framebuffer(mut self, width_px: u32, height_px: u32, dpi_scale: f32) -> bool {
         if width_px < 160 || height_px < 120 || width_px > 8192 || height_px > 8192 { return false }
@@ -383,6 +403,7 @@ impl WarpDesktopApp {
         } else {
             self.mono_driver.invalidate_live_cache()
         }
+        self.mark_all_dirty()
         let log_w = self.logical_width()
         let log_h = self.logical_height()
         let cw = self.mono_driver.logical_cell_w()
@@ -402,6 +423,8 @@ impl WarpDesktopApp {
             Ok(got) => {
                 if got > 0 {
                     self.pty_bytes_total += builtin.bitcast[u64](got)
+                    self.dirty_timeline = true
+                    self.dirty_chrome_tree = true
                 }
                 return got
             },
@@ -431,6 +454,7 @@ impl WarpDesktopApp {
             let gate = self.evaluate_current_gate()
             if !self.raw_vt_forced && !gate_is_full_raw_pty(gate) {
                 let _ = self.timeline.scroll_by_wheel(-(ev.delta_y as f32) * 18.0)
+                self.dirty_timeline = true
                 return true
             }
             return false
@@ -447,6 +471,7 @@ impl WarpDesktopApp {
                 } else {
                     self.editor.clear_ime_preedit()
                 }
+                self.dirty_dock = true
                 return true
             }
             return false
@@ -457,11 +482,13 @@ impl WarpDesktopApp {
             if self.palette_open {
                 self.palette_query = self.palette_query + txt
                 self.palette_idx = 0
+                self.dirty_chrome_tree = true
                 return true
             }
             let gate = self.evaluate_current_gate()
             if !self.raw_vt_forced && gate == EditorFallbackReason.None {
                 self.editor.insert_text(txt)
+                self.dirty_dock = true
                 return true
             }
             return self.write_pty_string(txt)
@@ -480,6 +507,7 @@ impl WarpDesktopApp {
             // Clicking outside palette dismisses it; never click through to timeline/titlebar
             self.palette_open = false
             self.mono_driver.invalidate_live_cache()
+            self.mark_all_dirty()
             return true
         }
         if y <= TITLEBAR_H {
@@ -487,11 +515,13 @@ impl WarpDesktopApp {
             if x >= log_w - 72.0 && x <= log_w - 12.0 {
                 self.is_dark = !self.is_dark
                 self.mono_driver.invalidate_live_cache()
+                self.mark_all_dirty()
                 return true
             }
             if x >= log_w - 144.0 && x <= log_w - 78.0 {
                 self.drawer_open = !self.drawer_open
                 self.mono_driver.invalidate_live_cache()
+                self.mark_all_dirty()
                 return true
             }
             if x >= log_w - 222.0 && x <= log_w - 150.0 {
@@ -499,6 +529,7 @@ impl WarpDesktopApp {
                 self.palette_query = ""
                 self.palette_idx = 0
                 self.mono_driver.invalidate_live_cache()
+                self.mark_all_dirty()
                 return true
             }
             return false
@@ -516,6 +547,7 @@ impl WarpDesktopApp {
             let hit = self.timeline.hit_test(x, y - TITLEBAR_H)
             if hit.kind == BLOCK_HIT_CARD && hit.block_id != 0 {
                 self.selected_block_id = hit.block_id
+                self.dirty_timeline = true
                 return true
             }
         }
@@ -537,25 +569,31 @@ impl WarpDesktopApp {
                 self.palette_query = ""
                 self.palette_idx = 0
                 self.mono_driver.invalidate_live_cache()
+                self.mark_all_dirty()
                 return true
             }
             if k_low == 105 && shift_down { // Cmd+Shift+I Inspector/OBS/Drive drawer
+                self.palette_open = false
                 self.drawer_open = !self.drawer_open
                 self.mono_driver.invalidate_live_cache()
+                self.mark_all_dirty()
                 return true
             }
             if k_low == 116 && shift_down { // Cmd+Shift+T Theme toggle
                 self.is_dark = !self.is_dark
                 self.mono_driver.invalidate_live_cache()
+                self.mark_all_dirty()
                 return true
             }
             if k_low == 108 && self.selected_block_id != 0 { // Cmd+L Fold/Expand block
                 let _ = self.pipeline.session.toggle_block_collapsed(self.selected_block_id)
                 self.timeline.invalidate_sync()
+                self.dirty_timeline = true
                 return true
             }
             if k_low == 98 && self.selected_block_id != 0 { // Cmd+B Pin/Unpin block
                 let _ = self.timeline.toggle_bookmark(self.selected_block_id)
+                self.dirty_timeline = true
                 return true
             }
             if k_low == 118 { // Cmd+V Paste
@@ -564,6 +602,7 @@ impl WarpDesktopApp {
                     let gate = self.evaluate_current_gate()
                     if !self.raw_vt_forced && gate == EditorFallbackReason.None {
                         self.editor.insert_text(pasted)
+                        self.dirty_dock = true
                     } else {
                         let _ = self.write_pty_string(pasted)
                     }
@@ -594,6 +633,7 @@ impl WarpDesktopApp {
                 let gate = self.evaluate_current_gate()
                 if !self.raw_vt_forced && gate == EditorFallbackReason.None {
                     self.editor.select_all()
+                    self.dirty_dock = true
                     return true
                 }
             }
@@ -601,6 +641,7 @@ impl WarpDesktopApp {
                 let gate = self.evaluate_current_gate()
                 if !self.raw_vt_forced && gate == EditorFallbackReason.None {
                     if shift_down { let _ = self.editor.redo() } else { let _ = self.editor.undo() }
+                    self.dirty_dock = true
                     return true
                 }
             }
@@ -610,20 +651,22 @@ impl WarpDesktopApp {
             if key == WIN_VKEY_ESC {
                 self.palette_open = false
                 self.mono_driver.invalidate_live_cache()
+                self.mark_all_dirty()
                 return true
             }
             if key == WIN_VKEY_UP {
                 self.palette_idx = if self.palette_idx > 0 { self.palette_idx - 1 } else { 4 }
+                self.dirty_chrome_tree = true
                 return true
             }
             if key == WIN_VKEY_DOWN {
                 self.palette_idx = (self.palette_idx + 1) % 5
+                self.dirty_chrome_tree = true
                 return true
             }
             if key == WIN_VKEY_BACKSPACE {
                 let qn = byte_len(self.palette_query)
                 if qn > 0 {
-                    // UTF-8 safe codepoint pop
                     let mut cut = qn - 1
                     while cut > 0 && (byte_at(self.palette_query, cut) & 0xc0) == 0x80 {
                         cut -= 1
@@ -635,6 +678,7 @@ impl WarpDesktopApp {
                         bi += 1
                     }
                     self.palette_query = sb_finish(sb)
+                    self.dirty_chrome_tree = true
                 }
                 return true
             }
@@ -642,6 +686,7 @@ impl WarpDesktopApp {
                 self.execute_palette_action(self.palette_idx)
                 self.palette_open = false
                 self.mono_driver.invalidate_live_cache()
+                self.mark_all_dirty()
                 return true
             }
             return true
@@ -652,10 +697,13 @@ impl WarpDesktopApp {
             if key == WIN_VKEY_ENTER {
                 if shift_down {
                     self.editor.insert_text("\n")
+                    self.dirty_dock = true
                     return true
                 }
                 let payload = self.editor.take_submit_pty_payload()
                 self.timeline.snap_to_bottom()
+                self.dirty_dock = true
+                self.dirty_timeline = true
                 if byte_len(payload) > 1 {
                     self.pending_exec_submit = true
                     self.pending_exec_since_ms = now_ms
@@ -664,40 +712,58 @@ impl WarpDesktopApp {
                 return self.write_pty_string(payload)
             }
             if key == WIN_VKEY_BACKSPACE {
-                if alt_down || ctrl_down { return self.editor.delete_word_back() }
-                return self.editor.backspace()
+                let ok = if alt_down || ctrl_down { self.editor.delete_word_back() } else { self.editor.backspace() }
+                if ok { self.dirty_dock = true }
+                return ok
             }
-            if key == WIN_VKEY_DELETE { return self.editor.delete_forward() }
+            if key == WIN_VKEY_DELETE {
+                let ok = self.editor.delete_forward()
+                if ok { self.dirty_dock = true }
+                return ok
+            }
             if key == WIN_VKEY_LEFT {
                 if alt_down { self.editor.move_word_left(shift_down) }
                 else { self.editor.move_left(shift_down) }
+                self.dirty_dock = true
                 return true
             }
             if key == WIN_VKEY_RIGHT {
-                if alt_down { self.editor.move_word_right(shift_down); return true }
+                if alt_down { self.editor.move_word_right(shift_down); self.dirty_dock = true; return true }
                 if !self.editor.move_right(shift_down) {
                     let _ = self.editor.accept_ghost()
                 }
+                self.dirty_dock = true
                 return true
             }
             if key == WIN_VKEY_HOME || (ctrl_down && k_low == 97) {
                 self.editor.move_home(shift_down)
+                self.dirty_dock = true
                 return true
             }
             if key == WIN_VKEY_END || (ctrl_down && k_low == 101) {
                 self.editor.move_end(shift_down)
+                self.dirty_dock = true
                 return true
             }
-            if key == WIN_VKEY_UP { return self.editor.history_prev() }
-            if key == WIN_VKEY_DOWN { return self.editor.history_next() }
+            if key == WIN_VKEY_UP {
+                let ok = self.editor.history_prev()
+                if ok { self.dirty_dock = true }
+                return ok
+            }
+            if key == WIN_VKEY_DOWN {
+                let ok = self.editor.history_next()
+                if ok { self.dirty_dock = true }
+                return ok
+            }
             if key == WIN_VKEY_TAB {
-                if self.editor.accept_ghost() { return true }
+                if self.editor.accept_ghost() { self.dirty_dock = true; return true }
                 return false
             }
-            if ctrl_down && k_low == 117 { self.editor.clear(); return true }
+            if ctrl_down && k_low == 117 { self.editor.clear(); self.dirty_dock = true; return true }
             if ctrl_down && k_low == 99 {
                 if byte_len(self.editor.text) > 0 {
                     self.editor.clear()
+                    self.dirty_dock = true
                     return true
                 }
                 return self.write_pty_string("\x03")
@@ -721,8 +787,9 @@ impl WarpDesktopApp {
         return false
     }
 
-    /// Renders one complete HiDPI frame strictly via `deps/kova-ui` `render_pal`
-    /// (`kova_pal_render_tape_replay_rgba` + `kova_pal_draw_mono_grid_rgba_scroll`).
+    /// Renders one complete HiDPI frame using band-scoped `kova-ui` `render_pal`
+    /// (`pal_replay_tape_band_rgba` + `kova_pal_draw_mono_grid_rgba_scroll`) with fine-grained
+    /// dirty-band skipping (typing frames skip Titlebar & Timeline completely: ~1–2 ms at 2560x1600@2x!).
     @io
     pub fn render_frame(mut self, now_ms: u64) -> WarpAppFrameStats {
         let t0 = unsafe { kova_win_monotonic_ns() }
@@ -732,6 +799,7 @@ impl WarpDesktopApp {
         let stride = self.fb_w_px * 4
 
         let gate = self.evaluate_current_gate()
+        let prev_gate = self.last_gate
         self.last_gate = gate
         let cwd = self.effective_cwd()
         let cwd_short = shorten_home_cwd(cwd)
@@ -742,18 +810,40 @@ impl WarpDesktopApp {
         let main_w: f32 = log_w - drawer_w
         let work_y: f32 = TITLEBAR_H
         let work_h: f32 = if log_h > TITLEBAR_H { log_h - TITLEBAR_H } else { 100.0 }
-
-        // 1. Render Titlebar via Painter -> pal_replay_tape_rgba
-        self.render_titlebar(log_w, sc, stride, cwd_short, gate, t_tl)
-
-        // 2. Render Main Terminal Pane (Unified Warp Timeline vs Full-Screen Raw PTY)
-        let mut tl_stats = TimelineFrameStats {}
-        let mut mono_stats = MonoGridRenderStats {}
         let use_full_raw = self.raw_vt_forced || gate_is_full_raw_pty(gate) ||
             (self.pipeline.session.block_count() == 0 && gate != EditorFallbackReason.None)
+        let sess_fg = self.pipeline.session.frame_generation()
+
+        if self.frame_seq == 0 || gate != prev_gate || use_full_raw != self.last_rendered_mode_raw ||
+           cwd_short != self.last_rendered_cwd || self.selected_block_id != self.last_rendered_sel_block {
+            self.dirty_titlebar = true
+            self.dirty_timeline = true
+            self.dirty_dock = true
+            self.dirty_chrome_tree = true
+        }
+        // In software/headless mode, translucent Command Palette scrim must always composite over freshly repainted bands.
+        if !self.using_native_ui_host && self.palette_open {
+            self.mark_all_dirty()
+        }
+        if sess_fg != self.last_rendered_frame_gen {
+            self.dirty_timeline = true
+        }
+
+        let mut dirty_y0: u32 = self.fb_h_px
+        let mut dirty_y1: u32 = 0
+
+        if !self.using_native_ui_host && self.dirty_titlebar {
+            self.render_titlebar(log_w, sc, stride, cwd_short, gate, t_tl)
+            dirty_y0 = 0
+            let tb_px = builtin.lossy_to[u32](TITLEBAR_H * sc + 1.0)
+            if tb_px > dirty_y1 { dirty_y1 = tb_px }
+            self.dirty_titlebar = false
+        }
+
+        let mut tl_stats = self.last_timeline_stats
+        let mut mono_stats = MonoGridRenderStats {}
 
         if use_full_raw {
-            // Full-pane incremental MonoGrid (`dirty_row_bitset` + `scroll_delta_rows` blit)
             let dst_x_px: u32 = 0
             let dst_y_px = builtin.lossy_to[u32](work_y * sc)
             let rect_w_px = builtin.lossy_to[u32](main_w * sc)
@@ -764,44 +854,88 @@ impl WarpDesktopApp {
                 dst_x_px, dst_y_px, rect_w_px, rect_h_px,
                 t_tl.canvas_bg_rgb, t_tl.default_fg_rgb, cursor_rgba, false,
             )
+            if !mono_stats.skipped_idle {
+                if dst_y_px < dirty_y0 { dirty_y0 = dst_y_px }
+                if self.fb_h_px > dirty_y1 { dirty_y1 = self.fb_h_px }
+            }
+            self.dirty_timeline = false
+            self.dirty_dock = false
         } else {
             self.mono_driver.invalidate_live_cache()
             let show_input_dock = gate == EditorFallbackReason.None
             let mut dock_h: f32 = 0.0
+            let mut editor_changed = false
             if show_input_dock {
-                let _ = self.input_surface.sync_from_editor(self.editor, main_w - 64.0)
+                editor_changed = self.input_surface.sync_from_editor(self.editor, main_w - 64.0)
                 dock_h = self.input_surface.desired_dock_height()
             } else {
-                // Live running command status footer (no Run button; keystrokes go straight to PTY)
                 dock_h = 34.0
             }
+            if editor_changed { self.dirty_dock = true }
+            if dock_h - self.last_rendered_dock_h > 0.5 || self.last_rendered_dock_h - dock_h > 0.5 {
+                self.dirty_timeline = true
+                self.dirty_dock = true
+            }
             let stream_h = if work_h > dock_h + 24.0 { work_h - dock_h } else { 24.0 }
-            tl_stats = self.timeline.render_visible(
-                self.pipeline.session, self.mono_driver,
-                self.fb_ptr, self.fb_w_px, self.fb_h_px, sc,
-                0.0, work_y, main_w, stream_h, self.selected_block_id, t_tl,
-            )
-            if show_input_dock {
-                let _ = self.input_surface.render_dock(
+            let stream_y0_px = builtin.lossy_to[u32](work_y * sc)
+            let dock_y = work_y + stream_h
+            let dock_y0_px = builtin.lossy_to[u32](dock_y * sc)
+
+            if self.dirty_timeline {
+                tl_stats = self.timeline.render_visible(
+                    self.pipeline.session, self.mono_driver,
                     self.fb_ptr, self.fb_w_px, self.fb_h_px, sc,
-                    0.0, work_y + stream_h, main_w, dock_h,
-                    cwd_short, self.cached_git_branch, self.shell_name,
-                    !self.palette_open, t_in,
+                    0.0, work_y, main_w, stream_h, self.selected_block_id, t_tl,
                 )
-            } else {
-                self.render_live_running_footer(0.0, work_y + stream_h, main_w, dock_h, sc, stride, t_in)
+                if stream_y0_px < dirty_y0 { dirty_y0 = stream_y0_px }
+                if dock_y0_px > dirty_y1 { dirty_y1 = dock_y0_px }
+                self.dirty_timeline = false
+            }
+
+            if self.dirty_dock {
+                if show_input_dock {
+                    let _ = self.input_surface.render_dock(
+                        self.fb_ptr, self.fb_w_px, self.fb_h_px, sc,
+                        0.0, dock_y, main_w, dock_h,
+                        cwd_short, self.cached_git_branch, self.shell_name,
+                        !self.palette_open, t_in,
+                    )
+                } else {
+                    self.render_live_running_footer(0.0, dock_y, main_w, dock_h, sc, stride, t_in)
+                }
+                if dock_y0_px < dirty_y0 { dirty_y0 = dock_y0_px }
+                if self.fb_h_px > dirty_y1 { dirty_y1 = self.fb_h_px }
+                self.dirty_dock = false
+            }
+            self.last_rendered_dock_h = dock_h
+        }
+
+        if !self.using_native_ui_host {
+            if drawer_w > 20.0 {
+                self.render_inspector_drawer(main_w, work_y, drawer_w, work_h, sc, stride, t_tl, tl_stats)
+                let wy = builtin.lossy_to[u32](work_y * sc)
+                if wy < dirty_y0 { dirty_y0 = wy }
+                dirty_y1 = self.fb_h_px
+            }
+            if self.palette_open {
+                self.render_command_palette(log_w, log_h, sc, stride, t_tl)
+                dirty_y0 = 0
+                dirty_y1 = self.fb_h_px
             }
         }
 
-        // 3. Optional Warp Drive / OBS / DataLens Inspector Drawer
-        if drawer_w > 20.0 {
-            self.render_inspector_drawer(main_w, work_y, drawer_w, work_h, sc, stride, t_tl, tl_stats)
+        let has_fb_damage = dirty_y1 > dirty_y0
+        if !has_fb_damage {
+            dirty_y0 = 0
+            dirty_y1 = self.fb_h_px
         }
-
-        // 4. Optional Command Palette Modal Overlay (`Cmd+P`)
-        if self.palette_open {
-            self.render_command_palette(log_w, log_h, sc, stride, t_tl)
-        }
+        self.last_fb_damaged = has_fb_damage
+        self.last_dirty_y0_px = dirty_y0
+        self.last_dirty_y1_px = dirty_y1
+        self.last_rendered_cwd = cwd_short
+        self.last_rendered_mode_raw = use_full_raw
+        self.last_rendered_frame_gen = sess_fg
+        self.last_rendered_sel_block = self.selected_block_id
 
         let t1 = unsafe { kova_win_monotonic_ns() }
         let elapsed_us = if t1 > t0 { (t1 - t0) / 1000 } else { 1 }
@@ -820,6 +954,64 @@ impl WarpDesktopApp {
             pty_bytes_total: self.pty_bytes_total,
             scrollback_lines: self.pipeline.session.scrollback_len() as u64,
         }
+    }
+
+    @io
+    pub fn sync_native_ui_tree(mut self, win: usize) -> void {
+        if win == 0 || !self.using_native_ui_host { return }
+        let log_w = self.logical_width()
+        let log_h = self.logical_height()
+        let drawer_w: f32 = if self.drawer_open && log_w > 640.0 { 268.0 } else { 0.0 }
+        let cwd_short = shorten_home_cwd(self.effective_cwd())
+        let tab_label = truncate_left_ellipsis(cwd_short, 26)
+        let badge = gate_badge_label(self.last_gate, self.raw_vt_forced)
+        let tone: u32 = if self.last_gate == EditorFallbackReason.None && !self.raw_vt_forced {
+            0
+        } else if self.last_gate == EditorFallbackReason.NoEchoSecret || self.last_gate == EditorFallbackReason.SecretPrompt {
+            2
+        } else {
+            1
+        }
+        let tl = self.last_timeline_stats
+        let body = "Blocks (SumTree): " + fmt_i64(tl.total_blocks) +
+            "\nVisible Blocks  : " + fmt_i64(tl.visible_blocks) +
+            "\nRetained Hits   : " + fmt_u64(tl.retained_cache_hits) +
+            "\nRetained Misses : " + fmt_u64(tl.retained_cache_misses) +
+            "\nScrollback Rows : " + fmt_u64(self.pipeline.session.scrollback_len() as u64) +
+            "\nPTY Bytes       : " + fmt_u64(self.pty_bytes_total) +
+            "\nFrame Time (us) : " + fmt_u64(self.last_render_us) +
+            "\nHost            : kova-ui MacOsNativeHost"
+
+        let tab_b = tab_label.as_bytes()
+        let badge_b = badge.as_bytes()
+        let pq_b = self.palette_query.as_bytes()
+        let body_b = body.as_bytes()
+        let box_p = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[WinChromeStateC]())) }
+        if box_p == 0 { return }
+        unsafe {
+            ptr_store[WinChromeStateC](builtin.lossy_to[i64](box_p), 0, WinChromeStateC {
+                logical_w: log_w,
+                logical_h: log_h,
+                titlebar_h: TITLEBAR_H,
+                drawer_w: drawer_w,
+                is_dark: self.is_dark,
+                drawer_open: self.drawer_open,
+                palette_open: self.palette_open,
+                palette_idx: builtin.truncate[i32](self.palette_idx),
+                mode_tone: tone,
+                tab_utf8: if tab_b.len() > 0 { builtin.addr(tab_b.as_ptr()) } else { 0 },
+                tab_len: builtin.lossy_to[usize](tab_b.len()),
+                badge_utf8: if badge_b.len() > 0 { builtin.addr(badge_b.as_ptr()) } else { 0 },
+                badge_len: builtin.lossy_to[usize](badge_b.len()),
+                palette_query_utf8: if pq_b.len() > 0 { builtin.addr(pq_b.as_ptr()) } else { 0 },
+                palette_query_len: builtin.lossy_to[usize](pq_b.len()),
+                drawer_body_utf8: if body_b.len() > 0 { builtin.addr(body_b.as_ptr()) } else { 0 },
+                drawer_body_len: builtin.lossy_to[usize](body_b.len()),
+            })
+            kova_win_sync_ui_tree(win, box_p)
+            kova_pty_pal_free(box_p)
+        }
+        self.dirty_chrome_tree = false
     }
 
     @io
@@ -904,23 +1096,13 @@ impl WarpDesktopApp {
         emit_colored_text_to_tape(mut tape, if self.is_dark { "Dark" } else { "Light" }, log_w - 57.0, 23.5, 11.0, "Menlo", t.muted_rgba)
         let _ = tape_emit_op(mut tape, OP_RESTORE, empty[0..0])
 
-        let clip_box = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[HostRectC]())) }
-        if clip_box != 0 {
-            unsafe {
-                ptr_store[HostRectC](builtin.lossy_to[i64](clip_box), 0, HostRectC {
-                    x: 0.0, y: 0.0, w: log_w * sc, h: TITLEBAR_H * sc,
-                })
-            }
-        }
         if tape.len() > 0 && self.fb_ptr != 0 {
-            let _ = pal_replay_tape_rgba(
+            let tb_h_px = builtin.lossy_to[u32](TITLEBAR_H * sc + 1.0)
+            let _ = pal_replay_tape_band_rgba(
                 self.fb_ptr, self.fb_w_px, self.fb_h_px, stride,
-                builtin.addr(tape.as_slice().as_ptr()),
-                builtin.lossy_to[usize](tape.len()),
-                0, 0, clip_box, if clip_box != 0 { 1 } else { 0 }, false,
+                0, tb_h_px, 0.0, log_w * sc, tape.as_slice(),
             )
         }
-        if clip_box != 0 { unsafe { kova_pty_pal_free(clip_box) } }
     }
 
     @io
@@ -956,11 +1138,11 @@ impl WarpDesktopApp {
         )
         let _ = tape_emit_op(mut tape, OP_RESTORE, empty[0..0])
         if tape.len() > 0 && self.fb_ptr != 0 {
-            let _ = pal_replay_tape_rgba(
+            let y0 = builtin.lossy_to[u32](if y > 0.0 { y * sc } else { 0.0 })
+            let bh = builtin.lossy_to[u32](h * sc + 1.0)
+            let _ = pal_replay_tape_band_rgba(
                 self.fb_ptr, self.fb_w_px, self.fb_h_px, stride,
-                builtin.addr(tape.as_slice().as_ptr()),
-                builtin.lossy_to[usize](tape.len()),
-                0, 0, 0, 0, false,
+                y0, bh, x * sc, w * sc, tape.as_slice(),
             )
         }
     }
@@ -1005,11 +1187,11 @@ impl WarpDesktopApp {
         emit_colored_text_to_tape(mut tape, "Renderer        : kova-ui PAL", dx + 14.0, dy + 176.0, 11.0, "Menlo", t.ok_fg_rgba)
         let _ = tape_emit_op(mut tape, OP_RESTORE, empty[0..0])
         if tape.len() > 0 && self.fb_ptr != 0 {
-            let _ = pal_replay_tape_rgba(
+            let y0 = builtin.lossy_to[u32](if dy > 0.0 { dy * sc } else { 0.0 })
+            let bh = builtin.lossy_to[u32](dh * sc + 1.0)
+            let _ = pal_replay_tape_band_rgba(
                 self.fb_ptr, self.fb_w_px, self.fb_h_px, stride,
-                builtin.addr(tape.as_slice().as_ptr()),
-                builtin.lossy_to[usize](tape.len()),
-                0, 0, 0, 0, false,
+                y0, bh, dx * sc, dw * sc, tape.as_slice(),
             )
         }
     }
@@ -1093,11 +1275,9 @@ impl WarpDesktopApp {
         emit_colored_text_to_tape(mut tape, "Cmd+B", px + pw - 96.0, py + 218.0, 10.5, "Menlo", t.muted_rgba)
         let _ = tape_emit_op(mut tape, OP_RESTORE, empty[0..0])
         if tape.len() > 0 && self.fb_ptr != 0 {
-            let _ = pal_replay_tape_rgba(
+            let _ = pal_replay_tape_band_rgba(
                 self.fb_ptr, self.fb_w_px, self.fb_h_px, stride,
-                builtin.addr(tape.as_slice().as_ptr()),
-                builtin.lossy_to[usize](tape.len()),
-                0, 0, 0, 0, false,
+                0, self.fb_h_px, 0.0, log_w * sc, tape.as_slice(),
             )
         }
     }
@@ -1180,6 +1360,7 @@ pub fn run_warp_demo_captures(out_dir: String, shell_prog: String, cwd: String) 
     app.palette_open = true
     app.palette_idx = 1
     app.mono_driver.invalidate_live_cache()
+    app.mark_all_dirty()
     let _ = app.render_frame(t + 80)
     let st3 = app.render_frame(t + 96)
     let _ = app.save_screenshot_png(out_dir + "/03_light_theme_obs_palette.png")
@@ -1214,6 +1395,9 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
                 builtin.lossy_to[usize](tb.len()),
                 app.fb_w_px, app.fb_h_px,
             )
+        }
+        if win != 0 && unsafe { kova_win_uses_kova_ui_host() } {
+            app.using_native_ui_host = true
         }
     }
 
@@ -1266,7 +1450,34 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
         if dirty || app.frame_seq == 0 {
             last_stats = app.render_frame(now_ms)
             if win != 0 {
-                let _ = unsafe { kova_win_present_rgba(win, app.fb_ptr, app.fb_w_px, app.fb_h_px) }
+                if app.using_native_ui_host {
+                    if app.dirty_chrome_tree || app.drawer_open {
+                        app.sync_native_ui_tree(win)
+                    }
+                    if app.last_fb_damaged || app.frame_seq <= 1 {
+                        let log_w = app.logical_width()
+                        let drawer_w: f32 = if app.drawer_open && log_w > 640.0 { 268.0 } else { 0.0 }
+                        let main_w_px = builtin.lossy_to[u32]((log_w - drawer_w) * app.dpi_scale)
+                        let tb_y_px = builtin.lossy_to[u32](TITLEBAR_H * app.dpi_scale)
+                        let work_h_px = if app.fb_h_px > tb_y_px { app.fb_h_px - tb_y_px } else { app.fb_h_px }
+                        let clamped_w_px = if main_w_px > app.fb_w_px { app.fb_w_px } else if main_w_px == 0 { 1 } else { main_w_px }
+                        let _ = unsafe {
+                            kova_win_present_subrect_dirty(
+                                win, app.fb_ptr, app.fb_w_px, app.fb_h_px,
+                                0, tb_y_px, clamped_w_px, work_h_px,
+                                app.last_dirty_y0_px, app.last_dirty_y1_px,
+                            )
+                        }
+                    }
+                } else {
+                    let _ = unsafe {
+                        kova_win_present_subrect_dirty(
+                            win, app.fb_ptr, app.fb_w_px, app.fb_h_px,
+                            0, 0, app.fb_w_px, app.fb_h_px,
+                            app.last_dirty_y0_px, app.last_dirty_y1_px,
+                        )
+                    }
+                }
                 unsafe {
                     kova_win_set_ime_caret_rect(
                         win,

@@ -166,11 +166,15 @@ if(APPLE)
         "${KOVA_UI_DIR}/src/pal/render_pal.cpp"
         "${KOVA_UI_DIR}/src/pal/render_pal_cg.mm"
         "${KOVA_UI_DIR}/src/pal/text_pal_coretext.mm"
+        "${KOVA_UI_DIR}/src/ui_host/apple_common/apple_common.mm"
+        "${KOVA_UI_DIR}/src/ui_host/macos/macos_host.mm"
         src/pal/window_shell_macos.mm
     )
     set_source_files_properties(
         "${KOVA_UI_DIR}/src/pal/render_pal_cg.mm"
         "${KOVA_UI_DIR}/src/pal/text_pal_coretext.mm"
+        "${KOVA_UI_DIR}/src/ui_host/apple_common/apple_common.mm"
+        "${KOVA_UI_DIR}/src/ui_host/macos/macos_host.mm"
         src/pal/window_shell_macos.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
@@ -179,6 +183,7 @@ if(APPLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${KOVA_UI_DIR}/include"
         "${KOVA_UI_DIR}/src/pal"
+        "${KOVA_UI_DIR}/src/ui_host/macos"
     )
     target_link_libraries(kova_terminal_render_pal PUBLIC
         "-framework Cocoa"
@@ -190,8 +195,41 @@ if(APPLE)
         "-framework IOSurface"
         "-framework UniformTypeIdentifiers"
     )
+
+    # Compile kova-pl/ui's pure-Kova scene_core & host_abi C ABI objects required by MacOsNativeHost.
+    set(KOVA_TERMINAL_SCENE_CORE_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_scene_core${CMAKE_C_OUTPUT_EXTENSION}")
+    add_custom_command(
+        OUTPUT "${KOVA_TERMINAL_SCENE_CORE_OBJ}"
+        COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-scene"
+            "${KOVA_TERMINAL_KOVA_BIN}" build
+            "${KOVA_UI_DIR}/x/infra/compositor/scene_core.kova"
+            --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
+            -o "${KOVA_TERMINAL_SCENE_CORE_OBJ}"
+        DEPENDS "${KOVA_UI_DIR}/x/infra/compositor/scene_core.kova"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        VERBATIM
+    )
+    set(KOVA_TERMINAL_HOST_ABI_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_host_abi_exports${CMAKE_C_OUTPUT_EXTENSION}")
+    add_custom_command(
+        OUTPUT "${KOVA_TERMINAL_HOST_ABI_OBJ}"
+        COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-hostabi"
+            "${KOVA_TERMINAL_KOVA_BIN}" build
+            "${KOVA_UI_DIR}/x/ui/ffi/host_abi_exports.kova"
+            --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
+            -o "${KOVA_TERMINAL_HOST_ABI_OBJ}"
+        DEPENDS "${KOVA_UI_DIR}/x/ui/ffi/host_abi_exports.kova"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        VERBATIM
+    )
+    add_custom_target(kova_terminal_scene_core ALL DEPENDS
+        "${KOVA_TERMINAL_SCENE_CORE_OBJ}"
+        "${KOVA_TERMINAL_HOST_ABI_OBJ}"
+    )
+
     set(KOVA_RENDER_PAL_LINK_ARGS
         "--link-lib=$<TARGET_FILE:kova_terminal_render_pal>"
+        "--link-lib=${KOVA_TERMINAL_SCENE_CORE_OBJ}"
+        "--link-lib=${KOVA_TERMINAL_HOST_ABI_OBJ}"
         "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
         "--link-lib=-lc++"
         "--link-lib=-framework" "--link-lib=Cocoa"
@@ -409,7 +447,9 @@ terminal_kova_command(kova_terminal_desktop kova-terminal-desktop cmd/kova_termi
     ${KOVA_RENDER_PAL_LINK_ARGS}
 )
 add_dependencies(kova_terminal_desktop kova_terminal_render_pal kova_terminal_pal)
-if(UNIX AND NOT APPLE)
+if(APPLE)
+    add_dependencies(kova_terminal_desktop kova_terminal_scene_core)
+elseif(UNIX)
     add_dependencies(kova_terminal_desktop kova_terminal_uax_exports)
 endif()
 
@@ -417,7 +457,9 @@ terminal_kova_command(kova_terminal_perf_bench kova-terminal-perf-bench tests/be
     ${KOVA_RENDER_PAL_LINK_ARGS}
 )
 add_dependencies(kova_terminal_perf_bench kova_terminal_render_pal kova_terminal_pal)
-if(UNIX AND NOT APPLE)
+if(APPLE)
+    add_dependencies(kova_terminal_perf_bench kova_terminal_scene_core)
+elseif(UNIX)
     add_dependencies(kova_terminal_perf_bench kova_terminal_uax_exports)
 endif()
 
