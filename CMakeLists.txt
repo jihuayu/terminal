@@ -144,6 +144,9 @@ if(UNIX)
     target_link_libraries(kova_terminal_pal PUBLIC Threads::Threads)
     if(NOT APPLE)
         target_link_libraries(kova_terminal_pal PUBLIC util rt)
+        # Prevent Ubuntu/GCC default _FORTIFY_SOURCE from emitting glibc-only __*_chk
+        # symbols into static PAL archives linked by `kova test --sanitize=mem`.
+        target_compile_options(kova_terminal_pal PRIVATE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
     endif()
 elseif(WIN32)
     # kova_terminal_pal is linked into the standalone Pure-Kova CLI (`kova build`, static CRT).
@@ -509,11 +512,15 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_terminal_layers.py")
     endif()
 
+    set(KOVA_COMMAND_EDITOR_PAL_LINK_ARGS "--link-lib=$<TARGET_FILE:kova_terminal_pal>")
+    if(UNIX AND NOT APPLE)
+        list(APPEND KOVA_COMMAND_EDITOR_PAL_LINK_ARGS "--link-lib=-lutil")
+    endif()
     add_test(
         NAME kova_terminal_v2_command_editor
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test --sanitize=mem
-            "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
+            ${KOVA_COMMAND_EDITOR_PAL_LINK_ARGS}
             "tests/test_terminal_v2_command_editor.kova"
     )
     set_tests_properties(kova_terminal_v2_command_editor PROPERTIES TIMEOUT 300 LABELS "v2;editor;pty")
