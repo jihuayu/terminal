@@ -9,7 +9,16 @@
 #include <string.h>
 #define KOVA_WIN32_PTY_SPSC_CAP 262144u
 void kova_pal_mono_font_destroy_stub(void* f) { (void)f; }
+void kova_pal_graphics_free_stub(void* p) { free(p); }
+bool kova_pal_read_sandboxed_transfer_stub(uint8_t medium, const void* path_or_name, size_t name_len,
+                                           size_t max_bytes, void* out_buf, size_t* out_len) {
+    (void)medium; (void)path_or_name; (void)name_len; (void)max_bytes; (void)out_buf;
+    if (out_len) *out_len = 0u;
+    return false;
+}
 #pragma comment(linker, "/alternatename:kova_pal_mono_font_destroy=kova_pal_mono_font_destroy_stub")
+#pragma comment(linker, "/alternatename:kova_pal_graphics_free=kova_pal_graphics_free_stub")
+#pragma comment(linker, "/alternatename:kova_pal_read_sandboxed_transfer=kova_pal_read_sandboxed_transfer_stub")
 typedef HRESULT(WINAPI* pfn_CreatePC)(COORD, HANDLE, HANDLE, DWORD, HPCON*);
 typedef HRESULT(WINAPI* pfn_ResizePC)(HPCON, COORD);
 typedef void(WINAPI* pfn_ClosePC)(HPCON);
@@ -232,5 +241,29 @@ bool kova_pty_pal_query_tty_flags(const kova_pal_pty_t* pty, uint32_t* flags_out
 bool kova_pal_pty_is_echo_enabled(const kova_pal_pty_t* pty) {
     uint32_t flags = 0u;
     return kova_pty_pal_query_tty_flags(pty, &flags) && ((flags & KOVA_TTY_FLAG_ECHO) != 0u);
+}
+kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
+                                                    const char* cwd,
+                                                    const char* integration_dir,
+                                                    uint16_t cols,
+                                                    uint16_t rows) {
+    (void)integration_dir;
+    if (cwd && cwd[0]) {
+        wchar_t* cwd_w = utf8_to_wide(cwd);
+        if (cwd_w) { (void)SetCurrentDirectoryW(cwd_w); free(cwd_w); }
+    }
+    const char* cands[4] = {
+        (shell_prog && shell_prog[0]) ? shell_prog : NULL,
+        "pwsh.exe",
+        "powershell.exe",
+        "cmd.exe",
+    };
+    for (int i = 0; i < 4; ++i) {
+        if (!cands[i]) continue;
+        const char* argv[2] = {cands[i], NULL};
+        kova_pal_pty_t* p = kova_pal_pty_spawn(cands[i], argv, cols, rows);
+        if (p) return p;
+    }
+    return NULL;
 }
 #endif

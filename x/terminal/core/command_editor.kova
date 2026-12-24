@@ -1,0 +1,585 @@
+//! Layer 1 Headless Idle-Gated Command Editor State Machine & Raw-PTY Fallback Gate.
+//!
+//! Strictly 0 `x.ui` dependencies (enforced by `check_terminal_layers.py`).
+//! Ported and hardened from `archive/v1-pre-cutover:command_editor_blocks.kova`:
+//!   - Idle-gated native editor invariant: ONLY enabled when shell integration is opted in,
+//!     `shell_phase == SHELL_PHASE_COMMAND_IDLE`, primary screen active (`!alt_screen`),
+//!     `termios` ECHO enabled, verified shell (no unverified SSH/subshell), and current prompt
+//!     line is neither a secret/password prompt nor an unverified REPL prompt.
+//!   - Otherwise returns an explicit `EditorFallbackReason` so the host routes keys/IME
+//!     directly to the persistent shell PTY with zero latency.
+//!   - Provides bounded 64-level undo/redo ring, selection, UTF-8 & word-wise movement,
+//!     1024-entry history ring with prefix search & ghost-text suffix, and direct PTY
+//!     submission (`cmd + "\r"`) into the SAME interactive shell (never spawns subshells).
+
+package x.terminal.core.command_editor
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{sb_byte, sb_finish, sb_new}
+import x.terminal.core.types.{SHELL_PHASE_COMMAND_IDLE}
+
+pub const MAX_EDITOR_UNDO_ENTRIES: i64 = 64
+pub const MAX_EDITOR_HISTORY_ENTRIES: i64 = 1024
+
+pub enum EditorFallbackReason {
+    None,
+    OptOut,
+    NotIdle,
+    AltScreen,
+    NoEchoSecret,
+    SecretPrompt,
+    UnverifiedRepl,
+    UnverifiedSubshellOrSsh,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ce_ascii_lower(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ce_is_word_byte(b: i64) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+        (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+fn ce_contains_ci(hay: String, needle: String) -> bool {
+    let hn = byte_len(hay)
+    let nn = byte_len(needle)
+    if nn == 0 || hn < nn { return false }
+    let mut i: i64 = 0
+    while i + nn <= hn {
+        let mut j: i64 = 0
+        let mut ok = true
+        while j < nn {
+            if ce_ascii_lower(byte_at(hay, i + j)) != ce_ascii_lower(byte_at(needle, j)) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn ce_starts_with(s: String, prefix: String) -> bool {
+    let sn = byte_len(s)
+    let pn = byte_len(prefix)
+    if pn == 0 { return true }
+    if pn > sn { return false }
+    let mut i: i64 = 0
+    while i < pn {
+        if byte_at(s, i) != byte_at(prefix, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn ce_trim_ascii(s: String) -> String {
+    let n = byte_len(s)
+    let mut start: i64 = 0
+    while start < n {
+        let b = byte_at(s, start)
+        if b != 32 && b != 9 && b != 13 && b != 10 { break }
+        start += 1
+    }
+    let mut end: i64 = n
+    while end > start {
+        let b = byte_at(s, end - 1)
+        if b != 32 && b != 9 && b != 13 && b != 10 { break }
+        end -= 1
+    }
+    return ce_slice(s, start, end)
+}
+
+fn ce_slice(s: String, start: i64, end_excl: i64) -> String {
+    let n = byte_len(s)
+    let lo = if start < 0 { 0 } else if start > n { n } else { start }
+    let hi = if end_excl < lo { lo } else if end_excl > n { n } else { end_excl }
+    if lo >= hi { return "" }
+    let sb = sb_new()
+    let mut i = lo
+    while i < hi {
+        sb_byte(sb, builtin.truncate[u8](byte_at(s, i)))
+        i += 1
+    }
+    return sb_finish(sb)
+}
+
+fn ce_utf8_clamp(s: String, off: i64) -> i64 {
+    let n = byte_len(s)
+    if off <= 0 { return 0 }
+    if off >= n { return n }
+    let mut p = off
+    while p > 0 && (byte_at(s, p) & 0xc0) == 0x80 {
+        p -= 1
+    }
+    return p
+}
+
+fn ce_utf8_prev(s: String, off: i64) -> i64 {
+    let mut p = ce_utf8_clamp(s, off)
+    if p <= 0 { return 0 }
+    p -= 1
+    while p > 0 && (byte_at(s, p) & 0xc0) == 0x80 {
+        p -= 1
+    }
+    return p
+}
+
+fn ce_utf8_next(s: String, off: i64) -> i64 {
+    let n = byte_len(s)
+    let mut p = ce_utf8_clamp(s, off)
+    if p >= n { return n }
+    p += 1
+    while p < n && (byte_at(s, p) & 0xc0) == 0x80 {
+        p += 1
+    }
+    return p
+}
+
+fn ce_prev_word(s: String, off: i64) -> i64 {
+    let mut p = ce_utf8_clamp(s, off)
+    while p > 0 {
+        let prev = ce_utf8_prev(s, p)
+        if ce_is_word_byte(byte_at(s, prev)) { break }
+        p = prev
+    }
+    while p > 0 {
+        let prev = ce_utf8_prev(s, p)
+        if !ce_is_word_byte(byte_at(s, prev)) { break }
+        p = prev
+    }
+    return p
+}
+
+fn ce_next_word(s: String, off: i64) -> i64 {
+    let n = byte_len(s)
+    let mut p = ce_utf8_clamp(s, off)
+    while p < n && !ce_is_word_byte(byte_at(s, p)) {
+        p = ce_utf8_next(s, p)
+    }
+    while p < n && ce_is_word_byte(byte_at(s, p)) {
+        p = ce_utf8_next(s, p)
+    }
+    return p
+}
+
+// =============================================================================
+// Safety Gate: Idle-Gated Native Command Editor vs Raw PTY Fallback
+// =============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+pub fn can_enable_native_command_editor(
+    opt_in_shell_integration: bool,
+    shell_phase: u32,
+    alternate_screen_active: bool,
+    termios_echo_enabled: bool,
+    subshell_or_ssh_unverified: bool,
+) -> bool {
+    if !opt_in_shell_integration { return false }
+    if alternate_screen_active || !termios_echo_enabled || subshell_or_ssh_unverified {
+        return false
+    }
+    return shell_phase == SHELL_PHASE_COMMAND_IDLE
+}
+
+pub fn detect_secret_prompt_line(prompt_line: String) -> bool {
+    let t = ce_trim_ascii(prompt_line)
+    let n = byte_len(t)
+    if n == 0 { return false }
+    // Avoid false-positives on normal shell prompts whose CWD contains e.g. "password-manager"
+    let last_b = byte_at(t, n - 1)
+    if (last_b == 36 || last_b == 37 || last_b == 35) && !ce_contains_ci(t, "[sudo]") {
+        return false
+    }
+    return ce_contains_ci(t, "password") ||
+        ce_contains_ci(t, "passphrase") ||
+        ce_contains_ci(t, "[sudo]") ||
+        ce_contains_ci(t, "verification code") ||
+        ce_contains_ci(t, "enter pin") ||
+        ce_contains_ci(t, "pin:") ||
+        ce_contains_ci(t, "otp:") ||
+        ce_contains_ci(t, "2fa") ||
+        ce_contains_ci(t, "secret:") ||
+        ce_contains_ci(t, "token:")
+}
+
+pub fn detect_unverified_repl_prompt(prompt_line: String) -> bool {
+    let t = ce_trim_ascii(prompt_line)
+    if byte_len(t) == 0 { return false }
+    return ce_starts_with(t, ">>>") ||
+        ce_starts_with(t, "...") ||
+        ce_starts_with(t, "In [") ||
+        ce_starts_with(t, "sqlite>") ||
+        ce_starts_with(t, "psql>") ||
+        ce_starts_with(t, "mysql>") ||
+        ce_starts_with(t, "irb(") ||
+        ce_starts_with(t, "node>") ||
+        ce_starts_with(t, "gdb)") ||
+        ce_starts_with(t, "(lldb)") ||
+        ce_starts_with(t, "lua>")
+}
+
+pub fn evaluate_editor_gate(
+    opt_in_shell_integration: bool,
+    shell_phase: u32,
+    alternate_screen_active: bool,
+    termios_echo_enabled: bool,
+    subshell_or_ssh_unverified: bool,
+    prompt_line: String,
+) -> EditorFallbackReason {
+    if !opt_in_shell_integration { return EditorFallbackReason.OptOut }
+    if alternate_screen_active { return EditorFallbackReason.AltScreen }
+    if !termios_echo_enabled { return EditorFallbackReason.NoEchoSecret }
+    if subshell_or_ssh_unverified { return EditorFallbackReason.UnverifiedSubshellOrSsh }
+    if shell_phase != SHELL_PHASE_COMMAND_IDLE { return EditorFallbackReason.NotIdle }
+    if detect_secret_prompt_line(prompt_line) { return EditorFallbackReason.SecretPrompt }
+    if detect_unverified_repl_prompt(prompt_line) { return EditorFallbackReason.UnverifiedRepl }
+    return EditorFallbackReason.None
+}
+
+// =============================================================================
+// Stateful Multiline Command Editor Model (64-Level Undo/Redo + Selection + History)
+// =============================================================================
+
+pub struct EditorUndoEntry {
+    pub text: String,
+    pub cursor: i64,
+    pub anchor: i64,
+}
+
+pub struct CommandEditorState {
+    pub text: String = "",
+    pub cursor: i64 = 0,
+    pub anchor: i64 = 0,
+    pub ime_preedit: String = "",
+    pub ime_cursor_in_preedit: u32 = 0,
+    pub undo_stack: Vec[EditorUndoEntry],
+    pub redo_stack: Vec[EditorUndoEntry],
+    pub history: Vec[String],
+    pub history_pos: i64 = -1,
+    pub saved_draft: String = "",
+    pub max_history: i64 = MAX_EDITOR_HISTORY_ENTRIES,
+}
+
+impl CommandEditorState {
+    pub fn new() -> CommandEditorState {
+        return CommandEditorState {
+            undo_stack: Vec[EditorUndoEntry].with_capacity(16),
+            redo_stack: Vec[EditorUndoEntry].with_capacity(16),
+            history: Vec[String].with_capacity(32),
+        }
+    }
+
+    pub fn has_selection(self) -> bool { return self.cursor != self.anchor }
+
+    pub fn selection_bounds(self) -> (i64, i64) {
+        let a = ce_utf8_clamp(self.text, self.anchor)
+        let b = ce_utf8_clamp(self.text, self.cursor)
+        return if a <= b { (a, b) } else { (b, a) }
+    }
+
+    pub fn selected_text(self) -> String {
+        let (lo, hi) = self.selection_bounds()
+        return ce_slice(self.text, lo, hi)
+    }
+
+    fn push_undo(mut self) -> void {
+        if self.undo_stack.len() >= MAX_EDITOR_UNDO_ENTRIES {
+            let _ = self.undo_stack.remove(0)
+        }
+        self.undo_stack.push(EditorUndoEntry {
+            text: self.text,
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        self.redo_stack.clear()
+    }
+
+    pub fn undo(mut self) -> bool {
+        if self.undo_stack.len() == 0 { return false }
+        if self.redo_stack.len() >= MAX_EDITOR_UNDO_ENTRIES {
+            let _ = self.redo_stack.remove(0)
+        }
+        self.redo_stack.push(EditorUndoEntry {
+            text: self.text,
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        if let Some(prev) = self.undo_stack.pop() {
+            self.text = prev.text
+            self.cursor = ce_utf8_clamp(self.text, prev.cursor)
+            self.anchor = ce_utf8_clamp(self.text, prev.anchor)
+            return true
+        }
+        return false
+    }
+
+    pub fn redo(mut self) -> bool {
+        if self.redo_stack.len() == 0 { return false }
+        if self.undo_stack.len() >= MAX_EDITOR_UNDO_ENTRIES {
+            let _ = self.undo_stack.remove(0)
+        }
+        self.undo_stack.push(EditorUndoEntry {
+            text: self.text,
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        if let Some(next) = self.redo_stack.pop() {
+            self.text = next.text
+            self.cursor = ce_utf8_clamp(self.text, next.cursor)
+            self.anchor = ce_utf8_clamp(self.text, next.anchor)
+            return true
+        }
+        return false
+    }
+
+    pub fn set_ime_preedit(mut self, preedit: String, cursor_in_preedit: u32) -> void {
+        self.ime_preedit = preedit
+        self.ime_cursor_in_preedit = cursor_in_preedit
+    }
+
+    pub fn clear_ime_preedit(mut self) -> void {
+        self.ime_preedit = ""
+        self.ime_cursor_in_preedit = 0
+    }
+
+    pub fn insert_text(mut self, inserted: String) -> void {
+        if byte_len(inserted) == 0 { return }
+        self.push_undo()
+        let (lo, hi) = self.selection_bounds()
+        let n = byte_len(self.text)
+        self.text = ce_slice(self.text, 0, lo) + inserted + ce_slice(self.text, hi, n)
+        let next_pos = lo + byte_len(inserted)
+        self.cursor = next_pos
+        self.anchor = next_pos
+        self.history_pos = -1
+    }
+
+    pub fn set_text(mut self, next_text: String) -> void {
+        self.push_undo()
+        self.text = next_text
+        let n = byte_len(self.text)
+        self.cursor = n
+        self.anchor = n
+        self.history_pos = -1
+    }
+
+    pub fn clear(mut self) -> void {
+        if byte_len(self.text) == 0 && byte_len(self.ime_preedit) == 0 { return }
+        self.push_undo()
+        self.text = ""
+        self.cursor = 0
+        self.anchor = 0
+        self.ime_preedit = ""
+        self.ime_cursor_in_preedit = 0
+        self.history_pos = -1
+    }
+
+    pub fn backspace(mut self) -> bool {
+        let n = byte_len(self.text)
+        if self.has_selection() {
+            self.push_undo()
+            let (lo, hi) = self.selection_bounds()
+            self.text = ce_slice(self.text, 0, lo) + ce_slice(self.text, hi, n)
+            self.cursor = lo
+            self.anchor = lo
+            return true
+        }
+        let cur = ce_utf8_clamp(self.text, self.cursor)
+        if cur <= 0 || n == 0 { return false }
+        self.push_undo()
+        let prev = ce_utf8_prev(self.text, cur)
+        self.text = ce_slice(self.text, 0, prev) + ce_slice(self.text, cur, n)
+        self.cursor = prev
+        self.anchor = prev
+        return true
+    }
+
+    pub fn delete_forward(mut self) -> bool {
+        let n = byte_len(self.text)
+        if self.has_selection() {
+            return self.backspace()
+        }
+        let cur = ce_utf8_clamp(self.text, self.cursor)
+        if cur >= n { return false }
+        self.push_undo()
+        let next = ce_utf8_next(self.text, cur)
+        self.text = ce_slice(self.text, 0, cur) + ce_slice(self.text, next, n)
+        self.cursor = cur
+        self.anchor = cur
+        return true
+    }
+
+    pub fn delete_word_back(mut self) -> bool {
+        if self.has_selection() { return self.backspace() }
+        let cur = ce_utf8_clamp(self.text, self.cursor)
+        if cur <= 0 { return false }
+        let prev = ce_prev_word(self.text, cur)
+        if prev == cur { return false }
+        self.push_undo()
+        let n = byte_len(self.text)
+        self.text = ce_slice(self.text, 0, prev) + ce_slice(self.text, cur, n)
+        self.cursor = prev
+        self.anchor = prev
+        return true
+    }
+
+    pub fn move_left(mut self, extend_sel: bool) -> void {
+        if !extend_sel && self.has_selection() {
+            let (lo, _) = self.selection_bounds()
+            self.cursor = lo
+            self.anchor = lo
+            return
+        }
+        let prev = ce_utf8_prev(self.text, self.cursor)
+        self.cursor = prev
+        if !extend_sel { self.anchor = prev }
+    }
+
+    pub fn move_right(mut self, extend_sel: bool) -> bool {
+        if !extend_sel && self.has_selection() {
+            let (_, hi) = self.selection_bounds()
+            self.cursor = hi
+            self.anchor = hi
+            return true
+        }
+        let n = byte_len(self.text)
+        let cur = ce_utf8_clamp(self.text, self.cursor)
+        if cur < n {
+            let next = ce_utf8_next(self.text, cur)
+            self.cursor = next
+            if !extend_sel { self.anchor = next }
+            return true
+        }
+        return false
+    }
+
+    pub fn move_word_left(mut self, extend_sel: bool) -> void {
+        let p = ce_prev_word(self.text, self.cursor)
+        self.cursor = p
+        if !extend_sel { self.anchor = p }
+    }
+
+    pub fn move_word_right(mut self, extend_sel: bool) -> void {
+        let p = ce_next_word(self.text, self.cursor)
+        self.cursor = p
+        if !extend_sel { self.anchor = p }
+    }
+
+    pub fn move_home(mut self, extend_sel: bool) -> void {
+        self.cursor = 0
+        if !extend_sel { self.anchor = 0 }
+    }
+
+    pub fn move_end(mut self, extend_sel: bool) -> void {
+        let n = byte_len(self.text)
+        self.cursor = n
+        if !extend_sel { self.anchor = n }
+    }
+
+    pub fn select_all(mut self) -> void {
+        self.anchor = 0
+        self.cursor = byte_len(self.text)
+    }
+
+    pub fn add_history(mut self, cmd: String) -> void {
+        let trimmed = ce_trim_ascii(cmd)
+        if byte_len(trimmed) == 0 { return }
+        if self.history.len() > 0 && self.history.index_get(self.history.len() - 1) == trimmed {
+            return
+        }
+        let cap = if self.max_history > 0 { self.max_history } else { MAX_EDITOR_HISTORY_ENTRIES }
+        while self.history.len() >= cap {
+            let _ = self.history.remove(0)
+        }
+        self.history.push(trimmed)
+    }
+
+    pub fn history_prev(mut self) -> bool {
+        let hlen = self.history.len()
+        if hlen == 0 { return false }
+        if self.history_pos < 0 {
+            self.saved_draft = self.text
+            self.history_pos = hlen - 1
+        } else if self.history_pos > 0 {
+            self.history_pos -= 1
+        } else {
+            return false
+        }
+        let h = self.history.index_get(self.history_pos)
+        self.text = h
+        self.cursor = byte_len(h)
+        self.anchor = self.cursor
+        return true
+    }
+
+    pub fn history_next(mut self) -> bool {
+        if self.history_pos < 0 { return false }
+        if self.history_pos + 1 < self.history.len() {
+            self.history_pos += 1
+            let h = self.history.index_get(self.history_pos)
+            self.text = h
+            self.cursor = byte_len(h)
+            self.anchor = self.cursor
+        } else {
+            self.history_pos = -1
+            self.text = self.saved_draft
+            self.cursor = byte_len(self.text)
+            self.anchor = self.cursor
+        }
+        return true
+    }
+
+    pub fn ghost_suffix(self) -> String {
+        let n = byte_len(self.text)
+        if n == 0 || self.cursor != n || self.has_selection() || byte_len(self.ime_preedit) > 0 {
+            return ""
+        }
+        let mut i = self.history.len() - 1
+        while i >= 0 {
+            let h = self.history.index_get(i)
+            if byte_len(h) > n && ce_starts_with(h, self.text) {
+                return ce_slice(h, n, byte_len(h))
+            }
+            i -= 1
+        }
+        return ""
+    }
+
+    pub fn accept_ghost(mut self) -> bool {
+        let g = self.ghost_suffix()
+        if byte_len(g) == 0 { return false }
+        self.insert_text(g)
+        return true
+    }
+
+    /// Commits the current command for direct execution on the live persistent shell PTY.
+    /// Returns the exact bytes (`cmd + "\r"`) to write via `TerminalSessionV2.write_key`,
+    /// never spawning any external subshell.
+    pub fn take_submit_pty_payload(mut self) -> String {
+        let raw = self.text
+        self.add_history(raw)
+        self.text = ""
+        self.cursor = 0
+        self.anchor = 0
+        self.ime_preedit = ""
+        self.ime_cursor_in_preedit = 0
+        self.history_pos = -1
+        self.saved_draft = ""
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        return raw + "\r"
+    }
+}

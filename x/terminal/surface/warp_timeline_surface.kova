@@ -1,0 +1,729 @@
+//! Layer 2 Unified Warp Block Timeline Surface Built on `kova-ui` Desktop SDK v1.2.
+//!
+//! Strictly Layer 2 (`x.terminal.surface`): zero `x.terminal.app` imports.
+//! Composes `kova-ui`'s real high-performance retained subsystems:
+//!   - `x.ui.surfaces.variable_list.VariableVirtualList` (`SumTree` O(log N) prefix sums,
+//!     `FollowBottom` / `FreeScroll` anchor stability, bounded visible-window projection)
+//!   - `x.ui.retained_recording.RetainedRecordingArena` (per-block cached `PaintRecording`
+//!     chrome; zero re-recording for unchanged blocks; shared-surface tape composition)
+//!   - `x.ui.scroll_domain.IndependentScrollDomain` (scroll telemetry & damage tracking)
+//!   - `MonoGridDriver` (`kova_pal_draw_mono_grid_rgba` direct rendering of already-parsed
+//!     `ScrollbackStore` / `vt_engine` cells — ZERO string copies, ZERO ANSI re-parsing!)
+//!   - `x.infra.render.tape_pal.pal_replay_tape_rgba` (scoped `clip_rects` replay)
+
+package x.terminal.surface.warp_timeline_surface
+
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len}
+import x.infra.render.tape.{
+    OP_RESTORE, OP_SAVE, OP_TRANSFORM, encode_literal_word, tape_emit_op,
+}
+import x.infra.render.tape_pal.{pal_replay_tape_rgba}
+import x.pal.sys.{sb_byte, sb_finish, sb_new}
+import x.terminal.core.raw_mem.{HostRectC, kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.session_v2.{BlockRecord, TerminalSessionV2}
+import x.terminal.surface.command_input_surface.{emit_colored_text_to_tape}
+import x.terminal.surface.mono_grid_driver.{MonoGridDriver}
+import x.ui.paint.{Paint, Painter, RRect}
+import x.ui.retained_recording.{RetainedRecordingArena, SubtreePlacement}
+import x.ui.surfaces.types.{ScrollAnchorMode, SurfaceRect}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+
+pub const BLOCK_HEADER_H: f32 = 54.0
+pub const BLOCK_GAP_Y: f32 = 10.0
+pub const BLOCK_CARD_PAD_X: f32 = 14.0
+pub const BLOCK_MAX_PREVIEW_LINES: i32 = 24
+
+pub const BLOCK_HIT_NONE: u8 = 0
+pub const BLOCK_HIT_CARD: u8 = 1
+
+pub struct TimelineTheme {
+    pub is_dark: bool = true,
+    pub canvas_bg_rgb: u32 = 0x10141d,
+    pub card_bg_rgb: u32 = 0x141924,
+    pub card_selected_bg_rgb: u32 = 0x162133,
+    pub card_error_bg_rgb: u32 = 0x211419,
+    pub default_fg_rgb: u32 = 0xe6edf6,
+    pub border_rgba: u32 = 0x242e42ff,
+    pub selected_border_rgba: u32 = 0x38bdf8ff,
+    pub error_border_rgba: u32 = 0x6f232bff,
+    pub error_bar_rgba: u32 = 0xf87171ff,
+    pub accent_rgba: u32 = 0x38bdf8ff,
+    pub header_sep_rgba: u32 = 0x1e2738ff,
+    pub text_rgba: u32 = 0xe6edf6ff,
+    pub muted_rgba: u32 = 0x7a89a0ff,
+    pub path_bg_rgba: u32 = 0x142238ff,
+    pub path_fg_rgba: u32 = 0x60a5faff,
+    pub ok_bg_rgba: u32 = 0x0f2c22ff,
+    pub ok_fg_rgba: u32 = 0x34d399ff,
+    pub err_bg_rgba: u32 = 0x35171dff,
+    pub err_fg_rgba: u32 = 0xf87171ff,
+    pub warn_bg_rgba: u32 = 0x302512ff,
+    pub warn_fg_rgba: u32 = 0xfbbf24ff,
+    pub chip_bg_rgba: u32 = 0x171d29ff,
+}
+
+pub fn dark_timeline_theme() -> TimelineTheme { return TimelineTheme {} }
+
+pub fn light_timeline_theme() -> TimelineTheme {
+    return TimelineTheme {
+        is_dark: false,
+        canvas_bg_rgb: 0xf4f7fb,
+        card_bg_rgb: 0xffffff,
+        card_selected_bg_rgb: 0xf0f9ff,
+        card_error_bg_rgb: 0xfff5f5,
+        default_fg_rgb: 0x0f172a,
+        border_rgba: 0xcbd5e1ff,
+        selected_border_rgba: 0x0284c7ff,
+        error_border_rgba: 0xfca5a5ff,
+        error_bar_rgba: 0xdc2626ff,
+        accent_rgba: 0x0284c7ff,
+        header_sep_rgba: 0xeef2f6ff,
+        text_rgba: 0x0f172aff,
+        muted_rgba: 0x64748bff,
+        path_bg_rgba: 0xdbeafeff,
+        path_fg_rgba: 0x1d4ed8ff,
+        ok_bg_rgba: 0xd1fae5ff,
+        ok_fg_rgba: 0x047857ff,
+        err_bg_rgba: 0xfee2e2ff,
+        err_fg_rgba: 0xb91c1cff,
+        warn_bg_rgba: 0xfef3c7ff,
+        warn_fg_rgba: 0xb45309ff,
+        chip_bg_rgba: 0xf1f5f9ff,
+    }
+}
+
+pub struct TimelineHitResult {
+    pub kind: u8 = BLOCK_HIT_NONE,
+    pub block_id: u64 = 0,
+}
+
+pub struct TimelineFrameStats {
+    pub total_blocks: i64 = 0,
+    pub visible_blocks: i64 = 0,
+    pub retained_cache_hits: u64 = 0,
+    pub retained_cache_misses: u64 = 0,
+    pub mono_grid_rows_drawn: u32 = 0,
+    pub scroll_y: f32 = 0.0,
+    pub total_height: f32 = 0.0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn rgb_to_rgba(rgb: u32) -> u32 { return ((rgb & 0x00ffffff) << 8) | 0xff }
+
+fn str_starts_with_tl(s: String, pfx: String) -> bool {
+    let sn = byte_len(s)
+    let pn = byte_len(pfx)
+    if pn == 0 { return true }
+    if pn > sn { return false }
+    let mut i: i64 = 0
+    while i < pn {
+        if byte_at(s, i) != byte_at(pfx, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+pub fn shorten_home_cwd(cwd: String) -> String {
+    if str_starts_with_tl(cwd, "/Users/") {
+        let n = byte_len(cwd)
+        let mut i: i64 = 7
+        while i < n && byte_at(cwd, i) != 47 { i += 1 }
+        if i >= n { return "~" }
+        let sb = sb_new()
+        sb_byte(sb, 126)
+        while i < n { sb_byte(sb, builtin.truncate[u8](byte_at(cwd, i))); i += 1 }
+        return sb_finish(sb)
+    }
+    if str_starts_with_tl(cwd, "/home/") {
+        let n = byte_len(cwd)
+        let mut i: i64 = 6
+        while i < n && byte_at(cwd, i) != 47 { i += 1 }
+        if i >= n { return "~" }
+        let sb = sb_new()
+        sb_byte(sb, 126)
+        while i < n { sb_byte(sb, builtin.truncate[u8](byte_at(cwd, i))); i += 1 }
+        return sb_finish(sb)
+    }
+    return if byte_len(cwd) > 0 { cwd } else { "~" }
+}
+
+fn approx_w(s: String, font_size: f32) -> f32 {
+    let n = byte_len(s)
+    if n <= 0 { return 0.0 }
+    let mut cells: f32 = 0.0
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b < 128 { cells += 1.0; i += 1 }
+        else if (b & 0xe0) == 0xc0 { cells += 1.0; i += 2 }
+        else if (b & 0xf0) == 0xe0 { cells += 1.85; i += 3 }
+        else { cells += 2.0; i += 4 }
+    }
+    return cells * font_size * 0.60
+}
+
+fn compute_card_height(blk: BlockRecord, line_h: f32) -> f32 {
+    if blk.collapsed {
+        return BLOCK_HEADER_H + 28.0 + BLOCK_GAP_Y
+    }
+    if blk.line_count <= 0 {
+        return BLOCK_HEADER_H + (if !blk.finished { 26.0 } else { 10.0 }) + BLOCK_GAP_Y
+    }
+    let shown: i32 = if blk.line_count > BLOCK_MAX_PREVIEW_LINES { BLOCK_MAX_PREVIEW_LINES } else { blk.line_count }
+    let extra_footer: f32 = if blk.line_count > BLOCK_MAX_PREVIEW_LINES { 20.0 } else { 0.0 }
+    return BLOCK_HEADER_H + 8.0 + (shown as f32) * line_h + extra_footer + 10.0 + BLOCK_GAP_Y
+}
+
+fn hash_str_fnv(mut h: u64, s: String) -> u64 {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        h = (h ^ (byte_at(s, i) as u64)).wrapping_mul(1099511628211)
+        i += 1
+    }
+    return (h ^ (n as u64)).wrapping_mul(1099511628211)
+}
+
+fn compute_block_fingerprint(
+    blk: BlockRecord,
+    selected: bool,
+    bookmarked: bool,
+    card_w: f32,
+    card_h: f32,
+    is_dark: bool,
+) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    h = (h ^ blk.block_id).wrapping_mul(1099511628211)
+    h = (h ^ builtin.bitcast[u64](blk.exit_code as i64)).wrapping_mul(1099511628211)
+    h = (h ^ blk.duration_ms).wrapping_mul(1099511628211)
+    h = (h ^ (blk.line_count as u64)).wrapping_mul(1099511628211)
+    let flags: u64 = (if blk.finished { 1 as u64 } else { 0 as u64 }) |
+        (if blk.collapsed { 2 as u64 } else { 0 as u64 }) |
+        (if selected { 4 as u64 } else { 0 as u64 }) |
+        (if bookmarked { 8 as u64 } else { 0 as u64 }) |
+        (if is_dark { 16 as u64 } else { 0 as u64 })
+    h = (h ^ flags).wrapping_mul(1099511628211)
+    h = (h ^ (builtin.bitcast[u32](card_w) as u64)).wrapping_mul(1099511628211)
+    h = (h ^ (builtin.bitcast[u32](card_h) as u64)).wrapping_mul(1099511628211)
+    h = hash_str_fnv(h, blk.cwd)
+    h = hash_str_fnv(h, blk.command)
+    return h
+}
+
+/// Records one Block card's static chrome (`RRect`, status/cwd/action badges, command header)
+/// into a `PaintRecording` cached in `RetainedRecordingArena` (re-recorded ONLY on fingerprint change).
+@io
+fn record_block_card_chrome(
+    blk: BlockRecord,
+    card_w: f32,
+    card_h: f32,
+    selected: bool,
+    bookmarked: bool,
+    t: TimelineTheme,
+) -> Option[x.ui.paint.PaintRecording] {
+    let pt = Painter.create(card_w, card_h) catch { return None }
+    let is_err = blk.finished && blk.exit_code != 0
+    let bg_rgb = if selected {
+        t.card_selected_bg_rgb
+    } else if is_err {
+        t.card_error_bg_rgb
+    } else {
+        t.card_bg_rgb
+    }
+    let border_rgba = if selected {
+        t.selected_border_rgba
+    } else if is_err {
+        t.error_border_rgba
+    } else {
+        t.border_rgba
+    }
+
+    let rr = RRect.uniform(SurfaceRect { x: 0.0, y: 0.0, w: card_w, h: card_h }, 9.0)
+    pt.draw_rrect(rr, Paint.fill(rgb_to_rgba(bg_rgb)))
+    pt.draw_rrect(rr, Paint.stroke_inside(border_rgba, if selected { 1.5 } else { 1.0 }))
+
+    if is_err {
+        pt.draw_rrect(
+            RRect.uniform(SurfaceRect { x: 1.5, y: 5.0, w: 3.5, h: card_h - 10.0 }, 2.0),
+            Paint.fill(t.error_bar_rgba),
+        )
+    } else if selected {
+        pt.draw_rrect(
+            RRect.uniform(SurfaceRect { x: 1.5, y: 5.0, w: 3.5, h: card_h - 10.0 }, 2.0),
+            Paint.fill(t.accent_rgba),
+        )
+    }
+
+    // Header separator
+    pt.draw_rect(SurfaceRect { x: 12.0, y: BLOCK_HEADER_H - 1.0, w: card_w - 24.0, h: 1.0 }, Paint.fill(t.header_sep_rgba))
+
+    // Left CWD chip
+    let cwd_lbl = shorten_home_cwd(blk.cwd)
+    let cwd_w = approx_w(cwd_lbl, 10.5) + 14.0
+    pt.draw_rrect(RRect.uniform(SurfaceRect { x: 14.0, y: 8.0, w: cwd_w, h: 18.0 }, 5.0), Paint.fill(t.path_bg_rgba))
+
+    // Right status pill
+    let status_lbl = if !blk.finished {
+        "Running..."
+    } else if blk.exit_code == 0 {
+        "OK 0 · " + fmt_u64(blk.duration_ms) + "ms"
+    } else {
+        "ERR " + fmt_i64(blk.exit_code as i64) + " · " + fmt_u64(blk.duration_ms) + "ms"
+    }
+    let st_w = approx_w(status_lbl, 10.5) + 14.0
+    let mut rx = card_w - 12.0 - st_w
+    let st_bg = if !blk.finished { t.path_bg_rgba } else if blk.exit_code == 0 { t.ok_bg_rgba } else { t.err_bg_rgba }
+    pt.draw_rrect(RRect.uniform(SurfaceRect { x: rx, y: 8.0, w: st_w, h: 18.0 }, 5.0), Paint.fill(st_bg))
+
+    if bookmarked {
+        let pin_w = approx_w("Pinned", 10.5) + 14.0
+        rx -= pin_w + 6.0
+        pt.draw_rrect(RRect.uniform(SurfaceRect { x: rx, y: 8.0, w: pin_w, h: 18.0 }, 5.0), Paint.fill(t.warn_bg_rgba))
+    }
+
+    match pt.finish() {
+        Ok(rec) => { return Some(rec) },
+        Err(_) => { pt.destroy(); return None },
+    }
+}
+
+/// High-performance virtualized Block timeline backed by `VariableVirtualList` (`SumTree`),
+/// `RetainedRecordingArena`, and `MonoGridDriver`.
+pub struct WarpTimelineSurface {
+    pub vlist: VariableVirtualList,
+    pub arena: RetainedRecordingArena,
+    pub fingerprints: HashMap[u64, u64],
+    pub bookmarked_ids: HashMap[u64, bool],
+    pub synced_block_ids: Vec[u64],
+    pub synced_session_indices: Vec[usize],
+    pub last_sync_frame_gen: u64 = 0,
+    pub last_sync_block_count: usize = 0,
+    pub last_sync_line_h: f32 = 0.0,
+    pub vp_w: f32 = 960.0,
+    pub vp_h: f32 = 600.0,
+    pub cache_hits: u64 = 0,
+    pub cache_misses: u64 = 0,
+}
+
+impl WarpTimelineSurface {
+    @io
+    pub fn create(vp_w: f32, vp_h: f32) -> WarpTimelineSurface {
+        let w = if vp_w > 64.0 { vp_w } else { 960.0 }
+        let h = if vp_h > 64.0 { vp_h } else { 600.0 }
+        let detach_px: f32 = 24.0
+        let vlist = VariableVirtualList.create(
+            0, 92.0, w, h, 180.0, 32,
+            ScrollAnchorMode.FollowBottom(detach_px),
+        )
+        return WarpTimelineSurface {
+            vlist: vlist,
+            arena: RetainedRecordingArena.create(),
+            fingerprints: HashMap[u64, u64].new(),
+            bookmarked_ids: HashMap[u64, bool].new(),
+            synced_block_ids: Vec[u64].new(),
+            synced_session_indices: Vec[usize].new(),
+            vp_w: w,
+            vp_h: h,
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        self.vlist.destroy()
+        self.arena.destroy()
+    }
+
+    pub fn is_bookmarked(self, block_id: u64) -> bool {
+        if let Some(r) = self.bookmarked_ids.get(block_id) { return r[0] }
+        return false
+    }
+
+    pub fn toggle_bookmark(mut self, block_id: u64) -> bool {
+        let next = !self.is_bookmarked(block_id)
+        let _ = self.bookmarked_ids.insert(block_id, next)
+        return next
+    }
+
+    @io
+    pub fn resize(mut self, vp_w: f32, vp_h: f32) -> void {
+        if vp_w != self.vp_w || vp_h != self.vp_h {
+            self.vp_w = if vp_w > 64.0 { vp_w } else { 64.0 }
+            self.vp_h = if vp_h > 64.0 { vp_h } else { 64.0 }
+            self.vlist.resize_viewport(self.vp_w, self.vp_h)
+        }
+    }
+
+    @io
+    pub fn scroll_by_wheel(self, delta_y: f32) -> f32 {
+        return self.vlist.scroll_by_wheel(delta_y)
+    }
+
+    @io
+    pub fn snap_to_bottom(self) -> void {
+        let detach_px: f32 = 24.0
+        self.vlist.set_anchor_mode(ScrollAnchorMode.FollowBottom(detach_px))
+    }
+
+    pub fn invalidate_sync(mut self) -> void {
+        self.last_sync_frame_gen = 0
+        self.last_sync_line_h = 0.0
+    }
+
+    /// Synchronizes `VariableVirtualList` (`SumTree`) in a single O(N) pass on change (O(1) when unchanged),
+    /// eliminating any O(N²) rescans and pruning evicted block chrome from `RetainedRecordingArena`.
+    @io
+    pub fn sync_from_session(mut self, session: TerminalSessionV2, line_h: f32) -> i64 {
+        let count = session.block_count()
+        let fg = session.frame_generation()
+        if fg == self.last_sync_frame_gen && count == self.last_sync_block_count &&
+           (line_h - self.last_sync_line_h <= 0.05 && self.last_sync_line_h - line_h <= 0.05) &&
+           self.last_sync_line_h > 0.0 {
+            return self.synced_block_ids.len()
+        }
+
+        let mut keys = Vec[u64].with_capacity(count as i64)
+        let mut indices = Vec[usize].with_capacity(count as i64)
+        let mut heights = Vec[f32].with_capacity(count as i64)
+        let mut i: usize = 0
+        while i < count {
+            if let Some(blk) = session.block_at(i) {
+                // Skip empty trailing idle prompt block (not yet executed) so bottom RichInputSurface owns it
+                if blk.finished || blk.has_output_rows || byte_len(blk.command) > 0 {
+                    keys.push(blk.block_id)
+                    indices.push(i)
+                    heights.push(compute_card_height(blk, line_h))
+                }
+            }
+            i += 1
+        }
+
+        // Prune evicted blocks from RetainedRecordingArena/maps when vt_engine ring wraps (>2048)
+        let min_live_id: u64 = if keys.len() > 0 { keys.index_get(0) } else { 0 }
+        if min_live_id > 0 && self.synced_block_ids.len() > 0 {
+            let mut old_i: i64 = 0
+            while old_i < self.synced_block_ids.len() {
+                let old_id = self.synced_block_ids.index_get(old_i)
+                if old_id < min_live_id {
+                    self.arena.remove_subtree(old_id)
+                    let _ = self.fingerprints.remove(old_id)
+                    let _ = self.bookmarked_ids.remove(old_id)
+                } else {
+                    break
+                }
+                old_i += 1
+            }
+        }
+
+        self.vlist.sync_keyed_items(keys.as_slice(), 92.0)
+        self.synced_block_ids = move keys
+        self.synced_session_indices = move indices
+        self.last_sync_frame_gen = fg
+        self.last_sync_block_count = count
+        self.last_sync_line_h = line_h
+
+        // Update exact heights in O(log N) directly from the heights captured in the single pass
+        let mut ki: i64 = 0
+        while ki < heights.len() {
+            let h = heights.index_get(ki)
+            let cur_h = self.vlist.item_height(ki)
+            if cur_h - h > 0.5 || h - cur_h > 0.5 {
+                let _ = self.vlist.update_item_height(ki, h)
+            }
+            ki += 1
+        }
+        return self.synced_block_ids.len()
+    }
+
+    /// Hit-tests a pointer click inside the timeline viewport in O(visible_blocks).
+    @io
+    pub fn hit_test(self, local_x: f32, local_y: f32) -> TimelineHitResult {
+        let vis = self.vlist.visible_range()
+        let scroll_y = self.vlist.scroll_y()
+        let mut i = vis.first_index
+        while i < vis.end_index && i < self.synced_block_ids.len() {
+            let top = self.vlist.item_top_y(i) - scroll_y + 10.0
+            let full_h = self.vlist.item_height(i)
+            let card_h = full_h - BLOCK_GAP_Y
+            if local_y >= top && local_y <= top + card_h &&
+               local_x >= BLOCK_CARD_PAD_X && local_x <= self.vp_w - BLOCK_CARD_PAD_X {
+                let bid = self.synced_block_ids.index_get(i)
+                return TimelineHitResult { kind: BLOCK_HIT_CARD, block_id: bid }
+            }
+            i += 1
+        }
+        return TimelineHitResult {}
+    }
+
+    /// Renders ONLY the visible blocks in the viewport:
+    /// 1. Cached card chrome via `RetainedRecordingArena.compose_shared_surface_tape` -> `pal_replay_tape_rgba(clip_rects)`
+    /// 2. Card header labels via compact scaled text tape
+    /// 3. Block output cells directly from `TerminalSessionV2` (`ScrollbackStore` / `s.primary`) via `MonoGridDriver`
+    @io
+    pub fn render_visible(
+        mut self,
+        session: TerminalSessionV2,
+        driver: MonoGridDriver,
+        rgba_ptr: usize,
+        fb_w_px: u32,
+        fb_h_px: u32,
+        dpi_scale: f32,
+        vp_x: f32,
+        vp_y: f32,
+        vp_w: f32,
+        vp_h: f32,
+        selected_block_id: u64,
+        theme: TimelineTheme,
+    ) -> TimelineFrameStats {
+        let line_h = driver.logical_cell_h()
+        self.resize(vp_w, vp_h)
+        let total_blocks = self.sync_from_session(session, line_h)
+        let vis = self.vlist.visible_range()
+        let scroll_y = self.vlist.scroll_y()
+        let card_w = if vp_w > BLOCK_CARD_PAD_X * 2.0 + 40.0 { vp_w - BLOCK_CARD_PAD_X * 2.0 } else { 120.0 }
+
+        let mut placements = Vec[SubtreePlacement].with_capacity(16)
+        let mut vis_blocks = Vec[BlockRecord].with_capacity(16)
+        let mut vis_item_indices = Vec[i64].with_capacity(16)
+        let mut visible_drawn: i64 = 0
+        let mut mono_rows_drawn: u32 = 0
+
+        // Coalesce background clear + composed retained block chromes + header texts into ONE pal_replay_tape_rgba pass!
+        let mut unified_tape = Bytes.with_capacity(2048)
+        let stride = fb_w_px * 4
+        let clip_box = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[HostRectC]())) }
+        if clip_box != 0 {
+            unsafe {
+                ptr_store[HostRectC](builtin.lossy_to[i64](clip_box), 0, HostRectC {
+                    x: vp_x * dpi_scale,
+                    y: vp_y * dpi_scale,
+                    w: vp_w * dpi_scale,
+                    h: vp_h * dpi_scale,
+                })
+            }
+        }
+
+        if let Ok(bg_pt) = Painter.create(vp_x + vp_w, vp_y + vp_h) {
+            bg_pt.draw_rect(
+                SurfaceRect { x: vp_x * dpi_scale, y: vp_y * dpi_scale, w: vp_w * dpi_scale, h: vp_h * dpi_scale },
+                Paint.fill(rgb_to_rgba(theme.canvas_bg_rgb)),
+            )
+            match bg_pt.finish() {
+                Ok(bg_rec) => {
+                    let _ = bg_rec.bake_resolved_tape_into(mut unified_tape, 0.0, 0.0, None)
+                    bg_rec.destroy()
+                },
+                Err(_) => { bg_pt.destroy() },
+            }
+        }
+
+        let mut header_text_tape = Bytes.with_capacity(1024)
+        let mut idx = vis.first_index
+        while idx < vis.end_index && idx < self.synced_session_indices.len() {
+            let sidx = self.synced_session_indices.index_get(idx)
+            if let Some(blk) = session.block_at(sidx) {
+                let bid = blk.block_id
+                let top_local = self.vlist.item_top_y(idx) - scroll_y + 10.0
+                let card_h = self.vlist.item_height(idx) - BLOCK_GAP_Y
+                let sel = bid == selected_block_id
+                let bm = self.is_bookmarked(bid)
+                let fp = compute_block_fingerprint(blk, sel, bm, card_w, card_h, theme.is_dark)
+
+                let mut hit = false
+                if let Some(old_fp) = self.fingerprints.get(bid) {
+                    if old_fp[0] == fp && self.arena.has_subtree(bid) {
+                        hit = true
+                    }
+                }
+                if hit {
+                    self.cache_hits += 1
+                } else {
+                    self.cache_misses += 1
+                    if let Some(rec) = record_block_card_chrome(blk, card_w, card_h, sel, bm, theme) {
+                        let _ = self.arena.commit_subtree(bid, move rec)
+                        let _ = self.fingerprints.insert(bid, fp)
+                    }
+                }
+
+                let cx = vp_x + BLOCK_CARD_PAD_X
+                let cy = vp_y + top_local
+                placements.push(SubtreePlacement {
+                    subtree_key: bid,
+                    offset_x: cx,
+                    offset_y: cy,
+                    clip_rect: None,
+                })
+
+                emit_block_header_texts(mut header_text_tape, blk, cx, cy, card_w, line_h, bm, dpi_scale, theme)
+                vis_blocks.push(blk)
+                vis_item_indices.push(idx)
+                visible_drawn += 1
+            }
+            idx += 1
+        }
+
+        // Append all visible cached block chromes into unified_tape
+        if placements.len() > 0 {
+            if let Ok(composed) = self.arena.compose_shared_surface_tape(placements.as_slice()) {
+                let empty: [0]u64 = []
+                let _ = tape_emit_op(mut unified_tape, OP_SAVE, empty[0..0])
+                let m6: [6]u64 = [
+                    encode_literal_word(dpi_scale), encode_literal_word(0.0),
+                    encode_literal_word(0.0), encode_literal_word(dpi_scale),
+                    encode_literal_word(0.0), encode_literal_word(0.0),
+                ]
+                let _ = tape_emit_op(mut unified_tape, OP_TRANSFORM, m6[0..6])
+                let cs = composed.as_slice()
+                let mut bi: i64 = 0
+                while bi < cs.len() {
+                    let _ = unified_tape.push_byte(cs[bi as usize])
+                    bi += 1
+                }
+                let _ = tape_emit_op(mut unified_tape, OP_RESTORE, empty[0..0])
+            }
+        }
+
+        // Append header texts into unified_tape and replay ONCE
+        let hs = header_text_tape.as_slice()
+        let mut hi: i64 = 0
+        while hi < hs.len() {
+            let _ = unified_tape.push_byte(hs[hi as usize])
+            hi += 1
+        }
+        if unified_tape.len() > 0 && rgba_ptr != 0 {
+            let _ = pal_replay_tape_rgba(
+                rgba_ptr, fb_w_px, fb_h_px, stride,
+                builtin.addr(unified_tape.as_slice().as_ptr()),
+                builtin.lossy_to[usize](unified_tape.len()),
+                0, 0, clip_box, if clip_box != 0 { 1 } else { 0 }, false,
+            )
+        }
+
+        // Composite each visible block's ALREADY-PARSED VT/Scrollback cells via kova-ui MonoGrid!
+        let mut vi: i64 = 0
+        while vi < vis_blocks.len() {
+            let blk = vis_blocks.index_get(vi)
+            let idx2 = vis_item_indices.index_get(vi)
+            let bid = blk.block_id
+            if !blk.collapsed && blk.has_output_rows && blk.line_count > 0 {
+                let top_local = self.vlist.item_top_y(idx2) - scroll_y + 10.0
+                let body_y = vp_y + top_local + BLOCK_HEADER_H + 6.0
+                let shown: i32 = if blk.line_count > BLOCK_MAX_PREVIEW_LINES { BLOCK_MAX_PREVIEW_LINES } else { blk.line_count }
+                let body_h = (shown as f32) * line_h
+                // Clip vertical overlap with viewport [vp_y, vp_y + vp_h]
+                if body_y + body_h > vp_y && body_y < vp_y + vp_h {
+                    let first_skip: i32 = if body_y < vp_y {
+                        builtin.lossy_to[i32]((vp_y - body_y) / line_h)
+                    } else {
+                        0
+                    }
+                    let draw_y = body_y + (first_skip as f32) * line_h
+                    let rem_rows = shown - first_skip
+                    let max_fit = builtin.lossy_to[i32]((vp_y + vp_h - draw_y) / line_h)
+                    let draw_rows: i32 = if rem_rows < max_fit { rem_rows } else { max_fit }
+                    if draw_rows > 0 && draw_y >= 0.0 {
+                        let is_err = blk.finished && blk.exit_code != 0
+                        let card_bg = if bid == selected_block_id {
+                            theme.card_selected_bg_rgb
+                        } else if is_err {
+                            theme.card_error_bg_rgb
+                        } else {
+                            theme.card_bg_rgb
+                        }
+                        let dst_x_px = builtin.lossy_to[u32]((vp_x + BLOCK_CARD_PAD_X + 14.0) * dpi_scale)
+                        let dst_y_px = builtin.lossy_to[u32](draw_y * dpi_scale)
+                        let avail_w_px = builtin.lossy_to[u32]((card_w - 28.0) * dpi_scale)
+                        let avail_h_px = builtin.lossy_to[u32]((draw_rows as f32) * line_h * dpi_scale)
+                        if dst_x_px < fb_w_px && dst_y_px < fb_h_px && avail_w_px > 0 && avail_h_px > 0 {
+                            let clamped_w = if dst_x_px + avail_w_px > fb_w_px { fb_w_px - dst_x_px } else { avail_w_px }
+                            let clamped_h = if dst_y_px + avail_h_px > fb_h_px { fb_h_px - dst_y_px } else { avail_h_px }
+                            let st = driver.render_block_rows_subrect(
+                                session, blk, first_skip, builtin.lossy_to[u32](draw_rows),
+                                rgba_ptr, stride, dst_x_px, dst_y_px, clamped_w, clamped_h,
+                                card_bg, theme.default_fg_rgb,
+                            )
+                            mono_rows_drawn += st.dirty_rows
+                        }
+                    }
+                }
+            }
+            vi += 1
+        }
+
+        if clip_box != 0 { unsafe { kova_pty_pal_free(clip_box) } }
+
+        return TimelineFrameStats {
+            total_blocks: total_blocks,
+            visible_blocks: visible_drawn,
+            retained_cache_hits: self.cache_hits,
+            retained_cache_misses: self.cache_misses,
+            mono_grid_rows_drawn: mono_rows_drawn,
+            scroll_y: scroll_y,
+            total_height: self.vlist.total_height(),
+        }
+    }
+}
+
+@io
+fn emit_block_header_texts(
+    mut dst: Bytes,
+    blk: BlockRecord,
+    cx: f32,
+    cy: f32,
+    card_w: f32,
+    line_h: f32,
+    bookmarked: bool,
+    dpi_scale: f32,
+    t: TimelineTheme,
+) -> void {
+    let empty: [0]u64 = []
+    let _ = tape_emit_op(mut dst, OP_SAVE, empty[0..0])
+    let m6: [6]u64 = [
+        encode_literal_word(dpi_scale), encode_literal_word(0.0),
+        encode_literal_word(0.0), encode_literal_word(dpi_scale),
+        encode_literal_word(0.0), encode_literal_word(0.0),
+    ]
+    let _ = tape_emit_op(mut dst, OP_TRANSFORM, m6[0..6])
+
+    let is_err = blk.finished && blk.exit_code != 0
+    let cwd_lbl = shorten_home_cwd(blk.cwd)
+    emit_colored_text_to_tape(mut dst, cwd_lbl, cx + 21.0, cy + 20.5, 10.5, "Menlo", t.path_fg_rgba)
+
+    let status_lbl = if !blk.finished {
+        "Running..."
+    } else if blk.exit_code == 0 {
+        "OK 0 · " + fmt_u64(blk.duration_ms) + "ms"
+    } else {
+        "ERR " + fmt_i64(blk.exit_code as i64) + " · " + fmt_u64(blk.duration_ms) + "ms"
+    }
+    let st_w = approx_w(status_lbl, 10.5) + 14.0
+    let mut rx = cx + card_w - 12.0 - st_w
+    let st_fg = if !blk.finished { t.accent_rgba } else if blk.exit_code == 0 { t.ok_fg_rgba } else { t.err_fg_rgba }
+    emit_colored_text_to_tape(mut dst, status_lbl, rx + 7.0, cy + 20.5, 10.5, "Menlo", st_fg)
+
+    if bookmarked {
+        let pin_w = approx_w("Pinned", 10.5) + 14.0
+        rx -= pin_w + 6.0
+        emit_colored_text_to_tape(mut dst, "Pinned", rx + 7.0, cy + 20.5, 10.5, "Menlo", t.warn_fg_rgba)
+    }
+
+    // Command prompt line
+    emit_colored_text_to_tape(mut dst, "$", cx + 14.0, cy + 43.0, 13.0, "Menlo", if is_err { t.err_fg_rgba } else { t.accent_rgba })
+    let cmd_disp = if byte_len(blk.command) > 0 { blk.command } else { "(interactive shell block)" }
+    emit_colored_text_to_tape(mut dst, cmd_disp, cx + 28.0, cy + 43.0, 13.0, "Menlo", t.text_rgba)
+
+    if blk.collapsed {
+        let msg = "Collapsed output (" + fmt_i64(blk.line_count as i64) + " lines) — Cmd+L to expand"
+        emit_colored_text_to_tape(mut dst, msg, cx + 16.0, cy + BLOCK_HEADER_H + 18.0, 11.5, "Menlo", t.muted_rgba)
+    } else if blk.line_count > BLOCK_MAX_PREVIEW_LINES {
+        let extra = blk.line_count - BLOCK_MAX_PREVIEW_LINES
+        let msg = "... +" + fmt_i64(extra as i64) + " more lines in ScrollbackStore"
+        emit_colored_text_to_tape(mut dst, msg, cx + 16.0, cy + BLOCK_HEADER_H + 14.0 + (BLOCK_MAX_PREVIEW_LINES as f32) * line_h, 11.0, "Menlo", t.muted_rgba)
+    }
+
+    let _ = tape_emit_op(mut dst, OP_RESTORE, empty[0..0])
+}

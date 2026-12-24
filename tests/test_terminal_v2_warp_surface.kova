@@ -1,0 +1,158 @@
+//! Memory-Sanitized Tests for Layer 2 & Layer 3 Real `kova-ui` Surfaces:
+//!   - `MonoGridDriver` (`kova_pal_draw_mono_grid_rgba_scroll` dirty-row + scroll-blit)
+//!   - `WarpTimelineSurface` (`VariableVirtualList` SumTree + `RetainedRecordingArena` cache hits)
+//!   - `CommandInputSurface` (`RichInputSurface` IME preedit + ghost text + RenderTape replay)
+//!   - `WarpDesktopApp` unified rendering (non-blank RGBA pixels + alt-screen Raw PTY switch)
+
+package test_terminal_v2_warp_surface
+
+import x.terminal.app.warp_app.{WarpAppConfig, WarpDesktopApp}
+import x.terminal.core.command_editor.{CommandEditorState, EditorFallbackReason}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.session_v2.{TerminalSessionV2}
+import x.terminal.surface.command_input_surface.{CommandInputSurface, dark_input_dock_theme}
+import x.terminal.surface.mono_grid_driver.{MonoGridDriver}
+import x.terminal.surface.warp_timeline_surface.{WarpTimelineSurface, dark_timeline_theme}
+
+fn count_non_uniform_pixels(rgba_ptr: usize, w: u32, h: u32) -> i64 {
+    if rgba_ptr == 0 || w == 0 || h == 0 { return 0 }
+    let first = unsafe { ptr_load[u32](builtin.lossy_to[i64](rgba_ptr), 0) }
+    let total = (w as i64) * (h as i64)
+    let step: i64 = if total > 20000 { total / 20000 } else { 1 }
+    let mut diff: i64 = 0
+    let mut i: i64 = 0
+    while i < total {
+        let px = unsafe { ptr_load[u32](builtin.lossy_to[i64](rgba_ptr), i) }
+        if px != first { diff += 1 }
+        i += step
+    }
+    return diff
+}
+
+@test
+fn test_mono_grid_driver_dirty_row_and_scroll_blit() -> void {
+    let mut sess = TerminalSessionV2.create(80, 24, 0) catch { assert(false); return }
+    let mut drv = MonoGridDriver.create(13.0, 2.0)
+    assert(drv.font != 0)
+    assert(drv.cell_w_px > 4.0 && drv.cell_h_px > 8.0)
+
+    let w_px: u32 = 1280
+    let h_px: u32 = 800
+    let fb = unsafe { kova_pty_pal_calloc(1, (w_px as usize) * (h_px as usize) * 4) }
+    assert(fb != 0)
+
+    let init = "\x1b[32mHello Kova MonoGrid\x1b[0m\r\nRow 2 content"
+    let _ = sess.feed(init.as_bytes(), 10) catch { assert(false); return }
+
+    // Frame 1: cold full render
+    let s1 = drv.render_live_session_subrect(sess, fb, w_px * 4, 0, 0, w_px, h_px, 0x10141d, 0xe6edf6, 0x38bdf8ff, false)
+    assert(!s1.skipped_idle)
+    assert(s1.dirty_rows == 24)
+    assert(s1.glyphs > 15)
+    assert(count_non_uniform_pixels(fb, w_px, h_px) > 10)
+
+    // Frame 2: idle frame must skip completely!
+    let s2 = drv.render_live_session_subrect(sess, fb, w_px * 4, 0, 0, w_px, h_px, 0x10141d, 0xe6edf6, 0x38bdf8ff, false)
+    assert(s2.skipped_idle)
+    assert(s2.dirty_rows == 0)
+
+    // Frame 3: single-row update must touch <= 2 dirty rows (new row + old cursor row), NOT 24!
+    let patch = "\x1b[5;1HSingle dirty row"
+    let _ = sess.feed(patch.as_bytes(), 20) catch { assert(false); return }
+    let s3 = drv.render_live_session_subrect(sess, fb, w_px * 4, 0, 0, w_px, h_px, 0x10141d, 0xe6edf6, 0x38bdf8ff, false)
+    assert(!s3.skipped_idle)
+    assert(s3.dirty_rows <= 2)
+
+    // Frame 4: 1-line scroll triggers `scroll_delta_rows` blit!
+    let fill_to_bottom = "\x1b[24;1HBottom\r\nScrolledLine1"
+    let _ = sess.feed(fill_to_bottom.as_bytes(), 30) catch { assert(false); return }
+    let s4 = drv.render_live_session_subrect(sess, fb, w_px * 4, 0, 0, w_px, h_px, 0x10141d, 0xe6edf6, 0x38bdf8ff, false)
+    assert(s4.used_scroll_blit)
+
+    unsafe { kova_pty_pal_free(fb) }
+    drv.destroy()
+}
+
+@test
+fn test_warp_timeline_sumtree_retained_cache_and_rich_input() -> void {
+    let mut sess = TerminalSessionV2.create(80, 24, 0) catch { assert(false); return }
+    sess.set_shell_integration(true)
+
+    // Seed 6 completed OSC 133/633 blocks
+    let mut bi: i64 = 0
+    while bi < 6 {
+        let seq = "\x1b]7;file://host/Users/dev/terminal\x07\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;git status -sb\x07\x1b]133;C\x07\r\n\x1b[32m## main\x1b[0m\r\n M x/terminal/app/warp_app.kova\r\n\x1b]133;D;0\x07"
+        let _ = sess.feed(seq.as_bytes(), (bi as u64 + 1) * 50) catch { assert(false); return }
+        bi += 1
+    }
+    let prompt_idle = "\x1b]133;A\x07$ \x1b]133;B\x07"
+    let _ = sess.feed(prompt_idle.as_bytes(), 500) catch { assert(false); return }
+
+    let drv = MonoGridDriver.create(13.0, 2.0)
+    let mut tl = WarpTimelineSurface.create(960.0, 560.0)
+    let mut inp = CommandInputSurface.create(900.0, 13.0)
+    let mut ed = CommandEditorState.new()
+    ed.add_history("git status -sb")
+    ed.insert_text("git st")
+    ed.set_ime_preedit("你好", 6)
+
+    let w_px: u32 = 1920
+    let h_px: u32 = 1320
+    let fb = unsafe { kova_pty_pal_calloc(1, (w_px as usize) * (h_px as usize) * 4) }
+    assert(fb != 0)
+
+    // First frame populates RetainedRecordingArena cache
+    let st1 = tl.render_visible(sess, drv, fb, w_px, h_px, 2.0, 0.0, 0.0, 960.0, 560.0, 0, dark_timeline_theme())
+    assert(st1.total_blocks == 6)
+    assert(st1.visible_blocks > 0)
+    assert(st1.retained_cache_misses == st1.visible_blocks as u64)
+    assert(st1.mono_grid_rows_drawn > 0)
+
+    // Second unchanged frame must achieve 100% RetainedRecordingArena cache hits (0 new misses)!
+    let st2 = tl.render_visible(sess, drv, fb, w_px, h_px, 2.0, 0.0, 0.0, 960.0, 560.0, 0, dark_timeline_theme())
+    assert(st2.retained_cache_misses == st1.retained_cache_misses)
+    assert(st2.retained_cache_hits >= st2.visible_blocks as u64)
+
+    // Render bottom RichInputSurface dock (NO Run button; real IME preedit + ghost text!)
+    assert(inp.sync_from_editor(ed, 900.0))
+    let snap = inp.render_dock(fb, w_px, h_px, 2.0, 0.0, 560.0, 960.0, 90.0, "~/terminal", "main", "zsh", true, dark_input_dock_theme())
+    assert(snap.text == "git st")
+    assert(snap.ime_preedit == "你好")
+    assert(count_non_uniform_pixels(fb, w_px, h_px) > 50)
+
+    unsafe { kova_pty_pal_free(fb) }
+    inp.destroy()
+    tl.destroy()
+    let mut d2 = drv
+    d2.destroy()
+}
+
+@test
+fn test_warp_desktop_app_switches_between_blocks_and_alt_screen_tui() -> void {
+    let mut app = WarpDesktopApp.create(WarpAppConfig {
+        headless: true,
+        width_px: 1920,
+        height_px: 1200,
+        dpi_scale: 2.0,
+    }) catch { assert(false); return }
+
+    // Simulate idle shell with completed block
+    let seq = "\x1b]7;file://host/tmp\x07\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;echo ok\x07\x1b]133;C\x07\r\nok\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07"
+    let _ = app.pipeline.session.feed(seq.as_bytes(), 100) catch { assert(false); return }
+    let f1 = app.render_frame(110)
+    assert(f1.gate_mode == EditorFallbackReason.None)
+    assert(f1.timeline.total_blocks >= 1)
+
+    // Enter alt-screen (vim) -> must instantly switch to Full-Pane Raw MonoGrid PTY
+    let vim_in = "\x1b[?1049h~ VIM FULLSCREEN"
+    let _ = app.pipeline.session.feed(vim_in.as_bytes(), 200) catch { assert(false); return }
+    let f2 = app.render_frame(210)
+    assert(f2.gate_mode == EditorFallbackReason.AltScreen)
+    assert(f2.mono.dirty_rows > 0)
+
+    // Exit alt-screen -> automatically restores Warp Block Timeline!
+    let vim_out = "\x1b[?1049l\x1b]133;A\x07$ \x1b]133;B\x07"
+    let _ = app.pipeline.session.feed(vim_out.as_bytes(), 300) catch { assert(false); return }
+    let f3 = app.render_frame(310)
+    assert(f3.gate_mode == EditorFallbackReason.None)
+}

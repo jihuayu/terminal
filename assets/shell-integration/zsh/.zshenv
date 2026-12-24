@@ -7,6 +7,11 @@ else
     _kova_user_zdotdir="${HOME}"
 fi
 
+# Never allow zsh to default HISTFILE into the shell-integration asset directory.
+if [[ -z "${HISTFILE:-}" ]]; then
+    HISTFILE="${_kova_user_zdotdir}/.zsh_history"
+fi
+
 if [[ -r "${_kova_user_zdotdir}/.zshenv" ]]; then
     source "${_kova_user_zdotdir}/.zshenv"
 fi

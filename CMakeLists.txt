@@ -9,6 +9,12 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    set(CMAKE_OBJCXX_EXTENSIONS OFF)
+endif()
 
 # Locate kova-pl/ui public package.
 set(KOVA_UI_DIR "" CACHE PATH "Path to a local checkout of kova-pl/ui")
@@ -138,6 +144,9 @@ if(UNIX)
     target_link_libraries(kova_terminal_pal PUBLIC Threads::Threads)
     if(NOT APPLE)
         target_link_libraries(kova_terminal_pal PUBLIC util rt)
+        # Prevent Ubuntu/GCC default _FORTIFY_SOURCE from emitting glibc-only __*_chk
+        # symbols into static PAL archives linked by `kova test --sanitize=mem`.
+        target_compile_options(kova_terminal_pal PRIVATE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
     endif()
 elseif(WIN32)
     # kova_terminal_pal is linked into the standalone Pure-Kova CLI (`kova build`, static CRT).
@@ -146,6 +155,138 @@ elseif(WIN32)
         target_compile_options(kova_terminal_pal PRIVATE /experimental:c11atomics)
     endif()
 endif()
+
+# Layer 4 rendering & text shaping delegated 100% to kova-pl/ui's `src/pal/`
+# (`kova_pal_draw_mono_grid_rgba_scroll`, `kova_pal_render_tape_replay_rgba`,
+#  `kova_pal_measure_canvas_text`, `kova_pal_shape_paragraph`), plus the thin
+# window/IOSurface/IME event shell.
+set(KOVA_RENDER_PAL_LINK_ARGS)
+if(APPLE)
+    add_library(kova_terminal_render_pal STATIC
+        "${KOVA_UI_DIR}/src/pal/render_pal.cpp"
+        "${KOVA_UI_DIR}/src/pal/render_pal_cg.mm"
+        "${KOVA_UI_DIR}/src/pal/text_pal_coretext.mm"
+        src/pal/window_shell_macos.mm
+    )
+    set_source_files_properties(
+        "${KOVA_UI_DIR}/src/pal/render_pal_cg.mm"
+        "${KOVA_UI_DIR}/src/pal/text_pal_coretext.mm"
+        src/pal/window_shell_macos.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_compile_definitions(kova_terminal_render_pal PRIVATE KOVA_UI_HAS_WEBP=0)
+    target_include_directories(kova_terminal_render_pal PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${KOVA_UI_DIR}/include"
+        "${KOVA_UI_DIR}/src/pal"
+    )
+    target_link_libraries(kova_terminal_render_pal PUBLIC
+        "-framework Cocoa"
+        "-framework Foundation"
+        "-framework CoreGraphics"
+        "-framework CoreText"
+        "-framework ImageIO"
+        "-framework QuartzCore"
+        "-framework IOSurface"
+        "-framework UniformTypeIdentifiers"
+    )
+    set(KOVA_RENDER_PAL_LINK_ARGS
+        "--link-lib=$<TARGET_FILE:kova_terminal_render_pal>"
+        "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
+        "--link-lib=-lc++"
+        "--link-lib=-framework" "--link-lib=Cocoa"
+        "--link-lib=-framework" "--link-lib=Foundation"
+        "--link-lib=-framework" "--link-lib=CoreGraphics"
+        "--link-lib=-framework" "--link-lib=CoreText"
+        "--link-lib=-framework" "--link-lib=ImageIO"
+        "--link-lib=-framework" "--link-lib=QuartzCore"
+        "--link-lib=-framework" "--link-lib=IOSurface"
+        "--link-lib=-framework" "--link-lib=UniformTypeIdentifiers"
+    )
+elseif(UNIX)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(KOVA_PANGOCAIRO REQUIRED IMPORTED_TARGET pangocairo>=1.44)
+    pkg_check_modules(KOVA_HARFBUZZ QUIET harfbuzz)
+    find_package(PNG REQUIRED)
+    add_library(kova_terminal_render_pal STATIC
+        "${KOVA_UI_DIR}/src/pal/render_pal.cpp"
+        "${KOVA_UI_DIR}/src/pal/render_pal_cairo.cpp"
+        "${KOVA_UI_DIR}/src/pal/text_pal_pango.cpp"
+        src/pal/window_shell_stub.c
+    )
+    target_compile_definitions(kova_terminal_render_pal PRIVATE KOVA_UI_HAS_WEBP=0)
+    target_include_directories(kova_terminal_render_pal PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${KOVA_UI_DIR}/include"
+        "${KOVA_UI_DIR}/src/pal"
+    )
+    target_link_libraries(kova_terminal_render_pal PUBLIC PkgConfig::KOVA_PANGOCAIRO PNG::PNG)
+
+    # Compile kova-pl/ui's pure-Kova UAX Unicode C ABI object required by text_pal_pango.cpp on Linux.
+    set(KOVA_TERMINAL_UAX_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_uax_exports${CMAKE_C_OUTPUT_EXTENSION}")
+    add_custom_command(
+        OUTPUT "${KOVA_TERMINAL_UAX_OBJ}"
+        COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-uax"
+            "${KOVA_TERMINAL_KOVA_BIN}" build
+            "${KOVA_UI_DIR}/x/infra/text/unicode_exports.kova"
+            --emit-obj --export-only --release ${KOVA_TERMINAL_OBS_FLAG}
+            -o "${KOVA_TERMINAL_UAX_OBJ}"
+        DEPENDS "${KOVA_UI_DIR}/x/infra/text/unicode_exports.kova"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        VERBATIM
+    )
+    add_custom_target(kova_terminal_uax_exports ALL DEPENDS "${KOVA_TERMINAL_UAX_OBJ}")
+
+    set(KOVA_RENDER_PAL_LINK_ARGS
+        "--link-lib=$<TARGET_FILE:kova_terminal_render_pal>"
+        "--link-lib=${KOVA_TERMINAL_UAX_OBJ}"
+        "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
+        "--link-lib=-lstdc++"
+        "--link-lib=-lpng"
+        "--link-lib=-lz"
+        "--link-lib=-lutil"
+        "--link-lib=-lm"
+    )
+    foreach(_pl IN LISTS KOVA_PANGOCAIRO_LDFLAGS)
+        list(APPEND KOVA_RENDER_PAL_LINK_ARGS "--link-lib=${_pl}")
+    endforeach()
+    if(KOVA_HARFBUZZ_FOUND)
+        foreach(_hb IN LISTS KOVA_HARFBUZZ_LDFLAGS)
+            list(APPEND KOVA_RENDER_PAL_LINK_ARGS "--link-lib=${_hb}")
+        endforeach()
+    else()
+        list(APPEND KOVA_RENDER_PAL_LINK_ARGS "--link-lib=-lharfbuzz")
+    endif()
+else()
+    add_library(kova_terminal_render_pal STATIC
+        "${KOVA_UI_DIR}/src/pal/render_pal.cpp"
+        "${KOVA_UI_DIR}/src/pal/render_pal_d2d.cpp"
+        "${KOVA_UI_DIR}/src/pal/text_pal_dwrite.cpp"
+        src/pal/window_shell_stub.c
+    )
+    target_compile_definitions(kova_terminal_render_pal PRIVATE KOVA_UI_HAS_WEBP=0 KOVA_UI_CANVAS_D2D=1)
+    set_target_properties(kova_terminal_render_pal PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    if(MSVC)
+        target_compile_options(kova_terminal_render_pal PRIVATE /utf-8)
+    endif()
+    target_include_directories(kova_terminal_render_pal PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${KOVA_UI_DIR}/include"
+        "${KOVA_UI_DIR}/src/pal"
+    )
+    target_link_libraries(kova_terminal_render_pal PUBLIC d2d1 dwrite windowscodecs ole32 user32 gdi32)
+    set(KOVA_RENDER_PAL_LINK_ARGS
+        "--link-lib=$<TARGET_FILE:kova_terminal_render_pal>"
+        "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
+        "--link-lib=d2d1.lib"
+        "--link-lib=dwrite.lib"
+        "--link-lib=windowscodecs.lib"
+        "--link-lib=ole32.lib"
+        "--link-lib=user32.lib"
+        "--link-lib=gdi32.lib"
+    )
+endif()
+set_target_properties(kova_terminal_render_pal PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Each application compiles its own Kova imports.
 add_library(kova_terminal INTERFACE)
@@ -210,11 +351,14 @@ target_include_directories(kova_terminal_echo_pal PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 if(WIN32)
-    set(KOVA_TERMINAL_ECHO_PAL_PLATFORM_LINK_ARGS
+    # On Windows, kova_terminal_pal already defines kova_pal_pty_is_echo_enabled (avoid LNK2005).
+    set(KOVA_TERMINAL_CLI_ECHO_LINK_ARGS
         "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
     )
 else()
-    set(KOVA_TERMINAL_ECHO_PAL_PLATFORM_LINK_ARGS)
+    set(KOVA_TERMINAL_CLI_ECHO_LINK_ARGS
+        "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>"
+    )
 endif()
 add_library(kova_terminal_ssh_e01_shim STATIC tests/ssh/ssh_e01_cb_shim.c)
 target_include_directories(kova_terminal_ssh_e01_shim PRIVATE
@@ -254,37 +398,27 @@ void kova_pal_pty_destroy(void* pty) { (void)pty; }
 ]=])
 add_library(kova_terminal_mux_test_stubs STATIC "${KOVA_TERMINAL_MUX_TEST_STUB_C}")
 terminal_kova_command(kova_terminal_cli kova-terminal cmd/kova_terminal/main.kova
-    "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>"
-    ${KOVA_TERMINAL_ECHO_PAL_PLATFORM_LINK_ARGS})
-add_dependencies(kova_terminal_cli kova_terminal_echo_pal)
+    ${KOVA_TERMINAL_CLI_ECHO_LINK_ARGS})
 if(WIN32)
     add_dependencies(kova_terminal_cli kova_terminal_pal)
+else()
+    add_dependencies(kova_terminal_cli kova_terminal_echo_pal)
 endif()
 
-if(KOVA_TERMINAL_ENABLE_DESKTOP_HOST AND APPLE)
-    # Future waves add x/terminal/app/* and x/terminal/surface/*, with real PTY via include/kova/pal/kova_pty_pal.h (kova_pty_pal_*).
-    terminal_kova_command(kova_terminal_desktop kova-terminal-desktop cmd/kova_terminal/main.kova
-        "--link-lib=$<TARGET_FILE:kova_terminal_pal>"
-        "--link-lib=-framework"
-        "--link-lib=Cocoa"
-        "--link-lib=-framework"
-        "--link-lib=Metal"
-        "--link-lib=-framework"
-        "--link-lib=QuartzCore"
-    )
+terminal_kova_command(kova_terminal_desktop kova-terminal-desktop cmd/kova_terminal/desktop_main.kova
+    ${KOVA_RENDER_PAL_LINK_ARGS}
+)
+add_dependencies(kova_terminal_desktop kova_terminal_render_pal kova_terminal_pal)
+if(UNIX AND NOT APPLE)
+    add_dependencies(kova_terminal_desktop kova_terminal_uax_exports)
+endif()
 
-    # The generated Kova command has no native source list yet. Keep its host
-    # link contract ready for the native desktop implementation in a later wave.
-    add_library(kova_terminal_desktop_link INTERFACE)
-    target_link_libraries(kova_terminal_desktop_link INTERFACE
-        kova_terminal
-        kova_terminal_pal
-        "-framework Cocoa"
-        "-framework Metal"
-        "-framework QuartzCore"
-    )
-    add_dependencies(kova_terminal_desktop kova_terminal_desktop_link)
-    add_dependencies(kova_terminal_desktop kova_terminal_pal)
+terminal_kova_command(kova_terminal_perf_bench kova-terminal-perf-bench tests/bench_terminal_v2_perf.kova
+    ${KOVA_RENDER_PAL_LINK_ARGS}
+)
+add_dependencies(kova_terminal_perf_bench kova_terminal_render_pal kova_terminal_pal)
+if(UNIX AND NOT APPLE)
+    add_dependencies(kova_terminal_perf_bench kova_terminal_uax_exports)
 endif()
 
 # 3b. Standalone OpenSSH SSH_ASKPASS IPC helper binary (TERMINA-18).
@@ -322,11 +456,11 @@ set_target_properties(kova_terminal_mux PROPERTIES OUTPUT_NAME "kova-terminal-mu
 target_link_libraries(kova_terminal_mux PRIVATE kova_terminal)
 
 terminal_kova_command(kova_terminal_visual_report kova-terminal-visual-report cmd/kova_terminal_report/main.kova
-    "--link-lib=$<TARGET_FILE:kova_terminal_echo_pal>"
-    ${KOVA_TERMINAL_ECHO_PAL_PLATFORM_LINK_ARGS})
-add_dependencies(kova_terminal_visual_report kova_terminal_echo_pal)
+    ${KOVA_TERMINAL_CLI_ECHO_LINK_ARGS})
 if(WIN32)
     add_dependencies(kova_terminal_visual_report kova_terminal_pal)
+else()
+    add_dependencies(kova_terminal_visual_report kova_terminal_echo_pal)
 endif()
 
 option(
@@ -377,6 +511,33 @@ if(BUILD_TESTING)
         add_test(NAME kova_terminal_layers
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_terminal_layers.py")
     endif()
+
+    set(KOVA_COMMAND_EDITOR_PAL_LINK_ARGS "--link-lib=$<TARGET_FILE:kova_terminal_pal>")
+    if(UNIX AND NOT APPLE)
+        list(APPEND KOVA_COMMAND_EDITOR_PAL_LINK_ARGS "--link-lib=-lutil")
+    endif()
+    add_test(
+        NAME kova_terminal_v2_command_editor
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test --sanitize=mem
+            ${KOVA_COMMAND_EDITOR_PAL_LINK_ARGS}
+            "tests/test_terminal_v2_command_editor.kova"
+    )
+    set_tests_properties(kova_terminal_v2_command_editor PROPERTIES TIMEOUT 300 LABELS "v2;editor;pty")
+
+    add_test(
+        NAME kova_terminal_v2_warp_surface
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMAND "${KOVA_TERMINAL_KOVA_BIN}" test --sanitize=mem
+            ${KOVA_RENDER_PAL_LINK_ARGS}
+            "tests/test_terminal_v2_warp_surface.kova"
+    )
+    set_tests_properties(kova_terminal_v2_warp_surface PROPERTIES TIMEOUT 300 LABELS "v2;surface;ui")
+
+    add_test(NAME kova_terminal_desktop_version COMMAND "${kova_terminal_desktop_BIN}" --version)
+    add_test(NAME kova_terminal_desktop_smoke COMMAND "${kova_terminal_desktop_BIN}" --smoke)
+    add_test(NAME kova_terminal_perf_bench_smoke COMMAND "${kova_terminal_perf_bench_BIN}" --quick)
+    set_tests_properties(kova_terminal_perf_bench_smoke PROPERTIES TIMEOUT 300 LABELS "v2;perf")
 
     add_test(NAME kova_terminal_mux_cli_smoke COMMAND $<TARGET_FILE:kova_terminal_mux> --version)
 

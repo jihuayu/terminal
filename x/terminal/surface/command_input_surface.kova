@@ -1,0 +1,416 @@
+//! Layer 2 Modern Warp Command Input Surface Built Directly on `kova-ui` `RichInputSurface`.
+//!
+//! Strictly Layer 2 (`x.terminal.surface`): zero `x.terminal.app` imports.
+//! Wraps `x.ui.surfaces.rich_input_surface.RichInputSurface` (`PureParagraphCache`,
+//! `ghost_text`, `ime_preedit`, `PureBoxAwareImeGeometry`, clamped multi-line height,
+//! internal scroll) and paints via `x.ui.paint.Painter` -> `kova_pal_render_tape_replay_rgba`.
+//!
+//! ZERO `Run` button! Pressing Enter submits directly to the persistent interactive Shell PTY.
+//! Automatically hidden whenever `CommandEditorState` falls back to Raw PTY (running command,
+//! alt-screen TUI like `vim`/`htop`, password no-echo, or unverified SSH/REPL).
+
+package x.terminal.surface.command_input_surface
+
+import std.bytes.{Bytes}
+import std.text.{byte_at, byte_len}
+import x.infra.render.tape.{
+    OP_FILL_COLOR, OP_RESTORE, OP_SAVE, OP_TRANSFORM, encode_literal_word, tape_emit_op,
+}
+import x.infra.render.tape_pal.{pal_replay_tape_rgba}
+import x.terminal.core.command_editor.{CommandEditorState}
+import x.terminal.core.raw_mem.{HostRectC, kova_pty_pal_calloc, kova_pty_pal_free}
+import x.ui.paint.{Affine2D, Paint, Painter, RRect, emit_draw_text_to_tape, rgba8_to_channels}
+import x.ui.paragraph_shaper.{PureBoxAwareImeGeometry, PureTextBackend}
+import x.ui.surfaces.rich_input_surface.{RichInputSnapshot, RichInputSurface}
+import x.ui.surfaces.types.{SurfaceRect, SurfaceThemeTokens}
+
+pub struct InputDockTheme {
+    pub is_dark: bool = true,
+    pub dock_bg_rgba: u32 = 0x131823ff,
+    pub box_bg_rgba: u32 = 0x0e131cff,
+    pub border_rgba: u32 = 0x242e42ff,
+    pub focus_border_rgba: u32 = 0x38bdf8ff,
+    pub text_rgba: u32 = 0xe6edf6ff,
+    pub muted_rgba: u32 = 0x7a89a0ff,
+    pub accent_rgba: u32 = 0x38bdf8ff,
+    pub path_bg_rgba: u32 = 0x142238ff,
+    pub path_fg_rgba: u32 = 0x60a5faff,
+    pub git_bg_rgba: u32 = 0x231938ff,
+    pub git_fg_rgba: u32 = 0xc084fcff,
+    pub chip_bg_rgba: u32 = 0x171d29ff,
+}
+
+pub fn dark_input_dock_theme() -> InputDockTheme {
+    return InputDockTheme {}
+}
+
+pub fn light_input_dock_theme() -> InputDockTheme {
+    return InputDockTheme {
+        is_dark: false,
+        dock_bg_rgba: 0xf8fafcff,
+        box_bg_rgba: 0xffffffff,
+        border_rgba: 0xcbd5e1ff,
+        focus_border_rgba: 0x0284c7ff,
+        text_rgba: 0x0f172aff,
+        muted_rgba: 0x64748bff,
+        accent_rgba: 0x0284c7ff,
+        path_bg_rgba: 0xdbeafeff,
+        path_fg_rgba: 0x1d4ed8ff,
+        git_bg_rgba: 0xf3e8ffff,
+        git_fg_rgba: 0x7e22ceff,
+        chip_bg_rgba: 0xe2e8f0ff,
+    }
+}
+
+fn approx_mono_w(text: String, font_size: f32) -> f32 {
+    let n = byte_len(text)
+    if n <= 0 { return 0.0 }
+    let mut cells: f32 = 0.0
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(text, i)
+        if b < 128 { cells += 1.0; i += 1 }
+        else if (b & 0xe0) == 0xc0 { cells += 1.0; i += 2 }
+        else if (b & 0xf0) == 0xe0 { cells += 1.85; i += 3 }
+        else { cells += 2.0; i += 4 }
+    }
+    return cells * font_size * 0.60
+}
+
+fn draw_pill_bg_on_painter(
+    pt: Painter,
+    x: f32,
+    y: f32,
+    h: f32,
+    pad_x: f32,
+    radius: f32,
+    bg_rgba: u32,
+    border_rgba: u32,
+    font_size: f32,
+    label: String,
+) -> f32 {
+    let tw = approx_mono_w(label, font_size)
+    let w = tw + pad_x * 2.0
+    let rr = RRect.uniform(SurfaceRect { x: x, y: y, w: w, h: h }, radius)
+    pt.draw_rrect(rr, Paint.fill(bg_rgba))
+    if border_rgba != 0 {
+        pt.draw_rrect(rr, Paint.stroke_inside(border_rgba, 1.0))
+    }
+    return w
+}
+
+/// Stateful Layer 2 command input dock backed by `kova-ui`'s `RichInputSurface`.
+pub struct CommandInputSurface {
+    pub rich: RichInputSurface,
+    pub font_size_px: f32 = 13.0,
+    pub last_text: String = "",
+    pub last_ghost: String = "",
+    pub last_preedit: String = "",
+    pub last_cursor: i64 = -1,
+    pub last_anchor: i64 = -1,
+    pub last_width: f32 = 640.0,
+    pub last_dock_h: f32 = 82.0,
+    pub caret_world_x: f32 = 36.0,
+    pub caret_world_y: f32 = 0.0,
+    pub caret_world_h: f32 = 17.0,
+    pub sync_count: u64 = 0,
+    pub paint_count: u64 = 0,
+}
+
+impl CommandInputSurface {
+    @io
+    pub fn create(width_px: f32, font_size_px: f32) -> CommandInputSurface {
+        let w = if width_px > 120.0 { width_px } else { 640.0 }
+        let fpx = if font_size_px >= 8.0 { font_size_px } else { 13.0 }
+        let rich = RichInputSurface.create(w, 34.0, 128.0, fpx, PureTextBackend.Deterministic)
+        return CommandInputSurface {
+            rich: rich,
+            font_size_px: fpx,
+            last_width: w,
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        self.rich.destroy()
+    }
+
+    /// Synchronizes `CommandEditorState` into `RichInputSurface` only when state changed.
+    @io
+    pub fn sync_from_editor(mut self, ed: CommandEditorState, box_w: f32) -> bool {
+        let ghost = ed.ghost_suffix()
+        let changed = ed.text != self.last_text ||
+            ghost != self.last_ghost ||
+            ed.ime_preedit != self.last_preedit ||
+            ed.cursor != self.last_cursor ||
+            ed.anchor != self.last_anchor ||
+            (box_w - self.last_width > 2.0 || self.last_width - box_w > 2.0)
+        if !changed { return false }
+
+        if box_w - self.last_width > 2.0 || self.last_width - box_w > 2.0 {
+            self.rich.destroy()
+            let nw = if box_w > 120.0 { box_w } else { 320.0 }
+            self.rich = RichInputSurface.create(nw, 34.0, 128.0, self.font_size_px, PureTextBackend.Deterministic)
+            self.last_width = nw
+        } else {
+            // Clear and replace text cleanly in RichInputSurface
+            let cur_len = byte_len(self.rich.text())
+            if cur_len > 0 {
+                self.rich.set_selection_bytes(0, builtin.lossy_to[u32](cur_len))
+                let _ = self.rich.backspace_atomic()
+            }
+        }
+
+        if byte_len(ed.text) > 0 {
+            self.rich.insert_text(ed.text)
+        }
+        self.rich.set_selection_bytes(
+            builtin.lossy_to[u32](if ed.anchor < 0 { 0 } else { ed.anchor }),
+            builtin.lossy_to[u32](if ed.cursor < 0 { 0 } else { ed.cursor }),
+        )
+        self.rich.set_ghost_text(ghost)
+        if byte_len(ed.ime_preedit) > 0 {
+            self.rich.set_ime_composition(ed.ime_preedit, ed.ime_cursor_in_preedit)
+        } else {
+            self.rich.clear_ime_composition()
+        }
+
+        self.last_text = ed.text
+        self.last_ghost = ghost
+        self.last_preedit = ed.ime_preedit
+        self.last_cursor = ed.cursor
+        self.last_anchor = ed.anchor
+        self.sync_count += 1
+        return true
+    }
+
+    pub fn desired_dock_height(self) -> f32 {
+        let ih = self.rich.clamped_height_px()
+        let clamped: f32 = if ih < 36.0 { 36.0 } else if ih > 128.0 { 128.0 } else { ih }
+        return 34.0 + clamped + 14.0
+    }
+
+    /// Renders the bottom Warp command input dock (`cwd` + `git` + `shell` chips + `RichInputSurface`,
+    /// ZERO `Run` button) directly onto the framebuffer via `kova-ui`'s `Painter` + `kova_pal_render_tape_replay_rgba`.
+    @io
+    pub fn render_dock(
+        mut self,
+        rgba_ptr: usize,
+        fb_w_px: u32,
+        fb_h_px: u32,
+        dpi_scale: f32,
+        dock_x: f32,
+        dock_y: f32,
+        dock_w: f32,
+        dock_h: f32,
+        cwd_short: String,
+        git_branch: String,
+        shell_name: String,
+        focused: bool,
+        theme: InputDockTheme,
+    ) -> RichInputSnapshot {
+        let box_x = dock_x + 14.0
+        let box_y = dock_y + 34.0
+        let box_w = if dock_w > 40.0 { dock_w - 28.0 } else { 120.0 }
+        let box_h = if dock_h > 52.0 { dock_h - 48.0 } else { 36.0 }
+        let inner_x = box_x + 26.0
+        let inner_w = if box_w > 38.0 { box_w - 36.0 } else { 80.0 }
+
+        let surface_theme = SurfaceThemeTokens {
+            bg_rgba: theme.box_bg_rgba,
+            fg_rgba: theme.text_rgba,
+            muted_rgba: theme.muted_rgba,
+            accent_rgba: theme.accent_rgba,
+            selection_rgba: if theme.is_dark { 0x38bdf844 } else { 0x0284c733 },
+            code_bg_rgba: theme.box_bg_rgba,
+            mono_font_px: self.font_size_px,
+        }
+
+        let node_bounds = SurfaceRect { x: inner_x, y: box_y, w: inner_w, h: box_h }
+        let vp_bounds = SurfaceRect { x: dock_x, y: dock_y, w: dock_w, h: dock_h }
+
+        let mut snap = RichInputSnapshot {
+            text: self.rich.text(),
+            ghost_text: self.rich.ghost_text(),
+            ime_preedit: self.rich.ime_preedit(),
+            chip_count: self.rich.chip_count(),
+            caret_byte_offset: self.rich.caret_byte_offset(),
+            caret_utf16_offset: 0,
+            clamped_height_px: box_h,
+            content_height_px: box_h,
+            internal_scroll_y: 0.0,
+            ime_geometry: PureBoxAwareImeGeometry {},
+        }
+
+        let pt_res = Painter.create(dock_x + dock_w, dock_y + dock_h)
+        if let Ok(pt) = pt_res {
+            let mut tape = Bytes.with_capacity(1536)
+            let chip_y = dock_y + 8.0
+            let cwd_x = dock_x + 14.0
+            let dw = approx_mono_w(cwd_short, 11.0) + 16.0
+            let git_lbl = if byte_len(git_branch) > 0 { "git:(" + git_branch + ")" } else { "" }
+            let gw = if byte_len(git_lbl) > 0 { approx_mono_w(git_lbl, 11.0) + 16.0 } else { 0.0 }
+            let git_x = cwd_x + dw + 6.0
+            let sh_x = if byte_len(git_lbl) > 0 { git_x + gw + 6.0 } else { cwd_x + dw + 6.0 }
+
+            pt.with_transform(Affine2D.scale(dpi_scale, dpi_scale), |p: Painter| {
+                // Dock background + top hairline border
+                p.draw_rect(SurfaceRect { x: dock_x, y: dock_y, w: dock_w, h: dock_h }, Paint.fill(theme.dock_bg_rgba))
+                p.draw_rect(SurfaceRect { x: dock_x, y: dock_y, w: dock_w, h: 1.0 }, Paint.fill(theme.border_rgba))
+
+                // Context chips row: cwd · git branch · shell (NO Run button)
+                let _ = draw_pill_bg_on_painter(p, cwd_x, chip_y, 20.0, 8.0, 5.0, theme.path_bg_rgba, 0, 11.0, cwd_short)
+                if byte_len(git_lbl) > 0 {
+                    let _ = draw_pill_bg_on_painter(p, git_x, chip_y, 20.0, 8.0, 5.0, theme.git_bg_rgba, 0, 11.0, git_lbl)
+                }
+                let _ = draw_pill_bg_on_painter(p, sh_x, chip_y, 20.0, 7.0, 5.0, theme.chip_bg_rgba, theme.border_rgba, 10.5, shell_name)
+
+                // Rounded input box frame
+                let box_rr = RRect.uniform(SurfaceRect { x: box_x, y: box_y, w: box_w, h: box_h }, 8.0)
+                p.draw_rrect(box_rr, Paint.fill(theme.box_bg_rgba))
+                p.draw_rrect(
+                    box_rr,
+                    Paint.stroke_inside(
+                        if focused { theme.focus_border_rgba } else { theme.border_rgba },
+                        if focused { 1.5 } else { 1.0 },
+                    ),
+                )
+            })
+
+            match pt.finish() {
+                Ok(rec) => {
+                    let _ = rec.bake_resolved_tape_into(mut tape, 0.0, 0.0, None)
+                    rec.destroy()
+                },
+                Err(_) => { pt.destroy() },
+            }
+
+            let chip_bl = chip_y + 13.8
+            emit_scaled_text_tape(mut tape, cwd_short, cwd_x + 8.0, chip_bl, 11.0, dpi_scale, theme.path_fg_rgba)
+            if byte_len(git_lbl) > 0 {
+                emit_scaled_text_tape(mut tape, git_lbl, git_x + 8.0, chip_bl, 11.0, dpi_scale, theme.git_fg_rgba)
+            }
+            emit_scaled_text_tape(mut tape, shell_name, sh_x + 7.0, chip_bl, 10.5, dpi_scale, theme.muted_rgba)
+            emit_scaled_text_tape(mut tape, ">", box_x + 11.0, box_y + 22.0, 13.5, dpi_scale, theme.accent_rgba)
+
+            // Record RichInputSurface into RenderTape and coalesce into ONE pal_replay_tape_rgba pass
+            let rich_snap_res = self.rich.record_input(node_bounds, vp_bounds, surface_theme)
+            match move rich_snap_res {
+                Ok((move rich_rec, rs)) => {
+                    snap = rs
+                    let mut inner_tape = Bytes.with_capacity(512)
+                    let _ = rich_rec.bake_resolved_tape_into(mut inner_tape, 0.0, 0.0, None)
+                    rich_rec.destroy()
+
+                    if byte_len(snap.text) == 0 && byte_len(snap.ime_preedit) == 0 {
+                        emit_scaled_text_tape(
+                            mut tape,
+                            "Type a shell command (Enter to run · Shift+Enter newline · Cmd+P palette)...",
+                            inner_x + 8.0, box_y + 22.0, 12.5, dpi_scale, theme.muted_rgba,
+                        )
+                    }
+                    emit_scaled_subtape(mut tape, inner_tape.as_slice(), inner_x, box_y, dpi_scale)
+
+                    let stride = fb_w_px * 4
+                    let clip_box = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](sizeof[HostRectC]())) }
+                    if clip_box != 0 {
+                        unsafe {
+                            ptr_store[HostRectC](builtin.lossy_to[i64](clip_box), 0, HostRectC {
+                                x: dock_x * dpi_scale,
+                                y: dock_y * dpi_scale,
+                                w: dock_w * dpi_scale,
+                                h: dock_h * dpi_scale,
+                            })
+                        }
+                    }
+                    if tape.len() > 0 && rgba_ptr != 0 {
+                        let _ = pal_replay_tape_rgba(
+                            rgba_ptr, fb_w_px, fb_h_px, stride,
+                            builtin.addr(tape.as_slice().as_ptr()),
+                            builtin.lossy_to[usize](tape.len()),
+                            0, 0, clip_box, if clip_box != 0 { 1 } else { 0 }, false,
+                        )
+                    }
+                    if clip_box != 0 { unsafe { kova_pty_pal_free(clip_box) } }
+                },
+                Err(_) => {},
+            }
+        }
+
+        self.caret_world_x = inner_x + 8.0 + snap.ime_geometry.caret_rect.x
+        self.caret_world_y = box_y + 8.0 + snap.ime_geometry.caret_rect.y - snap.internal_scroll_y
+        self.caret_world_h = if snap.ime_geometry.caret_rect.h > 4.0 { snap.ime_geometry.caret_rect.h } else { 17.0 }
+        self.last_dock_h = dock_h
+        self.paint_count += 1
+        return snap
+    }
+}
+
+@io
+pub fn emit_colored_text_to_tape(
+    mut dst: Bytes,
+    text: String,
+    x: f32,
+    baseline_y: f32,
+    font_size: f32,
+    family: String,
+    rgba8: u32,
+) -> void {
+    let (r, g, b, a) = rgba8_to_channels(rgba8)
+    let c4: [4]u64 = [
+        encode_literal_word(r), encode_literal_word(g),
+        encode_literal_word(b), encode_literal_word(a),
+    ]
+    let _ = tape_emit_op(mut dst, OP_FILL_COLOR, c4[0..4])
+    let _ = emit_draw_text_to_tape(
+        mut dst, text,
+        encode_literal_word(x), encode_literal_word(baseline_y), encode_literal_word(font_size),
+        family, false,
+    )
+}
+
+@io
+fn emit_scaled_text_tape(
+    mut dst: Bytes,
+    text: String,
+    x: f32,
+    baseline_y: f32,
+    font_size: f32,
+    dpi_scale: f32,
+    rgba8: u32,
+) -> void {
+    let empty: [0]u64 = []
+    let _ = tape_emit_op(mut dst, OP_SAVE, empty[0..0])
+    let m6: [6]u64 = [
+        encode_literal_word(dpi_scale), encode_literal_word(0.0),
+        encode_literal_word(0.0), encode_literal_word(dpi_scale),
+        encode_literal_word(0.0), encode_literal_word(0.0),
+    ]
+    let _ = tape_emit_op(mut dst, OP_TRANSFORM, m6[0..6])
+    emit_colored_text_to_tape(mut dst, text, x, baseline_y, font_size, "Menlo", rgba8)
+    let _ = tape_emit_op(mut dst, OP_RESTORE, empty[0..0])
+}
+
+@io
+fn emit_scaled_subtape(
+    mut dst: Bytes,
+    sub_bytes: []u8,
+    tx: f32,
+    ty: f32,
+    dpi_scale: f32,
+) -> void {
+    let empty: [0]u64 = []
+    let _ = tape_emit_op(mut dst, OP_SAVE, empty[0..0])
+    let m6: [6]u64 = [
+        encode_literal_word(dpi_scale), encode_literal_word(0.0),
+        encode_literal_word(0.0), encode_literal_word(dpi_scale),
+        encode_literal_word(tx * dpi_scale), encode_literal_word(ty * dpi_scale),
+    ]
+    let _ = tape_emit_op(mut dst, OP_TRANSFORM, m6[0..6])
+    let mut i: i64 = 0
+    while i < sub_bytes.len() {
+        let _ = dst.push_byte(sub_bytes[i as usize])
+        i += 1
+    }
+    let _ = tape_emit_op(mut dst, OP_RESTORE, empty[0..0])
+}
