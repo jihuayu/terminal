@@ -69,17 +69,48 @@ typedef struct kova_win_event_c {
     uint32_t click_count;
 } kova_win_event_c_t;
 
+typedef struct kova_win_chrome_state_c {
+    float logical_w;
+    float logical_h;
+    float titlebar_h;
+    float drawer_w;
+    bool is_dark;
+    bool drawer_open;
+    bool palette_open;
+    int32_t palette_idx;
+    uint32_t mode_tone; /* 0 = ok/idle, 1 = warn/live/tui, 2 = err/secret */
+    const uint8_t* tab_utf8;
+    size_t tab_len;
+    const uint8_t* badge_utf8;
+    size_t badge_len;
+    const uint8_t* palette_query_utf8;
+    size_t palette_query_len;
+    const uint8_t* drawer_body_utf8;
+    size_t drawer_body_len;
+} kova_win_chrome_state_c_t;
+
 bool kova_win_supported(void);
 kova_win_shell_t* kova_win_create(const uint8_t* title_utf8, size_t title_len,
                                   uint32_t width_px, uint32_t height_px);
 void kova_win_destroy(kova_win_shell_t* win);
 void kova_win_set_title(kova_win_shell_t* win, const uint8_t* title_utf8, size_t title_len);
+void kova_win_sync_ui_tree(kova_win_shell_t* win, const kova_win_chrome_state_c_t* state);
 bool kova_win_wait_events(kova_win_shell_t* win, uint32_t timeout_ms);
 bool kova_win_poll_event(kova_win_shell_t* win, kova_win_event_c_t* out_ev);
 bool kova_win_poll_resize(kova_win_shell_t* win, uint32_t* out_w_px, uint32_t* out_h_px, float* out_scale);
 
-/* Presents an RGBA8 framebuffer (rendered by kova-ui render_pal) via zero-copy IOSurface. */
+/* Presents an RGBA8 framebuffer (rendered by kova-ui render_pal) via MacOsNativeHost GpuMount/IOSurface. */
 bool kova_win_present_rgba(kova_win_shell_t* win, const uint8_t* rgba, uint32_t width_px, uint32_t height_px);
+bool kova_win_present_rgba_dirty(kova_win_shell_t* win, const uint8_t* rgba, uint32_t width_px,
+                                 uint32_t height_px, uint32_t dirty_y0_px, uint32_t dirty_y1_px);
+bool kova_win_present_subrect_dirty(kova_win_shell_t* win, const uint8_t* fb_rgba, uint32_t fb_w_px,
+                                    uint32_t fb_h_px, uint32_t src_x_px, uint32_t src_y_px,
+                                    uint32_t rect_w_px, uint32_t rect_h_px,
+                                    uint32_t dirty_y0_px, uint32_t dirty_y1_px);
+void kova_win_rgba_to_bgra_rows(const uint8_t* src_rgba, size_t src_stride, uint8_t* dst_bgra,
+                                size_t dst_stride, uint32_t width_px, uint32_t rows);
+bool kova_win_uses_kova_ui_host(void);
+uint32_t kova_win_host_scene_node_count(const kova_win_shell_t* win);
 void kova_win_set_ime_caret_rect(kova_win_shell_t* win, float x, float y, float w, float h);
 
 /* PNG snapshot helper (ImageIO on macOS, libpng on Linux) for reports/visual tests. */

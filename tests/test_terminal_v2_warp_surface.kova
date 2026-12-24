@@ -6,13 +6,19 @@
 
 package test_terminal_v2_warp_surface
 
+import std.bytes.{Bytes}
 import x.terminal.app.warp_app.{WarpAppConfig, WarpDesktopApp}
+import x.terminal.app.window_pal.{kova_win_rgba_to_bgra_rows}
 import x.terminal.core.command_editor.{CommandEditorState, EditorFallbackReason}
 import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
 import x.terminal.core.session_v2.{TerminalSessionV2}
-import x.terminal.surface.command_input_surface.{CommandInputSurface, dark_input_dock_theme}
+import x.terminal.surface.command_input_surface.{
+    CommandInputSurface, dark_input_dock_theme, pal_replay_tape_band_rgba,
+}
 import x.terminal.surface.mono_grid_driver.{MonoGridDriver}
 import x.terminal.surface.warp_timeline_surface.{WarpTimelineSurface, dark_timeline_theme}
+import x.ui.paint.{Paint, Painter}
+import x.ui.surfaces.types.{SurfaceRect}
 
 fn count_non_uniform_pixels(rgba_ptr: usize, w: u32, h: u32) -> i64 {
     if rgba_ptr == 0 || w == 0 || h == 0 { return 0 }
@@ -155,4 +161,157 @@ fn test_warp_desktop_app_switches_between_blocks_and_alt_screen_tui() -> void {
     let _ = app.pipeline.session.feed(vim_out.as_bytes(), 300) catch { assert(false); return }
     let f3 = app.render_frame(310)
     assert(f3.gate_mode == EditorFallbackReason.None)
+
+    // Typing fast-path: mutating editor only dirties bottom dock band (dirty_y0 > 900) and skips timeline!
+    let hits_before = app.timeline.cache_hits
+    app.editor.insert_text("echo fast")
+    app.dirty_dock = true
+    let f4 = app.render_frame(320)
+    assert(f4.gate_mode == EditorFallbackReason.None)
+    assert(app.last_dirty_y0_px > 900)
+    assert(app.timeline.cache_hits == hits_before)
+
+    // Software-mode Command Palette navigation must not double-composite/darken the translucent scrim!
+    app.palette_open = true
+    app.palette_idx = 0
+    app.mark_all_dirty()
+    let _ = app.render_frame(340)
+    let sample_off = ((100 as usize) * (app.fb_w_px as usize) + 100) * 4
+    let r1 = unsafe { ptr_load[u8](builtin.lossy_to[i64](app.fb_ptr), sample_off as i64) }
+    let g1 = unsafe { ptr_load[u8](builtin.lossy_to[i64](app.fb_ptr), (sample_off + 1) as i64) }
+    let b1 = unsafe { ptr_load[u8](builtin.lossy_to[i64](app.fb_ptr), (sample_off + 2) as i64) }
+    // Render again with only dirty_chrome_tree set (simulating Up/Down keystroke inside palette)
+    app.palette_idx = 1
+    app.dirty_chrome_tree = true
+    let _ = app.render_frame(360)
+    let r2 = unsafe { ptr_load[u8](builtin.lossy_to[i64](app.fb_ptr), sample_off as i64) }
+    let g2 = unsafe { ptr_load[u8](builtin.lossy_to[i64](app.fb_ptr), (sample_off + 1) as i64) }
+    let b2 = unsafe { ptr_load[u8](builtin.lossy_to[i64](app.fb_ptr), (sample_off + 2) as i64) }
+    assert(r1 == r2 && g1 == g2 && b1 == b2)
+}
+
+@test
+fn test_neon_rgba_to_bgra_swizzle_non_aligned_widths() -> void {
+    // Verify ARM64 NEON + tail scalar swizzle across non-16-pixel-aligned width (19 px x 3 rows)
+    // with row-dependent values, distinct padded src_stride != dst_stride, AND in-place safety.
+    let w: u32 = 19
+    let h: u32 = 3
+    let src_stride: usize = (w as usize) * 4 + 12
+    let dst_stride: usize = (w as usize) * 4 + 28
+    let src = unsafe { kova_pty_pal_calloc(1, src_stride * (h as usize)) }
+    let dst = unsafe { kova_pty_pal_calloc(1, dst_stride * (h as usize)) }
+    assert(src != 0 && dst != 0)
+    let mut y: u32 = 0
+    while y < h {
+        let mut x: u32 = 0
+        while x < w {
+            let off = ((y as usize) * src_stride + (x as usize) * 4) as i64
+            unsafe {
+                ptr_store[u8](builtin.lossy_to[i64](src), off + 0, builtin.truncate[u8](10 + x + y * 31))
+                ptr_store[u8](builtin.lossy_to[i64](src), off + 1, builtin.truncate[u8](50 + x + y * 17))
+                ptr_store[u8](builtin.lossy_to[i64](src), off + 2, builtin.truncate[u8](100 + x + y * 23))
+                ptr_store[u8](builtin.lossy_to[i64](src), off + 3, builtin.truncate[u8](250 - y * 5))
+            }
+            x += 1
+        }
+        y += 1
+    }
+    unsafe { kova_win_rgba_to_bgra_rows(src, src_stride, dst, dst_stride, w, h) }
+    let mut cy: u32 = 0
+    while cy < h {
+        let mut cx: u32 = 0
+        while cx < w {
+            let off = ((cy as usize) * dst_stride + (cx as usize) * 4) as i64
+            let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](dst), off + 0) }
+            let g = unsafe { ptr_load[u8](builtin.lossy_to[i64](dst), off + 1) }
+            let r = unsafe { ptr_load[u8](builtin.lossy_to[i64](dst), off + 2) }
+            let a = unsafe { ptr_load[u8](builtin.lossy_to[i64](dst), off + 3) }
+            assert(b == builtin.truncate[u8](100 + cx + cy * 23))
+            assert(g == builtin.truncate[u8](50 + cx + cy * 17))
+            assert(r == builtin.truncate[u8](10 + cx + cy * 31))
+            assert(a == builtin.truncate[u8](250 - cy * 5))
+            cx += 1
+        }
+        cy += 1
+    }
+    // Verify in-place swizzle (dst -> dst swaps B/R back to original R/G/B/A without corruption)
+    unsafe { kova_win_rgba_to_bgra_rows(dst, dst_stride, dst, dst_stride, w, h) }
+    let mut iy: u32 = 0
+    while iy < h {
+        let mut ix: u32 = 0
+        while ix < w {
+            let off = ((iy as usize) * dst_stride + (ix as usize) * 4) as i64
+            let r = unsafe { ptr_load[u8](builtin.lossy_to[i64](dst), off + 0) }
+            let g = unsafe { ptr_load[u8](builtin.lossy_to[i64](dst), off + 1) }
+            let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](dst), off + 2) }
+            let a = unsafe { ptr_load[u8](builtin.lossy_to[i64](dst), off + 3) }
+            assert(r == builtin.truncate[u8](10 + ix + iy * 31))
+            assert(g == builtin.truncate[u8](50 + ix + iy * 17))
+            assert(b == builtin.truncate[u8](100 + ix + iy * 23))
+            assert(a == builtin.truncate[u8](250 - iy * 5))
+            ix += 1
+        }
+        iy += 1
+    }
+    unsafe {
+        kova_pty_pal_free(src)
+        kova_pty_pal_free(dst)
+    }
+}
+
+@test
+fn test_pal_replay_tape_band_rgba_offset_and_clip() -> void {
+    // Draw a solid red rectangle at y=[20, 60), x=[10, 90) into a 100x80 RGBA buffer
+    // via band replay [band_y0=20, band_h=30) with horizontal clip [x=15, w=50).
+    let w: u32 = 100
+    let h: u32 = 80
+    let stride: u32 = w * 4
+    let fb = unsafe { kova_pty_pal_calloc(1, (w as usize) * (h as usize) * 4) }
+    assert(fb != 0)
+
+    let pt_res = Painter.create(w as f32, h as f32)
+    let mut tape = Bytes.new()
+    match pt_res {
+        Ok(pt) => {
+            pt.draw_rect(SurfaceRect { x: 10.0, y: 20.0, w: 80.0, h: 40.0 }, Paint.fill(0xff2233ff))
+            match pt.finish() {
+                Ok(rec) => {
+                    let _ = rec.bake_resolved_tape_into(mut tape, 0.0, 0.0, None)
+                    rec.destroy()
+                },
+                Err(_) => {
+                    pt.destroy()
+                    unsafe { kova_pty_pal_free(fb) }
+                    assert(false)
+                    return
+                },
+            }
+        },
+        Err(_) => {
+            unsafe { kova_pty_pal_free(fb) }
+            assert(false)
+            return
+        },
+    }
+
+    let ok = pal_replay_tape_band_rgba(fb, w, h, stride, 20, 30, 15.0, 50.0, tape.as_slice())
+    assert(ok)
+
+    // Inside band & clip (x=30, y=35) must be painted red (R>=250, G<=40, B<=60, A==255)
+    let in_off = ((35 as usize) * (w as usize) + 30) * 4
+    let in_r = unsafe { ptr_load[u8](builtin.lossy_to[i64](fb), in_off as i64) }
+    let in_a = unsafe { ptr_load[u8](builtin.lossy_to[i64](fb), (in_off + 3) as i64) }
+    assert(in_r >= 245 && in_a == 255)
+
+    // Above band (x=30, y=10) and below band (x=30, y=55) must remain untouched (0)
+    let above_off = ((10 as usize) * (w as usize) + 30) * 4
+    let below_off = ((55 as usize) * (w as usize) + 30) * 4
+    let left_clip_off = ((35 as usize) * (w as usize) + 11) * 4
+    let right_clip_off = ((35 as usize) * (w as usize) + 75) * 4
+    assert(unsafe { ptr_load[u8](builtin.lossy_to[i64](fb), (above_off + 3) as i64) } == 0)
+    assert(unsafe { ptr_load[u8](builtin.lossy_to[i64](fb), (below_off + 3) as i64) } == 0)
+    assert(unsafe { ptr_load[u8](builtin.lossy_to[i64](fb), (left_clip_off + 3) as i64) } == 0)
+    assert(unsafe { ptr_load[u8](builtin.lossy_to[i64](fb), (right_clip_off + 3) as i64) } == 0)
+
+    unsafe { kova_pty_pal_free(fb) }
 }
