@@ -46,5 +46,6 @@ including all eight memory-sanitized v2 suites.
 
 The pipeline test uses an in-memory PTY sink. The POSIX suites exercise real
 PTYs. Run `bash scripts/run_visual_report.sh` after building for SVG previews,
-VT replay files and a Markdown report. The previews show display-list text and
-rectangles and use the viewer's fonts.
+VT replay files, a Markdown summary (`report.md`), and a self-contained
+interactive HTML test report (`report.html`, embedding live CTest results,
+2560×1600@2x benchmarks, static gate checks, and 2x Retina desktop captures).

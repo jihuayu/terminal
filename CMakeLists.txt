@@ -591,6 +591,14 @@ if(BUILD_TESTING)
             --out-dir "${CMAKE_CURRENT_BINARY_DIR}/visual-report-test-out"
     )
 
+    if(Python3_Interpreter_FOUND)
+        add_test(
+            NAME kova_terminal_html_report_selftest
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_html_test_report.py" --self-test
+        )
+    endif()
+
     # The Python E2E suites exercise the POSIX pty/termios/fcntl modules directly.
     if(Python3_Interpreter_FOUND AND NOT WIN32)
         add_test(

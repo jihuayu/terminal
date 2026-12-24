@@ -12,4 +12,21 @@ if [[ ! -x "${BIN}" ]]; then
 fi
 
 "${BIN}" --out-dir "${OUT_DIR}"
-echo "Visual evidence report ready: ${OUT_DIR}/report.md"
+echo "Visual markdown report ready: ${OUT_DIR}/report.md"
+
+if command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT_DIR}/scripts/generate_html_test_report.py" ]]; then
+    if (( $# > 2 )); then
+        python3 "${ROOT_DIR}/scripts/generate_html_test_report.py" \
+            --repo-root "${ROOT_DIR}" \
+            --build-dir "${BUILD_DIR}" \
+            --vt-dir "${OUT_DIR}" \
+            --out "${OUT_DIR}/report.html" \
+            "${@:3}"
+    else
+        python3 "${ROOT_DIR}/scripts/generate_html_test_report.py" \
+            --repo-root "${ROOT_DIR}" \
+            --build-dir "${BUILD_DIR}" \
+            --vt-dir "${OUT_DIR}" \
+            --out "${OUT_DIR}/report.html"
+    fi
+fi
