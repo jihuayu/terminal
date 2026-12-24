@@ -209,13 +209,28 @@ kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
     char prog[PATH_MAX];
     resolve_shell_prog(shell_prog, prog, sizeof(prog));
 
-    /* Resolve all paths, stat() checks, and getenv() BEFORE fork() for async-signal safety. */
+    /* Resolve all paths, stat() checks, and getenv() BEFORE fork() for async-signal safety.
+     * Avoid realpath(buf) so glibc _FORTIFY_SOURCE does not emit __realpath_chk into static PAL archives. */
     char resolved_integ[PATH_MAX];
     resolved_integ[0] = '\0';
     if (integration_dir && integration_dir[0]) {
-        if (!realpath(integration_dir, resolved_integ)) {
+        if (integration_dir[0] == '/') {
             int n = snprintf(resolved_integ, sizeof(resolved_integ), "%s", integration_dir);
             if (n < 0 || (size_t)n >= sizeof(resolved_integ)) resolved_integ[0] = '\0';
+        } else {
+            char p_cwd[PATH_MAX];
+            if (getcwd(p_cwd, sizeof(p_cwd))) {
+                size_t cl = strlen(p_cwd);
+                size_t il = strlen(integration_dir);
+                if (cl + 1 + il + 1 < sizeof(resolved_integ)) {
+                    memcpy(resolved_integ, p_cwd, cl);
+                    resolved_integ[cl] = '/';
+                    memcpy(resolved_integ + cl + 1, integration_dir, il + 1);
+                }
+            } else {
+                int n = snprintf(resolved_integ, sizeof(resolved_integ), "%s", integration_dir);
+                if (n < 0 || (size_t)n >= sizeof(resolved_integ)) resolved_integ[0] = '\0';
+            }
         }
     }
 
@@ -292,7 +307,9 @@ kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
         for (int fd = STDERR_FILENO + 1; fd < (int)max_fd; ++fd) {
             close(fd);
         }
-        if (cwd && cwd[0]) (void)chdir(cwd);
+        if (cwd && cwd[0]) {
+            if (chdir(cwd) != 0) {}
+        }
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
         setenv("KOVA_SHELL_INTEGRATION", "1", 1);

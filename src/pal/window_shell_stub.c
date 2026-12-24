@@ -190,7 +190,7 @@ size_t kova_win_get_git_branch(const uint8_t* cwd_utf8, size_t cwd_len, uint8_t*
                     const char* gpx = "gitdir: ";
                     if (strncmp(gl, gpx, strlen(gpx)) == 0) {
                         const char* gdir = gl + strlen(gpx);
-                        char head[PATH_MAX + 32];
+                        char head[PATH_MAX * 2 + 32];
                         if (gdir[0] == '/') snprintf(head, sizeof(head), "%s/HEAD", gdir);
                         else snprintf(head, sizeof(head), "%s/%s/HEAD", cur, gdir);
                         return read_git_head_stub(head, out_buf, cap);
