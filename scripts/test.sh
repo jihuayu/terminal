@@ -101,6 +101,9 @@ run_suite "kova_terminal_v2_warp_surface" \
 run_suite "kova_warp_sidebar_and_reactive" \
     "${KOVA_BIN}" test --sanitize=mem "${RENDER_LINK_ARGS[@]}" "tests/test_warp_sidebar_and_reactive.kova"
 
+run_suite "kova_daily_driver" \
+    "${KOVA_BIN}" test --sanitize=mem "${RENDER_LINK_ARGS[@]}" "tests/daily/test_daily_driver.kova"
+
 run_suite "kova_terminal_desktop_version" "${BIN_DIR}/kova-terminal-desktop" --version
 run_suite "kova_terminal_desktop_smoke" "${BIN_DIR}/kova-terminal-desktop" --smoke
 run_suite "kova_terminal_perf_bench_smoke" "${BIN_DIR}/kova-terminal-perf-bench" --quick

@@ -14,18 +14,18 @@ import std.time.{Deadline}
 import x.terminal.core.obs_metrics.{TerminalObsMetrics, TerminalObsSnapshot, start_feed_span}
 import x.terminal.core.pty_actor.{PtyActorState}
 import x.terminal.core.raw_mem.{
-    RawBuf, VtCellC, kova_pal_pty_destroy, kova_pal_pty_is_echo_enabled, kova_pal_pty_poll_exit,
+    RawBuf, VtCellC, VtSearchMatchC, kova_pal_pty_destroy, kova_pal_pty_is_echo_enabled, kova_pal_pty_poll_exit,
     kova_pal_pty_read, kova_pal_pty_resize, kova_pal_pty_spawn_shell_integrated, kova_pal_pty_write,
     kova_pty_pal_calloc, kova_pty_pal_free, kova_pty_pal_query_tty_flags,
 }
 import x.terminal.core.vt_engine.{
-    CommandBlockRaw, VtSessionObj, plane_phys_row, vt_session_active_kitty_kbd_flags,
+    ensure_session_palette, HyperlinkSlotRaw, KittyImageRaw, total_scrollback_pushed_abs, CommandBlockRaw, VtSessionObj, plane_phys_row, vt_session_active_kitty_kbd_flags,
     vt_session_active_modify_other_keys, vt_session_create_obj, vt_session_destroy_obj,
     vt_session_feed_fast, vt_session_resize_obj,
 }
 import x.terminal.core.recording_snapshot.{SnapshotRestoreError, kvts_bytes}
 import x.terminal.core.scrollback_arena.{
-    search_create_from_store, search_destroy_obj, search_first_result_row, search_result_count,
+    VtSearchObj, search_create_from_store, search_destroy_obj, search_first_result_row, search_result_count,
     search_tick_obj,
 }
 
@@ -255,6 +255,16 @@ impl TerminalSessionV2 {
         return candidate != 0 && self.pty == candidate
     }
 
+    @io
+    pub fn set_ansi(mut self, palette: [16]u32) -> void {
+        let s = ensure_session_palette(self.state())
+        if s.palette_ptr == 0 { return }
+        unsafe {
+            for i in 0..16 { ptr_store[u32](s.palette_ptr as i64, i, palette[i]) }
+            ptr_store[VtSessionObj](self.engine as i64, 0, s)
+        }
+    }
+
     pub fn set_scrollback_limit(mut self, max_lines: u32) {
         let mut s = self.state()
         s.sb.max_lines = if max_lines == 0 { 1 } else { max_lines }
@@ -269,6 +279,27 @@ impl TerminalSessionV2 {
         self.tx = None
         self.staged = None
         return true
+    }
+
+    /// Snapshot matches in cell coordinates without allocating a String per history row.
+    @io
+    pub fn literal_hits(self, query: String, exact: bool) -> Vec[VtSearchMatchC] {
+        let mut hits = Vec[VtSearchMatchC].new()
+        let s = self.state()
+        let q = search_create_from_store(self.engine, s.sb, s.primary.cells_ptr, s.cols, s.rows, s.primary.ring_top,
+                                         builtin.addr(query.as_bytes().as_ptr()), byte_len(query) as usize)
+        if q == 0 { return hits }
+        let mut search = unsafe { ptr_load[VtSearchObj](q as i64, 0) }
+        search.fold_ascii = !exact
+        search.result_limit = 100000
+        unsafe { ptr_store[VtSearchObj](q as i64, 0, search) }
+        let _ = search_tick_obj(q, s.sb, 0xffffffff)
+        let done = unsafe { ptr_load[VtSearchObj](q as i64, 0) }
+        for i in 0..(done.matches_len as i64) {
+            hits.push(unsafe { ptr_load[VtSearchMatchC](done.matches_ptr as i64, i) })
+        }
+        search_destroy_obj(q)
+        return hits
     }
 
     @io
@@ -546,6 +577,30 @@ impl TerminalSessionV2 {
             rounds += 1
         }
         return Ok(total)
+    }
+
+    pub fn hyperlink(self, col: u32, row: u32) -> String {
+        if let Some(c) = self.cell(col, row) {
+            let s = self.state()
+            let slot = c.reserved as usize
+            if slot > 0 && slot <= s.hyperlinks_len {
+                let item = unsafe { ptr_load[HyperlinkSlotRaw](s.hyperlinks_ptr as i64, (slot - 1) as i64) }
+                return rawbuf_to_string(item.buf)
+            }
+        }
+        return ""
+    }
+
+    pub fn image_count(self) -> usize { return self.state().kitty_images_len }
+
+    /// Borrowed memory, valid until the next VT mutation.
+    pub fn image_at(self, i: usize) -> Option[KittyImageRaw] {
+        let s = self.state()
+        if i >= s.kitty_images_len { return None }
+        let mut im = unsafe { ptr_load[KittyImageRaw](s.kitty_images_ptr as i64, i as i64) }
+        if !im.placed || im.is_alternate != s.use_alternate || im.is_placeholder { return None }
+        if !im.is_alternate { im.anchor_abs_row -= total_scrollback_pushed_abs(s) }
+        return Some(im)
     }
 
     pub fn cell(self, col: u32, row: u32) -> Option[VtCellC] {

@@ -130,3 +130,75 @@ size_t kova_terminal_ssh_hosts(char *out, size_t cap) {
     const char *hosts = getenv("KOVA_SSH_HOSTS");
     return copy_result(out, cap, hosts && *hosts ? hosts : "localhost");
 }
+
+// Only web URLs, the application's own settings, and file manager reveals.
+// Never pass terminal output to a command interpreter or execute a clicked file.
+#ifdef _WIN32
+#include <shellapi.h>
+#include <shlobj.h>
+#else
+#include <sys/wait.h>
+#endif
+
+int kova_terminal_open(const char *target, const char *cwd, int mode) {
+    if (!target || !*target || !cwd || strlen(target) >= PATH_BYTES) return 0;
+    if (mode == 1 && strncmp(target, "https://", 8) && strncmp(target, "http://", 7)) return 0;
+    if (mode == 0 && (target[0] == '-' || strstr(target, "://"))) return 0;
+#ifdef _WIN32
+    wchar_t path[PATH_BYTES], dir[PATH_BYTES], full[PATH_BYTES];
+    if (!to_wide(target, path) || !to_wide(cwd, dir)) return 0;
+    if (mode == 1) return (INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL) > 32;
+    if (mode == 2) {
+        if (wcschr(path, L'"')) return 0;
+        if (swprintf(full, PATH_BYTES, L"\"%ls\"", path) < 0) return 0;
+        return (INT_PTR)ShellExecuteW(NULL, L"open", L"notepad.exe", full, NULL, SW_SHOWNORMAL) > 32;
+    }
+    if (path[0] == L'\\' || (path[0] == L'/' && path[1] == L'/')) return 0;
+    if (path[1] != L':' && path[0] != L'/') {
+        if (swprintf(full, PATH_BYTES, L"%ls\\%ls", dir, path) < 0) return 0;
+    } else wcscpy(full, path);
+    for (wchar_t *c = full; *c; ++c) if (*c == L'/') *c = L'\\';
+    HRESULT initialized = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(full);
+    int ok = pidl && SUCCEEDED(SHOpenFolderAndSelectItems(pidl, 0, NULL, 0));
+    if (pidl) ILFree(pidl);
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return ok;
+#else
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (!pid) {
+        pid_t child = fork();
+        if (child != 0) _exit(child < 0);
+        if (mode == 0 && chdir(cwd)) _exit(1);
+#ifdef __APPLE__
+        if (mode == 0) execl("/usr/bin/open", "open", "-R", target, (char *)0);
+        else if (mode == 2) execl("/usr/bin/open", "open", "-t", target, (char *)0);
+        else execl("/usr/bin/open", "open", target, (char *)0);
+#else
+        char folder[PATH_BYTES];
+        if (mode == 0) {
+            strcpy(folder, target);
+            char *slash = strrchr(folder, '/');
+            if (slash) slash[slash == folder] = 0;
+            target = slash ? folder : ".";
+        }
+        execlp("xdg-open", "xdg-open", target, (char *)0);
+#endif
+        _exit(1);
+    }
+    int status;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status);
+#endif
+}
+
+#ifndef _WIN32
+// POSIX UI archives replay RGBA quads through MonoGrid, without a WIC registry.
+#include <stdint.h>
+__attribute__((weak)) uint64_t kova_pal_image_register_bytes(const unsigned char *p, size_t len,
+                                                             unsigned *w, unsigned *h) {
+    (void)p; (void)len; (void)w; (void)h;
+    return 0;
+}
+__attribute__((weak)) void kova_pal_image_release(uint64_t id) { (void)id; }
+#endif

@@ -418,6 +418,7 @@ def build_all_pal(kova_ui_dir: Path, kova_bin: str, obs: str) -> None:
             ROOT / "src" / "pal" / "ssh_askpass_pal.c",
             ROOT / "src" / "pal" / "mux_ipc_pal.c",
             ROOT / "src" / "pal" / "terminal_env_pal.c",
+            ROOT / "src" / "pal" / "inline_jpeg.c",
             ui_pal / "sys_pal.c",
         ],
         [root_inc, ui_inc],

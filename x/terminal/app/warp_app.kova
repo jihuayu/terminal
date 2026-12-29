@@ -8,29 +8,33 @@
 
 package x.terminal.app.warp_app
 
+import x.terminal.app.links.{Link, link_at}
+import x.terminal.app.settings.{Settings, ansi, scheme, config_base}
+import x.terminal.app.find_bar.{FindBar}
+import x.terminal.app.panes.{Panes, Area}
 import std.collections.{Vec, HashMap}
 import x.terminal.app.reactive_chrome_state.{ReactiveChromeState, Damage}
 import x.terminal.app.session_pool.{LiveSession, SessionPool, grid_size}
 import x.terminal.app.sidebar_view.{
-    Sidebar, Layout, Hit, paint_band, workflow, preset_key, directory_command, TOGGLE, TAB, TAB_CLOSE, SPLIT, ADD, PALETTE, THEME, TELEMETRY,
+    Sidebar, Layout, Hit, paint_band, workflow, preset_key, directory_command, TOGGLE, TAB, TAB_CLOSE, SPLIT, DOWN, ADD, PALETTE, THEME, TELEMETRY,
     COLLAPSE, NEW_SESSION, SECTION, SESSION, CLOSE, SHELL, WORKFLOW, WORKSPACE, fit_label,
 }
 import std.bytes.{Bytes}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.os.{host_os}
-import std.text.{byte_at, byte_len}
+import std.text.{to_lower, starts_with, byte_slice, byte_at, byte_len}
 import x.infra.render.tape.{
     OP_RESTORE, OP_SAVE, OP_TRANSFORM, encode_literal_word, tape_emit_op,
 }
 import x.pal.sys.{sb_byte, sb_finish, sb_new}
-import x.terminal.app.terminal_env.{win_find_shell_integration_dir, win_get_cwd, win_get_git_branch}
+import x.terminal.app.terminal_env.{open_target, win_find_shell_integration_dir, win_get_cwd, win_get_git_branch}
 import x.ui.kit.input_bindings.{
     InputBindingRegistry, CAP_NAV_BACK, CAP_NAV_FORWARD, CAP_TAB_PREV, CAP_TAB_NEXT,
     CAP_PANE_TOGGLE_SIDEBAR, CAP_VIEW_COMMAND_PALETTE,
 }
 import x.ui.window_shell.{
-    WIN_CURSOR_DEFAULT, WIN_CURSOR_POINTER, WIN_CURSOR_TEXT, kova_win_set_cursor,
-    WIN_EV_CLOSE, WIN_EV_IME_PREEDIT, WIN_EV_KEYDOWN, WIN_EV_MOUSE_DOWN, WIN_EV_MOUSE_MOVE, WIN_EV_MOUSE_LEAVE,
+    WIN_CURSOR_RESIZE_EW, WIN_CURSOR_RESIZE_NS, WIN_CURSOR_DEFAULT, WIN_CURSOR_POINTER, WIN_CURSOR_TEXT, kova_win_set_cursor,
+    WIN_EV_CLOSE, WIN_EV_IME_PREEDIT, WIN_EV_KEYDOWN, WIN_EV_MOUSE_DOWN, WIN_EV_MOUSE_MOVE, WIN_EV_MOUSE_LEAVE, WIN_EV_MOUSE_UP,
     WIN_EV_RESIZE, WIN_EV_TEXT, WIN_EV_WHEEL, WIN_MOD_ALT, WIN_MOD_CTRL, WIN_MOD_SHIFT,
     WIN_MOD_SUPER, WIN_VKEY_BACKSPACE, WIN_VKEY_DELETE, WIN_VKEY_DOWN, WIN_VKEY_END,
     WIN_VKEY_ENTER, WIN_VKEY_ESC, WIN_VKEY_HOME, WIN_VKEY_LEFT, WIN_VKEY_RIGHT, WIN_VKEY_TAB,
@@ -55,6 +59,7 @@ import x.terminal.surface.command_input_surface.{
     CommandInputSurface, dark_input_dock_theme, emit_colored_text_to_tape, light_input_dock_theme,
     pal_replay_tape_band_rgba,
 }
+import x.terminal.surface.inline_images.{InlineImages}
 import x.terminal.surface.mono_grid_driver.{MonoGridDriver, MonoGridRenderStats}
 import x.terminal.surface.warp_timeline_surface.{
     BLOCK_HIT_CARD, TimelineFrameStats, dark_timeline_theme,
@@ -63,7 +68,7 @@ import x.terminal.surface.warp_timeline_surface.{
 import x.ui.kit.workspace_ux_v2.{ShortcutPlatformStyle}
 import x.ui.shadcn.theme.{ShadcnTheme}
 import x.ui.shadcn.components.{
-    bounds, paint_card, paint_label, label_width, paint_separator_v, paint_separator_h,
+    bounds, paint_input, paint_card, paint_label, label_width, paint_separator_v, paint_separator_h,
     paint_badge, paint_button, paint_kbd, paint_command_palette_shell, UiState, ButtonVariant, BadgeVariant,
 }
 import x.ui.kit.vector_icons.{paint_icon, IconId}
@@ -160,6 +165,11 @@ fn translate_win_key_to_input_encoder(key: u32) -> u32 {
 /// Real Unified Warp Desktop Application owning live `TerminalPipeline` + `kova-ui` surfaces.
 @unique
 pub struct WarpDesktopApp {
+    pub images: InlineImages,
+    pub link: Link = Link {},
+    pub settings: Settings,
+    pub find: FindBar,
+    pub preedit: String = "",
     pub bindings: InputBindingRegistry,
     pub pool: SessionPool,
     pub chrome: ReactiveChromeState,
@@ -206,6 +216,8 @@ impl Drop for WarpDesktopApp {
         if self.fb_ptr != 0 {
             unsafe { kova_pty_pal_free(self.fb_ptr) }
         }
+        let mut images = move self.images
+        images.prune(0)
         let mut drv = move self.mono_driver
         drv.destroy()
         self.input_surface.destroy()
@@ -229,18 +241,24 @@ impl WarpDesktopApp {
         } else {
             win_find_shell_integration_dir()
         }
-        let chrome = ReactiveChromeState.create(log_w)?
-        let mut driver = MonoGridDriver.create(13.0, sc)
+        let mut settings = Settings.load()
+        if host_os() != "windows" && settings.source == "" { settings.font = "Menlo" }
+        let shell = if cfg.shell == "" { settings.shell } else { cfg.shell }
+        let mut chrome = ReactiveChromeState.create(log_w)?
+        chrome.view.is_dark = settings.theme != "zinc-light"
+        let mut driver = MonoGridDriver.configured(settings.size as f32, sc, settings.font, settings.ligatures)
         let width = log_w - (if chrome.view.sidebar_open { chrome.view.sidebar_width } else { 0.0 })
         let mut pool = SessionPool {
+            panes: Panes.create(),
             items: Vec[LiveSession].with_capacity(16), indices: HashMap[u64, i64].new(),
-            default_shell: cfg.shell,
+            default_shell: shell, theme: settings.theme, history: builtin.truncate[u32](settings.lines),
             integration_dir: integ_dir, raw: cfg.raw_vt_mode,
         }
-        let _ = pool.spawn(cfg.shell, cwd, "", driver, width, log_h, sc) catch err {
+        let _ = pool.spawn(shell, cwd, "", driver, width, log_h, sc) catch err {
             driver.destroy()
             return Err(err)
         }
+        pool.panes.add(1)
         let fb_bytes = (w_px as usize) * (h_px as usize) * 4
         let fb_ptr = unsafe { kova_pty_pal_calloc(1, fb_bytes) }
         if fb_ptr == 0 {
@@ -252,6 +270,9 @@ impl WarpDesktopApp {
         let branch = win_get_git_branch(cwd)
 
         return Ok(WarpDesktopApp {
+            images: InlineImages.create(),
+            settings: settings,
+            find: FindBar.create(),
             bindings: InputBindingRegistry.with_desktop_defaults(),
             pool: move pool, chrome: move chrome, sidebar: Sidebar.create(cwd),
             input_surface: input_surface,
@@ -332,7 +353,7 @@ impl WarpDesktopApp {
         if sc != self.dpi_scale {
             self.dpi_scale = sc
             self.mono_driver.destroy()
-            self.mono_driver = MonoGridDriver.create(13.0, sc)
+            self.mono_driver = MonoGridDriver.configured(self.settings.size as f32, sc, self.settings.font, self.settings.ligatures)
         } else {
             self.mono_driver.invalidate_live_cache()
         }
@@ -347,7 +368,7 @@ impl WarpDesktopApp {
         let side = if self.chrome.view.sidebar_open && width >= 520.0 { self.chrome.view.sidebar_width } else { 0.0 }
         let mut l = Layout {
             width: width, height: self.logical_height(), side: side,
-            active: self.pool.active as i64, sessions: self.pool.items.len(),
+            active: self.pool.panes.active, sessions: self.pool.panes.tabs.len(),
             shells: 4 + self.sidebar.hosts.len(), spaces: self.sidebar.spaces.len(),
             workflows: 5 + self.pool.items.as_slice()[self.pool.active].pins.len(),
             folded: self.sidebar.folded, scroll: self.sidebar.scroll,
@@ -364,15 +385,20 @@ impl WarpDesktopApp {
     @io
     fn resize_sessions(mut self) -> void {
         let l = self.layout()
-        let cols = grid_size(l.width - l.side - self.drawer_width() - 48.0, self.mono_driver.logical_cell_w(), 24, 240)
-        let rows = grid_size(l.height - 136.0, self.mono_driver.logical_cell_h(), 8, 120)
-        let mut slots = self.pool.items.as_mut_slice()
-        let mut i: usize = 0
-        while i < (slots.len() as usize) {
-            if slots[i].pipeline.session.cols() != (cols as u32) || slots[i].pipeline.session.rows() != (rows as u32) {
-                let _ = slots[i].pipeline.session.resize(cols, rows)
+        let rect = Area { x: l.side, y: TITLEBAR_H, w: l.width - l.side - self.drawer_width(), h: l.height - TITLEBAR_H }
+        self.pool.panes.layout(rect)
+        for i in 0..self.pool.panes.nodes.len() {
+            let node = self.pool.panes.nodes.index_get(i)
+            if node.id == 0 { continue }
+            let a = node.area
+            let split = a.w < rect.w || a.h < rect.h
+            let cols = grid_size(a.w - (if split { 16.0 } else { 48.0 }), self.mono_driver.logical_cell_w(), 2, 240)
+            let rows = grid_size(a.h - (if split { 42.0 } else { 96.0 }), self.mono_driver.logical_cell_h(), 2, 120)
+            let idx = self.pool.index_of(node.id) as usize
+            let mut slots = self.pool.items.as_mut_slice()
+            if slots[idx].pipeline.session.cols() != (cols as u32) || slots[idx].pipeline.session.rows() != (rows as u32) {
+                let _ = slots[idx].pipeline.session.resize(cols, rows)
             }
-            i += 1
         }
     }
 
@@ -387,6 +413,7 @@ impl WarpDesktopApp {
             self.sidebar.notice = err
             return 0
         }
+        self.pool.panes.add(id)
         self.sidebar.notice = ""
         self.sidebar.remember(cwd)
         let _ = self.switch_session(id)
@@ -394,9 +421,33 @@ impl WarpDesktopApp {
     }
 
     @io
+    pub fn split_pane(mut self, vertical: bool) -> bool {
+        let l = self.layout()
+        let cwd = self.effective_cwd()
+        let id = self.pool.spawn(self.pool.default_shell, cwd, "", self.mono_driver, l.width, l.height, self.dpi_scale) catch err {
+            self.sidebar.notice = err
+            return false
+        }
+        self.pool.panes.split(id, vertical)
+        self.chrome.view.list_revision += 1
+        self.resize_sessions()
+        return self.switch_session(id)
+    }
+
+    fn direct_input(self) -> bool {
+        return self.divided() || self.raw_vt_forced || self.pool.visible()[0].pipeline.session.image_count() > 0
+    }
+
+    fn divided(self) -> bool { return self.pool.panes.root().left >= 0 }
+
+    @io
     pub fn switch_session(mut self, id: u64) -> bool {
         let idx = self.pool.index_of(id)
         if idx < 0 || !self.chrome.select(id) { return false }
+        self.link = Link {}
+        self.find.opened = false
+        self.preedit = ""
+        self.pool.panes.focus(id)
         self.pool.active = idx as usize
         self.pool.current()[0].unread_output = false
         self.pool.current()[0].timeline.invalidate_sync()
@@ -413,11 +464,8 @@ impl WarpDesktopApp {
             self.quit = true
             return true
         }
-        if self.chrome.view.active_session_id == id {
-            let next = if idx + 1 < self.pool.items.len() { idx + 1 } else { idx - 1 }
-            let neighbor = self.pool.items.as_slice()[next as usize].id
-            let _ = self.switch_session(neighbor)
-        }
+        let neighbor = self.pool.panes.close(id)
+        if self.chrome.view.active_session_id == id { let _ = self.switch_session(neighbor) }
         let _ = self.chrome.sessions.retire_key(self.chrome.write, id)
         if let Some(move slot) = self.pool.items.remove(idx) { let _ = move slot }
         let _ = self.pool.indices.remove(id)
@@ -428,6 +476,8 @@ impl WarpDesktopApp {
             i += 1
         }
         if self.pool.active > (idx as usize) { self.pool.active -= 1 }
+        self.resize_sessions()
+        self.mark_all_dirty()
         self.chrome.view.list_revision += 1
         return true
     }
@@ -436,7 +486,13 @@ impl WarpDesktopApp {
     pub fn pump_pty(mut self, now_ms: u64) -> i64 {
         let (total, changed, redraw) = self.pool.pump_pty(now_ms)
         if changed { self.chrome.view.list_revision += 1 }
-        if redraw { self.dirty_timeline = true }
+        if total > 0 && self.link.target != "" {
+            self.link = Link {}
+            self.mono_driver.invalidate_live_cache()
+            self.dirty_timeline = true
+            self.dirty_dock = true
+        }
+        if redraw || (total > 0 && self.divided()) { self.dirty_timeline = true }
         return total
     }
 
@@ -471,25 +527,29 @@ impl WarpDesktopApp {
     @io
     fn run_item(mut self, hit: Hit, separate: bool) -> bool {
         let i = hit.index
-        if hit.kind == SPLIT {
-            self.manual_sidebar = true
-            let show = !self.chrome.view.sidebar_open && !self.chrome.view.drawer_open
-            self.chrome.view.sidebar_open = show
-            self.chrome.view.drawer_open = show
+        if hit.kind == SPLIT || hit.kind == DOWN {
+            return self.split_pane(hit.kind == SPLIT)
         } else if hit.kind == TOGGLE || hit.kind == COLLAPSE {
             self.manual_sidebar = true
             self.chrome.view.sidebar_open = !self.chrome.view.sidebar_open
         } else if hit.kind == NEW_SESSION || hit.kind == ADD {
             let _ = self.new_session("", "", "")
         } else if hit.kind == TAB || hit.kind == SESSION || hit.kind == CLOSE || hit.kind == TAB_CLOSE {
-            let id = self.pool.items.as_slice()[i as usize].id
-            if hit.kind == CLOSE || hit.kind == TAB_CLOSE { return self.close_session(id) }
+            let id = self.pool.panes.tabs.index_get(i).focus
+            if hit.kind == CLOSE || hit.kind == TAB_CLOSE {
+                let root = self.pool.panes.tabs.index_get(i).root
+                while self.pool.panes.nodes.index_get(root).left >= 0 {
+                    let _ = self.close_session(self.pool.panes.tabs.index_get(i).focus)
+                }
+                return self.close_session(self.pool.panes.tabs.index_get(i).focus)
+            }
             return self.switch_session(id)
         } else if hit.kind == THEME {
             self.chrome.view.is_dark = !self.chrome.view.is_dark
         } else if hit.kind == TELEMETRY {
             self.chrome.view.drawer_open = !self.chrome.view.drawer_open
         } else if hit.kind == PALETTE {
+            self.find.opened = false
             let _ = self.chrome.hover(0, -1)
             self.chrome.view.palette_open = !self.chrome.view.palette_open
             self.palette_query = ""
@@ -518,7 +578,7 @@ impl WarpDesktopApp {
             if hit.kind == WORKFLOW {
                 let cmd = workflow(self.pool, i)
                 let _ = self.chrome.presets.select(self.chrome.write, Some(preset_key(WORKFLOW, i)))
-                if !self.raw_vt_forced && gate == EditorFallbackReason.None {
+                if !self.direct_input() && gate == EditorFallbackReason.None {
                     self.pool.current()[0].editor.set_text(cmd)
                     self.dirty_dock = true
                 } else {
@@ -548,11 +608,23 @@ impl WarpDesktopApp {
         return true
     }
 
+    fn select_palette_query(mut self) -> void {
+        let q = to_lower(self.palette_query)
+        self.palette_idx = 0
+        if q != "" {
+            let labels = ["toggle theme", "toggle telemetry", "toggle raw vt", "fold or expand block",
+                          "pin or unpin block", "theme switcher", "settings"]
+            for i in 0..7 {
+                if starts_with(labels[i], q) { self.palette_idx = i; return }
+            }
+        }
+    }
+
     fn palette_row(self, x: f32, y: f32) -> i64 {
         let width = self.logical_width()
         let left = (width - palette_width(width)) * 0.5 + 10.0
         let dy = y - (TITLEBAR_H + 42.0 + 54.0)
-        if x < left || x >= width - left || dy < 0.0 || dy >= 180.0 { return -1 }
+        if x < left || x >= width - left || dy < 0.0 || dy >= 252.0 { return -1 }
         let row = builtin.lossy_to[i64](dy / 36.0)
         return if dy - (row as f32) * 36.0 < 32.0 { row } else { -1 }
     }
@@ -569,6 +641,7 @@ impl WarpDesktopApp {
     }
 
     pub fn cursor_at(self, x: f32, y: f32) -> u32 {
+        if self.link.target != "" { return WIN_CURSOR_POINTER }
         let l = self.layout()
         if x < 0.0 || y < 0.0 || x >= l.width || y >= l.height { return WIN_CURSOR_DEFAULT }
         if self.chrome.view.palette_open {
@@ -578,22 +651,57 @@ impl WarpDesktopApp {
             return if l.hit(x, y).kind != 0 { WIN_CURSOR_POINTER } else { WIN_CURSOR_DEFAULT }
         }
         if self.drawer_action(x, y) >= 0 { return WIN_CURSOR_POINTER }
+        if self.find.opened && y >= 50.0 && y < 96.0 && x >= l.width - 164.0 { return WIN_CURSOR_POINTER }
+        if self.divided() {
+            let i = self.pool.panes.hit(x, y)
+            if i >= 0 {
+                let node = self.pool.panes.nodes.index_get(i)
+                if node.id == 0 { return if node.vertical { WIN_CURSOR_RESIZE_EW } else { WIN_CURSOR_RESIZE_NS } }
+            }
+        }
         return if x < l.width - self.drawer_width() { WIN_CURSOR_TEXT } else { WIN_CURSOR_DEFAULT }
     }
 
     @io
     fn cycle_session(mut self, forward: bool) -> bool {
-        let n = self.pool.items.len() as usize
-        let mut i = self.pool.active
-        while n > 1 {
-            i = if forward { (i + 1) % n } else { (i + n - 1) % n }
-            if i == self.pool.active { break }
-            if self.pool.items.as_slice()[i].running {
-                let id = self.pool.items.as_slice()[i].id
-                return self.switch_session(id)
+        let n = self.pool.panes.tabs.len()
+        let i = self.pool.panes.active
+        let next = (i + (if forward { 1 } else { n - 1 })) % n
+        return n > 1 && self.switch_session(self.pool.panes.tabs.index_get(next).focus)
+    }
+
+    @io
+    fn target_at(self, x: f32, y: f32) -> Link {
+        if self.chrome.view.palette_open { return Link {} }
+        let i = self.pool.panes.hit(x, y)
+        if i < 0 { return Link {} }
+        let n = self.pool.panes.nodes.index_get(i)
+        if n.id == 0 { return Link {} }
+        if !self.last_rendered_mode_raw {
+            let dx = x - n.area.x - 28.0
+            if dx < 0.0 || y >= self.logical_height() - self.last_rendered_dock_h { return Link {} }
+            let col = builtin.lossy_to[i64](dx / self.mono_driver.logical_cell_w())
+            let view = self.pool.visible()
+            if let Some(pos) = view[0].timeline.output_row(view[0].pipeline.session, y - TITLEBAR_H, self.mono_driver.logical_cell_h()) {
+                let (row, top) = pos
+                let mut link = link_at(view[0].pipeline.session, row, col)
+                link.pane = n.id
+                link.timeline_y = TITLEBAR_H + top
+                return link
             }
+            return Link {}
         }
-        return false
+        let dx = x - n.area.x - 8.0
+        let dy = y - n.area.y - 8.0 - (if self.divided() { 26.0 } else { 0.0 })
+        if dx < 0.0 || dy < 0.0 { return Link {} }
+        let col = builtin.lossy_to[i64](dx / self.mono_driver.logical_cell_w())
+        let row = builtin.lossy_to[i32](dy / self.mono_driver.logical_cell_h())
+        let offset = if self.find.opened && n.id == self.chrome.view.active_session_id { self.find.offset } else { 0 }
+        let slots = self.pool.at(self.pool.index_of(n.id) as usize)
+        let mut link = link_at(slots[0].pipeline.session, row + offset, col)
+        link.pane = n.id
+        link.row = row
+        return link
     }
 
     /// Handles one native window/keyboard/IME/pointer/wheel event.
@@ -601,6 +709,29 @@ impl WarpDesktopApp {
     pub fn handle_event(mut self, ev: WinEventC, now_ms: u64) -> bool {
         if ev.kind == WIN_EV_RESIZE {
             return self.resize_framebuffer(ev.width_px, ev.height_px, ev.scale)
+        }
+        if self.find.opened && ev.kind == WIN_EV_KEYDOWN { return self.handle_keydown(ev.key_code, ev.mods, now_ms) }
+        if ev.kind == WIN_EV_MOUSE_UP { self.pool.panes.drag = -1 }
+        if ev.kind == WIN_EV_MOUSE_MOVE && self.pool.panes.drag >= 0 {
+            self.pool.panes.resize(ev.mouse_x, ev.mouse_y)
+            self.resize_sessions()
+            self.mark_all_dirty()
+            return true
+        }
+        if ev.kind == WIN_EV_MOUSE_MOVE || ev.kind == WIN_EV_MOUSE_DOWN || ev.kind == WIN_EV_MOUSE_LEAVE {
+            let ctrl = (ev.mods & (WIN_MOD_CTRL | WIN_MOD_SUPER)) != 0
+            let link = if ctrl && ev.kind != WIN_EV_MOUSE_LEAVE { self.target_at(ev.mouse_x, ev.mouse_y) } else { Link {} }
+            if ev.kind == WIN_EV_MOUSE_DOWN && link.target != "" {
+                let cwd = self.pool.at(self.pool.index_of(link.pane) as usize)[0].cwd
+                return open_target(link.target, cwd, if link.web { 1 } else { 0 })
+            }
+            if self.link.target != link.target || (link.target != "" && (self.link.timeline_y != link.timeline_y || self.link.row != link.row || self.link.start != link.start || self.link.pane != link.pane)) {
+                self.dirty_dock = true
+                self.link = link
+                self.mono_driver.invalidate_live_cache()
+                self.dirty_timeline = true
+                return true
+            }
         }
         if ev.kind == WIN_EV_MOUSE_LEAVE { return self.chrome.hover(0, -1) }
         if ev.kind == WIN_EV_MOUSE_MOVE {
@@ -612,7 +743,7 @@ impl WarpDesktopApp {
         }
         if ev.kind == WIN_EV_KEYDOWN || ev.kind == WIN_EV_MOUSE_DOWN || ev.kind == WIN_EV_WHEEL {
             if let Some(cap) = self.bindings.resolve_event(ev, "") {
-                // Only mouse navigation aliases tabs. Keep Alt+arrows for the PTY.
+                // Mouse navigation aliases tabs. Split panes handle Alt+arrows below.
                 let mouse = ev.kind == WIN_EV_MOUSE_DOWN
                 if cap == CAP_TAB_PREV || (mouse && cap == CAP_NAV_BACK) { return self.cycle_session(false) }
                 if cap == CAP_TAB_NEXT || (mouse && cap == CAP_NAV_FORWARD) { return self.cycle_session(true) }
@@ -631,7 +762,7 @@ impl WarpDesktopApp {
                 return true
             }
             let gate = self.evaluate_current_gate()
-            if !self.raw_vt_forced && !gate_is_full_raw_pty(gate) {
+            if !self.divided() && !self.raw_vt_forced && !gate_is_full_raw_pty(gate) {
                 let _ = self.pool.current()[0].timeline.scroll_by_wheel(-(ev.delta_y as f32) * 18.0)
                 self.dirty_timeline = true
                 return true
@@ -643,8 +774,9 @@ impl WarpDesktopApp {
         }
         if ev.kind == WIN_EV_IME_PREEDIT {
             let pre = extract_ev_utf8(ev)
+            if self.find.opened { return true }
             let gate = self.evaluate_current_gate()
-            if !self.raw_vt_forced && gate == EditorFallbackReason.None {
+            if !self.direct_input() && gate == EditorFallbackReason.None {
                 if byte_len(pre) > 0 {
                     self.pool.current()[0].editor.set_ime_preedit(pre, ev.preedit_cursor)
                 } else {
@@ -653,19 +785,27 @@ impl WarpDesktopApp {
                 self.dirty_dock = true
                 return true
             }
-            return false
+            self.preedit = pre
+            self.dirty_timeline = true
+            self.mono_driver.invalidate_live_cache()
+            return true
         }
         if ev.kind == WIN_EV_TEXT {
+            self.preedit = ""
             let txt = extract_ev_utf8(ev)
             if byte_len(txt) == 0 { return false }
+            if self.find.opened {
+                self.find.query = self.find.query + txt
+                return self.search_action(5)
+            }
             if self.chrome.view.palette_open {
                 self.palette_query = self.palette_query + txt
-                self.palette_idx = 0
+                self.select_palette_query()
                 self.dirty_chrome_tree = true
                 return true
             }
             let gate = self.evaluate_current_gate()
-            if !self.raw_vt_forced && gate == EditorFallbackReason.None {
+            if !self.direct_input() && gate == EditorFallbackReason.None {
                 self.pool.current()[0].editor.insert_text(txt)
                 self.dirty_dock = true
                 return true
@@ -679,6 +819,23 @@ impl WarpDesktopApp {
     }
 
     @io
+    pub fn search_action(mut self, action: i64) -> bool {
+        self.dirty_timeline = true
+        self.mono_driver.invalidate_live_cache()
+        if action == 4 { self.find.opened = false; return true }
+        self.find.opened = true
+        self.chrome.view.palette_open = false
+        if action == 0 { self.find.exact = !self.find.exact }
+        if action == 1 { self.find.regex = !self.find.regex }
+        if action == 2 || action == 3 {
+            let rows = self.pool.visible()[0].pipeline.session.rows()
+            let history = self.pool.visible()[0].pipeline.session.scrollback_len()
+            self.find.navigate(if action == 2 { -1 } else { 1 }, rows, history)
+        } else { let view = self.pool.visible(); self.find.scan(view[0].pipeline.session) }
+        return true
+    }
+
+    @io
     fn handle_pointer_down(mut self, x: f32, y: f32, separate: bool) -> bool {
         let log_w = self.logical_width()
         let log_h = self.logical_height()
@@ -688,6 +845,11 @@ impl WarpDesktopApp {
             self.chrome.view.palette_open = false
             self.mono_driver.invalidate_live_cache()
             self.mark_all_dirty()
+            return true
+        }
+        if self.find.opened && y >= 50.0 && y < 96.0 && x >= log_w - 456.0 {
+            let d = x - (log_w - 164.0)
+            if d >= 0.0 && d < 140.0 { return self.search_action(builtin.lossy_to[i64](d / 28.0)) }
             return true
         }
         let layout = self.layout()
@@ -703,8 +865,15 @@ impl WarpDesktopApp {
             }
             return false
         }
+        if self.divided() {
+            let i = self.pool.panes.hit(x, y)
+            if i < 0 { return false }
+            let id = self.pool.panes.nodes.index_get(i).id
+            if id == 0 { self.pool.panes.drag = i; return true }
+            return self.switch_session(id)
+        }
         let gate = self.evaluate_current_gate()
-        if !self.raw_vt_forced && !gate_is_full_raw_pty(gate) {
+        if !self.divided() && !self.raw_vt_forced && !gate_is_full_raw_pty(gate) {
             let dock_h = if gate == EditorFallbackReason.None { self.input_surface.last_dock_h } else { 34.0 }
             if y >= log_h - dock_h {
                 return false
@@ -727,6 +896,34 @@ impl WarpDesktopApp {
         let shift_down = (mods & WIN_MOD_SHIFT) != 0
         let k_low: u32 = if key >= 65 && key <= 90 { key + 32 } else { key }
 
+        if self.find.opened {
+            if key == WIN_VKEY_ESC { return self.search_action(4) }
+            if key == WIN_VKEY_ENTER { return self.search_action(if shift_down { 2 } else { 3 }) }
+            if key == WIN_VKEY_BACKSPACE && self.find.query != "" {
+                let mut cut = byte_len(self.find.query) - 1
+                while cut > 0 && (byte_at(self.find.query, cut) & 0xc0) == 0x80 { cut -= 1 }
+                self.find.query = byte_slice(self.find.query, 0, cut)
+                return self.search_action(5)
+            }
+            if (ctrl_down || super_down) && k_low == 118 {
+                self.find.query = self.find.query + sanitize_paste_payload(win_clipboard_paste())
+                return self.search_action(5)
+            }
+            return true
+        }
+        if (super_down || ctrl_down || alt_down) && k_low >= 97 && k_low <= 122 {
+            let chord = (if ctrl_down || super_down { "ctrl+" } else { "" }) +
+                        (if alt_down { "alt+" } else { "" }) + (if shift_down { "shift+" } else { "" }) +
+                        byte_slice("abcdefghijklmnopqrstuvwxyz", (k_low as i64) - 97, (k_low as i64) - 96)
+            if chord == self.settings.find { return self.search_action(5) }
+            if chord == self.settings.right || chord == self.settings.down { return self.split_pane(chord == self.settings.right) }
+            if chord == self.settings.close { return self.close_session(self.chrome.view.active_session_id) }
+        }
+        if alt_down && self.divided() {
+            let dx: f32 = if key == WIN_VKEY_LEFT { -1.0 } else if key == WIN_VKEY_RIGHT { 1.0 } else { 0.0 }
+            let dy: f32 = if key == WIN_VKEY_UP { -1.0 } else if key == WIN_VKEY_DOWN { 1.0 } else { 0.0 }
+            if dx != 0.0 || dy != 0.0 { return self.switch_session(self.pool.panes.neighbor(dx, dy)) }
+        }
         if super_down || ctrl_down {
             if k_low == 98 {
                 if shift_down { self.toggle_pin(); return true }
@@ -768,7 +965,7 @@ impl WarpDesktopApp {
                         return true
                     }
                     let gate = self.evaluate_current_gate()
-                    if !self.raw_vt_forced && gate == EditorFallbackReason.None {
+                    if !self.direct_input() && gate == EditorFallbackReason.None {
                         self.pool.current()[0].editor.insert_text(sanitize_paste_payload(pasted))
                         self.dirty_dock = true
                         return true
@@ -781,7 +978,7 @@ impl WarpDesktopApp {
             }
             if k_low == 99 { // Cmd+C Copy selected editor text or selected block command
                 let gate = self.evaluate_current_gate()
-                if !self.raw_vt_forced && gate == EditorFallbackReason.None && self.pool.current()[0].editor.has_selection() {
+                if !self.direct_input() && gate == EditorFallbackReason.None && self.pool.current()[0].editor.has_selection() {
                     win_clipboard_copy(self.pool.current()[0].editor.selected_text())
                     return true
                 }
@@ -801,7 +998,7 @@ impl WarpDesktopApp {
             }
             if k_low == 97 { // Cmd+A Select all in editor
                 let gate = self.evaluate_current_gate()
-                if !self.raw_vt_forced && gate == EditorFallbackReason.None {
+                if !self.direct_input() && gate == EditorFallbackReason.None {
                     self.pool.current()[0].editor.select_all()
                     self.dirty_dock = true
                     return true
@@ -809,7 +1006,7 @@ impl WarpDesktopApp {
             }
             if k_low == 122 { // Cmd+Z / Cmd+Shift+Z Undo/Redo
                 let gate = self.evaluate_current_gate()
-                if !self.raw_vt_forced && gate == EditorFallbackReason.None {
+                if !self.direct_input() && gate == EditorFallbackReason.None {
                     if shift_down { let _ = self.pool.current()[0].editor.redo() } else { let _ = self.pool.current()[0].editor.undo() }
                     self.dirty_dock = true
                     return true
@@ -827,12 +1024,12 @@ impl WarpDesktopApp {
                 return true
             }
             if key == WIN_VKEY_UP {
-                self.palette_idx = if self.palette_idx > 0 { self.palette_idx - 1 } else { 4 }
+                self.palette_idx = if self.palette_idx > 0 { self.palette_idx - 1 } else { 6 }
                 self.dirty_chrome_tree = true
                 return true
             }
             if key == WIN_VKEY_DOWN {
-                self.palette_idx = (self.palette_idx + 1) % 5
+                self.palette_idx = (self.palette_idx + 1) % 7
                 self.dirty_chrome_tree = true
                 return true
             }
@@ -850,6 +1047,7 @@ impl WarpDesktopApp {
                         bi += 1
                     }
                     self.palette_query = sb_finish(sb)
+                    self.select_palette_query()
                     self.dirty_chrome_tree = true
                 }
                 return true
@@ -865,7 +1063,7 @@ impl WarpDesktopApp {
         }
 
         let gate = self.evaluate_current_gate()
-        if !self.raw_vt_forced && gate == EditorFallbackReason.None {
+        if !self.direct_input() && gate == EditorFallbackReason.None {
             if key == WIN_VKEY_ENTER {
                 if shift_down {
                     self.pool.current()[0].editor.insert_text("\n")
@@ -976,7 +1174,17 @@ impl WarpDesktopApp {
         self.last_gate = gate
         let cwd = self.effective_cwd()
         let cwd_short = shorten_home_cwd(cwd)
-        let t_tl = if self.chrome.view.is_dark { dark_timeline_theme() } else { light_timeline_theme() }
+        let mut t_tl = if self.chrome.view.is_dark { dark_timeline_theme() } else { light_timeline_theme() }
+        let theme_name = if !self.chrome.view.is_dark { "zinc-light" } else if self.settings.theme == "zinc-light" { "zinc-dark" } else { self.settings.theme }
+        if theme_name != self.pool.theme {
+            self.pool.theme = theme_name
+            let colors = ansi(theme_name)
+            let mut slots = self.pool.items.as_mut_slice()
+            for i in 0..slots.len() { slots[i].pipeline.session.set_ansi(colors) }
+        }
+        let (bg, fg, _) = scheme(theme_name)
+        t_tl.canvas_bg_rgb = bg
+        t_tl.default_fg_rgb = fg
         let t_in = if self.chrome.view.is_dark { dark_input_dock_theme() } else { light_input_dock_theme() }
 
         let layout = self.layout()
@@ -994,7 +1202,7 @@ impl WarpDesktopApp {
         self.damage = next
         let work_y: f32 = TITLEBAR_H
         let work_h: f32 = if log_h > TITLEBAR_H { log_h - TITLEBAR_H } else { 100.0 }
-        let use_full_raw = self.raw_vt_forced || gate_is_full_raw_pty(gate) ||
+        let use_full_raw = self.direct_input() || self.find.opened || gate_is_full_raw_pty(gate) ||
             (self.pool.current()[0].pipeline.session.block_count() == 0 && gate != EditorFallbackReason.None)
         let sess_fg = self.pool.current()[0].pipeline.session.frame_generation()
 
@@ -1039,20 +1247,11 @@ impl WarpDesktopApp {
         let mut mono_stats = MonoGridRenderStats {}
 
         if use_full_raw && redraw_terminal {
-            let dst_x_px = builtin.lossy_to[u32](main_x * sc)
-            let dst_y_px = builtin.lossy_to[u32](work_y * sc)
-            let rect_w_px = builtin.lossy_to[u32](main_w * sc)
-            let rect_h_px = if self.fb_h_px > dst_y_px { self.fb_h_px - dst_y_px } else { 0 }
-            let cursor_rgba: u32 = if self.chrome.view.is_dark { 0xd4d4d8cc } else { 0x0284c7cc }
-            let view = self.pool.visible()
-            mono_stats = self.mono_driver.render_live_session_subrect(
-                view[0].pipeline.session, self.fb_ptr, stride,
-                dst_x_px, dst_y_px, rect_w_px, rect_h_px,
-                t_tl.canvas_bg_rgb, t_tl.default_fg_rgb, cursor_rgba, false,
-            )
+            if self.find.opened && self.find.generation != sess_fg { let _ = self.search_action(5) }
+            mono_stats = self.render_grid(t_tl)
             if !mono_stats.skipped_idle {
-                if dst_y_px < dirty_y0 { dirty_y0 = dst_y_px }
-                if self.fb_h_px > dirty_y1 { dirty_y1 = self.fb_h_px }
+                dirty_y0 = builtin.lossy_to[u32](work_y * sc)
+                dirty_y1 = self.fb_h_px
             }
             self.dirty_timeline = false
             self.dirty_dock = false
@@ -1106,6 +1305,10 @@ impl WarpDesktopApp {
                 self.dirty_dock = false
             }
             self.last_rendered_dock_h = dock_h
+            if self.link.timeline_y > 0.0 {
+                self.paint_grid_overlay(sc, log_w, log_h, stride, ShadcnTheme.from_dark(t_tl.is_dark),
+                    self.mono_driver.logical_cell_w(), self.mono_driver.logical_cell_h(), 0.0, self.pool.panes.root().tab)
+            }
         }
 
         // Sample live counters at most four times per second during PTY bursts.
@@ -1155,6 +1358,175 @@ impl WarpDesktopApp {
             mono: mono_stats,
             pty_bytes_total: self.pool.items.as_slice()[self.pool.active].bytes,
             scrollback_lines: self.pool.items.as_slice()[self.pool.active].pipeline.session.scrollback_len() as u64,
+        }
+    }
+
+    @io
+    fn render_grid(mut self, t: x.terminal.surface.warp_timeline_surface.TimelineTheme) -> MonoGridRenderStats {
+        let sc = self.dpi_scale
+        let stride = self.fb_w_px * 4
+        let log_w = self.logical_width()
+        let log_h = self.logical_height()
+        let split = self.divided()
+        let header: f32 = if split { 26.0 } else { 0.0 }
+        let tab = self.pool.panes.root().tab
+        let z = ShadcnTheme.from_dark(t.is_dark)
+        let cw = self.mono_driver.logical_cell_w()
+        let ch = self.mono_driver.logical_cell_h()
+        let overlay = self.pool.visible()[0].pipeline.session.image_count() > 0 || self.link.target != "" || self.settings.cursor != "block" || split || self.find.opened || self.preedit != ""
+        let mut stats = MonoGridRenderStats {}
+        for i in 0..self.pool.panes.nodes.len() {
+            let n = self.pool.panes.nodes.index_get(i)
+            if n.tab != tab || n.id == 0 { continue }
+            let a = n.area
+            if a.w <= 1.0 || a.h <= header + 1.0 { continue }
+            let active = n.id == self.chrome.view.active_session_id
+            let idx = self.pool.index_of(n.id) as usize
+            let x = builtin.lossy_to[u32](a.x * sc)
+            let y = builtin.lossy_to[u32]((a.y + header) * sc)
+            let width = builtin.lossy_to[u32]((a.x + a.w) * sc) - x
+            let height = builtin.lossy_to[u32]((a.y + a.h) * sc) - y
+            if x + width > self.fb_w_px || y + height > self.fb_h_px { continue }
+            self.mono_driver.viewport = if active && self.find.opened { self.find.offset } else { 0 }
+            if active {
+                let (col, row, _) = self.pool.current()[0].pipeline.session.cursor_pos()
+                self.input_surface.caret_world_x = a.x + 8.0 + (col as f32) * cw
+                self.input_surface.caret_world_y = a.y + header + 8.0 + (row as f32) * ch
+                self.input_surface.caret_world_h = ch
+            }
+            let pane_view = self.pool.at(idx)
+            stats = self.mono_driver.render_live_session_subrect(
+                pane_view[0].pipeline.session, self.fb_ptr, stride, x, y, width, height,
+                t.canvas_bg_rgb, t.default_fg_rgb, if active && self.settings.cursor == "block" { 0xa1a1aacc } else { 0 }, overlay)
+        }
+        self.mono_driver.viewport = 0
+        if !overlay { self.images.prune(0); return stats }
+        self.paint_grid_overlay(sc, log_w, log_h, stride, z, cw, ch, header, tab)
+        self.images.prune(self.frame_seq + 1)
+        return stats
+    }
+
+    @io
+    fn paint_grid_overlay(mut self, sc: f32, log_w: f32, log_h: f32, stride: u32, z: ShadcnTheme,
+                          cw: f32, ch: f32, header: f32, tab: u64) -> void {
+        let mut pt = Painter.create(log_w, log_h) catch { return }
+        pt.save_transform(Affine2D.scale(sc, sc))
+        for i in 0..self.pool.panes.nodes.len() {
+            let n = self.pool.panes.nodes.index_get(i)
+            if n.tab != tab { continue }
+            if n.id == 0 {
+                let b = n.bar
+                pt.draw_rect(bounds(b.x, b.y, b.w, b.h), Paint.fill(z.border))
+                continue
+            }
+            let a = n.area
+            if a.w <= 1.0 || a.h <= header { continue }
+            let active = n.id == self.chrome.view.active_session_id
+            if header > 0.0 {
+                pt.draw_rect(bounds(a.x, a.y, a.w, header), Paint.fill(if active { z.accent } else { z.sidebar }))
+                if a.w > 64.0 {
+                    let label = "PTY " + fmt_u64(n.id) + "    " + self.pool.items.as_slice()[self.pool.index_of(n.id) as usize].cwd
+                    paint_label(mut pt, a.x + 10.0, a.y + 13.0, fit_label(label, a.w - 20.0, z.text_xs),
+                                z.text_xs, if active { z.foreground } else { z.muted_fg }, true)
+                }
+                if active { pt.draw_rect(bounds(a.x, a.y, a.w, a.h), Paint.stroke_inside(0xa1a1aaff, 1.0 / sc)) }
+            }
+            if host_os() == "windows" {
+                let idx = self.pool.index_of(n.id) as usize
+                let count = self.pool.at(idx)[0].pipeline.session.image_count()
+                for k in 0..(count as i64) {
+                    if let Some(im) = self.pool.at(idx)[0].pipeline.session.image_at(k as usize) {
+                        let offset = if active && self.find.opened { self.find.offset } else { 0 }
+                        let x = a.x + 8.0 + (im.anchor_col as f32) * cw
+                        let y = a.y + header + 8.0 + ((im.anchor_abs_row - (offset as i64)) as f32) * ch
+                        let height = (im.rows_span as f32) * ch
+                        if y + height <= a.y + header || y >= a.y + a.h { continue }
+                        let depth = pt.push_clip_rect(bounds(a.x, a.y + header, a.w, a.h - header))
+                        self.images.draw(mut pt, n.id, self.frame_seq + 1, im, x, y, (im.cols_span as f32) * cw, height)
+                        pt.pop_clip_rect(depth)
+                    }
+                }
+            }
+            if self.link.target != "" && self.link.pane == n.id {
+                let x = a.x + (if self.link.timeline_y > 0.0 { 28.0 } else { 8.0 }) + (self.link.start as f32) * cw
+                let y = if self.link.timeline_y > 0.0 { self.link.timeline_y + ch } else { a.y + header + 8.0 + ((self.link.row + 1) as f32) * ch }
+                pt.draw_rect(bounds(x, y - 1.0, ((self.link.end - self.link.start) as f32) * cw, 1.0), Paint.fill(z.info))
+                let label = fit_label(self.link.label, a.w - 36.0, z.text_xs)
+                let width = label_width(label, z.text_xs, false) + 20.0
+                let tx = if x + width > a.x + a.w { a.x + a.w - width } else { x }
+                let ty = if y + 32.0 > log_h { y - ch - 30.0 } else { y + 3.0 }
+                paint_card(mut pt, z, bounds(tx, ty, width, 26.0), sc)
+                paint_label(mut pt, tx + 10.0, ty + 13.0, label, z.text_xs, z.foreground, false)
+            }
+            if !active || self.link.timeline_y > 0.0 { continue }
+            let clip = pt.push_clip_rect(bounds(a.x, a.y + header, a.w, a.h - header))
+            if self.find.opened {
+                for j in 0..self.find.hits.len() {
+                    let span = self.find.hits.index_get(j)
+                    let row = span.row - self.find.offset
+                    if row < 0 { continue }
+                    if (row as f32) * ch >= a.h { break }
+                    let rect = bounds(a.x + 8.0 + (span.start as f32) * cw, a.y + header + 8.0 + (row as f32) * ch,
+                                      ((span.end - span.start) as f32) * cw, ch)
+                    pt.draw_rect(rect, Paint.fill(if j == self.find.current { 0xf59e0b99 } else { 0xfbbf2444 }))
+                    if j == self.find.current { pt.draw_rect(rect, Paint.stroke_inside(0xfbbf24ff, 1.0)) }
+                }
+            }
+            if self.settings.cursor != "block" && !self.find.opened {
+                let (_, _, visible) = self.pool.visible()[0].pipeline.session.cursor_pos()
+                if visible {
+                    let x = self.input_surface.caret_world_x
+                    let y = self.input_surface.caret_world_y
+                    let bar = self.settings.cursor == "bar"
+                    pt.draw_rect(if bar { bounds(x, y, 2.0, ch) } else { bounds(x, y + ch - 2.0, cw, 2.0) }, Paint.fill(z.foreground))
+                }
+            }
+            if self.preedit != "" {
+                let x = self.input_surface.caret_world_x
+                let y = self.input_surface.caret_world_y
+                let w = label_width(self.preedit, self.mono_driver.font_px, false) + 6.0
+                pt.draw_rect(bounds(x, y, w, ch), Paint.fill(z.accent))
+                paint_label(mut pt, x + 2.0, y + ch * 0.5, self.preedit, self.mono_driver.font_px, z.foreground, false)
+                pt.draw_rect(bounds(x, y + ch - 1.0, w, 1.0), Paint.fill(z.foreground))
+            }
+            pt.pop_clip_rect(clip)
+        }
+        if self.find.opened {
+            let left: f32 = if log_w > 456.0 { log_w - 456.0 } else { 4.0 }
+            let bar = bounds(left, 50.0, log_w - left - 14.0, 46.0)
+            pt.draw_backdrop_blur(bar, z.radius_md, 12.0, 0x18181b00 | builtin.lossy_to[u32](self.settings.opacity * 255.0))
+            paint_card(mut pt, z, bar, sc)
+            let field = log_w - left - 260.0
+            paint_input(mut pt, z, bounds(left + 8.0, 58.0, field, 30.0), fit_label(self.find.query, field - 20.0, z.text_base),
+                        "Find in terminal", true, false, sc)
+            let count = if self.find.invalid { "Invalid" } else { fmt_i64(self.find.current + 1) + " / " + fmt_i64(self.find.hits.len()) }
+            paint_label(mut pt, log_w - 237.0, 73.0, count, z.text_xs, z.muted_fg, false)
+            for j in 0..5 {
+                let x = log_w - 164.0 + (j as f32) * 28.0
+                if j < 2 {
+                    let on = if j == 0 { self.find.exact } else { self.find.regex }
+                    if on { pt.draw_rrect(RRect.uniform(bounds(x, 60.0, 26.0, 26.0), z.radius_sm), Paint.fill(z.accent)) }
+                    paint_label(mut pt, x + 5.0, 73.0, if j == 0 { "Aa" } else { ".*" }, z.text_sm, if on { z.foreground } else { z.muted_fg }, true)
+                } else {
+                    paint_icon(mut pt, if j == 2 { IconId.ChevronUp } else if j == 3 { IconId.ChevronDown } else { IconId.Close },
+                               x + 6.0, 65.0, 16.0, z.foreground, sc)
+                }
+            }
+        }
+        let _ = pt.restore_transform() catch { pt.destroy(); return }
+        let mut tape = Bytes.with_capacity(1024)
+        match pt.finish() {
+            Ok(rec) => {
+                let _ = rec.bake_resolved_tape_into(mut tape, 0.0, 0.0, None)
+                rec.destroy()
+            },
+            Err(_) => { pt.destroy() },
+        }
+        if tape.len() > 0 && self.fb_ptr != 0 {
+            let _ = pal_replay_tape_band_rgba(
+                self.fb_ptr, self.fb_w_px, self.fb_h_px, stride,
+                0, self.fb_h_px, 0.0, log_w * sc, tape.as_slice(),
+            )
         }
     }
 
@@ -1275,6 +1647,17 @@ impl WarpDesktopApp {
         } else if idx == 2 {
             self.raw_vt_forced = !self.raw_vt_forced
             self.mono_driver.invalidate_live_cache()
+        } else if idx == 5 {
+            let (_, _, name) = scheme(self.settings.theme)
+            self.settings.theme = name
+            self.chrome.view.is_dark = name != "zinc-light"
+            if !self.settings.save() { self.sidebar.notice = "Cannot save settings" }
+            self.mono_driver.invalidate_live_cache()
+            self.mark_all_dirty()
+        } else if idx == 6 {
+            if self.settings.source != "" || self.settings.save() {
+                let _ = open_target(config_base() + "/kova-terminal/settings.toml", win_get_cwd(), 2)
+            }
         } else if idx == 3 && self.pool.current()[0].selected_block_id != 0 {
             let block = self.pool.current()[0].selected_block_id
             let _ = self.pool.current()[0].pipeline.session.toggle_block_collapsed(block)
@@ -1291,7 +1674,7 @@ impl WarpDesktopApp {
         t: x.terminal.surface.warp_timeline_surface.TimelineTheme,
     ) -> void {
         let pw: f32 = palette_width(log_w)
-        let ph: f32 = 252.0
+        let ph: f32 = 324.0
         let px: f32 = (log_w - pw) * 0.5
         let py: f32 = TITLEBAR_H + 42.0
         let z = ShadcnTheme.from_dark(t.is_dark)
@@ -1313,10 +1696,10 @@ impl WarpDesktopApp {
         } else {
             paint_command_palette_shell(mut pt, z, bounds(px, py, pw, ph), self.palette_query, sc)
         }
-        let labels = ["Toggle theme", "Toggle telemetry", "Toggle raw VT", "Fold or expand block", "Pin or unpin block"]
+        let labels = ["Toggle theme", "Toggle telemetry", "Toggle raw VT", "Fold or expand block", "Pin or unpin block", "Theme Switcher", "Settings"]
         let chord = if mac { "Cmd Shift " } else { "Ctrl Shift " }
-        let keys = [chord + "T", chord + "I", "--raw-vt", "Cmd L", chord + "B"]
-        for i in 0..5 {
+        let keys = [chord + "T", chord + "I", "--raw-vt", "Cmd L", chord + "B", self.settings.theme, "settings.toml"]
+        for i in 0..7 {
             let y = py + 54.0 + (i as f32) * 36.0
             if i == self.palette_idx {
                 pt.draw_rrect(RRect.uniform(bounds(px + 10.0, y, pw - 20.0, 32.0), z.radius_md), Paint.fill(z.accent))

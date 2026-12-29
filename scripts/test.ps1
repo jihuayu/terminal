@@ -80,7 +80,7 @@ function Run-Suite {
     $script:Passed++
 }
 
-Write-Host '=== Running Terminal v2 test suites (20 suites) ==='
+Write-Host '=== Running Terminal v2 test suites (21 suites) ==='
 foreach ($suite in @('dev_isolation', 'core_vt', 'core_obs', 'mux_ssh_lens', 'surface_ui', 'app_workbench', 'dev_hotreload', 'e2e_pipeline')) {
     $linkArgs = @()
     if ($suite -eq 'mux_ssh_lens') {
@@ -111,6 +111,8 @@ $renderLinkArgs = @(& $PythonBin 'src/pal/build_native_pal.py' '--print-render-l
 if ($LASTEXITCODE -ne 0) { throw "build_native_pal.py --print-render-link-args failed with exit code $LASTEXITCODE" }
 Run-Suite 'kova_terminal_v2_warp_surface' $KovaBin (@('test', '--sanitize=mem') + $renderLinkArgs + @('tests/test_terminal_v2_warp_surface.kova'))
 Run-Suite 'kova_warp_sidebar_and_reactive' $KovaBin (@('test', '--sanitize=mem') + $renderLinkArgs + @('tests/test_warp_sidebar_and_reactive.kova'))
+
+Run-Suite 'kova_daily_driver' $KovaBin (@('test', '--sanitize=mem') + $renderLinkArgs + @('tests/daily/test_daily_driver.kova'))
 
 Run-Suite 'kova_terminal_desktop_version' (Join-Path $BinDir 'kova-terminal-desktop.exe') @('--version')
 Run-Suite 'kova_terminal_desktop_smoke' (Join-Path $BinDir 'kova-terminal-desktop.exe') @('--smoke')

@@ -10,11 +10,12 @@
 
 package x.terminal.surface.mono_grid_driver
 
+import std.os.{host_os}
 import std.collections.{Vec}
 import std.text.{byte_len}
 import x.terminal.core.grapheme_table.{grapheme_entry_ptr, grapheme_entry_utf8_ptr, is_grapheme_handle}
 import x.terminal.core.raw_mem.{
-    MonoBgSpanC, MonoGlyphInstC, MonoGridBatchC, MonoGridScrollC, VtCellC,
+    MonoImageQuadC, HostRectC, MonoBgSpanC, MonoGlyphInstC, MonoGridBatchC, MonoGridScrollC, VtCellC,
     kova_pal_draw_mono_grid_rgba, kova_pal_draw_mono_grid_rgba_scroll,
     kova_pal_mono_font_create_fallback, kova_pal_mono_font_destroy, kova_pal_mono_font_metrics,
     kova_pty_pal_calloc, kova_pty_pal_free,
@@ -24,6 +25,9 @@ import x.terminal.core.types.{
     ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN, ATTR_ITALIC, ATTR_REVERSE, ATTR_STRIKETHROUGH,
     ATTR_UNDERLINE, ATTR_WIDE_CONT, DEFAULT_BG_RGB, DEFAULT_FG_RGB,
 }
+
+extern "c" fn kova_terminal_decode_jpeg(data: usize, len: usize, w: u32, h: u32) -> usize
+extern "c" fn kova_terminal_release_jpeg(data: usize) -> void
 
 const MAX_SCRATCH_COLS: usize = 512
 const MAX_SCRATCH_ROWS: usize = 256
@@ -85,6 +89,8 @@ fn alloc_cstr_mono(s: String) -> usize {
 
 /// Reusable `kova-ui` `render_pal` MonoGrid driver with glyph atlas & dirty-row tracking.
 pub struct MonoGridDriver {
+    pub ligatures: bool = false,
+    pub viewport: i32 = 0,
     pub font: usize = 0,
     pub font_px: f32 = 13.0,
     pub dpi_scale: f32 = 2.0,
@@ -110,29 +116,46 @@ pub struct MonoGridDriver {
 impl MonoGridDriver {
     @io
     pub fn create(font_px: f32, dpi_scale: f32) -> MonoGridDriver {
+        return MonoGridDriver.configured(font_px, dpi_scale, "Menlo", false)
+    }
+
+    @io
+    pub fn configured(font_px: f32, dpi_scale: f32, family: String, ligatures: bool) -> MonoGridDriver {
         let fpx = if font_px >= 8.0 { font_px } else { 13.0 }
         let sc = if dpi_scale >= 0.5 { dpi_scale } else { 1.0 }
-        let primary = alloc_cstr_mono("Menlo")
-        let fb0 = alloc_cstr_mono("SF Mono")
-        let fb1 = alloc_cstr_mono("JetBrains Mono")
+        let primary = alloc_cstr_mono(family)
+        let fb0 = alloc_cstr_mono("Symbols Nerd Font Mono")
+        let fb1 = alloc_cstr_mono("CaskaydiaCove Nerd Font Mono")
         let fb2 = alloc_cstr_mono("PingFang SC")
         let fb3 = alloc_cstr_mono("Noto Sans Mono CJK SC")
-        let fb_arr = unsafe { kova_pty_pal_calloc(4, builtin.bitcast[usize](builtin.size_of[usize]())) }
+        let fb4 = alloc_cstr_mono("Microsoft YaHei UI")
+        let fb5 = alloc_cstr_mono("Segoe UI Emoji")
+        let fb6 = alloc_cstr_mono("Apple Color Emoji")
+        let fb7 = alloc_cstr_mono("Noto Color Emoji")
+        let fb_arr = unsafe { kova_pty_pal_calloc(8, builtin.bitcast[usize](builtin.size_of[usize]())) }
         if fb_arr != 0 {
             unsafe {
                 ptr_store[usize](builtin.lossy_to[i64](fb_arr), 0, fb0)
                 ptr_store[usize](builtin.lossy_to[i64](fb_arr), 1, fb1)
                 ptr_store[usize](builtin.lossy_to[i64](fb_arr), 2, fb2)
                 ptr_store[usize](builtin.lossy_to[i64](fb_arr), 3, fb3)
+                ptr_store[usize](builtin.lossy_to[i64](fb_arr), 4, fb4)
+                ptr_store[usize](builtin.lossy_to[i64](fb_arr), 5, fb5)
+                ptr_store[usize](builtin.lossy_to[i64](fb_arr), 6, fb6)
+                ptr_store[usize](builtin.lossy_to[i64](fb_arr), 7, fb7)
             }
         }
-        let font = unsafe { kova_pal_mono_font_create_fallback(primary, fb_arr, 4, fpx, sc) }
+        let font = unsafe { kova_pal_mono_font_create_fallback(primary, fb_arr, 8, fpx, sc) }
         if fb_arr != 0 { unsafe { kova_pty_pal_free(fb_arr) } }
         if primary != 0 { unsafe { kova_pty_pal_free(primary) } }
         if fb0 != 0 { unsafe { kova_pty_pal_free(fb0) } }
         if fb1 != 0 { unsafe { kova_pty_pal_free(fb1) } }
         if fb2 != 0 { unsafe { kova_pty_pal_free(fb2) } }
         if fb3 != 0 { unsafe { kova_pty_pal_free(fb3) } }
+        if fb4 != 0 { unsafe { kova_pty_pal_free(fb4) } }
+        if fb5 != 0 { unsafe { kova_pty_pal_free(fb5) } }
+        if fb6 != 0 { unsafe { kova_pty_pal_free(fb6) } }
+        if fb7 != 0 { unsafe { kova_pty_pal_free(fb7) } }
 
         let mut cw: f32 = fpx * sc * 0.6
         let mut ch: f32 = fpx * sc * 1.35
@@ -160,6 +183,7 @@ impl MonoGridDriver {
         let scroll_buf = unsafe { kova_pty_pal_calloc(1, builtin.bitcast[usize](builtin.size_of[MonoGridScrollC]())) }
 
         return MonoGridDriver {
+            ligatures: ligatures,
             font: font,
             font_px: fpx,
             dpi_scale: sc,
@@ -257,10 +281,32 @@ impl MonoGridDriver {
 
             if (c.attrs & ATTR_WIDE_CONT) == 0 && (c.attrs & ATTR_HIDDEN) == 0 &&
                c.codepoint != 0 && c.codepoint != 32 && (glyph_n as usize) < MAX_GLYPHS {
-                let span: u8 = if c.width >= 2 { 2 } else { 1 }
+                let start_col = builtin.truncate[u16](x)
+                let mut span: u8 = if c.width >= 2 { 2 } else { 1 }
                 let mut cp_out = c.codepoint
                 let mut ext_id: u16 = 0
-                if is_grapheme_handle(c.codepoint) && grapheme_ptr != 0 && self.ext_pool != 0 {
+                // Submit style-compatible operator runs as one shaped cluster.
+                // Plain cells keep the single-glyph atlas fast path.
+                if self.ligatures && operator(c.codepoint) && !has_bg && self.ext_pool != 0 && (ext_len as usize) + 5 < MAX_EXT_UTF8_POOL {
+                    let mut length: usize = 1
+                    while length < 4 && x + length < cell_count {
+                        let next = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](self.row_buf), (x + length) as i64) }
+                        if !operator(next.codepoint) || next.attrs != c.attrs || next.bg_rgb != c.bg_rgb || next.fg_rgb != c.fg_rgb { break }
+                        unsafe { ptr_store[u8](self.ext_pool as i64, (ext_len as i64) + (length as i64), builtin.truncate[u8](next.codepoint)) }
+                        length += 1
+                    }
+                    if length > 1 {
+                        unsafe {
+                            ptr_store[u8](self.ext_pool as i64, ext_len as i64, builtin.truncate[u8](c.codepoint))
+                            ptr_store[u8](self.ext_pool as i64, (ext_len as i64) + (length as i64), 0)
+                        }
+                        span = builtin.truncate[u8](length)
+                        ext_id = builtin.truncate[u16](ext_len + 1)
+                        ext_len += builtin.truncate[u32](length + 1)
+                        cp_out = 0
+                        x += length - 1
+                    }
+                } else if is_grapheme_handle(c.codepoint) && grapheme_ptr != 0 && self.ext_pool != 0 {
                     let ep = grapheme_entry_ptr(grapheme_ptr, c.codepoint)
                     if ep != 0 {
                         let gn = unsafe { ptr_load[u8](builtin.bitcast[i64](ep), 0) } as usize
@@ -288,7 +334,7 @@ impl MonoGridDriver {
                 unsafe {
                     ptr_store[MonoGlyphInstC](builtin.lossy_to[i64](self.glyph_buf), glyph_n as i64, MonoGlyphInstC {
                         codepoint: cp_out,
-                        col: builtin.truncate[u16](x),
+                        col: start_col,
                         row: local_row,
                         fg_rgba8: rgb24_to_rgba8(fg_final),
                         cell_span: span,
@@ -414,7 +460,7 @@ impl MonoGridDriver {
                 unsafe { ptr_store[u64](builtin.lossy_to[i64](self.dirty_bits_buf), word_idx, old_w | bit) }
                 dirty_count += 1
 
-                let got = session.read_logical_row_raw(builtin.bitcast[i32](r), self.row_buf, cols)
+                let got = session.read_logical_row_raw(builtin.bitcast[i32](r) + self.viewport, self.row_buf, cols)
                 let (nb, ng, ne) = self.emit_row_cells(
                     builtin.truncate[u16](r), got, gptr, default_bg_rgb, default_fg_rgb, bg_n, glyph_n, ext_len,
                 )
@@ -425,7 +471,7 @@ impl MonoGridDriver {
             r += 1
         }
 
-        if cvis && crow < rows && ccol < cols_u32 && (bg_n as usize) < MAX_BG_SPANS {
+        if self.viewport == 0 && cvis && crow < rows && ccol < cols_u32 && (bg_n as usize) < MAX_BG_SPANS {
             unsafe {
                 ptr_store[MonoBgSpanC](builtin.lossy_to[i64](self.bg_buf), bg_n as i64, MonoBgSpanC {
                     row: builtin.truncate[u16](crow),
@@ -439,6 +485,29 @@ impl MonoGridDriver {
             bg_n += 1
         }
 
+        let mut images = Vec[MonoImageQuadC].new()
+        let mut decoded = Vec[usize].new()
+        if session.image_count() > 0 && host_os() != "windows" {
+            for i in 0..(session.image_count() as i64) {
+                if let Some(im) = session.image_at(i as usize) {
+                    let mut pixels = im.rgba_ptr
+                    if im.jpeg {
+                        pixels = unsafe { kova_terminal_decode_jpeg(im.rgba_ptr, im.rgba_len, im.width_px, im.height_px) }
+                        if pixels == 0 { continue }
+                        decoded.push(pixels)
+                    }
+                    images.push(MonoImageQuadC {
+                        image_id: im.image_id, z_index: im.z_index, rgba_ptr: pixels,
+                        width_px: im.width_px, height_px: im.height_px, generation: im.generation,
+                        dst_px: HostRectC {
+                            x: 8.0 * self.dpi_scale + (im.anchor_col as f32) * self.cell_w_px,
+                            y: 8.0 * self.dpi_scale + ((im.anchor_abs_row - (self.viewport as i64)) as f32) * self.cell_h_px,
+                            w: (im.cols_span as f32) * self.cell_w_px, h: (im.rows_span as f32) * self.cell_h_px,
+                        },
+                    })
+                }
+            }
+        }
         let words_used = (rows + 63) >> 6
         unsafe {
             ptr_store[MonoGridBatchC](builtin.lossy_to[i64](self.batch_buf), 0, MonoGridBatchC {
@@ -456,8 +525,8 @@ impl MonoGridDriver {
                 bg_span_count: bg_n,
                 glyphs: self.glyph_buf,
                 glyph_count: glyph_n,
-                images: 0,
-                image_count: 0,
+                images: if images.len() > 0 { builtin.addr(images.as_slice().as_ptr()) } else { 0 },
+                image_count: builtin.truncate[u32](images.len()),
                 ext_utf8_pool: self.ext_pool,
                 ext_utf8_pool_len: ext_len,
             })
@@ -485,6 +554,7 @@ impl MonoGridDriver {
         }
 
         self.prev_frame_gen = frame_gen
+        for i in 0..decoded.len() { unsafe { kova_terminal_release_jpeg(decoded.index_get(i)) } }
         self.prev_scroll_seq = cur_scroll
         self.prev_cursor_col = ccol
         self.prev_cursor_row = crow
@@ -584,4 +654,9 @@ impl MonoGridDriver {
             skipped_idle: false,
         }
     }
+}
+
+fn operator(cp: u32) -> bool {
+    return cp == 33 || cp == 38 || cp == 43 || cp == 45 || cp == 46 || cp == 47 ||
+           cp == 58 || cp == 60 || cp == 61 || cp == 62 || cp == 124 || cp == 126
 }

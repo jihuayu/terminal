@@ -186,9 +186,20 @@ kova_pal_pty_t* kova_pal_pty_spawn(const char* prog, const char* const* argv, ui
 }
 void kova_pal_pty_destroy(kova_pal_pty_t* pty) {
     if (!pty) return;
+    // Explicit pane disposal may race shell initialization. Do not synchronously
+    // close the console while its client is still waiting for startup input.
+    if (pty->child_proc && WaitForSingleObject(pty->child_proc, 0) == WAIT_TIMEOUT) {
+        if (pty->pipe_in_write) {
+            CloseHandle(pty->pipe_in_write);
+            pty->pipe_in_write = NULL;
+        }
+        if (WaitForSingleObject(pty->child_proc, 100) == WAIT_TIMEOUT) {
+            TerminateProcess(pty->child_proc, 1);
+            WaitForSingleObject(pty->child_proc, 1000);
+        }
+    }
     close_conpty_and_join(pty, true);
     if (pty->child_proc) {
-        if (WaitForSingleObject(pty->child_proc, 100) == WAIT_TIMEOUT) { TerminateProcess(pty->child_proc, 1); WaitForSingleObject(pty->child_proc, 1000); }
         CloseHandle(pty->child_proc);
     }
     free(pty);

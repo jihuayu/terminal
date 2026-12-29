@@ -12,15 +12,61 @@ to open another shell. Each of the 16 slots keeps its own PTY, draft, timeline
 and bookmarks. Closing the last tab exits the window. An exited shell stays
 visible with its exit code until you close the tab.
 
-- Set `KOVA_SSH_HOSTS` to comma-separated OpenSSH aliases before starting the
-  desktop. The default is `localhost`. The launcher passes one host argument
-  to the system SSH client.
+- Ctrl+Shift+D splits right and Ctrl+Shift+E splits down. Each split starts
+  another shell in the current directory. Click a pane or use Alt+Arrow to
+  focus it. Drag the separator to resize both PTYs. Ctrl+Shift+W closes the
+  focused pane. The tab close button closes all panes in that tab.
+- Split views use the live VT grid. The single-pane view can return to the
+  command timeline when the shell is idle.
+- Ctrl+Shift+F opens search for the current pane. Enter and Shift+Enter wrap
+  through hits. Aa matches case and .* enables regular expressions. Esc
+  closes search. Search results are capped at 100,000 matches.
+- Hold Ctrl over an HTTP(S) link, OSC 8 label or compiler path such as
+  src/main.kova:42:10. Click to open a URL or reveal the local file.
+- The sidebar merges literal Host aliases from ~/.ssh/config with the
+  comma-separated KOVA_SSH_HOSTS list (default localhost). OpenSSH receives
+  the alias and resolves its HostName, User and Port itself.
 - Select a timeline block and press Ctrl+Shift+B to pin it in Drive. Click a
   workflow or pinned command to fill the editor or send text without Enter.
 - Click a workspace to change directory. Shift+click or middle-click launches
   a fresh shell there. Recent directories are local to the current window.
 - Ctrl+P opens the palette. Ctrl+Shift+I toggles Telemetry. Command also
   works in place of Ctrl for these shortcuts.
+
+## Desktop settings
+
+Open Ctrl+P and select Settings to create or edit the file. Restart to
+load manual edits. Theme Switcher cycles the five palettes immediately and
+saves the selected name. Windows uses %LOCALAPPDATA%/kova-terminal/settings.toml.
+macOS and Linux use ~/.config/kova-terminal/settings.toml.
+
+~~~toml
+font_family = "Cascadia Code"
+font_size = 13
+ligatures = false
+theme = "zinc-dark"
+default_shell = ""
+backdrop_opacity = 0.92
+scrollback_lines = 12000
+cursor_style = "block"
+keybindings.split_right = "ctrl+shift+d"
+keybindings.split_down = "ctrl+shift+e"
+keybindings.close_pane = "ctrl+shift+w"
+keybindings.search = "ctrl+shift+f"
+~~~
+
+Use flat keys as shown. Bindings use a modifier and a letter, with modifiers
+in ctrl, alt, shift order. Font size accepts integers from 8 to 48. An empty
+shell selects the platform default. Cursor styles are block, bar and underline.
+Available themes are zinc-dark, zinc-light, tokyo-night, catppuccin-mocha and
+gruvbox-dark. ANSI color changes apply to subsequent VT output. Ligatures use
+the selected font's shaping for adjacent operators. Install a programming
+font and Symbols Nerd Font Mono locally for best coverage.
+
+Inline images accept iTerm2 OSC 1337 File with inline=1 and Kitty direct
+transmission with a=T,f=100. Windows uses the WIC image registry. macOS
+uses ImageIO for JPEG and the shared VT PNG decoder for PNG. Linux supports
+the shared PNG path.
 
 ## Architecture
 
@@ -56,7 +102,7 @@ headless rendering, PNG output and timing only.
 
 ```sh
 kova build --release          # pass -Dobs=false to disable --obs=lite
-bash scripts/test.sh          # build, run all 20 suites + 2 POSIX E2E, and kova check
+bash scripts/test.sh          # build, run all 21 suites + 2 POSIX E2E, and kova check
 python3 scripts/check_terminal_layers.py
 kova run cmd/kova_terminal/main.kova
 kova test --sanitize=mem tests/test_terminal_v2_e2e_pipeline.kova
@@ -73,9 +119,9 @@ Outputs are placed under `kova-out/`:
 
 On Windows use `pwsh scripts/test.ps1` (auto-imports VS 2022 `vcvars64.bat`
 when not already in a developer shell). Both test scripts run `kova build --release`,
-all 20 cross-platform suites (including all 8 memory-sanitized v2 suites,
+all 21 cross-platform suites (including all 8 memory-sanitized v2 suites,
 `kova_terminal_ssh_e01_cabi`, `kova_terminal_v2_command_editor`,
-`kova_terminal_v2_warp_surface`, `kova_warp_sidebar_and_reactive`, layer checks, and 7 binary smoke checks),
+`kova_terminal_v2_warp_surface`, `kova_warp_sidebar_and_reactive`, `kova_daily_driver`, layer checks, and 7 binary smoke checks),
 and `kova check`.
 
 | Tier | Coverage |

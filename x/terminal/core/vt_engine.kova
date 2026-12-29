@@ -125,6 +125,8 @@ pub struct KittyImageRaw {
     pub placed: bool,
     pub is_alternate: bool,
     pub is_placeholder: bool,
+    // Encoded JPEG payloads are handed to the platform image cache after dimension checks.
+    pub jpeg: bool = false,
     pub rgba_ptr: usize,
     pub rgba_len: usize,
 }
@@ -504,7 +506,7 @@ pub fn session_palette_rgb(s: VtSessionObj, idx: u32) -> u32 {
 }
 
 @io
-fn ensure_session_palette(mut s: VtSessionObj) -> VtSessionObj {
+pub fn ensure_session_palette(mut s: VtSessionObj) -> VtSessionObj {
     if s.palette_ptr == 0 {
         let p = unsafe { kova_pty_pal_calloc(256, 4) }
         if p != 0 {
@@ -3063,27 +3065,37 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
                         if !dec_ok || s.kitty_decode_scratch.len == 0 {
                             s.blocked_effects_count = s.blocked_effects_count + 1
                         } else {
-                            let mut png_res = decode_png_rgba_raw(
-                                s.kitty_decode_scratch.ptr,
-                                s.kitty_decode_scratch.len,
-                                s.kitty_budget.max_dim_px,
-                                builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
-                            )
-                            if png_res.ok && png_res.rgba.ptr != 0 && png_res.width > 0 && png_res.height > 0 {
+                            let (jw, jh) = jpeg_dimensions(dec_buf.ptr, dec_buf.len)
+                            if jw != 0 {
                                 let auto_id = s.next_kitty_auto_id
-                                s.next_kitty_auto_id = s.next_kitty_auto_id + 1
-                                let (s_com, ok_com) = commit_decoded_image_rgba(
-                                    s, auto_id, png_res.width, png_res.height, png_res.rgba.ptr, png_res.rgba.len,
-                                    req_cols, req_rows, 0, true, false,
+                                s.next_kitty_auto_id += 1
+                                let (updated, ok) = commit_image(s, auto_id, jw, jh, dec_buf.ptr, dec_buf.len,
+                                    req_cols, req_rows, 0, true, false, true)
+                                s = updated
+                                if !ok { s.blocked_effects_count += 1 }
+                            } else {
+                                let mut png_res = decode_png_rgba_raw(
+                                    s.kitty_decode_scratch.ptr,
+                                    s.kitty_decode_scratch.len,
+                                    s.kitty_budget.max_dim_px,
+                                    builtin.bitcast[usize](s.kitty_budget.max_single_image_bytes),
                                 )
-                                s = s_com
-                                if !ok_com {
+                                if png_res.ok && png_res.rgba.ptr != 0 && png_res.width > 0 && png_res.height > 0 {
+                                    let auto_id = s.next_kitty_auto_id
+                                    s.next_kitty_auto_id = s.next_kitty_auto_id + 1
+                                    let (s_com, ok_com) = commit_image(
+                                        s, auto_id, png_res.width, png_res.height, png_res.rgba.ptr, png_res.rgba.len,
+                                        req_cols, req_rows, 0, true, false, false,
+                                    )
+                                    s = s_com
+                                    if !ok_com {
+                                        s.blocked_effects_count = s.blocked_effects_count + 1
+                                    }
+                                    png_res.rgba.destroy()
+                                } else {
+                                    png_res.rgba.destroy()
                                     s.blocked_effects_count = s.blocked_effects_count + 1
                                 }
-                                png_res.rgba.destroy()
-                            } else {
-                                png_res.rgba.destroy()
-                                s.blocked_effects_count = s.blocked_effects_count + 1
                             }
                         }
                     }
@@ -3316,7 +3328,32 @@ fn append_kitty_reply(mut s: VtSessionObj, img_id: u32, quiet: u8, ok: bool, err
 }
 
 @io
-fn commit_decoded_image_rgba(
+fn jpeg_byte(p: usize, i: usize) -> u32 {
+    return unsafe { ptr_load[u8](p as i64, i as i64) } as u32
+}
+
+// Read bounded SOF dimensions before admitting compressed bytes to the LRU.
+fn jpeg_dimensions(p: usize, n: usize) -> (u32, u32) {
+    if n < 12 || jpeg_byte(p, 0) != 255 || jpeg_byte(p, 1) != 216 { return (0, 0) }
+    let mut i: usize = 2
+    while i + 4 <= n && jpeg_byte(p, i) == 255 {
+        let marker = jpeg_byte(p, i + 1)
+        if marker == 255 { i += 1; continue }
+        if marker == 218 || marker == 217 { break }
+        let size = (jpeg_byte(p, i + 2) * 256 + jpeg_byte(p, i + 3)) as usize
+        if size < 2 || i + 2 + size > n { break }
+        if marker >= 192 && marker <= 194 && size >= 8 {
+            let h = jpeg_byte(p, i + 5) * 256 + jpeg_byte(p, i + 6)
+            let w = jpeg_byte(p, i + 7) * 256 + jpeg_byte(p, i + 8)
+            return (w, h)
+        }
+        i += size + 2
+    }
+    return (0, 0)
+}
+
+@io
+fn commit_image(
     mut s: VtSessionObj,
     done_id: u32,
     done_w: u32,
@@ -3328,6 +3365,7 @@ fn commit_decoded_image_rgba(
     done_z: i32,
     placed: bool,
     is_placeholder: bool,
+    jpeg: bool,
 ) -> (VtSessionObj, bool) {
     if done_w == 0 || done_h == 0 ||
         done_w > s.kitty_budget.max_dim_px ||
@@ -3335,8 +3373,9 @@ fn commit_decoded_image_rgba(
         rgba_src == 0 {
         return (s, false)
     }
-    let expected = (done_w as u64) * (done_h as u64) * 4
-    if (rgba_bytes as u64) != expected ||
+    let decoded = (done_w as u64) * (done_h as u64) * 4
+    let expected = rgba_bytes as u64
+    if (!jpeg && expected != decoded) || decoded > s.kitty_budget.max_single_image_bytes ||
         expected > s.kitty_budget.max_single_image_bytes ||
         expected > s.kitty_budget.max_total_cache_bytes {
         return (s, false)
@@ -3428,7 +3467,7 @@ fn commit_decoded_image_rgba(
         placed: placed,
         is_alternate: s.use_alternate,
         is_placeholder: is_placeholder,
-        rgba_ptr: rgba_mem,
+        jpeg: jpeg, rgba_ptr: rgba_mem,
         rgba_len: rgba_bytes,
     }
 
@@ -3802,6 +3841,16 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
     // Step 3: Decode format (f=100 Pure-Kova PNG, f=32 RGBA, f=24 RGB) & commit with LRU eviction
     let should_place = (done_act == 84) && !done_ph
     if done_fmt == 100 {
+        let (jw, jh) = jpeg_dimensions(payload_ptr, payload_len)
+        if jw != 0 {
+            let (updated, ok) = commit_image(s, done_id, jw, jh, payload_ptr, payload_len,
+                done_cs, done_rs, done_z, should_place, done_ph, true)
+            if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
+            owned_inf_buf.destroy()
+            s = updated
+            if !ok { s.blocked_effects_count += 1 }
+            return s
+        }
         let mut png_res = decode_png_rgba_raw(
             payload_ptr,
             payload_len,
@@ -3818,9 +3867,9 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
-        let (s_com, ok_com) = commit_decoded_image_rgba(
+        let (s_com, ok_com) = commit_image(
             s, done_id, png_res.width, png_res.height, png_res.rgba.ptr, png_res.rgba.len,
-            done_cs, done_rs, done_z, should_place, done_ph,
+            done_cs, done_rs, done_z, should_place, done_ph, false,
         )
         s = s_com
         png_res.rgba.destroy()
@@ -3839,9 +3888,9 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
             s.blocked_effects_count = s.blocked_effects_count + 1
             return s
         }
-        let (s_com, ok_com) = commit_decoded_image_rgba(
+        let (s_com, ok_com) = commit_image(
             s, done_id, done_w, done_h, payload_ptr, rgba_bytes,
-            done_cs, done_rs, done_z, should_place, done_ph,
+            done_cs, done_rs, done_z, should_place, done_ph, false,
         )
         s = s_com
         if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
@@ -3878,9 +3927,9 @@ fn finish_apc(mut s: VtSessionObj) -> VtSessionObj {
         }
         if owned_pal_buf != 0 { unsafe { kova_pal_graphics_free(owned_pal_buf) } }
         owned_inf_buf.destroy()
-        let (s_com, ok_com) = commit_decoded_image_rgba(
+        let (s_com, ok_com) = commit_image(
             s, done_id, done_w, done_h, tmp_rgba, rgba_bytes,
-            done_cs, done_rs, done_z, should_place, done_ph,
+            done_cs, done_rs, done_z, should_place, done_ph, false,
         )
         s = s_com
         unsafe { kova_pty_pal_free(tmp_rgba) }
