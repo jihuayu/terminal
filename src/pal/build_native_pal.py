@@ -80,6 +80,7 @@ def find_kova_ui_dir() -> Path:
         candidates.append(Path(env_dir))
     candidates.append(ROOT / "deps" / "kova-ui")
     candidates.append(ROOT.parent / "kova-ui")
+    candidates.append(ROOT.parent / "keel-ui")
     for cand in candidates:
         abi_header = cand / "include" / "kova" / "ffi" / "kova_app_infra_abi.h"
         if abi_header.is_file():
@@ -358,6 +359,17 @@ def sdk_file(ui: Path, relative: str) -> Path:
     return path
 
 
+def macos_png_link_args() -> list[str]:
+    flags = pkg_config_flags(["--libs", "libpng"], required=False)
+    if flags:
+        return flags
+    for directory in ("/opt/homebrew/opt/libpng/lib", "/opt/homebrew/lib", "/usr/local/lib"):
+        for name in ("png16", "png"):
+            if any((Path(directory) / f"lib{name}.{ext}").is_file() for ext in ("dylib", "a")):
+                return [f"-L{directory}", f"-l{name}"]
+    return ["-lpng"]
+
+
 def get_render_link_args(ui: Path) -> list[str]:
     # The static shell shares sys_pal.c with kova_terminal_pal.
     libs = [str(lib_path("kova_terminal_pal"))]
@@ -374,7 +386,8 @@ def get_render_link_args(ui: Path) -> list[str]:
             libs.append(str(sdk_file(ui, "lib/libkova_ui_host_gtk4.a")))
         libs.append(str(sdk_file(ui, "lib/libkova_ui.a")))
         if IS_MAC:
-            libs.extend(["-lc++", "-lpng", "-lz", "-lm", "-Wl,-no_fixup_chains"])
+            # Kova passes these options directly to ld64.lld.
+            libs.extend(["-lc++", *macos_png_link_args(), "-lz", "-lm", "-no_fixup_chains"])
             for fw in MACOS_FRAMEWORKS:
                 libs.extend(["-framework", fw])
         else:
@@ -623,6 +636,7 @@ def build_kova_cli(kova_ui_dir: Path, kova_bin: str, src_rel: str, out_rel: str,
             f"--obs={obs}",
             f"--link-lib={lib_path('kova_terminal_echo_pal')}",
             f"--link-lib={lib_path('kova_terminal_ui_sys_pal')}",
+            *(["--link-lib=-lc++"] if IS_MAC else []),
             "-o",
             str(out_path),
         ],

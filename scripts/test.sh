@@ -10,6 +10,8 @@ KOVA_UI_DIR="${KOVA_UI_DIR:-${ROOT_DIR}/deps/kova-ui}"
 if [[ ! -d "${KOVA_UI_DIR}/x/ui" ]]; then
     if [[ -d "${ROOT_DIR}/../kova-ui/x/ui" ]]; then
         KOVA_UI_DIR="$(cd "${ROOT_DIR}/../kova-ui" && pwd)"
+    elif [[ -d "${ROOT_DIR}/../keel-ui/x/ui" ]]; then
+        KOVA_UI_DIR="$(cd "${ROOT_DIR}/../keel-ui" && pwd)"
     else
         echo "ERROR: kova-pl/ui checkout not found. Set KOVA_UI_DIR or clone https://github.com/kova-pl/ui into deps/kova-ui." >&2
         exit 1
@@ -56,17 +58,21 @@ run_suite() {
 
 echo "=== Running Terminal v2 test suites ==="
 for suite in dev_isolation core_vt core_obs mux_ssh_lens surface_ui app_workbench dev_hotreload e2e_pipeline; do
-    link_args=()
+    # macOS Bash 3.2 treats empty arrays as unbound under set -u.
+    suite_args=(--sanitize=mem)
     case "${suite}" in
         mux_ssh_lens)
-            link_args=("--link-lib=${MUX_STUBS_LIB}")
+            suite_args+=("--link-lib=${MUX_STUBS_LIB}")
             ;;
         dev_isolation|surface_ui|app_workbench|dev_hotreload|e2e_pipeline)
-            link_args=("--link-lib=${UI_SYS_PAL_LIB}")
+            suite_args+=("--link-lib=${UI_SYS_PAL_LIB}")
+            if [[ "$(uname -s)" == "Darwin" ]]; then
+                suite_args+=("--link-lib=-lc++")
+            fi
             ;;
     esac
     run_suite "kova_terminal_v2_${suite}" \
-        "${KOVA_BIN}" test --sanitize=mem "${link_args[@]}" "tests/test_terminal_v2_${suite}.kova"
+        "${KOVA_BIN}" test "${suite_args[@]}" "tests/test_terminal_v2_${suite}.kova"
 done
 
 run_suite "kova_terminal_ssh_e01_cabi" \
