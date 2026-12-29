@@ -39,7 +39,7 @@ def violations(path):
 
 
 def main():
-    paths = [Path("CMakeLists.txt")]
+    paths = [Path("mod.kova")]
     paths.extend(p.relative_to(ROOT) for p in (ROOT / "tests").rglob("*.kova"))
     for tree in ("x/terminal", "cmd"):
         paths.extend(p.relative_to(ROOT) for p in (ROOT / tree).rglob("*")

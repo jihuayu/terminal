@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     Manual-only Docker Linux TUI Visual Showcase Suite for Kova Terminal.
-    Disabled by default everywhere (never runs during normal ctest or CI).
+    Disabled by default everywhere (never runs during normal test runs or CI).
 .DESCRIPTION
     Builds a self-contained Debian Linux TUI lab image (neovim, btop, tmux, glow,
     bat, chafa, htop + Kova terminfo), captures headless screenshots of each TUI
@@ -71,7 +71,7 @@ $AllCases = @(
 
 $RootDir = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "..")).Path
 if ([string]::IsNullOrWhiteSpace($BuildDir)) {
-    $BuildDir = Join-Path $RootDir "build"
+    $BuildDir = Join-Path $RootDir "kova-out/bin"
 } elseif (-not [System.IO.Path]::IsPathRooted($BuildDir)) {
     $BuildDir = Join-Path $RootDir $BuildDir
 }
@@ -226,7 +226,7 @@ if ($dockerInfoExit -ne 0) {
 }
 
 if (-not (Test-Path -LiteralPath $KovaExe)) {
-    throw "kova-terminal binary not found: $KovaExe (build target kova_terminal_cli first, or pass -BuildDir)"
+    throw "kova-terminal binary not found: $KovaExe (run 'kova build --release' first, or pass -BuildDir)"
 }
 
 if (-not $NoBuild) {

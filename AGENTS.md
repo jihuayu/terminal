@@ -7,6 +7,8 @@
 <!-- END KOVA-ORG-GOVERNANCE v1 -->
 
 ## Toolchain Version
-- **Kova Compiler & Stdlib**: This repository builds and tests against **`kova` branch `dev/0.4.6`** (`kova 0.5.0-breaking` / RC2: explicit numeric cast builtins `builtin.truncate`/`builtin.bitcast`/`builtin.lossy_to`/`builtin.to` and explicit `@io` effect annotations on FFI boundaries).
-- **UI Dependency**: Consumes public APIs from `kova-pl/ui` (`x.ui`, `x.infra`, `kova/ffi/kova_app_infra_abi.h`) aligned to the same `dev/0.4.6` Kova toolchain.
-- **Windows Build & Verification**: Use `pwsh scripts/test.ps1` (ConPTY PAL with optional app-local `conpty.dll` + `OpenConsole.exe` and fallback to `kernel32.dll`, Direct2D/DirectWrite + inbox ICU via `kova-pl/ui`, `core.autocrlf=false` with LF endings).
+- **Kova Compiler & Stdlib**: This repository builds and tests against Kova 0.5.0 nightly **`0.0.0-nightly.202612242142`** using pure `kova build --release` (`mod.kova` + `src/pal/build_native_pal.py`, zero CMake/Ninja/CTest; outputs in `kova-out/bin/` and `kova-out/lib/`). Pass `-Dobs=false` to build with `--obs=off`.
+- **UI Dependency**: Consumes public APIs from `kova-pl/ui` (`141f778add2f8cb6c7a1381699ada5995fe4bcf9`) via `deps/kova-ui` (or `$KOVA_UI_DIR`) and `x/{app,dev,infra,pal,ui}` symlinks/junctions created automatically by `src/pal/build_native_pal.py`.
+- **Build & Verification**:
+  - POSIX (Linux/macOS): `bash scripts/test.sh` (runs `kova build --release`, all 19 cross-platform suites + 2 POSIX PTY E2E suites, and `kova check`).
+  - Windows: `pwsh scripts/test.ps1` (auto-imports VS 2022 `vcvars64.bat`, ConPTY PAL with fallback to `kernel32.dll`, Direct2D/DirectWrite + inbox ICU via `kova-pl/ui`, `core.autocrlf=false` with LF endings).

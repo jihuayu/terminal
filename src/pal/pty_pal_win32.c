@@ -252,14 +252,16 @@ kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
         wchar_t* cwd_w = utf8_to_wide(cwd);
         if (cwd_w) { (void)SetCurrentDirectoryW(cwd_w); free(cwd_w); }
     }
-    const char* cands[4] = {
-        (shell_prog && shell_prog[0]) ? shell_prog : NULL,
+    if (shell_prog && shell_prog[0]) {
+        const char* argv[2] = {shell_prog, NULL};
+        return kova_pal_pty_spawn(shell_prog, argv, cols, rows);
+    }
+    const char* cands[3] = {
         "pwsh.exe",
         "powershell.exe",
         "cmd.exe",
     };
-    for (int i = 0; i < 4; ++i) {
-        if (!cands[i]) continue;
+    for (int i = 0; i < 3; ++i) {
         const char* argv[2] = {cands[i], NULL};
         kova_pal_pty_t* p = kova_pal_pty_spawn(cands[i], argv, cols, rows);
         if (p) return p;

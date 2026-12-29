@@ -22,20 +22,43 @@ headless frame, and exits. Hosts can supply an owned PTY to the pipeline.
 
 ## Build and verify
 
-Use a matching Kova 0.5 compiler and [kova-pl/ui](https://github.com/kova-pl/ui)
-checkout in `deps/kova-ui`, or set `KOVA_UI_DIR`. CMake configures the public
-package links. Set `KOVA_BIN` to override the compiler on PATH.
+Use a matching Kova 0.5 compiler (`0.0.0-nightly.202612242142`) and
+[kova-pl/ui](https://github.com/kova-pl/ui) checkout with `x.ui.window_shell` in
+`deps/kova-ui`, or set `KOVA_UI_DIR`. Building uses pure `kova build`
+(zero CMake/Ninja/CTest) driven by `mod.kova` and `src/pal/build_native_pal.py`.
+Put `<KOVA_SDK_DIR>/bin` on `PATH` (or set `KOVA_BIN` / `KOVA_SDK_DIR`).
+
+Install the matching native Desktop SDK as described in the UI checkout's
+`docs/window-shell.md`. The driver reads `build/window/sdk` under that checkout
+by default. Set `KOVA_UI_DESKTOP_SDK` to use another installation prefix.
+On Windows it links `lib/kova_window_shell.lib` and stages `bin/kova_window_shell.dll`
+beside the executables. Ship the DLL with the desktop and performance binaries.
+macOS and Linux link the SDK's static host and UI archives. Linux supports
+headless rendering, PNG output and timing only.
 
 ```sh
-bash scripts/test.sh
+kova build --release          # pass -Dobs=false to disable --obs=lite
+bash scripts/test.sh          # build, run all 19 suites + 2 POSIX E2E, and kova check
 python3 scripts/check_terminal_layers.py
 kova run cmd/kova_terminal/main.kova
 kova test --sanitize=mem tests/test_terminal_v2_e2e_pipeline.kova
-ctest --test-dir build -L v2 --output-on-failure
 ```
 
-On Windows use `pwsh scripts/test.ps1`. Both build scripts run CTest,
-including all eight memory-sanitized v2 suites.
+Outputs are placed under `kova-out/`:
+- `kova-out/bin/`: `kova-terminal`, `kova-terminal-desktop`, `kova-terminal-mux`,
+  `kova-ssh-askpass`, `kova-terminal-visual-report`, `kova-terminal-perf-bench`
+  (`.exe` on Windows)
+- `kova-out/lib/`: `kova_terminal_pal`, `kova_terminal_render_pal` (Windows),
+  `kova_terminal_ui_sys_pal`, `kova_terminal_echo_pal`,
+  `kova_terminal_ssh_e01_shim`, `kova_terminal_ssh_e01_stubs`,
+  `kova_terminal_mux_test_stubs`
+
+On Windows use `pwsh scripts/test.ps1` (auto-imports VS 2022 `vcvars64.bat`
+when not already in a developer shell). Both test scripts run `kova build --release`,
+all 19 cross-platform suites (including all 8 memory-sanitized v2 suites,
+`kova_terminal_ssh_e01_cabi`, `kova_terminal_v2_command_editor`,
+`kova_terminal_v2_warp_surface`, layer checks, and 7 binary smoke checks),
+and `kova check`.
 
 | Tier | Coverage |
 | --- | --- |

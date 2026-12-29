@@ -16,18 +16,20 @@ $ErrorActionPreference = "Stop"
 
 $RootDir = (Resolve-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "..")).Path
 if ([string]::IsNullOrWhiteSpace($BuildDir)) {
-    $BuildDir = Join-Path $RootDir "build"
+    $BuildDir = Join-Path $RootDir "kova-out/bin"
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $BuildDir "visual-report"
+    $OutDir = Join-Path $RootDir "kova-out/visual-report"
 }
 
 $Exe = Join-Path $BuildDir "kova-terminal-visual-report.exe"
 if (-not (Test-Path -LiteralPath $Exe)) {
-    throw "Visual report binary not found: $Exe (build target kova_terminal_visual_report first)"
+    throw "Visual report binary not found: $Exe (run 'kova build --release' first)"
 }
 
-& $Exe --out-dir $OutDir
+# Normalize backslashes to forward slashes because OsFs.mkdir_all rejects '\\' on Windows.
+$OutDirArg = $OutDir.Replace('\', '/')
+& $Exe --out-dir $OutDirArg
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

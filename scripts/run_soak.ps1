@@ -25,7 +25,7 @@ if (-not (Test-Path $Exe)) {
     $Exe = Join-Path $BuildDir "Release\kova_terminal_soak_tests.exe"
 }
 if (-not (Test-Path $Exe)) {
-    throw "kova_terminal_soak_tests.exe not found under '$BuildDir'. Build the project first (cmake --build <build-dir> --target kova_terminal_soak_tests)."
+    throw "kova_terminal_soak_tests.exe not found under '$BuildDir'. Build the soak test executable first and pass -BuildDir."
 }
 
 $ArgsList = @(

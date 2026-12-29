@@ -25,7 +25,7 @@ done
 
 BIN="${BUILD_DIR}/kova_terminal_soak_tests"
 if [[ ! -x "${BIN}" ]]; then
-  echo "ERROR: ${BIN} not found. Build first: cmake --build \"${BUILD_DIR}\" --target kova_terminal_soak_tests" >&2
+  echo "ERROR: ${BIN} not found. Build the soak test executable first and pass --build-dir." >&2
   exit 1
 fi
 

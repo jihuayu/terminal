@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Manual-only Docker Linux TUI Visual Showcase Suite for Kova Terminal.
-# Disabled by default everywhere (never runs during normal ctest or CI).
+# Disabled by default everywhere (never runs during normal test runs or CI).
 
 ALL_CASES=(
     "markdown_glow"
@@ -15,7 +15,7 @@ ALL_CASES=(
 )
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_DIR="${ROOT_DIR}/build"
+BUILD_DIR="${ROOT_DIR}/kova-out/bin"
 OUT_DIR="reports/docker-tui"
 CASES_CSV=""
 WIDTH=1280
@@ -35,7 +35,7 @@ Usage: scripts/run_docker_tui_visual.sh [options]
 Manual-only Docker Linux TUI visual showcase runner (disabled by default in CI).
 
 Options:
-  --build-dir <dir>      Directory containing kova-terminal (default: ./build)
+  --build-dir <dir>      Directory containing kova-terminal (default: ./kova-out/bin)
   --out-dir <dir>        Output report directory (default: reports/docker-tui)
   --cases <c1,c2,...>    Comma-separated case filter (default: all 7 cases)
   --width <px>           Capture width in pixels (default: 1280)
@@ -221,7 +221,7 @@ if ! docker info >/dev/null 2>&1; then
 fi
 
 if [[ ! -x "${KOVA_BIN}" ]]; then
-    echo "ERROR: kova-terminal binary not found: ${KOVA_BIN} (build target kova_terminal_cli first, or pass --build-dir)" >&2
+    echo "ERROR: kova-terminal binary not found: ${KOVA_BIN} (run 'kova build --release' first, or pass --build-dir)" >&2
     exit 1
 fi
 
