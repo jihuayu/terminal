@@ -12,7 +12,7 @@ import std.collections.{Vec, HashMap}
 import x.terminal.app.reactive_chrome_state.{ReactiveChromeState, Damage}
 import x.terminal.app.session_pool.{LiveSession, SessionPool, grid_size}
 import x.terminal.app.sidebar_view.{
-    Sidebar, Layout, Hit, paint_band, workflow, preset_key, directory_command, TOGGLE, TAB, ADD, PALETTE, THEME, TELEMETRY,
+    Sidebar, Layout, Hit, paint_band, workflow, preset_key, directory_command, TOGGLE, TAB, TAB_CLOSE, SPLIT, ADD, PALETTE, THEME, TELEMETRY,
     COLLAPSE, NEW_SESSION, SECTION, SESSION, CLOSE, SHELL, WORKFLOW, WORKSPACE,
 }
 import std.bytes.{Bytes}
@@ -60,9 +60,21 @@ import x.terminal.surface.warp_timeline_surface.{
     light_timeline_theme, shorten_home_cwd,
 }
 import x.ui.kit.workspace_ux_v2.{ShortcutPlatformStyle}
+import x.ui.shadcn.theme.{ShadcnTheme}
+import x.ui.shadcn.components.{
+    bounds, paint_card, paint_label, label_width, paint_separator_v, paint_separator_h,
+    paint_badge, paint_button, paint_kbd, paint_command_palette_shell, UiState, ButtonVariant, BadgeVariant,
+}
+import x.ui.kit.vector_icons.{paint_icon, IconId}
 import x.ui.paint.{Affine2D, Paint, Painter, RRect}
 import x.ui.surfaces.types.{SurfaceRect}
 import x.ui.theme.theme_runtime.{DensityMode, ThemeMode}
+
+const DRAWER_ACTION: i32 = 9
+
+fn action_rect(dx: f32, dy: f32, i: i64) -> SurfaceRect {
+    return bounds(dx + 14.0 + (i as f32) * 124.0, dy + 418.0, 116.0, 30.0)
+}
 
 pub const TITLEBAR_H: f32 = 40.0
 
@@ -79,6 +91,7 @@ pub struct WarpAppConfig {
     pub height_px: u32 = 1600,
     pub dpi_scale: f32 = 2.0,
     pub headless: bool = false,
+    pub telemetry: bool = false,
     pub raw_vt_mode: bool = false,
     pub screenshot_path: String = "",
     pub auto_exit_ms: u64 = 0,
@@ -167,6 +180,8 @@ pub struct WarpDesktopApp {
     pub cached_git_cwd: String = "",
     pub frame_seq: u64 = 0,
     pub last_render_us: u64 = 0,
+    pub last_drawer_ms: u64 = 0,
+    pub drawer_pending: bool = false,
     pub last_gate: EditorFallbackReason = EditorFallbackReason.None,
     pub last_timeline_stats: TimelineFrameStats = TimelineFrameStats {},
     pub last_mono_stats: MonoGridRenderStats = MonoGridRenderStats {},
@@ -455,14 +470,19 @@ impl WarpDesktopApp {
     @io
     fn run_item(mut self, hit: Hit, separate: bool) -> bool {
         let i = hit.index
-        if hit.kind == TOGGLE || hit.kind == COLLAPSE {
+        if hit.kind == SPLIT {
+            self.manual_sidebar = true
+            let show = !self.chrome.view.sidebar_open && !self.chrome.view.drawer_open
+            self.chrome.view.sidebar_open = show
+            self.chrome.view.drawer_open = show
+        } else if hit.kind == TOGGLE || hit.kind == COLLAPSE {
             self.manual_sidebar = true
             self.chrome.view.sidebar_open = !self.chrome.view.sidebar_open
         } else if hit.kind == NEW_SESSION || hit.kind == ADD {
             let _ = self.new_session("", "", "")
-        } else if hit.kind == TAB || hit.kind == SESSION || hit.kind == CLOSE {
+        } else if hit.kind == TAB || hit.kind == SESSION || hit.kind == CLOSE || hit.kind == TAB_CLOSE {
             let id = self.pool.items.as_slice()[i as usize].id
-            if hit.kind == CLOSE { return self.close_session(id) }
+            if hit.kind == CLOSE || hit.kind == TAB_CLOSE { return self.close_session(id) }
             return self.switch_session(id)
         } else if hit.kind == THEME {
             self.chrome.view.is_dark = !self.chrome.view.is_dark
@@ -536,6 +556,17 @@ impl WarpDesktopApp {
         return if dy - (row as f32) * 36.0 < 32.0 { row } else { -1 }
     }
 
+    fn drawer_action(self, x: f32, y: f32) -> i64 {
+        let dw = self.drawer_width()
+        if dw == 0.0 { return -1 }
+        let dx = self.logical_width() - dw
+        for i in 0..2 {
+            let r = action_rect(dx, TITLEBAR_H, i)
+            if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return i }
+        }
+        return -1
+    }
+
     pub fn cursor_at(self, x: f32, y: f32) -> u32 {
         let l = self.layout()
         if x < 0.0 || y < 0.0 || x >= l.width || y >= l.height { return WIN_CURSOR_DEFAULT }
@@ -545,6 +576,7 @@ impl WarpDesktopApp {
         if y < TITLEBAR_H || x < l.side {
             return if l.hit(x, y).kind != 0 { WIN_CURSOR_POINTER } else { WIN_CURSOR_DEFAULT }
         }
+        if self.drawer_action(x, y) >= 0 { return WIN_CURSOR_POINTER }
         return if x < l.width - self.drawer_width() { WIN_CURSOR_TEXT } else { WIN_CURSOR_DEFAULT }
     }
 
@@ -572,6 +604,8 @@ impl WarpDesktopApp {
         if ev.kind == WIN_EV_MOUSE_LEAVE { return self.chrome.hover(0, -1) }
         if ev.kind == WIN_EV_MOUSE_MOVE {
             if self.chrome.view.palette_open { return self.chrome.hover(0, -1) }
+            let action = self.drawer_action(ev.mouse_x, ev.mouse_y)
+            if action >= 0 { return self.chrome.hover(DRAWER_ACTION, action) }
             let hit = self.layout().hit(ev.mouse_x, ev.mouse_y)
             return self.chrome.hover(hit.kind, hit.index)
         }
@@ -661,6 +695,11 @@ impl WarpDesktopApp {
         }
         let drawer_w = self.drawer_width()
         if drawer_w > 0.0 && x >= log_w - drawer_w {
+            let action = self.drawer_action(x, y)
+            if action >= 0 {
+                let _ = self.chrome.hover(0, -1)
+                return self.run_item(Hit { kind: if action == 0 { PALETTE } else { TELEMETRY } }, false)
+            }
             return false
         }
         let gate = self.evaluate_current_gate()
@@ -967,6 +1006,7 @@ impl WarpDesktopApp {
         let mut dirty_y0: u32 = self.fb_h_px
         let mut dirty_y1: u32 = 0
 
+        let redraw_drawer = self.dirty_titlebar
         if self.dirty_titlebar {
             paint_band(true, layout, self.sidebar, self.pool, self.chrome, t_tl, self.fb_ptr, self.fb_w_px,
                        self.fb_h_px, sc, gate_badge_label(gate, self.raw_vt_forced))
@@ -992,7 +1032,7 @@ impl WarpDesktopApp {
             let dst_y_px = builtin.lossy_to[u32](work_y * sc)
             let rect_w_px = builtin.lossy_to[u32](main_w * sc)
             let rect_h_px = if self.fb_h_px > dst_y_px { self.fb_h_px - dst_y_px } else { 0 }
-            let cursor_rgba: u32 = if self.chrome.view.is_dark { 0x38bdf8cc } else { 0x0284c7cc }
+            let cursor_rgba: u32 = if self.chrome.view.is_dark { 0xd4d4d8cc } else { 0x0284c7cc }
             let view = self.pool.visible()
             mono_stats = self.mono_driver.render_live_session_subrect(
                 view[0].pipeline.session, self.fb_ptr, stride,
@@ -1057,7 +1097,14 @@ impl WarpDesktopApp {
             self.last_rendered_dock_h = dock_h
         }
 
-        if redraw_terminal && drawer_w > 20.0 {
+        // Sample live counters at most four times per second during PTY bursts.
+        // Chrome changes and full repaints must still restore the drawer immediately.
+        if drawer_w == 0.0 { self.drawer_pending = false }
+        else if redraw_terminal { self.drawer_pending = true }
+        if drawer_w > 0.0 && (redraw_drawer || (self.drawer_pending && now_ms >= self.last_drawer_ms + 250)) {
+            // One trailing update includes the last burst and the first frame's timing.
+            self.drawer_pending = self.frame_seq == 0
+            self.last_drawer_ms = now_ms
             self.render_inspector_drawer(main_x + main_w, work_y, drawer_w, work_h, sc, stride, t_tl, tl_stats)
             let wy = builtin.lossy_to[u32](work_y * sc)
             if wy < dirty_y0 { dirty_y0 = wy }
@@ -1088,7 +1135,6 @@ impl WarpDesktopApp {
         self.last_render_us = elapsed_us
         self.last_timeline_stats = tl_stats
         self.last_mono_stats = mono_stats
-        let _ = now_ms
 
         return WarpAppFrameStats {
             frame_seq: self.frame_seq,
@@ -1152,12 +1198,42 @@ impl WarpDesktopApp {
         t: x.terminal.surface.warp_timeline_surface.TimelineTheme,
         tl: TimelineFrameStats,
     ) -> void {
-        let drawer_bg: u32 = if t.is_dark { 0x121722ff } else { 0xf8fafcff }
-        let border_rgba = t.border_rgba
+        let z = ShadcnTheme.from_dark(t.is_dark)
         let mut pt = Painter.create(dx + dw, dy + dh) catch { return }
         pt.save_transform(Affine2D.scale(sc, sc))
-        pt.draw_rect(SurfaceRect { x: dx, y: dy, w: dw, h: dh }, Paint.fill(drawer_bg))
-        pt.draw_rect(SurfaceRect { x: dx, y: dy, w: 1.0, h: dh }, Paint.fill(border_rgba))
+        pt.draw_rect(bounds(dx, dy, dw, dh), Paint.fill(z.sidebar))
+        paint_separator_v(mut pt, z, dx, dy, dh, sc)
+        let left = dx + 14.0
+        let x = left + 16.0
+        let right = dx + dw - 30.0
+        let slots = self.pool.items.as_slice()
+        paint_icon(mut pt, IconId.Activity, left + 3.0, dy + 18.0, 18.0, z.foreground, sc)
+        paint_label(mut pt, x + 14.0, dy + 27.0, "Telemetry", z.text_lg, z.foreground, true)
+        paint_card(mut pt, z, bounds(left, dy + 54.0, dw - 28.0, 104.0), sc)
+        paint_label(mut pt, x, dy + 78.0, "Frame time", z.text_sm, z.muted_fg, true)
+        paint_icon(mut pt, IconId.Cpu, right - 16.0, dy + 70.0, 16.0, z.muted_fg, sc)
+        let timing = if self.last_render_us == 0 { "—" } else { fmt_u64(self.last_render_us) + " µs" }
+        paint_label(mut pt, x, dy + 109.0, timing, z.text_2xl, z.foreground, true)
+        paint_label(mut pt, x, dy + 137.0, "kova-ui PAL", z.text_sm, z.muted_fg, false)
+        paint_card(mut pt, z, bounds(left, dy + 170.0, dw - 28.0, 234.0), sc)
+        paint_label(mut pt, x, dy + 195.0, "PTY", z.text_base, z.foreground, true)
+        paint_badge(mut pt, z, bounds(right - 78.0, dy + 184.0, 78.0, 22.0),
+            if slots[self.pool.active].running { "Running" } else { "Exited" },
+            if slots[self.pool.active].running { BadgeVariant.Success } else { BadgeVariant.Warning }, true, sc)
+        paint_separator_h(mut pt, z, x, dy + 218.0, right - x, sc)
+        let names = ["PTY bytes", "Scrollback rows", "Blocks", "Visible blocks", "Retained hits", "Retained misses"]
+        let values = [fmt_u64(slots[self.pool.active].bytes), fmt_u64(slots[self.pool.active].pipeline.session.scrollback_len() as u64),
+            fmt_i64(tl.total_blocks), fmt_i64(tl.visible_blocks), fmt_u64(tl.retained_cache_hits), fmt_u64(tl.retained_cache_misses)]
+        for i in 0..6 {
+            let cy = dy + 240.0 + (i as f32) * 29.0
+            paint_label(mut pt, x, cy, names[i], z.text_sm, z.muted_fg, false)
+            paint_label(mut pt, right - label_width(values[i], z.text_sm, true), cy, values[i], z.text_sm, z.foreground, true)
+        }
+        for i in 0..2 {
+            let hot = self.chrome.view.hovered_item_kind == DRAWER_ACTION && self.chrome.view.hovered_item_index == i
+            paint_button(mut pt, z, action_rect(dx, dy, i), if i == 0 { "Commands" } else { "Close" },
+                ButtonVariant.Outline, UiState { hovered: hot }, sc)
+        }
         let _ = pt.restore_transform() catch { pt.destroy(); return }
         let mut tape = Bytes.with_capacity(512)
         match pt.finish() {
@@ -1167,24 +1243,6 @@ impl WarpDesktopApp {
             },
             Err(_) => { pt.destroy() },
         }
-        let empty: [0]u64 = []
-        let _ = tape_emit_op(mut tape, OP_SAVE, empty[0..0])
-        let m6: [6]u64 = [
-            encode_literal_word(sc), encode_literal_word(0.0),
-            encode_literal_word(0.0), encode_literal_word(sc),
-            encode_literal_word(0.0), encode_literal_word(0.0),
-        ]
-        let _ = tape_emit_op(mut tape, OP_TRANSFORM, m6[0..6])
-        emit_colored_text_to_tape(mut tape, "OBS & KOVA-UI TELEMETRY", dx + 14.0, dy + 24.0, 11.0, "Menlo", t.accent_rgba)
-        emit_colored_text_to_tape(mut tape, "Blocks (SumTree): " + fmt_i64(tl.total_blocks), dx + 14.0, dy + 50.0, 11.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "Visible Blocks  : " + fmt_i64(tl.visible_blocks), dx + 14.0, dy + 68.0, 11.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "Retained Hits   : " + fmt_u64(tl.retained_cache_hits), dx + 14.0, dy + 86.0, 11.0, "Menlo", t.ok_fg_rgba)
-        emit_colored_text_to_tape(mut tape, "Retained Misses : " + fmt_u64(tl.retained_cache_misses), dx + 14.0, dy + 104.0, 11.0, "Menlo", t.muted_rgba)
-        emit_colored_text_to_tape(mut tape, "Scrollback Rows : " + fmt_u64(self.pool.items.as_slice()[self.pool.active].pipeline.session.scrollback_len() as u64), dx + 14.0, dy + 122.0, 11.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "PTY Bytes       : " + fmt_u64(self.pool.items.as_slice()[self.pool.active].bytes), dx + 14.0, dy + 140.0, 11.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "Frame Time (us) : " + fmt_u64(self.last_render_us), dx + 14.0, dy + 158.0, 11.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "Renderer        : kova-ui PAL", dx + 14.0, dy + 176.0, 11.0, "Menlo", t.ok_fg_rgba)
-        let _ = tape_emit_op(mut tape, OP_RESTORE, empty[0..0])
         if tape.len() > 0 && self.fb_ptr != 0 {
             let y0 = builtin.lossy_to[u32](if dy > 0.0 { dy * sc } else { 0.0 })
             let bh = builtin.lossy_to[u32](dh * sc + 1.0)
@@ -1225,23 +1283,24 @@ impl WarpDesktopApp {
         let ph: f32 = 252.0
         let px: f32 = (log_w - pw) * 0.5
         let py: f32 = TITLEBAR_H + 42.0
-        let modal_bg: u32 = if t.is_dark { 0x161d2ae8 } else { 0xfffffffa }
-        let row_hi: u32 = if t.is_dark { 0x22304aff } else { 0xe0f2feff }
-
-        let sel_y = py + 54.0 + (self.palette_idx as f32) * 36.0
-        let accent_rgba = t.accent_rgba
-        let border_rgba = t.border_rgba
+        let z = ShadcnTheme.from_dark(t.is_dark)
         let mut pt = Painter.create(log_w, log_h) catch { return }
         pt.save_transform(Affine2D.scale(sc, sc))
-        pt.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: log_w, h: log_h }, Paint.fill(0x00000055))
-        let card = RRect.uniform(SurfaceRect { x: px, y: py, w: pw, h: ph }, 10.0)
-        pt.draw_rrect(card, Paint.fill(modal_bg))
-        pt.draw_rrect(card, Paint.stroke_inside(accent_rgba, 1.5))
-        pt.draw_rect(SurfaceRect { x: px + 1.0, y: py + 44.0, w: pw - 2.0, h: 1.0 }, Paint.fill(border_rgba))
-        pt.draw_rrect(
-            RRect.uniform(SurfaceRect { x: px + 10.0, y: sel_y, w: pw - 20.0, h: 32.0 }, 6.0),
-            Paint.fill(row_hi),
-        )
+        pt.draw_rect(bounds(0.0, 0.0, log_w, log_h), Paint.fill(0x00000055))
+        paint_command_palette_shell(mut pt, z, bounds(px, py, pw, ph), self.palette_query, sc)
+        let labels = ["Toggle theme", "Toggle telemetry", "Toggle raw VT", "Fold or expand block", "Pin or unpin block"]
+        let keys = ["Ctrl Shift T", "Ctrl Shift I", "--raw-vt", "Cmd L", "Ctrl Shift B"]
+        for i in 0..5 {
+            let y = py + 54.0 + (i as f32) * 36.0
+            if i == self.palette_idx {
+                pt.draw_rrect(RRect.uniform(bounds(px + 10.0, y, pw - 20.0, 32.0), z.radius_md), Paint.fill(z.accent))
+            }
+            paint_label(mut pt, px + 20.0, y + 16.0, labels[i], z.text_base, z.foreground, false)
+            if pw >= 300.0 {
+                let w = label_width(keys[i], z.text_xs, true) + 16.0
+                paint_kbd(mut pt, z, bounds(px + pw - 20.0 - w, y + 6.0, w, 20.0), keys[i], sc)
+            }
+        }
         let _ = pt.restore_transform() catch { pt.destroy(); return }
         let mut tape = Bytes.with_capacity(1024)
         match pt.finish() {
@@ -1251,31 +1310,6 @@ impl WarpDesktopApp {
             },
             Err(_) => { pt.destroy() },
         }
-        let empty: [0]u64 = []
-        let _ = tape_emit_op(mut tape, OP_SAVE, empty[0..0])
-        let m6: [6]u64 = [
-            encode_literal_word(sc), encode_literal_word(0.0),
-            encode_literal_word(0.0), encode_literal_word(sc),
-            encode_literal_word(0.0), encode_literal_word(0.0),
-        ]
-        let _ = tape_emit_op(mut tape, OP_TRANSFORM, m6[0..6])
-        let hdr = if byte_len(self.palette_query) > 0 {
-            "> " + self.palette_query
-        } else {
-            "> Command Palette (Up/Down + Enter, Esc to close)"
-        }
-        emit_colored_text_to_tape(mut tape, hdr, px + 16.0, py + 27.0, 12.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "Toggle Dark / Light Theme", px + 20.0, py + 74.0, 12.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "Cmd+Shift+T", px + pw - 96.0, py + 74.0, 10.5, "Menlo", t.muted_rgba)
-        emit_colored_text_to_tape(mut tape, "Toggle OBS & Retained Cache Drawer", px + 20.0, py + 110.0, 12.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "Cmd+Shift+I", px + pw - 96.0, py + 110.0, 10.5, "Menlo", t.muted_rgba)
-        emit_colored_text_to_tape(mut tape, "Toggle Raw VT Full-Screen Mode", px + 20.0, py + 146.0, 12.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "--raw-vt", px + pw - 96.0, py + 146.0, 10.5, "Menlo", t.muted_rgba)
-        emit_colored_text_to_tape(mut tape, "Fold / Expand Selected Block", px + 20.0, py + 182.0, 12.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "Cmd+L", px + pw - 96.0, py + 182.0, 10.5, "Menlo", t.muted_rgba)
-        emit_colored_text_to_tape(mut tape, "Pin / Unpin Selected Block", px + 20.0, py + 218.0, 12.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "Ctrl+Shift+B", px + pw - 96.0, py + 218.0, 10.5, "Menlo", t.muted_rgba)
-        let _ = tape_emit_op(mut tape, OP_RESTORE, empty[0..0])
         if tape.len() > 0 && self.fb_ptr != 0 {
             let _ = pal_replay_tape_band_rgba(
                 self.fb_ptr, self.fb_w_px, self.fb_h_px, stride,
@@ -1389,6 +1423,7 @@ fn extract_ev_utf8(ev: WinEventC) -> String {
 pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, String] {
     let mut app = WarpDesktopApp.create(cfg)?
     let mut win: usize = 0
+    app.chrome.view.drawer_open = cfg.telemetry
     if !cfg.headless && supported() {
         win = create(cfg.title, app.fb_w_px, app.fb_h_px)
         if win == 0 { return Err("Native window creation failed") }
@@ -1437,6 +1472,7 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
 
         let got = app.pump_pty(now_ms)
         if got > 0 && app.dirty_timeline { dirty = true }
+        if app.drawer_pending && now_ms >= app.last_drawer_ms + 250 { dirty = true }
 
         if app.quit { running = false }
         if app.chrome.view.list_revision != last_revision {
