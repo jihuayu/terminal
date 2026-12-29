@@ -6,8 +6,8 @@ headless frame, and exits. Hosts can supply an owned PTY to the pipeline.
 
 ## Desktop sessions
 
-Run `kova-out/bin/kova-terminal-desktop.exe` on Windows. The workspace sidebar
-starts open at 960 logical pixels. Use Ctrl+B to toggle it and Ctrl+T or +
+Run `kova-out/bin/kova-terminal-desktop` on macOS or add `.exe` on Windows.
+The workspace sidebar starts open at 960 logical pixels. Use Ctrl+B to toggle it and Ctrl+T or +
 to open another shell. Each of the 16 slots keeps its own PTY, draft, timeline
 and bookmarks. Closing the last tab exits the window. An exited shell stays
 visible with its exit code until you close the tab.
@@ -89,3 +89,30 @@ The pipeline test uses an in-memory PTY sink. The POSIX suites exercise real
 PTYs. Run `bash scripts/run_visual_report.sh` after building for SVG previews,
 VT replay files and a Markdown report. The previews show display-list text and
 rectangles and use the viewer's fonts.
+
+### macOS on Apple Silicon
+
+Install Xcode Command Line Tools and Homebrew `libpng` and `pkg-config`.
+The mux uses Homebrew `lld` when available and falls back to Apple's linker.
+Use the arm64 Kova nightly above and the Desktop SDK built from UI revision
+`a68f85b419f898bd17dc0d34c7c80b1b4535ea0a`. From the Terminal checkout, run
+
+```sh
+export KOVA_SDK_DIR="$HOME/.kova-sdk/kova-v0.0.0-nightly.202612242142-macos-arm64"
+export KOVA_BIN="$KOVA_SDK_DIR/bin/kova" PATH="$KOVA_SDK_DIR/bin:$PATH"
+export KOVA_UI_DIR="$(cd ../keel-ui && pwd)"
+export KOVA_UI_DESKTOP_SDK="$KOVA_UI_DIR/build/window/sdk"
+kova build --release
+kova-out/bin/kova-terminal-desktop
+bash scripts/test.sh
+```
+
+The driver also searches `deps/kova-ui`, `../kova-ui` and `../keel-ui`, and
+checks Homebrew library paths if pkg-config cannot find libpng. The desktop
+uses `$SHELL` with a `/bin/zsh` fallback. Use `--shell /bin/bash` to override it.
+Cmd+C copies a selection or block command, Cmd+V pastes, and Ctrl+C interrupts
+a running command. For a windowless Retina capture, run
+
+```sh
+kova-out/bin/kova-terminal-desktop --headless --auto-exit-ms 1200 --screenshot kova-out/kova-terminal-macos.png
+```
