@@ -38,6 +38,7 @@ MACOS_FRAMEWORKS = [
     "Cocoa",
     "Foundation",
     "CoreGraphics",
+    "CoreImage",
     "CoreText",
     "ImageIO",
     "QuartzCore",
