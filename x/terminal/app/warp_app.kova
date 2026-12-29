@@ -23,7 +23,12 @@ import x.infra.render.tape.{
 }
 import x.pal.sys.{sb_byte, sb_finish, sb_new}
 import x.terminal.app.terminal_env.{win_find_shell_integration_dir, win_get_cwd, win_get_git_branch}
+import x.ui.kit.input_bindings.{
+    InputBindingRegistry, CAP_NAV_BACK, CAP_NAV_FORWARD, CAP_TAB_PREV, CAP_TAB_NEXT,
+    CAP_PANE_TOGGLE_SIDEBAR, CAP_VIEW_COMMAND_PALETTE,
+}
 import x.ui.window_shell.{
+    WIN_CURSOR_DEFAULT, WIN_CURSOR_POINTER, WIN_CURSOR_TEXT, kova_win_set_cursor,
     WIN_EV_CLOSE, WIN_EV_IME_PREEDIT, WIN_EV_KEYDOWN, WIN_EV_MOUSE_DOWN, WIN_EV_MOUSE_MOVE, WIN_EV_MOUSE_LEAVE,
     WIN_EV_RESIZE, WIN_EV_TEXT, WIN_EV_WHEEL, WIN_MOD_ALT, WIN_MOD_CTRL, WIN_MOD_SHIFT,
     WIN_MOD_SUPER, WIN_VKEY_BACKSPACE, WIN_VKEY_DELETE, WIN_VKEY_DOWN, WIN_VKEY_END,
@@ -60,6 +65,10 @@ import x.ui.surfaces.types.{SurfaceRect}
 import x.ui.theme.theme_runtime.{DensityMode, ThemeMode}
 
 pub const TITLEBAR_H: f32 = 40.0
+
+fn palette_width(width: f32) -> f32 {
+    return if width > 560.0 { 480.0 } else { width - 40.0 }
+}
 
 pub struct WarpAppConfig {
     pub title: String = "Kova Terminal — Warp v2 (kova-ui)",
@@ -137,6 +146,7 @@ fn translate_win_key_to_input_encoder(key: u32) -> u32 {
 /// Real Unified Warp Desktop Application owning live `TerminalPipeline` + `kova-ui` surfaces.
 @unique
 pub struct WarpDesktopApp {
+    pub bindings: InputBindingRegistry,
     pub pool: SessionPool,
     pub chrome: ReactiveChromeState,
     pub sidebar: Sidebar,
@@ -226,6 +236,7 @@ impl WarpDesktopApp {
         let branch = win_get_git_branch(cwd)
 
         return Ok(WarpDesktopApp {
+            bindings: InputBindingRegistry.with_desktop_defaults(),
             pool: move pool, chrome: move chrome, sidebar: Sidebar.create(cwd),
             input_surface: input_surface,
             mono_driver: driver,
@@ -458,7 +469,8 @@ impl WarpDesktopApp {
         } else if hit.kind == TELEMETRY {
             self.chrome.view.drawer_open = !self.chrome.view.drawer_open
         } else if hit.kind == PALETTE {
-            self.chrome.view.palette_open = true
+            let _ = self.chrome.hover(0, -1)
+            self.chrome.view.palette_open = !self.chrome.view.palette_open
             self.palette_query = ""
             self.palette_idx = 0
         } else if hit.kind == SECTION {
@@ -515,6 +527,42 @@ impl WarpDesktopApp {
         return true
     }
 
+    fn palette_row(self, x: f32, y: f32) -> i64 {
+        let width = self.logical_width()
+        let left = (width - palette_width(width)) * 0.5 + 10.0
+        let dy = y - (TITLEBAR_H + 42.0 + 54.0)
+        if x < left || x >= width - left || dy < 0.0 || dy >= 180.0 { return -1 }
+        let row = builtin.lossy_to[i64](dy / 36.0)
+        return if dy - (row as f32) * 36.0 < 32.0 { row } else { -1 }
+    }
+
+    pub fn cursor_at(self, x: f32, y: f32) -> u32 {
+        let l = self.layout()
+        if x < 0.0 || y < 0.0 || x >= l.width || y >= l.height { return WIN_CURSOR_DEFAULT }
+        if self.chrome.view.palette_open {
+            return if self.palette_row(x, y) >= 0 { WIN_CURSOR_POINTER } else { WIN_CURSOR_DEFAULT }
+        }
+        if y < TITLEBAR_H || x < l.side {
+            return if l.hit(x, y).kind != 0 { WIN_CURSOR_POINTER } else { WIN_CURSOR_DEFAULT }
+        }
+        return if x < l.width - self.drawer_width() { WIN_CURSOR_TEXT } else { WIN_CURSOR_DEFAULT }
+    }
+
+    @io
+    fn cycle_session(mut self, forward: bool) -> bool {
+        let n = self.pool.items.len() as usize
+        let mut i = self.pool.active
+        while n > 1 {
+            i = if forward { (i + 1) % n } else { (i + n - 1) % n }
+            if i == self.pool.active { break }
+            if self.pool.items.as_slice()[i].running {
+                let id = self.pool.items.as_slice()[i].id
+                return self.switch_session(id)
+            }
+        }
+        return false
+    }
+
     /// Handles one native window/keyboard/IME/pointer/wheel event.
     @io
     pub fn handle_event(mut self, ev: WinEventC, now_ms: u64) -> bool {
@@ -522,9 +570,20 @@ impl WarpDesktopApp {
             return self.resize_framebuffer(ev.width_px, ev.height_px, ev.scale)
         }
         if ev.kind == WIN_EV_MOUSE_LEAVE { return self.chrome.hover(0, -1) }
-        if ev.kind == WIN_EV_MOUSE_MOVE && !self.chrome.view.palette_open {
+        if ev.kind == WIN_EV_MOUSE_MOVE {
+            if self.chrome.view.palette_open { return self.chrome.hover(0, -1) }
             let hit = self.layout().hit(ev.mouse_x, ev.mouse_y)
             return self.chrome.hover(hit.kind, hit.index)
+        }
+        if ev.kind == WIN_EV_KEYDOWN || ev.kind == WIN_EV_MOUSE_DOWN || ev.kind == WIN_EV_WHEEL {
+            if let Some(cap) = self.bindings.resolve_event(ev, "") {
+                // Only mouse navigation aliases tabs. Keep Alt+arrows for the PTY.
+                let mouse = ev.kind == WIN_EV_MOUSE_DOWN
+                if cap == CAP_TAB_PREV || (mouse && cap == CAP_NAV_BACK) { return self.cycle_session(false) }
+                if cap == CAP_TAB_NEXT || (mouse && cap == CAP_NAV_FORWARD) { return self.cycle_session(true) }
+                if cap == CAP_PANE_TOGGLE_SIDEBAR { return self.run_item(Hit { kind: TOGGLE }, false) }
+                if cap == CAP_VIEW_COMMAND_PALETTE { return self.run_item(Hit { kind: PALETTE }, false) }
+            }
         }
         if ev.kind == WIN_EV_WHEEL && ev.delta_y != 0 {
             let l = self.layout()
@@ -589,7 +648,8 @@ impl WarpDesktopApp {
         let log_w = self.logical_width()
         let log_h = self.logical_height()
         if self.chrome.view.palette_open {
-            // Clicking outside palette dismisses it; never click through to timeline/titlebar
+            let row = self.palette_row(x, y)
+            if row >= 0 { self.execute_palette_action(row) }
             self.chrome.view.palette_open = false
             self.mono_driver.invalidate_live_cache()
             self.mark_all_dirty()
@@ -634,12 +694,7 @@ impl WarpDesktopApp {
             }
             if k_low == 116 && !shift_down { return self.run_item(Hit { kind: ADD }, false) }
             if k_low == 112 { // Cmd+P Command Palette
-                self.chrome.view.palette_open = !self.chrome.view.palette_open
-                self.palette_query = ""
-                self.palette_idx = 0
-                self.mono_driver.invalidate_live_cache()
-                self.mark_all_dirty()
-                return true
+                return self.run_item(Hit { kind: PALETTE }, false)
             }
             if k_low == 105 && shift_down { // Cmd+Shift+I Telemetry drawer
                 self.chrome.view.palette_open = false
@@ -1166,7 +1221,7 @@ impl WarpDesktopApp {
         log_w: f32, log_h: f32, sc: f32, stride: u32,
         t: x.terminal.surface.warp_timeline_surface.TimelineTheme,
     ) -> void {
-        let pw: f32 = if log_w > 560.0 { 480.0 } else { log_w - 40.0 }
+        let pw: f32 = palette_width(log_w)
         let ph: f32 = 252.0
         let px: f32 = (log_w - pw) * 0.5
         let py: f32 = TITLEBAR_H + 42.0
@@ -1348,6 +1403,9 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
     let mut running = true
     let mut dirty = true
 
+    let mut cursor = WIN_CURSOR_DEFAULT
+    let mut pointer_x: f32 = -1.0
+    let mut pointer_y: f32 = -1.0
     while running {
         let now_ms = unsafe { kova_win_monotonic_ms() }
         if win != 0 {
@@ -1359,7 +1417,18 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
                     running = false
                     break
                 }
+                if ev.kind == WIN_EV_MOUSE_LEAVE {
+                    pointer_x = -1.0
+                } else if ev.kind == WIN_EV_MOUSE_MOVE || ev.kind == WIN_EV_MOUSE_DOWN {
+                    pointer_x = ev.mouse_x
+                    pointer_y = ev.mouse_y
+                }
                 if app.handle_event(ev, now_ms) { dirty = true }
+                let next_cursor = app.cursor_at(pointer_x, pointer_y)
+                if next_cursor != cursor {
+                    unsafe { kova_win_set_cursor(win, next_cursor) }
+                    cursor = next_cursor
+                }
             }
         } else {
             unsafe { kova_win_sleep_ms(10) }

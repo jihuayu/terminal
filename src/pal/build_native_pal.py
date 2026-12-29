@@ -46,6 +46,18 @@ MACOS_FRAMEWORKS = [
 ]
 
 WIN_RENDER_LIBS = [
+    "d3d11.lib",
+    "dxgi.lib",
+    "dcomp.lib",
+    "dwmapi.lib",
+    "imm32.lib",
+    "comctl32.lib",
+    "shlwapi.lib",
+    "uuid.lib",
+    "oleaut32.lib",
+    "shell32.lib",
+    "advapi32.lib",
+    "ws2_32.lib",
     "d2d1.lib",
     "dwrite.lib",
     "windowscodecs.lib",
@@ -347,12 +359,12 @@ def sdk_file(ui: Path, relative: str) -> Path:
 
 
 def get_render_link_args(ui: Path) -> list[str]:
-    # kova build supplies its SDK runtime. The Windows DLL keeps its private
-    # scene objects isolated, and kova_terminal_pal already provides sys_pal.c.
+    # The static shell shares sys_pal.c with kova_terminal_pal.
     libs = [str(lib_path("kova_terminal_pal"))]
     if IS_WIN:
         libs.extend([str(lib_path("kova_terminal_render_pal")),
-                     str(sdk_file(ui, "lib/kova_window_shell.lib")), *WIN_RENDER_LIBS])
+                     str(sdk_file(ui, "lib/kova_window_shell.lib")), *WIN_RENDER_LIBS,
+                     "/OPT:REF", "/OPT:ICF"])
     else:
         # The static UI archive includes the renderer, Unicode and scene objects.
         if IS_MAC:
@@ -402,9 +414,6 @@ def build_all_pal(kova_ui_dir: Path, kova_bin: str, obs: str) -> None:
     )
 
     if IS_WIN:
-        dll = sdk_file(kova_ui_dir, "bin/kova_window_shell.dll")
-        if needs_rebuild(BIN_DIR / dll.name, [dll]):
-            shutil.copy2(dll, BIN_DIR / dll.name)
         build_static_lib(
             "kova_terminal_render_pal",
             [

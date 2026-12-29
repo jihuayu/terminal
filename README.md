@@ -49,8 +49,8 @@ Put `<KOVA_SDK_DIR>/bin` on `PATH` (or set `KOVA_BIN` / `KOVA_SDK_DIR`).
 Install the matching native Desktop SDK as described in the UI checkout's
 `docs/window-shell.md`. The driver reads `build/window/sdk` under that checkout
 by default. Set `KOVA_UI_DESKTOP_SDK` to use another installation prefix.
-On Windows it links `lib/kova_window_shell.lib` and stages `bin/kova_window_shell.dll`
-beside the executables. Ship the DLL with the desktop and performance binaries.
+On Windows the desktop, benchmark and render tests link the static
+`lib/kova_window_shell.lib`. The desktop executable runs without a companion DLL.
 macOS and Linux link the SDK's static host and UI archives. Linux supports
 headless rendering, PNG output and timing only.
 

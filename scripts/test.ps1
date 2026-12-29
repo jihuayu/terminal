@@ -109,16 +109,8 @@ Run-Suite 'kova_terminal_v2_command_editor' $KovaBin @(
 
 $renderLinkArgs = @(& $PythonBin 'src/pal/build_native_pal.py' '--print-render-link-args' | Where-Object { $_ -ne '' })
 if ($LASTEXITCODE -ne 0) { throw "build_native_pal.py --print-render-link-args failed with exit code $LASTEXITCODE" }
-# kova test launches a temporary executable with the project root as its cwd.
-# Expose the staged DLL there for this suite without changing PATH or overwriting a file.
-$testDll = Join-Path $RootDir 'kova_window_shell.dll'
-[IO.File]::Copy((Join-Path $BinDir 'kova_window_shell.dll'), $testDll, $false)
-try {
-    Run-Suite 'kova_terminal_v2_warp_surface' $KovaBin (@('test', '--sanitize=mem') + $renderLinkArgs + @('tests/test_terminal_v2_warp_surface.kova'))
-    Run-Suite 'kova_warp_sidebar_and_reactive' $KovaBin (@('test', '--sanitize=mem') + $renderLinkArgs + @('tests/test_warp_sidebar_and_reactive.kova'))
-} finally {
-    Remove-Item -LiteralPath $testDll
-}
+Run-Suite 'kova_terminal_v2_warp_surface' $KovaBin (@('test', '--sanitize=mem') + $renderLinkArgs + @('tests/test_terminal_v2_warp_surface.kova'))
+Run-Suite 'kova_warp_sidebar_and_reactive' $KovaBin (@('test', '--sanitize=mem') + $renderLinkArgs + @('tests/test_warp_sidebar_and_reactive.kova'))
 
 Run-Suite 'kova_terminal_desktop_version' (Join-Path $BinDir 'kova-terminal-desktop.exe') @('--version')
 Run-Suite 'kova_terminal_desktop_smoke' (Join-Path $BinDir 'kova-terminal-desktop.exe') @('--smoke')
