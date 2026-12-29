@@ -267,7 +267,7 @@ def compile_obj(
     header_mtime: float,
 ) -> Path:
     obj.parent.mkdir(parents=True, exist_ok=True)
-    if not needs_rebuild(obj, [src], header_mtime):
+    if not needs_rebuild(obj, [src, Path(__file__)], header_mtime):
         return obj
 
     ext = src.suffix.lower()
@@ -276,9 +276,9 @@ def compile_obj(
 
     if IS_WIN:
         cl = shutil.which("cl", path=env.get("PATH")) or "cl.exe"
-        cmd = [cl, "/nologo", "/c", "/O2", "/MT"]
+        cmd = [cl, "/nologo", "/c", "/O1", "/Gy", "/Gw", "/Zc:inline", "/MT"]
         if is_cpp:
-            cmd.extend(["/std:c++20", "/EHsc", "/utf-8"])
+            cmd.extend(["/std:c++20", "/EHsc", "/GR-", "/utf-8"])
             cmd.extend(extra_cxx_flags)
         else:
             cmd.extend(["/std:c11", "/experimental:c11atomics", "/utf-8"])
@@ -292,9 +292,9 @@ def compile_obj(
     else:
         cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc") or "cc"
         cxx = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("c++") or "c++"
-        cmd = [cxx if is_cpp else cc, "-c", "-O2", "-fPIC"]
+        cmd = [cxx if is_cpp else cc, "-c", "-Os", "-ffunction-sections", "-fdata-sections", "-fPIC"]
         if is_cpp:
-            cmd.append("-std=c++20")
+            cmd.extend(["-std=c++20", "-fno-rtti"])
             cmd.extend(extra_cxx_flags)
         else:
             cmd.append("-std=c11")
@@ -418,7 +418,6 @@ def build_all_pal(kova_ui_dir: Path, kova_bin: str, obs: str) -> None:
             "kova_terminal_render_pal",
             [
                 ui_pal / "render_pal.cpp",
-                ui_pal / "render_pal_d2d.cpp",
                 ui_pal / "text_pal_dwrite.cpp",
                 ui_pal / "native_host_contract.cpp",
             ],
