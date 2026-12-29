@@ -4,6 +4,24 @@
 workbench in Kova 0.5. The standalone command mounts the workbench, renders a
 headless frame, and exits. Hosts can supply an owned PTY to the pipeline.
 
+## Desktop sessions
+
+Run `kova-out/bin/kova-terminal-desktop.exe` on Windows. The workspace sidebar
+starts open at 960 logical pixels. Use Ctrl+B to toggle it and Ctrl+T or +
+to open another shell. Each of the 16 slots keeps its own PTY, draft, timeline
+and bookmarks. Closing the last tab exits the window. An exited shell stays
+visible with its exit code until you close the tab.
+
+- Set `KOVA_SSH_HOSTS` to comma-separated OpenSSH aliases before starting the
+  desktop. The default is `localhost`. The launcher passes one host argument
+  to the system SSH client.
+- Select a timeline block and press Ctrl+Shift+B to pin it in Drive. Click a
+  workflow or pinned command to fill the editor or send text without Enter.
+- Click a workspace to change directory. Shift+click or middle-click launches
+  a fresh shell there. Recent directories are local to the current window.
+- Ctrl+P opens the palette. Ctrl+Shift+I toggles Telemetry. Command also
+  works in place of Ctrl for these shortcuts.
+
 ## Architecture
 
 - **Core, Mux and Lens** run without UI imports. `TerminalSessionV2` owns VT
@@ -38,7 +56,7 @@ headless rendering, PNG output and timing only.
 
 ```sh
 kova build --release          # pass -Dobs=false to disable --obs=lite
-bash scripts/test.sh          # build, run all 19 suites + 2 POSIX E2E, and kova check
+bash scripts/test.sh          # build, run all 20 suites + 2 POSIX E2E, and kova check
 python3 scripts/check_terminal_layers.py
 kova run cmd/kova_terminal/main.kova
 kova test --sanitize=mem tests/test_terminal_v2_e2e_pipeline.kova
@@ -55,9 +73,9 @@ Outputs are placed under `kova-out/`:
 
 On Windows use `pwsh scripts/test.ps1` (auto-imports VS 2022 `vcvars64.bat`
 when not already in a developer shell). Both test scripts run `kova build --release`,
-all 19 cross-platform suites (including all 8 memory-sanitized v2 suites,
+all 20 cross-platform suites (including all 8 memory-sanitized v2 suites,
 `kova_terminal_ssh_e01_cabi`, `kova_terminal_v2_command_editor`,
-`kova_terminal_v2_warp_surface`, layer checks, and 7 binary smoke checks),
+`kova_terminal_v2_warp_surface`, `kova_warp_sidebar_and_reactive`, layer checks, and 7 binary smoke checks),
 and `kova check`.
 
 | Tier | Coverage |

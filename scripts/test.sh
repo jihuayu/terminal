@@ -92,6 +92,9 @@ done < <("${PYTHON_BIN}" src/pal/build_native_pal.py --print-render-link-args)
 run_suite "kova_terminal_v2_warp_surface" \
     "${KOVA_BIN}" test --sanitize=mem "${RENDER_LINK_ARGS[@]}" "tests/test_terminal_v2_warp_surface.kova"
 
+run_suite "kova_warp_sidebar_and_reactive" \
+    "${KOVA_BIN}" test --sanitize=mem "${RENDER_LINK_ARGS[@]}" "tests/test_warp_sidebar_and_reactive.kova"
+
 run_suite "kova_terminal_desktop_version" "${BIN_DIR}/kova-terminal-desktop" --version
 run_suite "kova_terminal_desktop_smoke" "${BIN_DIR}/kova-terminal-desktop" --smoke
 run_suite "kova_terminal_perf_bench_smoke" "${BIN_DIR}/kova-terminal-perf-bench" --quick

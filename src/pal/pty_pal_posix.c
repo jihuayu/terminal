@@ -207,7 +207,8 @@ kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
                                                     uint16_t rows) {
     if (cols == 0 || rows == 0) return NULL;
     char prog[PATH_MAX];
-    resolve_shell_prog(shell_prog, prog, sizeof(prog));
+    const char *host = shell_prog && !strncmp(shell_prog, "ssh ", 4) ? shell_prog + 4 : NULL;
+    resolve_shell_prog(host ? "ssh" : shell_prog, prog, sizeof(prog));
 
     /* Resolve all paths, stat() checks, and getenv() BEFORE fork() for async-signal safety.
      * Avoid realpath(buf) so glibc _FORTIFY_SOURCE does not emit __realpath_chk into static PAL archives. */
@@ -314,7 +315,10 @@ kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
         setenv("COLORTERM", "truecolor", 1);
         setenv("KOVA_SHELL_INTEGRATION", "1", 1);
 
-        if (sh_kind == SH_ZSH) {
+        if (host) {
+            char* args[] = {"ssh", "--", (char*)host, NULL};
+            execvp("ssh", args);
+        } else if (sh_kind == SH_ZSH) {
             if (has_zdir) {
                 if (has_orig_zdot) setenv("KOVA_ORIGINAL_ZDOTDIR", orig_zdotdir, 1);
                 setenv("ZDOTDIR", zdir, 1);

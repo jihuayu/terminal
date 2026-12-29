@@ -80,7 +80,7 @@ function Run-Suite {
     $script:Passed++
 }
 
-Write-Host '=== Running Terminal v2 test suites (19 suites) ==='
+Write-Host '=== Running Terminal v2 test suites (20 suites) ==='
 foreach ($suite in @('dev_isolation', 'core_vt', 'core_obs', 'mux_ssh_lens', 'surface_ui', 'app_workbench', 'dev_hotreload', 'e2e_pipeline')) {
     $linkArgs = @()
     if ($suite -eq 'mux_ssh_lens') {
@@ -115,6 +115,7 @@ $testDll = Join-Path $RootDir 'kova_window_shell.dll'
 [IO.File]::Copy((Join-Path $BinDir 'kova_window_shell.dll'), $testDll, $false)
 try {
     Run-Suite 'kova_terminal_v2_warp_surface' $KovaBin (@('test', '--sanitize=mem') + $renderLinkArgs + @('tests/test_terminal_v2_warp_surface.kova'))
+    Run-Suite 'kova_warp_sidebar_and_reactive' $KovaBin (@('test', '--sanitize=mem') + $renderLinkArgs + @('tests/test_warp_sidebar_and_reactive.kova'))
 } finally {
     Remove-Item -LiteralPath $testDll
 }

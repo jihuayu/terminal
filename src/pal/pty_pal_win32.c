@@ -143,7 +143,7 @@ static void close_conpty_and_join(kova_pal_pty_t* p, bool discard) {
 void* kova_pty_pal_calloc(size_t n, size_t s) { return calloc(n, s); }
 void kova_pty_pal_free(void* p) { free(p); }
 uint32_t kova_pal_pty_backend_kind(void) { return 3u; }
-kova_pal_pty_t* kova_pal_pty_spawn(const char* prog, const char* const* argv, uint16_t cols, uint16_t rows) {
+static kova_pal_pty_t* spawn_at(const wchar_t* cwd, const char* prog, const char* const* argv, uint16_t cols, uint16_t rows) {
     InitOnceExecuteOnce(&g_pty_once, init_pty_once, NULL, NULL);
     if (!prog || cols == 0 || rows == 0 || !g_pty.create_fn) return NULL;
     HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
@@ -172,7 +172,7 @@ kova_pal_pty_t* kova_pal_pty_spawn(const char* prog, const char* const* argv, ui
     wchar_t* env_w = build_env_with_term();
     PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
     BOOL ok = cmd_w && CreateProcessW(NULL, cmd_w, NULL, NULL, FALSE,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, env_w, NULL, &si.StartupInfo, &pi);
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, env_w, cwd, &si.StartupInfo, &pi);
     free(env_w); free(cmd_w); DeleteProcThreadAttributeList(attr); free(attr);
     if (!ok) { g_pty.close_fn(hpc); CloseHandle(in_w); CloseHandle(out_r); return NULL; }
     CloseHandle(pi.hThread);
@@ -180,6 +180,9 @@ kova_pal_pty_t* kova_pal_pty_spawn(const char* prog, const char* const* argv, ui
     p->hpc = hpc; p->pipe_in_write = in_w; p->pipe_out_read = out_r; p->child_proc = pi.hProcess; p->child_pid = pi.dwProcessId;
     p->reader_thread = CreateThread(NULL, 0, conpty_reader_main, p, 0, NULL);
     return p;
+}
+kova_pal_pty_t* kova_pal_pty_spawn(const char* prog, const char* const* argv, uint16_t cols, uint16_t rows) {
+    return spawn_at(NULL, prog, argv, cols, rows);
 }
 void kova_pal_pty_destroy(kova_pal_pty_t* pty) {
     if (!pty) return;
@@ -248,24 +251,22 @@ kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
                                                     uint16_t cols,
                                                     uint16_t rows) {
     (void)integration_dir;
-    if (cwd && cwd[0]) {
-        wchar_t* cwd_w = utf8_to_wide(cwd);
-        if (cwd_w) { (void)SetCurrentDirectoryW(cwd_w); free(cwd_w); }
+    wchar_t* dir = cwd && *cwd ? utf8_to_wide(cwd) : NULL;
+    if (cwd && *cwd && !dir) return NULL;
+    kova_pal_pty_t* child = NULL;
+    if (shell_prog && *shell_prog) {
+        if (strncmp(shell_prog, "ssh ", 4) == 0) {
+            const char* argv[] = {"ssh.exe", "--", shell_prog + 4, NULL};
+            child = spawn_at(dir, argv[0], argv, cols, rows);
+        } else {
+            child = spawn_at(dir, shell_prog, NULL, cols, rows);
+        }
+    } else {
+        const char* cands[] = {"pwsh.exe", "powershell.exe", "cmd.exe"};
+        for (int i = 0; i < 3 && !child; ++i)
+            child = spawn_at(dir, cands[i], NULL, cols, rows);
     }
-    if (shell_prog && shell_prog[0]) {
-        const char* argv[2] = {shell_prog, NULL};
-        return kova_pal_pty_spawn(shell_prog, argv, cols, rows);
-    }
-    const char* cands[3] = {
-        "pwsh.exe",
-        "powershell.exe",
-        "cmd.exe",
-    };
-    for (int i = 0; i < 3; ++i) {
-        const char* argv[2] = {cands[i], NULL};
-        kova_pal_pty_t* p = kova_pal_pty_spawn(cands[i], argv, cols, rows);
-        if (p) return p;
-    }
-    return NULL;
+    free(dir);
+    return child;
 }
 #endif

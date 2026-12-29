@@ -124,3 +124,9 @@ size_t kova_terminal_get_git_branch(const char *cwd, size_t len, char *out, size
         return copy_result(out, cap, line);
     }
 }
+
+// A comma-separated list of OpenSSH aliases, never shell command lines.
+size_t kova_terminal_ssh_hosts(char *out, size_t cap) {
+    const char *hosts = getenv("KOVA_SSH_HOSTS");
+    return copy_result(out, cap, hosts && *hosts ? hosts : "localhost");
+}

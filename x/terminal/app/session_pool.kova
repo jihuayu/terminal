@@ -1,0 +1,203 @@
+//! Each slot owns an independent VT engine, ConPTY/PTY, draft and scroll position.
+package x.terminal.app.session_pool
+
+import std.collections.{Vec, HashMap}
+import std.text.{byte_len, starts_with}
+import x.dev.fast_refresh.{ArtifactContract}
+import x.infra.render.{RectF}
+import x.terminal.app.dev_bridge.{TERMINAL_SNAPSHOT_SCHEMA_HASH}
+import x.terminal.app.dev_env.{TerminalV2LaunchOptions, default_run_env}
+import x.terminal.app.pipeline.{TerminalPipeline}
+import x.terminal.core.command_editor.{CommandEditorState}
+import x.terminal.core.raw_mem.{kova_pal_pty_destroy}
+import x.terminal.core.session_v2.{spawn_integrated_shell_pty}
+import x.terminal.core.types.{SHELL_PHASE_COMMAND_IDLE}
+import x.terminal.surface.canvas_surface.{TerminalSurfaceConfig}
+import x.terminal.surface.mono_grid_driver.{MonoGridDriver}
+import x.terminal.surface.obs_recorder.{TerminalSurfaceObsConfig}
+import x.terminal.surface.warp_timeline_surface.{WarpTimelineSurface, TimelineTheme, TimelineFrameStats}
+import x.ui.kit.workspace_ux_v2.{ShortcutPlatformStyle}
+import x.ui.theme.theme_runtime.{DensityMode, ThemeMode}
+
+@unique
+pub struct LiveSession {
+    pub id: u64,
+    pub title: String,
+    pub shell: String,
+    pub cwd: String,
+    pub pipeline: TerminalPipeline,
+    pub editor: CommandEditorState,
+    pub timeline: WarpTimelineSurface,
+    pub unread_output: bool = false,
+    pub running: bool = true,
+    pub idle: bool = false,
+    pub last_exit_code: i32 = 0,
+    pub selected_block_id: u64 = 0,
+    pub pending_exec_submit: bool = false,
+    pub pending_exec_since_ms: u64 = 0,
+    pub pending_exec_prev_blocks: usize = 0,
+    pub unverified_ssh: bool = false,
+    pub bytes: u64 = 0,
+    pub pins: Vec[String],
+}
+
+impl Drop for LiveSession {
+    @io
+    fn drop(move self) {
+        self.timeline.destroy()
+        let pipeline = move self.pipeline
+    }
+}
+
+impl LiveSession {
+    @io
+    pub fn render_blocks(mut self, driver: MonoGridDriver, fb: usize, w: u32, h: u32,
+                         sc: f32, x: f32, y: f32, width: f32, height: f32, theme: TimelineTheme) -> TimelineFrameStats {
+        return self.timeline.render_visible(self.pipeline.session, driver, fb, w, h, sc,
+                                            x, y, width, height, self.selected_block_id, theme)
+    }
+
+    @io
+    pub fn poll(mut self, now: u64, background: bool) -> i64 {
+        if !self.running { return 0 }
+        let got = self.pipeline.session.poll_pty_nonblocking(now) catch { -1 }
+        if got > 0 {
+            self.bytes += builtin.bitcast[u64](got)
+            if background { self.unread_output = true }
+            let path = self.pipeline.session.current_cwd()
+            if byte_len(path) > 0 && path != "~" { self.cwd = path }
+            self.idle = self.pipeline.session.shell_phase() == SHELL_PHASE_COMMAND_IDLE
+        }
+        let (done, code) = self.pipeline.session.poll_exit()
+        if done && got <= 0 {
+            self.running = false
+            self.last_exit_code = code
+        }
+        return if got > 0 { got } else { 0 }
+    }
+}
+
+@unique
+pub struct SessionPool {
+    pub items: Vec[LiveSession],
+    pub indices: HashMap[u64, i64],
+    pub active: usize = 0,
+    pub next_id: u64 = 1,
+    pub integration_dir: String,
+    pub default_shell: String,
+    pub raw: bool,
+}
+
+impl Drop for SessionPool {
+    @io
+    fn drop(move self) {
+        let mut items = move self.items
+        while let Some(move slot) = items.pop() { let _ = move slot }
+    }
+}
+
+impl SessionPool {
+    @io
+    pub fn render_blocks(mut self, driver: MonoGridDriver, fb: usize, w: u32, h: u32,
+                         sc: f32, x: f32, y: f32, width: f32, height: f32, theme: TimelineTheme) -> TimelineFrameStats {
+        return self.current()[0].render_blocks(driver, fb, w, h, sc, x, y, width, height, theme)
+    }
+
+    @io
+    pub fn pump_pty(mut self, now_ms: u64) -> (i64, bool, bool) {
+        let mut total: i64 = 0
+        let mut changed = false
+        let mut redraw = false
+        let active = self.active
+        let mut i: usize = 0
+        while i < (self.items.len() as usize) {
+            let mut slots = self.items.as_mut_slice()
+            let before = slots[i].running
+            let idle = slots[i].idle
+            let unread = slots[i].unread_output
+            let cwd = slots[i].cwd
+            let got = slots[i].poll(now_ms, i != active)
+            if cwd != slots[i].cwd || before != slots[i].running || idle != slots[i].idle || unread != slots[i].unread_output {
+                changed = true
+            }
+            if got > 0 && i == active { redraw = true }
+            total += got
+            i += 1
+        }
+        return (total, changed, redraw)
+    }
+
+    pub fn visible(self) -> []LiveSession {
+        return self.items.as_slice()[self.active..self.active + 1]
+    }
+
+    pub fn current(mut self) -> []mut LiveSession {
+        return self.items.as_mut_slice()[self.active..self.active + 1]
+    }
+
+    pub fn index_of(self, id: u64) -> i64 {
+        if let Some(found) = self.indices.get(id) { return found[0] }
+        return -1
+    }
+
+    @io
+    pub fn spawn(mut self, shell: String, cwd: String, title: String,
+                  driver: MonoGridDriver, log_w: f32, log_h: f32, sc: f32) -> Result[u64, String] {
+        if self.items.len() >= 16 { return Err("16 session limit") }
+        let cell_w = driver.logical_cell_w()
+        let cell_h = driver.logical_cell_h()
+        let cols = grid_size(log_w - 48.0, cell_w, 24, 240)
+        let rows = grid_size(log_h - 136.0, cell_h, 8, 120)
+        let pty = spawn_integrated_shell_pty(shell, cwd, self.integration_dir, cols, rows)
+        if pty == 0 && self.next_id > 1 { return Err("Shell unavailable") }
+        let surface_cfg = TerminalSurfaceConfig {
+            surface_id: self.next_id,
+            bounds: RectF { x: 0.0, y: 0.0, w: log_w, h: log_h },
+            font_size_px: 13.0,
+            dpi_scale: sc,
+            raw_cell_w: cell_w,
+            raw_cell_h: cell_h,
+            raw_baseline: driver.baseline_px / sc,
+            obs_config: TerminalSurfaceObsConfig { enabled: true, capacity: 1024 },
+        }
+        let env = default_run_env(TerminalV2LaunchOptions {})
+        let contract = ArtifactContract {
+            view_hir_digest: 0x1001,
+            code_cgu_digest: 0x2001,
+            state_layout_fingerprint: TERMINAL_SNAPSHOT_SCHEMA_HASH,
+            callback_sig_digest: 0x3001,
+            capture_contract_digest: 0x4001,
+        }
+        let pipe_res = TerminalPipeline.create(
+            env, contract, surface_cfg, ThemeMode.Dark, DensityMode.Default,
+            "en-US", ShortcutPlatformStyle.MacOs, pty,
+        )
+        let mut pipeline = match move pipe_res {
+            Ok(move p) => move p,
+            Err(e) => {
+                if pty != 0 { unsafe { kova_pal_pty_destroy(pty) } }
+                return Err(e)
+            },
+        }
+
+        pipeline.session.set_shell_integration(!self.raw)
+        let _ = pipeline.session.resize(cols, rows)
+        let id = self.next_id
+        self.items.push(LiveSession {
+            id: id, title: title, shell: shell, cwd: cwd, running: pty != 0,
+            last_exit_code: if pty == 0 { -1 } else { 0 },
+            unverified_ssh: starts_with(shell, "ssh "),
+            pipeline: move pipeline, editor: CommandEditorState.new(),
+            timeline: WarpTimelineSurface.create(log_w, log_h - 126.0),
+            pins: Vec[String].new(),
+        })
+        let _ = self.indices.insert(id, self.items.len() - 1)
+        self.next_id += 1
+        return Ok(id)
+    }
+}
+
+pub fn grid_size(space: f32, cell: f32, low: i32, high: i32) -> u16 {
+    let n = builtin.lossy_to[i32](space / (if cell > 1.0 { cell } else { 8.0 }))
+    return builtin.truncate[u16](if n < low { low } else if n > high { high } else { n })
+}

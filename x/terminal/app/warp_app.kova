@@ -8,21 +8,23 @@
 
 package x.terminal.app.warp_app
 
+import std.collections.{Vec, HashMap}
+import x.terminal.app.reactive_chrome_state.{ReactiveChromeState, Damage}
+import x.terminal.app.session_pool.{LiveSession, SessionPool, grid_size}
+import x.terminal.app.sidebar_view.{
+    Sidebar, Layout, Hit, paint_band, workflow, preset_key, directory_command, TOGGLE, TAB, ADD, PALETTE, THEME, TELEMETRY,
+    COLLAPSE, NEW_SESSION, SECTION, SESSION, CLOSE, SHELL, WORKFLOW, WORKSPACE,
+}
 import std.bytes.{Bytes}
 import std.fmt.{fmt_i64, fmt_u64}
-import std.text.{byte_at, byte_len, trim_ascii}
-import x.dev.fast_refresh.{ArtifactContract}
-import x.infra.render.{RectF}
+import std.text.{byte_at, byte_len}
 import x.infra.render.tape.{
     OP_RESTORE, OP_SAVE, OP_TRANSFORM, encode_literal_word, tape_emit_op,
 }
 import x.pal.sys.{sb_byte, sb_finish, sb_new}
-import x.terminal.app.dev_bridge.{TERMINAL_SNAPSHOT_SCHEMA_HASH}
-import x.terminal.app.dev_env.{TerminalV2LaunchOptions, default_run_env}
-import x.terminal.app.pipeline.{TerminalPipeline}
 import x.terminal.app.terminal_env.{win_find_shell_integration_dir, win_get_cwd, win_get_git_branch}
 import x.ui.window_shell.{
-    WIN_EV_CLOSE, WIN_EV_IME_PREEDIT, WIN_EV_KEYDOWN, WIN_EV_MOUSE_DOWN,
+    WIN_EV_CLOSE, WIN_EV_IME_PREEDIT, WIN_EV_KEYDOWN, WIN_EV_MOUSE_DOWN, WIN_EV_MOUSE_MOVE, WIN_EV_MOUSE_LEAVE,
     WIN_EV_RESIZE, WIN_EV_TEXT, WIN_EV_WHEEL, WIN_MOD_ALT, WIN_MOD_CTRL, WIN_MOD_SHIFT,
     WIN_MOD_SUPER, WIN_VKEY_BACKSPACE, WIN_VKEY_DELETE, WIN_VKEY_DOWN, WIN_VKEY_END,
     WIN_VKEY_ENTER, WIN_VKEY_ESC, WIN_VKEY_HOME, WIN_VKEY_LEFT, WIN_VKEY_RIGHT, WIN_VKEY_TAB,
@@ -33,7 +35,7 @@ import x.ui.window_shell.{
     WIN_EV_NONE, win_save_png,
 }
 import x.terminal.core.command_editor.{
-    CommandEditorState, EditorFallbackReason, evaluate_editor_gate,
+    EditorFallbackReason, evaluate_editor_gate,
 }
 import x.terminal.core.input_encoder.{
     KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_BACKSPACE, KEY_DELETE,
@@ -41,18 +43,15 @@ import x.terminal.core.input_encoder.{
     encode_owner_key_sequence,
 }
 import x.terminal.core.vt_session.{VtModeFlags}
-import x.terminal.core.raw_mem.{kova_pal_pty_destroy, kova_pty_pal_calloc, kova_pty_pal_free}
-import x.terminal.core.session_v2.{spawn_integrated_shell_pty}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
 import x.terminal.core.types.{SHELL_PHASE_COMMAND_IDLE}
-import x.terminal.surface.canvas_surface.{TerminalSurfaceConfig}
 import x.terminal.surface.command_input_surface.{
     CommandInputSurface, dark_input_dock_theme, emit_colored_text_to_tape, light_input_dock_theme,
     pal_replay_tape_band_rgba,
 }
 import x.terminal.surface.mono_grid_driver.{MonoGridDriver, MonoGridRenderStats}
-import x.terminal.surface.obs_recorder.{TerminalSurfaceObsConfig}
 import x.terminal.surface.warp_timeline_surface.{
-    BLOCK_HIT_CARD, TimelineFrameStats, WarpTimelineSurface, dark_timeline_theme,
+    BLOCK_HIT_CARD, TimelineFrameStats, dark_timeline_theme,
     light_timeline_theme, shorten_home_cwd,
 }
 import x.ui.kit.workspace_ux_v2.{ShortcutPlatformStyle}
@@ -118,57 +117,6 @@ fn gate_badge_label(reason: EditorFallbackReason, raw_forced: bool) -> String {
     }
 }
 
-fn truncate_left_ellipsis(s: String, max_bytes: i64) -> String {
-    let n = byte_len(s)
-    if n <= max_bytes || max_bytes <= 4 { return s }
-    let mut start = n - (max_bytes - 3)
-    while start < n && (byte_at(s, start) & 0xc0) == 0x80 {
-        start += 1
-    }
-    let sb = sb_new()
-    sb_byte(sb, 46); sb_byte(sb, 46); sb_byte(sb, 46)
-    let mut i = start
-    while i < n {
-        sb_byte(sb, builtin.truncate[u8](byte_at(s, i)))
-        i += 1
-    }
-    return sb_finish(sb)
-}
-
-fn approx_mono_w_app(s: String, font_size: f32) -> f32 {
-    let n = byte_len(s)
-    if n <= 0 { return 0.0 }
-    let mut cells: f32 = 0.0
-    let mut i: i64 = 0
-    while i < n {
-        let b = byte_at(s, i)
-        if b < 128 { cells += 1.0; i += 1 }
-        else if (b & 0xe0) == 0xc0 { cells += 1.0; i += 2 }
-        else if (b & 0xf0) == 0xe0 { cells += 1.85; i += 3 }
-        else { cells += 2.0; i += 4 }
-    }
-    return cells * font_size * 0.60
-}
-
-fn derive_shell_short(shell_path: String) -> String {
-    let t = trim_ascii(shell_path)
-    let n = byte_len(t)
-    if n <= 0 { return "zsh" }
-    let mut last_slash: i64 = -1
-    let mut i: i64 = 0
-    while i < n {
-        if byte_at(t, i) == 47 { last_slash = i }
-        i += 1
-    }
-    if last_slash >= 0 && last_slash + 1 < n {
-        let sb = sb_new()
-        let mut k = last_slash + 1
-        while k < n { sb_byte(sb, builtin.truncate[u8](byte_at(t, k))); k += 1 }
-        return sb_finish(sb)
-    }
-    return t
-}
-
 fn translate_win_key_to_input_encoder(key: u32) -> u32 {
     if key == WIN_VKEY_ENTER { return KEY_ENTER }
     if key == WIN_VKEY_TAB { return KEY_TAB }
@@ -189,38 +137,29 @@ fn translate_win_key_to_input_encoder(key: u32) -> u32 {
 /// Real Unified Warp Desktop Application owning live `TerminalPipeline` + `kova-ui` surfaces.
 @unique
 pub struct WarpDesktopApp {
-    pub pipeline: TerminalPipeline,
-    pub editor: CommandEditorState,
-    pub timeline: WarpTimelineSurface,
+    pub pool: SessionPool,
+    pub chrome: ReactiveChromeState,
+    pub sidebar: Sidebar,
+    pub damage: Damage = Damage {},
+    pub dirty_sidebar: bool = true,
+    pub quit: bool = false,
+    pub manual_sidebar: bool = false,
     pub input_surface: CommandInputSurface,
     pub mono_driver: MonoGridDriver,
     pub fb_ptr: usize = 0,
     pub fb_w_px: u32 = 2560,
     pub fb_h_px: u32 = 1600,
     pub dpi_scale: f32 = 2.0,
-    pub is_dark: bool = true,
     pub raw_vt_forced: bool = false,
-    pub drawer_open: bool = false,
-    pub palette_open: bool = false,
     pub palette_query: String = "",
     pub palette_idx: i64 = 0,
-    pub selected_block_id: u64 = 0,
-    pub shell_name: String = "zsh",
-    pub fallback_cwd: String = "~",
     pub cached_git_branch: String = "",
     pub cached_git_cwd: String = "",
     pub frame_seq: u64 = 0,
-    pub pty_bytes_total: u64 = 0,
     pub last_render_us: u64 = 0,
     pub last_gate: EditorFallbackReason = EditorFallbackReason.None,
     pub last_timeline_stats: TimelineFrameStats = TimelineFrameStats {},
     pub last_mono_stats: MonoGridRenderStats = MonoGridRenderStats {},
-    pub unverified_ssh: bool = false,
-    pub pending_exec_submit: bool = false,
-    pub pending_exec_since_ms: u64 = 0,
-    pub pending_exec_prev_blocks: usize = 0,
-    pub pty_eof: bool = false,
-    pub show_traffic_lights: bool = true,
     pub dirty_titlebar: bool = true,
     pub dirty_timeline: bool = true,
     pub dirty_dock: bool = true,
@@ -244,9 +183,8 @@ impl Drop for WarpDesktopApp {
         let mut drv = move self.mono_driver
         drv.destroy()
         self.input_surface.destroy()
-        self.timeline.destroy()
-        let p = move self.pipeline
-        let _ = p
+        let pool = move self.pool
+        let chrome = move self.chrome
     }
 }
 
@@ -259,54 +197,24 @@ impl WarpDesktopApp {
         let log_w: f32 = (w_px as f32) / sc
         let log_h: f32 = (h_px as f32) / sc
 
-        let mut driver = MonoGridDriver.create(13.0, sc)
-        let cell_w = driver.logical_cell_w()
-        let cell_h = driver.logical_cell_h()
-        let cols_i = builtin.lossy_to[i32]((log_w - 48.0) / (if cell_w > 4.0 { cell_w } else { 8.0 }))
-        let rows_i = builtin.lossy_to[i32]((log_h - TITLEBAR_H - 96.0) / (if cell_h > 8.0 { cell_h } else { 18.0 }))
-        let cols: u16 = builtin.truncate[u16](if cols_i < 40 { 40 } else if cols_i > 240 { 240 } else { cols_i })
-        let rows: u16 = builtin.truncate[u16](if rows_i < 12 { 12 } else if rows_i > 100 { 100 } else { rows_i })
-
         let cwd = if byte_len(cfg.cwd) > 0 { cfg.cwd } else { win_get_cwd() }
         let integ_dir = if byte_len(cfg.integration_dir) > 0 {
             cfg.integration_dir
         } else {
             win_find_shell_integration_dir()
         }
-        let pty = spawn_integrated_shell_pty(cfg.shell, cwd, integ_dir, cols, rows)
-
-        let surface_cfg = TerminalSurfaceConfig {
-            surface_id: 1,
-            bounds: RectF { x: 0.0, y: 0.0, w: log_w, h: log_h },
-            font_size_px: 13.0,
-            dpi_scale: sc,
-            raw_cell_w: cell_w,
-            raw_cell_h: cell_h,
-            raw_baseline: driver.baseline_px / sc,
-            obs_config: TerminalSurfaceObsConfig { enabled: true, capacity: 1024 },
+        let chrome = ReactiveChromeState.create(log_w)?
+        let mut driver = MonoGridDriver.create(13.0, sc)
+        let width = log_w - (if chrome.view.sidebar_open { chrome.view.sidebar_width } else { 0.0 })
+        let mut pool = SessionPool {
+            items: Vec[LiveSession].with_capacity(16), indices: HashMap[u64, i64].new(),
+            default_shell: cfg.shell,
+            integration_dir: integ_dir, raw: cfg.raw_vt_mode,
         }
-        let env = default_run_env(TerminalV2LaunchOptions {})
-        let contract = ArtifactContract {
-            view_hir_digest: 0x1001,
-            code_cgu_digest: 0x2001,
-            state_layout_fingerprint: TERMINAL_SNAPSHOT_SCHEMA_HASH,
-            callback_sig_digest: 0x3001,
-            capture_contract_digest: 0x4001,
+        let _ = pool.spawn(cfg.shell, cwd, "", driver, width, log_h, sc) catch err {
+            driver.destroy()
+            return Err(err)
         }
-        let pipe_res = TerminalPipeline.create(
-            env, contract, surface_cfg, ThemeMode.Dark, DensityMode.Default,
-            "en-US", ShortcutPlatformStyle.MacOs, pty,
-        )
-        let mut pipeline = match move pipe_res {
-            Ok(move p) => move p,
-            Err(e) => {
-                driver.destroy()
-                if pty != 0 { unsafe { kova_pal_pty_destroy(pty) } }
-                return Err(e)
-            },
-        }
-        pipeline.session.set_shell_integration(!cfg.raw_vt_mode)
-
         let fb_bytes = (w_px as usize) * (h_px as usize) * 4
         let fb_ptr = unsafe { kova_pty_pal_calloc(1, fb_bytes) }
         if fb_ptr == 0 {
@@ -314,24 +222,18 @@ impl WarpDesktopApp {
             return Err("framebuffer allocation failed")
         }
 
-        let timeline = WarpTimelineSurface.create(log_w, log_h - TITLEBAR_H - 86.0)
-        let input_surface = CommandInputSurface.create(log_w - 64.0, 13.0)
+        let input_surface = CommandInputSurface.create(width - 64.0, 13.0)
         let branch = win_get_git_branch(cwd)
 
         return Ok(WarpDesktopApp {
-            pipeline: move pipeline,
-            editor: CommandEditorState.new(),
-            timeline: timeline,
+            pool: move pool, chrome: move chrome, sidebar: Sidebar.create(cwd),
             input_surface: input_surface,
             mono_driver: driver,
             fb_ptr: fb_ptr,
             fb_w_px: w_px,
             fb_h_px: h_px,
             dpi_scale: sc,
-            is_dark: true,
             raw_vt_forced: cfg.raw_vt_mode,
-            shell_name: derive_shell_short(cfg.shell),
-            fallback_cwd: cwd,
             cached_git_branch: branch,
             cached_git_cwd: cwd,
         })
@@ -342,9 +244,11 @@ impl WarpDesktopApp {
 
     @io
     pub fn effective_cwd(mut self) -> String {
-        let s_cwd = self.pipeline.session.current_cwd()
-        let cwd = if byte_len(s_cwd) > 0 { s_cwd } else { self.fallback_cwd }
+        let s_cwd = self.pool.current()[0].pipeline.session.current_cwd()
+        let cwd = if byte_len(s_cwd) > 0 && s_cwd != "~" { s_cwd } else { self.pool.current()[0].cwd }
         if cwd != self.cached_git_cwd {
+            self.sidebar.remember(cwd)
+            self.chrome.view.list_revision += 1
             self.cached_git_cwd = cwd
             self.cached_git_branch = win_get_git_branch(cwd)
         }
@@ -353,31 +257,33 @@ impl WarpDesktopApp {
 
     @io
     pub fn evaluate_current_gate(mut self) -> EditorFallbackReason {
-        let phase = self.pipeline.session.shell_phase()
-        if self.pending_exec_submit {
+        let phase = self.pool.current()[0].pipeline.session.shell_phase()
+        if self.pool.current()[0].pending_exec_submit {
             let now_ms = unsafe { kova_win_monotonic_ms() }
             if phase != SHELL_PHASE_COMMAND_IDLE ||
-               self.pipeline.session.block_count() > self.pending_exec_prev_blocks ||
-               now_ms > self.pending_exec_since_ms + 400 {
-                self.pending_exec_submit = false
+               self.pool.current()[0].pipeline.session.block_count() > self.pool.current()[0].pending_exec_prev_blocks ||
+               now_ms > self.pool.current()[0].pending_exec_since_ms + 400 {
+                self.pool.current()[0].pending_exec_submit = false
             } else {
                 // Close type-ahead security race: route keystrokes straight to PTY until OSC 133;C arrives.
                 return EditorFallbackReason.NotIdle
             }
         }
-        let echo_safe = !self.pipeline.session.is_secret_no_echo()
-        let prompt_line = self.pipeline.session.active_prompt_line_text()
+        let echo_safe = !self.pool.current()[0].pipeline.session.is_secret_no_echo()
+        let prompt_line = self.pool.current()[0].pipeline.session.active_prompt_line_text()
+        let slot = self.pool.items.as_slice()
         return evaluate_editor_gate(
-            self.pipeline.session.shell_integration_enabled(),
+            slot[self.pool.active].pipeline.session.shell_integration_enabled(),
             phase,
-            self.pipeline.session.alternate(),
+            slot[self.pool.active].pipeline.session.alternate(),
             echo_safe,
-            self.unverified_ssh,
+            slot[self.pool.active].unverified_ssh,
             prompt_line,
         )
     }
 
     pub fn mark_all_dirty(mut self) -> void {
+        self.dirty_sidebar = true
         self.dirty_titlebar = true
         self.dirty_timeline = true
         self.dirty_dock = true
@@ -404,35 +310,199 @@ impl WarpDesktopApp {
             self.mono_driver.invalidate_live_cache()
         }
         self.mark_all_dirty()
-        let log_w = self.logical_width()
-        let log_h = self.logical_height()
-        let cw = self.mono_driver.logical_cell_w()
-        let ch = self.mono_driver.logical_cell_h()
-        let cols_i = builtin.lossy_to[i32]((log_w - 48.0) / (if cw > 4.0 { cw } else { 8.0 }))
-        let rows_i = builtin.lossy_to[i32]((log_h - TITLEBAR_H - 96.0) / (if ch > 8.0 { ch } else { 18.0 }))
-        let cols: u16 = builtin.truncate[u16](if cols_i < 24 { 24 } else if cols_i > 240 { 240 } else { cols_i })
-        let rows: u16 = builtin.truncate[u16](if rows_i < 8 { 8 } else if rows_i > 120 { 120 } else { rows_i })
-        let _ = self.pipeline.session.resize(cols, rows)
+        if !self.manual_sidebar { self.chrome.view.sidebar_open = self.logical_width() >= 960.0 }
+        self.resize_sessions()
+        return true
+    }
+
+    pub fn layout(self) -> Layout {
+        let width = self.logical_width()
+        let side = if self.chrome.view.sidebar_open && width >= 520.0 { self.chrome.view.sidebar_width } else { 0.0 }
+        let mut l = Layout {
+            width: width, height: self.logical_height(), side: side,
+            active: self.pool.active as i64, sessions: self.pool.items.len(),
+            shells: 4 + self.sidebar.hosts.len(), spaces: self.sidebar.spaces.len(),
+            workflows: 5 + self.pool.items.as_slice()[self.pool.active].pins.len(),
+            folded: self.sidebar.folded, scroll: self.sidebar.scroll,
+        }
+        if l.scroll > l.max_scroll() { l.scroll = l.max_scroll() }
+        return l
+    }
+
+    fn drawer_width(self) -> f32 {
+        let l = self.layout()
+        return if self.chrome.view.drawer_open && l.width - l.side > 640.0 { 268.0 } else { 0.0 }
+    }
+
+    @io
+    fn resize_sessions(mut self) -> void {
+        let l = self.layout()
+        let cols = grid_size(l.width - l.side - self.drawer_width() - 48.0, self.mono_driver.logical_cell_w(), 24, 240)
+        let rows = grid_size(l.height - 136.0, self.mono_driver.logical_cell_h(), 8, 120)
+        let mut slots = self.pool.items.as_mut_slice()
+        let mut i: usize = 0
+        while i < (slots.len() as usize) {
+            if slots[i].pipeline.session.cols() != (cols as u32) || slots[i].pipeline.session.rows() != (rows as u32) {
+                let _ = slots[i].pipeline.session.resize(cols, rows)
+            }
+            i += 1
+        }
+    }
+
+    @io
+    pub fn new_session(mut self, shell_override: String, cwd_override: String, title_override: String) -> u64 {
+        let l = self.layout()
+        let shell = if shell_override == "" { self.pool.default_shell } else { shell_override }
+        let cwd = if cwd_override == "" { self.pool.visible()[0].cwd } else { cwd_override }
+        let width = l.width - l.side - self.drawer_width()
+        self.chrome.view.list_revision += 1
+        let id = self.pool.spawn(shell, cwd, title_override, self.mono_driver, width, l.height, self.dpi_scale) catch err {
+            self.sidebar.notice = err
+            return 0
+        }
+        self.sidebar.notice = ""
+        self.sidebar.remember(cwd)
+        let _ = self.switch_session(id)
+        return id
+    }
+
+    @io
+    pub fn switch_session(mut self, id: u64) -> bool {
+        let idx = self.pool.index_of(id)
+        if idx < 0 || !self.chrome.select(id) { return false }
+        self.pool.active = idx as usize
+        self.pool.current()[0].unread_output = false
+        self.pool.current()[0].timeline.invalidate_sync()
+        self.last_timeline_stats = TimelineFrameStats {}
+        let _ = self.chrome.presets.clear(self.chrome.write)
+        return true
+    }
+
+    @io
+    pub fn close_session(mut self, id: u64) -> bool {
+        let idx = self.pool.index_of(id)
+        if idx < 0 { return false }
+        if self.pool.items.len() == 1 {
+            self.quit = true
+            return true
+        }
+        if self.chrome.view.active_session_id == id {
+            let next = if idx + 1 < self.pool.items.len() { idx + 1 } else { idx - 1 }
+            let neighbor = self.pool.items.as_slice()[next as usize].id
+            let _ = self.switch_session(neighbor)
+        }
+        let _ = self.chrome.sessions.retire_key(self.chrome.write, id)
+        if let Some(move slot) = self.pool.items.remove(idx) { let _ = move slot }
+        let _ = self.pool.indices.remove(id)
+        let mut i = idx
+        while i < self.pool.items.len() {
+            let live_id = self.pool.items.as_slice()[i as usize].id
+            let _ = self.pool.indices.insert(live_id, i)
+            i += 1
+        }
+        if self.pool.active > (idx as usize) { self.pool.active -= 1 }
+        self.chrome.view.list_revision += 1
         return true
     }
 
     @io
     pub fn pump_pty(mut self, now_ms: u64) -> i64 {
-        let res = self.pipeline.session.poll_pty_nonblocking(now_ms)
-        match res {
-            Ok(got) => {
-                if got > 0 {
-                    self.pty_bytes_total += builtin.bitcast[u64](got)
-                    self.dirty_timeline = true
-                    self.dirty_chrome_tree = true
+        let (total, changed, redraw) = self.pool.pump_pty(now_ms)
+        if changed { self.chrome.view.list_revision += 1 }
+        if redraw { self.dirty_timeline = true }
+        return total
+    }
+
+    @io
+    fn toggle_pin(mut self) -> void {
+        self.chrome.view.sidebar_revision += 1
+        let _ = self.chrome.presets.clear(self.chrome.write)
+        self.dirty_timeline = true
+        let mut slot = self.pool.current()
+        let id = slot[0].selected_block_id
+        if id == 0 { return }
+        let mut i: usize = 0
+        while i < slot[0].pipeline.session.block_count() {
+            if let Some(b) = slot[0].pipeline.session.block_at(i) {
+                if b.block_id == id && b.command != "" {
+                    if slot[0].timeline.toggle_bookmark(id) {
+                        slot[0].pins.push(b.command)
+                    } else {
+                        let mut j: i64 = 0
+                        while j < slot[0].pins.len() {
+                            if slot[0].pins.index_get(j) == b.command { let _ = slot[0].pins.remove(j); break }
+                            j += 1
+                        }
+                    }
+                    return
                 }
-                return got
-            },
-            Err(_) => {
-                self.pty_eof = true
-                return 0
-            },
+            }
+            i += 1
         }
+    }
+
+    @io
+    fn run_item(mut self, hit: Hit, separate: bool) -> bool {
+        let i = hit.index
+        if hit.kind == TOGGLE || hit.kind == COLLAPSE {
+            self.manual_sidebar = true
+            self.chrome.view.sidebar_open = !self.chrome.view.sidebar_open
+        } else if hit.kind == NEW_SESSION || hit.kind == ADD {
+            let _ = self.new_session("", "", "")
+        } else if hit.kind == TAB || hit.kind == SESSION || hit.kind == CLOSE {
+            let id = self.pool.items.as_slice()[i as usize].id
+            if hit.kind == CLOSE { return self.close_session(id) }
+            return self.switch_session(id)
+        } else if hit.kind == THEME {
+            self.chrome.view.is_dark = !self.chrome.view.is_dark
+        } else if hit.kind == TELEMETRY {
+            self.chrome.view.drawer_open = !self.chrome.view.drawer_open
+        } else if hit.kind == PALETTE {
+            self.chrome.view.palette_open = true
+            self.palette_query = ""
+            self.palette_idx = 0
+        } else if hit.kind == SECTION {
+            self.chrome.view.active_sidebar_section = builtin.truncate[i32](i)
+            self.sidebar.folded = self.sidebar.folded ^ (1 << i)
+            self.sidebar.scroll = self.layout().scroll
+            self.chrome.view.sidebar_revision += 1
+        } else if hit.kind == SHELL {
+            let id = self.new_session(self.sidebar.shell(i), "", self.sidebar.shell_label(i))
+            if id != 0 {
+                let _ = self.chrome.presets.select(self.chrome.write, Some(preset_key(SHELL, i)))
+            }
+        } else if hit.kind == WORKSPACE && separate {
+            let _ = self.new_session("", self.sidebar.spaces.index_get(i), "")
+        } else if hit.kind == WORKFLOW || hit.kind == WORKSPACE {
+            let gate = self.evaluate_current_gate()
+            if gate_is_full_raw_pty(gate) || self.pool.current()[0].unverified_ssh {
+                self.sidebar.notice = "Input protected"
+                self.chrome.view.sidebar_revision += 1
+                return true
+            }
+            self.sidebar.notice = ""
+            self.chrome.view.sidebar_revision += 1
+            if hit.kind == WORKFLOW {
+                let cmd = workflow(self.pool, i)
+                let _ = self.chrome.presets.select(self.chrome.write, Some(preset_key(WORKFLOW, i)))
+                if !self.raw_vt_forced && gate == EditorFallbackReason.None {
+                    self.pool.current()[0].editor.set_text(cmd)
+                    self.dirty_dock = true
+                } else {
+                    let _ = self.write_pty_string(cmd)
+                }
+            } else {
+                let path = self.sidebar.spaces.index_get(i)
+                let sh = self.pool.current()[0].shell
+                let cmd = directory_command(sh, path)
+                if cmd == "" { self.sidebar.notice = "Invalid path"; return true }
+                if self.write_pty_string(cmd + "\r") {
+                    self.pool.current()[0].cwd = path
+                    self.chrome.view.list_revision += 1
+                }
+            }
+        } else { return false }
+        return true
     }
 
     /// Writes raw UTF-8 bytes directly to the live persistent shell PTY.
@@ -440,7 +510,8 @@ impl WarpDesktopApp {
     pub fn write_pty_string(mut self, payload: String) -> bool {
         let bytes = payload.as_bytes()
         if bytes.len() == 0 { return false }
-        let _ = self.pipeline.session.write_key(bytes) catch { return false }
+        if !self.pool.visible()[0].running { return false }
+        let _ = self.pool.current()[0].pipeline.session.write_key(bytes) catch { return false }
         return true
     }
 
@@ -450,26 +521,40 @@ impl WarpDesktopApp {
         if ev.kind == WIN_EV_RESIZE {
             return self.resize_framebuffer(ev.width_px, ev.height_px, ev.scale)
         }
-        if ev.kind == WIN_EV_WHEEL {
+        if ev.kind == WIN_EV_MOUSE_LEAVE { return self.chrome.hover(0, -1) }
+        if ev.kind == WIN_EV_MOUSE_MOVE && !self.chrome.view.palette_open {
+            let hit = self.layout().hit(ev.mouse_x, ev.mouse_y)
+            return self.chrome.hover(hit.kind, hit.index)
+        }
+        if ev.kind == WIN_EV_WHEEL && ev.delta_y != 0 {
+            let l = self.layout()
+            if ev.mouse_x < l.side && ev.mouse_y >= TITLEBAR_H {
+                let n = l.scroll + (if ev.delta_y > 0 { -2 } else { 2 })
+                self.sidebar.scroll = if n < 0 { 0 } else if n > l.max_scroll() { l.max_scroll() } else { n }
+                self.chrome.view.sidebar_revision += 1
+                let hit = self.layout().hit(ev.mouse_x, ev.mouse_y)
+                let _ = self.chrome.hover(hit.kind, hit.index)
+                return true
+            }
             let gate = self.evaluate_current_gate()
             if !self.raw_vt_forced && !gate_is_full_raw_pty(gate) {
-                let _ = self.timeline.scroll_by_wheel(-(ev.delta_y as f32) * 18.0)
+                let _ = self.pool.current()[0].timeline.scroll_by_wheel(-(ev.delta_y as f32) * 18.0)
                 self.dirty_timeline = true
                 return true
             }
             return false
         }
-        if ev.kind == WIN_EV_MOUSE_DOWN && ev.mouse_button == 0 {
-            return self.handle_pointer_down(ev.mouse_x, ev.mouse_y)
+        if ev.kind == WIN_EV_MOUSE_DOWN && (ev.mouse_button == 0 || ev.mouse_button == 2) {
+            return self.handle_pointer_down(ev.mouse_x, ev.mouse_y, ev.mouse_button == 2 || (ev.mods & WIN_MOD_SHIFT) != 0)
         }
         if ev.kind == WIN_EV_IME_PREEDIT {
             let pre = extract_ev_utf8(ev)
             let gate = self.evaluate_current_gate()
             if !self.raw_vt_forced && gate == EditorFallbackReason.None {
                 if byte_len(pre) > 0 {
-                    self.editor.set_ime_preedit(pre, ev.preedit_cursor)
+                    self.pool.current()[0].editor.set_ime_preedit(pre, ev.preedit_cursor)
                 } else {
-                    self.editor.clear_ime_preedit()
+                    self.pool.current()[0].editor.clear_ime_preedit()
                 }
                 self.dirty_dock = true
                 return true
@@ -479,7 +564,7 @@ impl WarpDesktopApp {
         if ev.kind == WIN_EV_TEXT {
             let txt = extract_ev_utf8(ev)
             if byte_len(txt) == 0 { return false }
-            if self.palette_open {
+            if self.chrome.view.palette_open {
                 self.palette_query = self.palette_query + txt
                 self.palette_idx = 0
                 self.dirty_chrome_tree = true
@@ -487,7 +572,7 @@ impl WarpDesktopApp {
             }
             let gate = self.evaluate_current_gate()
             if !self.raw_vt_forced && gate == EditorFallbackReason.None {
-                self.editor.insert_text(txt)
+                self.pool.current()[0].editor.insert_text(txt)
                 self.dirty_dock = true
                 return true
             }
@@ -500,41 +585,21 @@ impl WarpDesktopApp {
     }
 
     @io
-    fn handle_pointer_down(mut self, x: f32, y: f32) -> bool {
+    fn handle_pointer_down(mut self, x: f32, y: f32, separate: bool) -> bool {
         let log_w = self.logical_width()
         let log_h = self.logical_height()
-        if self.palette_open {
+        if self.chrome.view.palette_open {
             // Clicking outside palette dismisses it; never click through to timeline/titlebar
-            self.palette_open = false
+            self.chrome.view.palette_open = false
             self.mono_driver.invalidate_live_cache()
             self.mark_all_dirty()
             return true
         }
-        if y <= TITLEBAR_H {
-            // Exact hit-boxes matching rendered chips (log_w - 72, log_w - 144, log_w - 222)
-            if x >= log_w - 72.0 && x <= log_w - 12.0 {
-                self.is_dark = !self.is_dark
-                self.mono_driver.invalidate_live_cache()
-                self.mark_all_dirty()
-                return true
-            }
-            if x >= log_w - 144.0 && x <= log_w - 78.0 {
-                self.drawer_open = !self.drawer_open
-                self.mono_driver.invalidate_live_cache()
-                self.mark_all_dirty()
-                return true
-            }
-            if x >= log_w - 222.0 && x <= log_w - 150.0 {
-                self.palette_open = !self.palette_open
-                self.palette_query = ""
-                self.palette_idx = 0
-                self.mono_driver.invalidate_live_cache()
-                self.mark_all_dirty()
-                return true
-            }
-            return false
+        let layout = self.layout()
+        if y < TITLEBAR_H || x < layout.side {
+            return self.run_item(layout.hit(x, y), separate)
         }
-        let drawer_w: f32 = if self.drawer_open && log_w > 640.0 { 268.0 } else { 0.0 }
+        let drawer_w = self.drawer_width()
         if drawer_w > 0.0 && x >= log_w - drawer_w {
             return false
         }
@@ -544,9 +609,9 @@ impl WarpDesktopApp {
             if y >= log_h - dock_h {
                 return false
             }
-            let hit = self.timeline.hit_test(x, y - TITLEBAR_H)
+            let hit = self.pool.current()[0].timeline.hit_test(x - layout.side, y - TITLEBAR_H)
             if hit.kind == BLOCK_HIT_CARD && hit.block_id != 0 {
-                self.selected_block_id = hit.block_id
+                self.pool.current()[0].selected_block_id = hit.block_id
                 self.dirty_timeline = true
                 return true
             }
@@ -562,37 +627,39 @@ impl WarpDesktopApp {
         let shift_down = (mods & WIN_MOD_SHIFT) != 0
         let k_low: u32 = if key >= 65 && key <= 90 { key + 32 } else { key }
 
-        // Workspace-level shortcuts (Cmd+...)
-        if super_down {
+        if super_down || ctrl_down {
+            if k_low == 98 {
+                if shift_down { self.toggle_pin(); return true }
+                return self.run_item(Hit { kind: TOGGLE }, false)
+            }
+            if k_low == 116 && !shift_down { return self.run_item(Hit { kind: ADD }, false) }
             if k_low == 112 { // Cmd+P Command Palette
-                self.palette_open = !self.palette_open
+                self.chrome.view.palette_open = !self.chrome.view.palette_open
                 self.palette_query = ""
                 self.palette_idx = 0
                 self.mono_driver.invalidate_live_cache()
                 self.mark_all_dirty()
                 return true
             }
-            if k_low == 105 && shift_down { // Cmd+Shift+I Inspector/OBS/Drive drawer
-                self.palette_open = false
-                self.drawer_open = !self.drawer_open
+            if k_low == 105 && shift_down { // Cmd+Shift+I Telemetry drawer
+                self.chrome.view.palette_open = false
+                self.chrome.view.drawer_open = !self.chrome.view.drawer_open
                 self.mono_driver.invalidate_live_cache()
                 self.mark_all_dirty()
                 return true
             }
             if k_low == 116 && shift_down { // Cmd+Shift+T Theme toggle
-                self.is_dark = !self.is_dark
+                self.chrome.view.is_dark = !self.chrome.view.is_dark
                 self.mono_driver.invalidate_live_cache()
                 self.mark_all_dirty()
                 return true
             }
-            if k_low == 108 && self.selected_block_id != 0 { // Cmd+L Fold/Expand block
-                let _ = self.pipeline.session.toggle_block_collapsed(self.selected_block_id)
-                self.timeline.invalidate_sync()
-                self.dirty_timeline = true
-                return true
-            }
-            if k_low == 98 && self.selected_block_id != 0 { // Cmd+B Pin/Unpin block
-                let _ = self.timeline.toggle_bookmark(self.selected_block_id)
+        }
+        if super_down {
+            if k_low == 108 && self.pool.current()[0].selected_block_id != 0 { // Cmd+L Fold/Expand block
+                let block = self.pool.current()[0].selected_block_id
+                let _ = self.pool.current()[0].pipeline.session.toggle_block_collapsed(block)
+                self.pool.current()[0].timeline.invalidate_sync()
                 self.dirty_timeline = true
                 return true
             }
@@ -601,7 +668,7 @@ impl WarpDesktopApp {
                 if byte_len(pasted) > 0 {
                     let gate = self.evaluate_current_gate()
                     if !self.raw_vt_forced && gate == EditorFallbackReason.None {
-                        self.editor.insert_text(pasted)
+                        self.pool.current()[0].editor.insert_text(pasted)
                         self.dirty_dock = true
                     } else {
                         let _ = self.write_pty_string(pasted)
@@ -611,16 +678,16 @@ impl WarpDesktopApp {
             }
             if k_low == 99 { // Cmd+C Copy selected editor text or selected block command
                 let gate = self.evaluate_current_gate()
-                if !self.raw_vt_forced && gate == EditorFallbackReason.None && self.editor.has_selection() {
-                    win_clipboard_copy(self.editor.selected_text())
+                if !self.raw_vt_forced && gate == EditorFallbackReason.None && self.pool.current()[0].editor.has_selection() {
+                    win_clipboard_copy(self.pool.current()[0].editor.selected_text())
                     return true
                 }
-                if self.selected_block_id != 0 {
-                    let n = self.pipeline.session.block_count()
+                if self.pool.current()[0].selected_block_id != 0 {
+                    let n = self.pool.current()[0].pipeline.session.block_count()
                     let mut bi: usize = 0
                     while bi < n {
-                        if let Some(blk) = self.pipeline.session.block_at(bi) {
-                            if blk.block_id == self.selected_block_id && byte_len(blk.command) > 0 {
+                        if let Some(blk) = self.pool.current()[0].pipeline.session.block_at(bi) {
+                            if blk.block_id == self.pool.current()[0].selected_block_id && byte_len(blk.command) > 0 {
                                 win_clipboard_copy(blk.command)
                                 return true
                             }
@@ -632,7 +699,7 @@ impl WarpDesktopApp {
             if k_low == 97 { // Cmd+A Select all in editor
                 let gate = self.evaluate_current_gate()
                 if !self.raw_vt_forced && gate == EditorFallbackReason.None {
-                    self.editor.select_all()
+                    self.pool.current()[0].editor.select_all()
                     self.dirty_dock = true
                     return true
                 }
@@ -640,16 +707,16 @@ impl WarpDesktopApp {
             if k_low == 122 { // Cmd+Z / Cmd+Shift+Z Undo/Redo
                 let gate = self.evaluate_current_gate()
                 if !self.raw_vt_forced && gate == EditorFallbackReason.None {
-                    if shift_down { let _ = self.editor.redo() } else { let _ = self.editor.undo() }
+                    if shift_down { let _ = self.pool.current()[0].editor.redo() } else { let _ = self.pool.current()[0].editor.undo() }
                     self.dirty_dock = true
                     return true
                 }
             }
         }
 
-        if self.palette_open {
+        if self.chrome.view.palette_open {
             if key == WIN_VKEY_ESC {
-                self.palette_open = false
+                self.chrome.view.palette_open = false
                 self.mono_driver.invalidate_live_cache()
                 self.mark_all_dirty()
                 return true
@@ -684,7 +751,7 @@ impl WarpDesktopApp {
             }
             if key == WIN_VKEY_ENTER {
                 self.execute_palette_action(self.palette_idx)
-                self.palette_open = false
+                self.chrome.view.palette_open = false
                 self.mono_driver.invalidate_live_cache()
                 self.mark_all_dirty()
                 return true
@@ -696,73 +763,74 @@ impl WarpDesktopApp {
         if !self.raw_vt_forced && gate == EditorFallbackReason.None {
             if key == WIN_VKEY_ENTER {
                 if shift_down {
-                    self.editor.insert_text("\n")
+                    self.pool.current()[0].editor.insert_text("\n")
                     self.dirty_dock = true
                     return true
                 }
-                let payload = self.editor.take_submit_pty_payload()
-                self.timeline.snap_to_bottom()
+                let payload = self.pool.current()[0].editor.take_submit_pty_payload()
+                self.pool.current()[0].timeline.snap_to_bottom()
                 self.dirty_dock = true
                 self.dirty_timeline = true
                 if byte_len(payload) > 1 {
-                    self.pending_exec_submit = true
-                    self.pending_exec_since_ms = now_ms
-                    self.pending_exec_prev_blocks = self.pipeline.session.block_count()
+                    self.pool.current()[0].pending_exec_submit = true
+                    self.pool.current()[0].pending_exec_since_ms = now_ms
+                    let count = self.pool.current()[0].pipeline.session.block_count()
+                    self.pool.current()[0].pending_exec_prev_blocks = count
                 }
                 return self.write_pty_string(payload)
             }
             if key == WIN_VKEY_BACKSPACE {
-                let ok = if alt_down || ctrl_down { self.editor.delete_word_back() } else { self.editor.backspace() }
+                let ok = if alt_down || ctrl_down { self.pool.current()[0].editor.delete_word_back() } else { self.pool.current()[0].editor.backspace() }
                 if ok { self.dirty_dock = true }
                 return ok
             }
             if key == WIN_VKEY_DELETE {
-                let ok = self.editor.delete_forward()
+                let ok = self.pool.current()[0].editor.delete_forward()
                 if ok { self.dirty_dock = true }
                 return ok
             }
             if key == WIN_VKEY_LEFT {
-                if alt_down { self.editor.move_word_left(shift_down) }
-                else { self.editor.move_left(shift_down) }
+                if alt_down { self.pool.current()[0].editor.move_word_left(shift_down) }
+                else { self.pool.current()[0].editor.move_left(shift_down) }
                 self.dirty_dock = true
                 return true
             }
             if key == WIN_VKEY_RIGHT {
-                if alt_down { self.editor.move_word_right(shift_down); self.dirty_dock = true; return true }
-                if !self.editor.move_right(shift_down) {
-                    let _ = self.editor.accept_ghost()
+                if alt_down { self.pool.current()[0].editor.move_word_right(shift_down); self.dirty_dock = true; return true }
+                if !self.pool.current()[0].editor.move_right(shift_down) {
+                    let _ = self.pool.current()[0].editor.accept_ghost()
                 }
                 self.dirty_dock = true
                 return true
             }
             if key == WIN_VKEY_HOME || (ctrl_down && k_low == 97) {
-                self.editor.move_home(shift_down)
+                self.pool.current()[0].editor.move_home(shift_down)
                 self.dirty_dock = true
                 return true
             }
             if key == WIN_VKEY_END || (ctrl_down && k_low == 101) {
-                self.editor.move_end(shift_down)
+                self.pool.current()[0].editor.move_end(shift_down)
                 self.dirty_dock = true
                 return true
             }
             if key == WIN_VKEY_UP {
-                let ok = self.editor.history_prev()
+                let ok = self.pool.current()[0].editor.history_prev()
                 if ok { self.dirty_dock = true }
                 return ok
             }
             if key == WIN_VKEY_DOWN {
-                let ok = self.editor.history_next()
+                let ok = self.pool.current()[0].editor.history_next()
                 if ok { self.dirty_dock = true }
                 return ok
             }
             if key == WIN_VKEY_TAB {
-                if self.editor.accept_ghost() { self.dirty_dock = true; return true }
+                if self.pool.current()[0].editor.accept_ghost() { self.dirty_dock = true; return true }
                 return false
             }
-            if ctrl_down && k_low == 117 { self.editor.clear(); self.dirty_dock = true; return true }
+            if ctrl_down && k_low == 117 { self.pool.current()[0].editor.clear(); self.dirty_dock = true; return true }
             if ctrl_down && k_low == 99 {
-                if byte_len(self.editor.text) > 0 {
-                    self.editor.clear()
+                if byte_len(self.pool.current()[0].editor.text) > 0 {
+                    self.pool.current()[0].editor.clear()
                     self.dirty_dock = true
                     return true
                 }
@@ -772,7 +840,7 @@ impl WarpDesktopApp {
         }
 
         // Raw PTY Fallback: encode key faithfully using Layer 1 `input_encoder` and write straight to PTY
-        let (bp, app_cur, _kitty_flags, _mod_other) = self.pipeline.session.vt_mode_flags()
+        let (bp, app_cur, _kitty_flags, _mod_other) = self.pool.current()[0].pipeline.session.vt_mode_flags()
         let flags = VtModeFlags {
             bracketed_paste: bp,
             app_cursor_keys: app_cur,
@@ -803,27 +871,39 @@ impl WarpDesktopApp {
         self.last_gate = gate
         let cwd = self.effective_cwd()
         let cwd_short = shorten_home_cwd(cwd)
-        let t_tl = if self.is_dark { dark_timeline_theme() } else { light_timeline_theme() }
-        let t_in = if self.is_dark { dark_input_dock_theme() } else { light_input_dock_theme() }
+        let t_tl = if self.chrome.view.is_dark { dark_timeline_theme() } else { light_timeline_theme() }
+        let t_in = if self.chrome.view.is_dark { dark_input_dock_theme() } else { light_input_dock_theme() }
 
-        let drawer_w: f32 = if self.drawer_open && log_w > 640.0 { 268.0 } else { 0.0 }
-        let main_w: f32 = log_w - drawer_w
+        let layout = self.layout()
+        let drawer_w = self.drawer_width()
+        let main_x = layout.side
+        let main_w = log_w - main_x - drawer_w
+        let next = self.chrome.publish()
+        if next.chrome_dirty != self.damage.chrome_dirty { self.dirty_titlebar = true }
+        if next.sidebar_dirty != self.damage.sidebar_dirty { self.dirty_sidebar = true }
+        if next.terminal_dirty != self.damage.terminal_dirty {
+            self.mark_all_dirty()
+            self.mono_driver.invalidate_live_cache()
+            self.resize_sessions()
+        }
+        self.damage = next
         let work_y: f32 = TITLEBAR_H
         let work_h: f32 = if log_h > TITLEBAR_H { log_h - TITLEBAR_H } else { 100.0 }
         let use_full_raw = self.raw_vt_forced || gate_is_full_raw_pty(gate) ||
-            (self.pipeline.session.block_count() == 0 && gate != EditorFallbackReason.None)
-        let sess_fg = self.pipeline.session.frame_generation()
+            (self.pool.current()[0].pipeline.session.block_count() == 0 && gate != EditorFallbackReason.None)
+        let sess_fg = self.pool.current()[0].pipeline.session.frame_generation()
 
         if self.frame_seq == 0 || gate != prev_gate || use_full_raw != self.last_rendered_mode_raw ||
-           cwd_short != self.last_rendered_cwd || self.selected_block_id != self.last_rendered_sel_block {
+           cwd_short != self.last_rendered_cwd || self.pool.current()[0].selected_block_id != self.last_rendered_sel_block {
             self.dirty_titlebar = true
             self.dirty_timeline = true
             self.dirty_dock = true
             self.dirty_chrome_tree = true
         }
         // In software/headless mode, translucent Command Palette scrim must always composite over freshly repainted bands.
-        if self.palette_open {
+        if self.chrome.view.palette_open {
             self.mark_all_dirty()
+            self.mono_driver.invalidate_live_cache()
         }
         if sess_fg != self.last_rendered_frame_gen {
             self.dirty_timeline = true
@@ -833,24 +913,34 @@ impl WarpDesktopApp {
         let mut dirty_y1: u32 = 0
 
         if self.dirty_titlebar {
-            self.render_titlebar(log_w, sc, stride, cwd_short, gate, t_tl)
+            paint_band(true, layout, self.sidebar, self.pool, self.chrome, t_tl, self.fb_ptr, self.fb_w_px,
+                       self.fb_h_px, sc, gate_badge_label(gate, self.raw_vt_forced))
             dirty_y0 = 0
             let tb_px = builtin.lossy_to[u32](TITLEBAR_H * sc + 1.0)
             if tb_px > dirty_y1 { dirty_y1 = tb_px }
             self.dirty_titlebar = false
         }
 
+        if self.dirty_sidebar && main_x > 0.0 {
+            paint_band(false, layout, self.sidebar, self.pool, self.chrome, t_tl, self.fb_ptr, self.fb_w_px,
+                       self.fb_h_px, sc, "")
+            if dirty_y0 > 0 { dirty_y0 = builtin.lossy_to[u32](TITLEBAR_H * sc) }
+            dirty_y1 = self.fb_h_px
+        }
+        self.dirty_sidebar = false
+        let redraw_terminal = self.dirty_timeline || self.dirty_dock
         let mut tl_stats = self.last_timeline_stats
         let mut mono_stats = MonoGridRenderStats {}
 
-        if use_full_raw {
-            let dst_x_px: u32 = 0
+        if use_full_raw && redraw_terminal {
+            let dst_x_px = builtin.lossy_to[u32](main_x * sc)
             let dst_y_px = builtin.lossy_to[u32](work_y * sc)
             let rect_w_px = builtin.lossy_to[u32](main_w * sc)
             let rect_h_px = if self.fb_h_px > dst_y_px { self.fb_h_px - dst_y_px } else { 0 }
-            let cursor_rgba: u32 = if self.is_dark { 0x38bdf8cc } else { 0x0284c7cc }
+            let cursor_rgba: u32 = if self.chrome.view.is_dark { 0x38bdf8cc } else { 0x0284c7cc }
+            let view = self.pool.visible()
             mono_stats = self.mono_driver.render_live_session_subrect(
-                self.pipeline.session, self.fb_ptr, stride,
+                view[0].pipeline.session, self.fb_ptr, stride,
                 dst_x_px, dst_y_px, rect_w_px, rect_h_px,
                 t_tl.canvas_bg_rgb, t_tl.default_fg_rgb, cursor_rgba, false,
             )
@@ -860,13 +950,14 @@ impl WarpDesktopApp {
             }
             self.dirty_timeline = false
             self.dirty_dock = false
-        } else {
+        } else if redraw_terminal {
             self.mono_driver.invalidate_live_cache()
             let show_input_dock = gate == EditorFallbackReason.None
             let mut dock_h: f32 = 0.0
             let mut editor_changed = false
             if show_input_dock {
-                editor_changed = self.input_surface.sync_from_editor(self.editor, main_w - 64.0)
+                let draft = self.pool.visible()
+                editor_changed = self.input_surface.sync_from_editor(draft[0].editor, main_w - 64.0)
                 dock_h = self.input_surface.desired_dock_height()
             } else {
                 dock_h = 34.0
@@ -882,10 +973,10 @@ impl WarpDesktopApp {
             let dock_y0_px = builtin.lossy_to[u32](dock_y * sc)
 
             if self.dirty_timeline {
-                tl_stats = self.timeline.render_visible(
-                    self.pipeline.session, self.mono_driver,
+                tl_stats = self.pool.render_blocks(
+                    self.mono_driver,
                     self.fb_ptr, self.fb_w_px, self.fb_h_px, sc,
-                    0.0, work_y, main_w, stream_h, self.selected_block_id, t_tl,
+                    main_x, work_y, main_w, stream_h, t_tl,
                 )
                 if stream_y0_px < dirty_y0 { dirty_y0 = stream_y0_px }
                 if dock_y0_px > dirty_y1 { dirty_y1 = dock_y0_px }
@@ -894,14 +985,15 @@ impl WarpDesktopApp {
 
             if self.dirty_dock {
                 if show_input_dock {
+                    let shell = self.pool.visible()[0].shell
                     let _ = self.input_surface.render_dock(
                         self.fb_ptr, self.fb_w_px, self.fb_h_px, sc,
-                        0.0, dock_y, main_w, dock_h,
-                        cwd_short, self.cached_git_branch, self.shell_name,
-                        !self.palette_open, t_in,
+                        main_x, dock_y, main_w, dock_h,
+                        cwd_short, self.cached_git_branch, shell,
+                        !self.chrome.view.palette_open, t_in,
                     )
                 } else {
-                    self.render_live_running_footer(0.0, dock_y, main_w, dock_h, sc, stride, t_in)
+                    self.render_live_running_footer(main_x, dock_y, main_w, dock_h, sc, stride, t_in)
                 }
                 if dock_y0_px < dirty_y0 { dirty_y0 = dock_y0_px }
                 if self.fb_h_px > dirty_y1 { dirty_y1 = self.fb_h_px }
@@ -910,13 +1002,13 @@ impl WarpDesktopApp {
             self.last_rendered_dock_h = dock_h
         }
 
-        if drawer_w > 20.0 {
-            self.render_inspector_drawer(main_w, work_y, drawer_w, work_h, sc, stride, t_tl, tl_stats)
+        if redraw_terminal && drawer_w > 20.0 {
+            self.render_inspector_drawer(main_x + main_w, work_y, drawer_w, work_h, sc, stride, t_tl, tl_stats)
             let wy = builtin.lossy_to[u32](work_y * sc)
             if wy < dirty_y0 { dirty_y0 = wy }
             dirty_y1 = self.fb_h_px
         }
-        if self.palette_open {
+        if self.chrome.view.palette_open {
             self.render_command_palette(log_w, log_h, sc, stride, t_tl)
             dirty_y0 = 0
             dirty_y1 = self.fb_h_px
@@ -933,7 +1025,7 @@ impl WarpDesktopApp {
         self.last_rendered_cwd = cwd_short
         self.last_rendered_mode_raw = use_full_raw
         self.last_rendered_frame_gen = sess_fg
-        self.last_rendered_sel_block = self.selected_block_id
+        self.last_rendered_sel_block = self.pool.current()[0].selected_block_id
 
         let t1 = unsafe { kova_win_monotonic_ns() }
         let elapsed_us = if t1 > t0 { (t1 - t0) / 1000 } else { 1 }
@@ -949,106 +1041,8 @@ impl WarpDesktopApp {
             gate_mode: gate,
             timeline: tl_stats,
             mono: mono_stats,
-            pty_bytes_total: self.pty_bytes_total,
-            scrollback_lines: self.pipeline.session.scrollback_len() as u64,
-        }
-    }
-
-    @io
-    fn render_titlebar(
-        self,
-        log_w: f32,
-        sc: f32,
-        stride: u32,
-        cwd_short: String,
-        gate: EditorFallbackReason,
-        t: x.terminal.surface.warp_timeline_surface.TimelineTheme,
-    ) -> void {
-        let bar_bg: u32 = if t.is_dark { 0x0d1017ff } else { 0xe9eef5ff }
-        let mut pt = Painter.create(log_w, TITLEBAR_H) catch { return }
-        let tab_label = truncate_left_ellipsis(cwd_short, 26)
-        let badge = gate_badge_label(gate, self.raw_vt_forced)
-        let badge_w = approx_mono_w_app(badge, 10.5) + 16.0
-        let tab_x: f32 = if self.show_traffic_lights { 82.0 } else { 14.0 }
-        let raw_tab_w = approx_mono_w_app(tab_label, 12.0) + 38.0
-        let tab_w: f32 = if raw_tab_w < 136.0 { 136.0 } else if raw_tab_w > 260.0 { 260.0 } else { raw_tab_w }
-        let badge_x: f32 = tab_x + tab_w + 10.0
-
-        let show_tl = self.show_traffic_lights
-        let b_bg = if gate == EditorFallbackReason.None && !self.raw_vt_forced {
-            t.ok_bg_rgba
-        } else if gate == EditorFallbackReason.NoEchoSecret || gate == EditorFallbackReason.SecretPrompt {
-            t.err_bg_rgba
-        } else {
-            t.warn_bg_rgba
-        }
-        let tab_bg: u32 = if t.is_dark { 0x1a2130ff } else { 0xffffffff }
-        let border_rgba = t.border_rgba
-        let accent_rgba = t.accent_rgba
-        let chip_bg_rgba = t.chip_bg_rgba
-
-        pt = (move pt).with_transform(Affine2D.scale(sc, sc), |mut p: Painter| -> Painter {
-            p.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: log_w, h: TITLEBAR_H }, Paint.fill(bar_bg))
-            p.draw_rect(SurfaceRect { x: 0.0, y: TITLEBAR_H - 1.0, w: log_w, h: 1.0 }, Paint.fill(border_rgba))
-            if show_tl {
-                p.draw_rrect(RRect.uniform(SurfaceRect { x: 14.0, y: 14.0, w: 12.0, h: 12.0 }, 6.0), Paint.fill(0xff5f56ff))
-                p.draw_rrect(RRect.uniform(SurfaceRect { x: 34.0, y: 14.0, w: 12.0, h: 12.0 }, 6.0), Paint.fill(0xffbd2eff))
-                p.draw_rrect(RRect.uniform(SurfaceRect { x: 54.0, y: 14.0, w: 12.0, h: 12.0 }, 6.0), Paint.fill(0x27c93fff))
-            }
-            // Active tab pill
-            let tab_rr = RRect.uniform(SurfaceRect { x: tab_x, y: 6.0, w: tab_w, h: 28.0 }, 7.0)
-            p.draw_rrect(tab_rr, Paint.fill(tab_bg))
-            p.draw_rrect(tab_rr, Paint.stroke_inside(border_rgba, 1.0))
-            p.draw_rrect(RRect.uniform(SurfaceRect { x: tab_x + 10.0, y: 17.0, w: 6.0, h: 6.0 }, 3.0), Paint.fill(accent_rgba))
-
-            // Mode badge (BLOCKS · IDLE / RAW TUI / SECURE NO-ECHO)
-            p.draw_rrect(RRect.uniform(SurfaceRect { x: badge_x, y: 10.0, w: badge_w, h: 20.0 }, 5.0), Paint.fill(b_bg))
-
-            // Right toolbar chips: Cmd+P | Drive | Theme
-            let chip_y: f32 = 8.0
-            let chip_h: f32 = 24.0
-            p.draw_rrect(RRect.uniform(SurfaceRect { x: log_w - 72.0, y: chip_y, w: 60.0, h: chip_h }, 6.0), Paint.fill(chip_bg_rgba))
-            p.draw_rrect(RRect.uniform(SurfaceRect { x: log_w - 144.0, y: chip_y, w: 66.0, h: chip_h }, 6.0), Paint.fill(chip_bg_rgba))
-            p.draw_rrect(RRect.uniform(SurfaceRect { x: log_w - 222.0, y: chip_y, w: 72.0, h: chip_h }, 6.0), Paint.fill(chip_bg_rgba))
-            return move p
-        })
-
-        let mut tape = Bytes.with_capacity(1024)
-        match pt.finish() {
-            Ok(rec) => {
-                let _ = rec.bake_resolved_tape_into(mut tape, 0.0, 0.0, None)
-                rec.destroy()
-            },
-            Err(_) => { pt.destroy() },
-        }
-        let empty: [0]u64 = []
-        let _ = tape_emit_op(mut tape, OP_SAVE, empty[0..0])
-        let m6: [6]u64 = [
-            encode_literal_word(sc), encode_literal_word(0.0),
-            encode_literal_word(0.0), encode_literal_word(sc),
-            encode_literal_word(0.0), encode_literal_word(0.0),
-        ]
-        let _ = tape_emit_op(mut tape, OP_TRANSFORM, m6[0..6])
-        emit_colored_text_to_tape(mut tape, tab_label, tab_x + 24.0, 24.0, 12.0, "Menlo", t.text_rgba)
-        let b_fg = if gate == EditorFallbackReason.None && !self.raw_vt_forced {
-            t.ok_fg_rgba
-        } else if gate == EditorFallbackReason.NoEchoSecret || gate == EditorFallbackReason.SecretPrompt {
-            t.err_fg_rgba
-        } else {
-            t.warn_fg_rgba
-        }
-        emit_colored_text_to_tape(mut tape, badge, badge_x + 7.0, 23.5, 10.5, "Menlo", b_fg)
-        emit_colored_text_to_tape(mut tape, "Cmd+P", log_w - 208.0, 23.5, 11.0, "Menlo", t.muted_rgba)
-        emit_colored_text_to_tape(mut tape, "Drive", log_w - 129.0, 23.5, 11.0, "Menlo", if self.drawer_open { t.accent_rgba } else { t.muted_rgba })
-        emit_colored_text_to_tape(mut tape, if self.is_dark { "Dark" } else { "Light" }, log_w - 57.0, 23.5, 11.0, "Menlo", t.muted_rgba)
-        let _ = tape_emit_op(mut tape, OP_RESTORE, empty[0..0])
-
-        if tape.len() > 0 && self.fb_ptr != 0 {
-            let tb_h_px = builtin.lossy_to[u32](TITLEBAR_H * sc + 1.0)
-            let _ = pal_replay_tape_band_rgba(
-                self.fb_ptr, self.fb_w_px, self.fb_h_px, stride,
-                0, tb_h_px, 0.0, log_w * sc, tape.as_slice(),
-            )
+            pty_bytes_total: self.pool.items.as_slice()[self.pool.active].bytes,
+            scrollback_lines: self.pool.items.as_slice()[self.pool.active].pipeline.session.scrollback_len() as u64,
         }
     }
 
@@ -1061,11 +1055,10 @@ impl WarpDesktopApp {
         let dock_bg_rgba = t.dock_bg_rgba
         let border_rgba = t.border_rgba
         let mut pt = Painter.create(x + w, y + h) catch { return }
-        pt = (move pt).with_transform(Affine2D.scale(sc, sc), |mut p: Painter| -> Painter {
-            p.draw_rect(SurfaceRect { x: x, y: y, w: w, h: h }, Paint.fill(dock_bg_rgba))
-            p.draw_rect(SurfaceRect { x: x, y: y, w: w, h: 1.0 }, Paint.fill(border_rgba))
-            return move p
-        })
+        pt.save_transform(Affine2D.scale(sc, sc))
+        pt.draw_rect(SurfaceRect { x: x, y: y, w: w, h: h }, Paint.fill(dock_bg_rgba))
+        pt.draw_rect(SurfaceRect { x: x, y: y, w: w, h: 1.0 }, Paint.fill(border_rgba))
+        let _ = pt.restore_transform() catch { pt.destroy(); return }
         let mut tape = Bytes.with_capacity(256)
         match pt.finish() {
             Ok(rec) => {
@@ -1107,11 +1100,10 @@ impl WarpDesktopApp {
         let drawer_bg: u32 = if t.is_dark { 0x121722ff } else { 0xf8fafcff }
         let border_rgba = t.border_rgba
         let mut pt = Painter.create(dx + dw, dy + dh) catch { return }
-        pt = (move pt).with_transform(Affine2D.scale(sc, sc), |mut p: Painter| -> Painter {
-            p.draw_rect(SurfaceRect { x: dx, y: dy, w: dw, h: dh }, Paint.fill(drawer_bg))
-            p.draw_rect(SurfaceRect { x: dx, y: dy, w: 1.0, h: dh }, Paint.fill(border_rgba))
-            return move p
-        })
+        pt.save_transform(Affine2D.scale(sc, sc))
+        pt.draw_rect(SurfaceRect { x: dx, y: dy, w: dw, h: dh }, Paint.fill(drawer_bg))
+        pt.draw_rect(SurfaceRect { x: dx, y: dy, w: 1.0, h: dh }, Paint.fill(border_rgba))
+        let _ = pt.restore_transform() catch { pt.destroy(); return }
         let mut tape = Bytes.with_capacity(512)
         match pt.finish() {
             Ok(rec) => {
@@ -1133,8 +1125,8 @@ impl WarpDesktopApp {
         emit_colored_text_to_tape(mut tape, "Visible Blocks  : " + fmt_i64(tl.visible_blocks), dx + 14.0, dy + 68.0, 11.0, "Menlo", t.text_rgba)
         emit_colored_text_to_tape(mut tape, "Retained Hits   : " + fmt_u64(tl.retained_cache_hits), dx + 14.0, dy + 86.0, 11.0, "Menlo", t.ok_fg_rgba)
         emit_colored_text_to_tape(mut tape, "Retained Misses : " + fmt_u64(tl.retained_cache_misses), dx + 14.0, dy + 104.0, 11.0, "Menlo", t.muted_rgba)
-        emit_colored_text_to_tape(mut tape, "Scrollback Rows : " + fmt_u64(self.pipeline.session.scrollback_len() as u64), dx + 14.0, dy + 122.0, 11.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "PTY Bytes       : " + fmt_u64(self.pty_bytes_total), dx + 14.0, dy + 140.0, 11.0, "Menlo", t.text_rgba)
+        emit_colored_text_to_tape(mut tape, "Scrollback Rows : " + fmt_u64(self.pool.items.as_slice()[self.pool.active].pipeline.session.scrollback_len() as u64), dx + 14.0, dy + 122.0, 11.0, "Menlo", t.text_rgba)
+        emit_colored_text_to_tape(mut tape, "PTY Bytes       : " + fmt_u64(self.pool.items.as_slice()[self.pool.active].bytes), dx + 14.0, dy + 140.0, 11.0, "Menlo", t.text_rgba)
         emit_colored_text_to_tape(mut tape, "Frame Time (us) : " + fmt_u64(self.last_render_us), dx + 14.0, dy + 158.0, 11.0, "Menlo", t.text_rgba)
         emit_colored_text_to_tape(mut tape, "Renderer        : kova-ui PAL", dx + 14.0, dy + 176.0, 11.0, "Menlo", t.ok_fg_rgba)
         let _ = tape_emit_op(mut tape, OP_RESTORE, empty[0..0])
@@ -1151,19 +1143,20 @@ impl WarpDesktopApp {
     @io
     fn execute_palette_action(mut self, idx: i64) -> void {
         if idx == 0 {
-            self.is_dark = !self.is_dark
+            self.chrome.view.is_dark = !self.chrome.view.is_dark
             self.mono_driver.invalidate_live_cache()
         } else if idx == 1 {
-            self.drawer_open = !self.drawer_open
+            self.chrome.view.drawer_open = !self.chrome.view.drawer_open
             self.mono_driver.invalidate_live_cache()
         } else if idx == 2 {
             self.raw_vt_forced = !self.raw_vt_forced
             self.mono_driver.invalidate_live_cache()
-        } else if idx == 3 && self.selected_block_id != 0 {
-            let _ = self.pipeline.session.toggle_block_collapsed(self.selected_block_id)
-            self.timeline.invalidate_sync()
-        } else if idx == 4 && self.selected_block_id != 0 {
-            let _ = self.timeline.toggle_bookmark(self.selected_block_id)
+        } else if idx == 3 && self.pool.current()[0].selected_block_id != 0 {
+            let block = self.pool.current()[0].selected_block_id
+            let _ = self.pool.current()[0].pipeline.session.toggle_block_collapsed(block)
+            self.pool.current()[0].timeline.invalidate_sync()
+        } else if idx == 4 && self.pool.current()[0].selected_block_id != 0 {
+            self.toggle_pin()
         }
     }
 
@@ -1184,18 +1177,17 @@ impl WarpDesktopApp {
         let accent_rgba = t.accent_rgba
         let border_rgba = t.border_rgba
         let mut pt = Painter.create(log_w, log_h) catch { return }
-        pt = (move pt).with_transform(Affine2D.scale(sc, sc), |mut p: Painter| -> Painter {
-            p.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: log_w, h: log_h }, Paint.fill(0x00000055))
-            let card = RRect.uniform(SurfaceRect { x: px, y: py, w: pw, h: ph }, 10.0)
-            p.draw_rrect(card, Paint.fill(modal_bg))
-            p.draw_rrect(card, Paint.stroke_inside(accent_rgba, 1.5))
-            p.draw_rect(SurfaceRect { x: px + 1.0, y: py + 44.0, w: pw - 2.0, h: 1.0 }, Paint.fill(border_rgba))
-            p.draw_rrect(
-                RRect.uniform(SurfaceRect { x: px + 10.0, y: sel_y, w: pw - 20.0, h: 32.0 }, 6.0),
-                Paint.fill(row_hi),
-            )
-            return move p
-        })
+        pt.save_transform(Affine2D.scale(sc, sc))
+        pt.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: log_w, h: log_h }, Paint.fill(0x00000055))
+        let card = RRect.uniform(SurfaceRect { x: px, y: py, w: pw, h: ph }, 10.0)
+        pt.draw_rrect(card, Paint.fill(modal_bg))
+        pt.draw_rrect(card, Paint.stroke_inside(accent_rgba, 1.5))
+        pt.draw_rect(SurfaceRect { x: px + 1.0, y: py + 44.0, w: pw - 2.0, h: 1.0 }, Paint.fill(border_rgba))
+        pt.draw_rrect(
+            RRect.uniform(SurfaceRect { x: px + 10.0, y: sel_y, w: pw - 20.0, h: 32.0 }, 6.0),
+            Paint.fill(row_hi),
+        )
+        let _ = pt.restore_transform() catch { pt.destroy(); return }
         let mut tape = Bytes.with_capacity(1024)
         match pt.finish() {
             Ok(rec) => {
@@ -1227,7 +1219,7 @@ impl WarpDesktopApp {
         emit_colored_text_to_tape(mut tape, "Fold / Expand Selected Block", px + 20.0, py + 182.0, 12.0, "Menlo", t.text_rgba)
         emit_colored_text_to_tape(mut tape, "Cmd+L", px + pw - 96.0, py + 182.0, 10.5, "Menlo", t.muted_rgba)
         emit_colored_text_to_tape(mut tape, "Pin / Unpin Selected Block", px + 20.0, py + 218.0, 12.0, "Menlo", t.text_rgba)
-        emit_colored_text_to_tape(mut tape, "Cmd+B", px + pw - 96.0, py + 218.0, 10.5, "Menlo", t.muted_rgba)
+        emit_colored_text_to_tape(mut tape, "Ctrl+Shift+B", px + pw - 96.0, py + 218.0, 10.5, "Menlo", t.muted_rgba)
         let _ = tape_emit_op(mut tape, OP_RESTORE, empty[0..0])
         if tape.len() > 0 && self.fb_ptr != 0 {
             let _ = pal_replay_tape_band_rgba(
@@ -1264,7 +1256,7 @@ pub fn run_warp_demo_captures(out_dir: String, shell_prog: String, cwd: String) 
     let mut boot: i64 = 0
     while boot < 40 {
         let _ = app.pump_pty(t)
-        if app.evaluate_current_gate() == EditorFallbackReason.None && app.pipeline.session.block_count() > 0 {
+        if app.evaluate_current_gate() == EditorFallbackReason.None && app.pool.current()[0].pipeline.session.block_count() > 0 {
             break
         }
         unsafe { kova_win_sleep_ms(20) }
@@ -1292,27 +1284,27 @@ pub fn run_warp_demo_captures(out_dir: String, shell_prog: String, cwd: String) 
     }
 
     // Stage 1: Unified Warp Timeline with RichInputSurface ghost text + CJK IME preedit
-    app.editor.add_history("git status --short --branch")
-    app.editor.insert_text("git st")
-    app.editor.set_ime_preedit("架构", 6)
+    app.pool.current()[0].editor.add_history("git status --short --branch")
+    app.pool.current()[0].editor.insert_text("git st")
+    app.pool.current()[0].editor.set_ime_preedit("架构", 6)
     let _ = app.render_frame(t)
     let st1 = app.render_frame(t + 16)
     let _ = app.save_screenshot_png(out_dir + "/01_warp_unified_timeline.png")
 
     // Stage 2: Enter Alt-Screen TUI -> instantaneous Raw MonoGrid full-pane switch
-    app.editor.clear_ime_preedit()
+    app.pool.current()[0].editor.clear_ime_preedit()
     let alt_tui = "\x1b[?1049h\x1b[2J\x1b[H\x1b[1;44;97m  NVIM / HTOP RAW TUI MODE (100% Zero-Interference PTY — kova_pal_draw_mono_grid_rgba_scroll)  \x1b[0m\r\n\r\n  \x1b[32m 1\x1b[0m  // Entering alt-screen (DEC 1049) or sudo no-echo disables the block editor immediately.\r\n  \x1b[32m 2\x1b[0m  // Every keystroke passes directly via Layer 1 `encode_owner_key_sequence` -> live PTY.\r\n  \x1b[32m 3\x1b[0m  // Incremental dirty_row_bitset + scroll_delta_rows blit: 28 us/frame at 2560x1600@2x.\r\n\r\n  \x1b[33m-- NORMAL --\x1b[0m                                                          x/terminal/app/warp_app.kova\r\n"
-    let _ = app.pipeline.session.feed(alt_tui.as_bytes(), t + 32)
+    let _ = app.pool.current()[0].pipeline.session.feed(alt_tui.as_bytes(), t + 32)
     let _ = app.render_frame(t + 48)
     let _ = app.save_screenshot_png(out_dir + "/02_raw_tui_alt_screen.png")
 
     // Stage 3: Exit Alt-Screen + shell returns to prompt (OSC 133;A/B) -> restores Unified Warp Timeline;
     // open Light theme + OBS/Retained Cache drawer + Cmd+P Command Palette + ghost text preview
     let exit_alt = "\x1b[?1049l\x1b]133;A\x07\x1b]133;B\x07"
-    let _ = app.pipeline.session.feed(exit_alt.as_bytes(), t + 64)
-    app.is_dark = false
-    app.drawer_open = true
-    app.palette_open = true
+    let _ = app.pool.current()[0].pipeline.session.feed(exit_alt.as_bytes(), t + 64)
+    app.chrome.view.is_dark = false
+    app.chrome.view.drawer_open = true
+    app.chrome.view.palette_open = true
     app.palette_idx = 1
     app.mono_driver.invalidate_live_cache()
     app.mark_all_dirty()
@@ -1352,6 +1344,7 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
 
     let start_ms = unsafe { kova_win_monotonic_ms() }
     let mut last_stats = WarpAppFrameStats {}
+    let mut last_revision: i64 = 0
     let mut running = true
     let mut dirty = true
 
@@ -1374,18 +1367,19 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
         }
 
         let got = app.pump_pty(now_ms)
-        if got > 0 { dirty = true }
+        if got > 0 && app.dirty_timeline { dirty = true }
 
-        let (exited, _code) = app.pipeline.session.poll_exit()
-        if (exited || app.pty_eof) && !cfg.headless {
-            running = false
+        if app.quit { running = false }
+        if app.chrome.view.list_revision != last_revision {
+            last_revision = app.chrome.view.list_revision
+            dirty = true
         }
 
         if dirty || app.frame_seq == 0 {
             last_stats = app.render_frame(now_ms)
             if win != 0 {
                 if app.dirty_chrome_tree {
-                    sync_generic_chrome(win, app.logical_width(), app.logical_height(), app.is_dark, cfg.title)
+                    sync_generic_chrome(win, app.logical_width(), app.logical_height(), app.chrome.view.is_dark, cfg.title)
                     app.dirty_chrome_tree = false
                 }
                 if app.last_fb_damaged || app.frame_seq <= 1 {
