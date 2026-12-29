@@ -589,6 +589,15 @@ def build_kova_mux(kova_ui_dir: Path, kova_bin: str, obs: str) -> None:
         os_libs = ["-pthread"]
         if IS_LINUX:
             os_libs.extend(["-lutil", "-lrt"])
+        elif IS_MAC:
+            # Kova objects can contain unaligned pointers. Here clang drives ld.
+            os_libs.append("-Wl,-no_fixup_chains")
+            if shutil.which("ld64.lld"):
+                # Match Kova's linker and avoid clang's implicit /usr/local/lib.
+                sdk = env.get("SDKROOT") or subprocess.check_output(
+                    ["xcrun", "--show-sdk-path"], text=True
+                ).strip()
+                os_libs.extend(["-fuse-ld=lld", "-isysroot", sdk])
         run(
             [cc, "-O2", "-o", str(mux_bin), str(entry_obj), str(mux_obj), str(pal_lib), *runtime_args, *os_libs],
             env=env,
