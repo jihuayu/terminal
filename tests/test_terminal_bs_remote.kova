@@ -1,0 +1,178 @@
+//! P1 Tests: kova-terminal B/S Gateway, 0-JSON Typed Direct, RBAC/Pairing/Revocation,
+//! SSE TopicJournal replay, KBF1 binary snapshot, KRTE1 remote_cast, & browser_adapt hooks.
+package main
+
+import std.collections.{Vec}
+import std.text.{contains}
+import x.app.service.binary_frame.{column_batch_read_utf8, decode_column_batch_kbf1}
+import x.app.service.runtime.{InvocationTrace}
+import x.app.service.session.{RbacRole}
+import x.app.service.stream.{ResumeDecision}
+import x.terminal.service.bs_client.{TerminalBsClient}
+import x.terminal.service.bs_server.{TerminalBsServer}
+import x.terminal.service.contract.{
+    AgentApprovalRequest, ApprovalDecisionKind, GatewayHttpRequest, PtyWriteRequest,
+    SessionSummary, TERM_GATEWAY_DEFAULT_PORT, check_abi_compatible,
+}
+import x.ui.browser_adapt.{ShortcutPolicy, WindowIntent, WindowPresentation}
+import x.ui.remote_cast.{RemoteFrameKind}
+
+@test("0-JSON typed direct calls satisfy strict direct invariant")
+fn test_typed_direct_zero_json() {
+    let abi = check_abi_compatible() catch { assert(false); return }
+    assert(abi >= 2)
+
+    let mut srv = TerminalBsServer.create(TERM_GATEWAY_DEFAULT_PORT)
+    let _ = srv.upsert_session(SessionSummary {
+        session_id: 1, title: "terminal", cwd: "D:\\oss\\terminal", git_branch: "main",
+        running: true, cols: 120, rows: 36, agent_state: 2, pending_approvals: 1,
+    })
+    let client = TerminalBsClient.create(1440.0, 900.0, false)
+    let trace = InvocationTrace.create()
+    defer trace.destroy()
+
+    let health = client.health_direct(srv, trace)
+    assert_eq(health.service_name, "kova.terminal")
+    assert_eq(health.port, 8091)
+    assert_eq(health.active_sessions, 1)
+    assert_eq(health.pending_approvals, 1)
+    assert(health.strict_direct)
+
+    let wr = srv.write_pty_direct(PtyWriteRequest {
+        session_id: 1, payload: "git status\r", broadcast: false, op_id: "op-1",
+    }, trace) catch { assert(false); return }
+    assert_eq(wr.bytes_written, 11)
+    assert_eq(wr.trace.transport_label, "Direct")
+
+    let ar = srv.approve_agent_direct(AgentApprovalRequest {
+        session_id: 1, call_id: "call-42", decision: ApprovalDecisionKind.AllowOnce, op_id: "op-2",
+    }, trace) catch { assert(false); return }
+    assert_eq(ar.decision_label, "allow_once")
+    assert_eq(srv.total_pending_approvals(), 0)
+
+    assert(trace.is_strict_typed_direct())
+    assert_eq(trace.json_encode_calls(), 0)
+    assert_eq(trace.json_decode_calls(), 0)
+    assert_eq(trace.direct_calls(), 3)
+}
+
+@test("pairing, RBAC matrix, and immediate revocation")
+fn test_pairing_rbac_and_revocation() {
+    let mut srv = TerminalBsServer.create(8091)
+    let _ = srv.upsert_session(SessionSummary {
+        session_id: 1, title: "build", cwd: "D:\\oss\\terminal", git_branch: "main",
+        running: true, cols: 120, rows: 36, agent_state: 3, pending_approvals: 2,
+    })
+    let trace = InvocationTrace.create()
+    defer trace.destroy()
+
+    // Pair Viewer, Approver, Operator, Admin
+    let pv = srv.begin_device_pairing("browser-viewer", RbacRole.Viewer, 1000)
+    let tv = srv.confirm_device_pairing(pv.pairing_id, pv.code_6digit, "viewer@lan", 1100) catch { assert(false); return }
+
+    let pa = srv.begin_device_pairing("mobile-approver", RbacRole.Approver, 1200)
+    let ta = srv.confirm_device_pairing(pa.pairing_id, pa.code_6digit, "lead@lan", 1300) catch { assert(false); return }
+
+    let po = srv.begin_device_pairing("laptop-operator", RbacRole.Operator, 1400)
+    let to = srv.confirm_device_pairing(po.pairing_id, po.code_6digit, "dev@lan", 1500) catch { assert(false); return }
+
+    // Viewer can read /sessions (200) but CANNOT write PTY (403) or approve (403)
+    let r_sess = srv.handle_http_request(GatewayHttpRequest {
+        method: "GET", path: "/api/v1/sessions", bearer_token: tv.access_token,
+        body: "", last_event_seq: 0, now_ms: 2000,
+    }, trace)
+    assert_eq(r_sess.status, 200)
+    assert(contains(r_sess.body, "build"))
+
+    let r_vw = srv.handle_http_request(GatewayHttpRequest {
+        method: "POST", path: "/api/v1/pty/write", bearer_token: tv.access_token,
+        body: "ls\r", last_event_seq: 0, now_ms: 2000,
+    }, trace)
+    assert_eq(r_vw.status, 403)
+
+    // Approver CAN approve (200) but CANNOT write PTY (403)
+    let r_ap = srv.handle_http_request(GatewayHttpRequest {
+        method: "POST", path: "/api/v1/agent/approve", bearer_token: ta.access_token,
+        body: "call-7", last_event_seq: 0, now_ms: 2000,
+    }, trace)
+    assert_eq(r_ap.status, 200)
+    assert(contains(r_ap.body, "allow_once"))
+
+    let r_ap_w = srv.handle_http_request(GatewayHttpRequest {
+        method: "POST", path: "/api/v1/pty/write", bearer_token: ta.access_token,
+        body: "rm -rf /", last_event_seq: 0, now_ms: 2000,
+    }, trace)
+    assert_eq(r_ap_w.status, 403)
+
+    // Operator CAN write PTY (200)
+    let r_op = srv.handle_http_request(GatewayHttpRequest {
+        method: "POST", path: "/api/v1/pty/write", bearer_token: to.access_token,
+        body: "kova test\r", last_event_seq: 0, now_ms: 2000,
+    }, trace)
+    assert_eq(r_op.status, 200)
+
+    // Revoke Operator -> immediately rejected (403) & input lease cleared + epoch bumped
+    let op_sess = srv.sessions_mgr.authenticate_access(to.access_token, 2100) catch { assert(false); return }
+    srv.input_lease.grant(op_sess.session_id, 99)
+    let _ = srv.input_lease.accept_key_event(op_sess.session_id, 99, 1, 65, true)
+    assert_eq(srv.input_lease.held_key_count(), 1)
+    let (revoked_n, released_keys) = srv.revoke_device_and_lease(op_sess.device_id)
+    assert(revoked_n >= 1)
+    assert_eq(released_keys.len(), 1)
+    assert_eq(srv.input_lease.held_key_count(), 0)
+
+    let r_op_after = srv.handle_http_request(GatewayHttpRequest {
+        method: "POST", path: "/api/v1/pty/write", bearer_token: to.access_token,
+        body: "echo denied\r", last_event_seq: 0, now_ms: 2200,
+    }, trace)
+    assert_eq(r_op_after.status, 403)
+}
+
+@test("SSE TopicJournal replay, KBF1 snapshot, KRTE1 cast, and browser_adapt")
+fn test_sse_kbf1_krte1_and_browser_adapt() {
+    let mut srv = TerminalBsServer.create(8091)
+    let _ = srv.upsert_session(SessionSummary {
+        session_id: 1, title: "main-shell", cwd: "D:\\oss\\terminal", git_branch: "main",
+        running: true, cols: 120, rows: 36, agent_state: 1, pending_approvals: 0,
+    })
+    let _ = srv.upsert_session(SessionSummary {
+        session_id: 2, title: "codex-agent", cwd: "D:\\oss\\terminal", git_branch: "feat/eco",
+        running: true, cols: 120, rows: 36, agent_state: 3, pending_approvals: 1,
+    })
+
+    // SSE journal replay
+    let (dec, sse_txt) = srv.format_sse_stream(0)
+    assert_msg(dec == ResumeDecision.Replay, "sse resume decision Replay")
+    assert_msg(contains(sse_txt, "data:"), "sse has data:")
+    assert_msg(contains(sse_txt, "main-shell"), "sse has main-shell")
+    assert_msg(contains(sse_txt, "codex-agent"), "sse has codex-agent")
+
+    // KBF1 binary columnar snapshot roundtrip
+    let trace = InvocationTrace.create()
+    defer trace.destroy()
+    let kbf_bytes = srv.encode_sessions_kbf1(7, 100, trace) catch { assert_msg(false, "encode_sessions_kbf1"); return }
+    assert_msg(kbf_bytes.len() > 64, "kbf len > 64")
+    let batch = decode_column_batch_kbf1(kbf_bytes.as_slice(), trace) catch { assert_msg(false, "decode_column_batch_kbf1"); return }
+    assert_msg(batch.row_count == 2, "kbf row_count == 2")
+    assert_msg(column_batch_read_utf8(batch, 1, 0) == "main-shell", "kbf col 1 row 0")
+    assert_msg(column_batch_read_utf8(batch, 1, 1) == "codex-agent", "kbf col 1 row 1")
+
+    // KRTE1 remote-cast frame envelope roundtrip
+    let mut client = TerminalBsClient.create(1440.0, 900.0, true)
+    let dummy_tape: [4]u8 = [0x4b, 0x52, 0x54, 0x31]
+    let krte = srv.encode_remote_frame(1, dummy_tape[0..4], 1440, 900) catch { assert_msg(false, "encode_remote_frame"); return }
+    let decoded = client.decode_remote_frame(krte.as_slice()) catch { assert_msg(false, "decode_remote_frame"); return }
+    let (hdr, _, _, tape) = move decoded
+    assert_msg(hdr.kind == RemoteFrameKind.KeyFrame, "krte kind KeyFrame")
+    assert_msg(hdr.frame_id == 1, "krte frame_id == 1")
+    assert_msg(tape.len() == 4, "krte tape len == 4")
+    assert_msg(client.last_frame_id == 1, "client last_frame_id == 1")
+
+    // browser_adapt hooks (shortcut profile, floating portal host, IME island)
+    let find_dec = client.default_find_shortcut_decision()
+    assert_msg(find_dec.policy == ShortcutPolicy.ContextOnly, "browser_adapt ContextOnly")
+    assert_msg(find_dec.capability == "view.search", "browser_adapt view.search")
+    assert_msg(client.resolve_pane_presentation(false, WindowIntent.Detach) == WindowPresentation.FloatingPortal, "FloatingPortal")
+    assert_msg(client.open_floating_approval_pane(42, "Agent Diff Approval"), "open_floating_approval_pane")
+    assert_msg(client.needs_dom_ime_island("架构"), "needs_dom_ime_island")
+}

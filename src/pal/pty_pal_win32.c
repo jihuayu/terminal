@@ -18,9 +18,20 @@ bool kova_pal_read_sandboxed_transfer_stub(uint8_t medium, const void* path_or_n
     if (out_len) *out_len = 0u;
     return false;
 }
+bool kova_pty_wake_noop_stub(void* win) { (void)win; return false; }
+extern bool kova_win_wake(void* win);
 #pragma comment(linker, "/alternatename:kova_pal_mono_font_destroy=kova_pal_mono_font_destroy_stub")
 #pragma comment(linker, "/alternatename:kova_pal_graphics_free=kova_pal_graphics_free_stub")
 #pragma comment(linker, "/alternatename:kova_pal_read_sandboxed_transfer=kova_pal_read_sandboxed_transfer_stub")
+#pragma comment(linker, "/alternatename:kova_win_wake=kova_pty_wake_noop_stub")
+static _Atomic uintptr_t g_pty_wake_win = 0;
+static HANDLE g_watch_thread = NULL;
+static HANDLE g_watch_stop_event = NULL;
+static wchar_t g_watch_dir[MAX_PATH];
+static void pty_notify_wake_window(void) {
+    uintptr_t w = atomic_load_explicit(&g_pty_wake_win, memory_order_acquire);
+    if (w != 0) kova_win_wake((void*)w);
+}
 typedef HRESULT(WINAPI* pfn_CreatePC)(COORD, HANDLE, HANDLE, DWORD, HPCON*);
 typedef HRESULT(WINAPI* pfn_ResizePC)(HPCON, COORD);
 typedef void(WINAPI* pfn_ClosePC)(HPCON);
@@ -62,6 +73,7 @@ static DWORD WINAPI conpty_reader_main(LPVOID arg) {
         DWORD got = 0;
         if (!ReadFile(p->pipe_out_read, chunk, sizeof(chunk), &got, NULL) || got == 0) {
             atomic_store_explicit(&p->rx_eof, true, memory_order_release);
+            pty_notify_wake_window();
             break;
         }
         if (atomic_load_explicit(&p->stop_flag, memory_order_acquire)) continue;
@@ -81,6 +93,7 @@ static DWORD WINAPI conpty_reader_main(LPVOID arg) {
             memcpy(p->rx_ring + idx, chunk + off, first);
             if (take > first) memcpy(p->rx_ring, chunk + off + first, take - first);
             atomic_store_explicit(&p->rx_head, head + take, memory_order_release);
+            pty_notify_wake_window();
             off += take;
         }
     }
@@ -446,5 +459,59 @@ size_t kova_pal_pty_foreground_process(const kova_pal_pty_t* pty, char* out_buf,
     }
     out_buf[cap - 1] = '\0';
     return strlen(out_buf);
+}
+static DWORD WINAPI settings_watcher_main(LPVOID arg) {
+    (void)arg;
+    HANDLE chg = FindFirstChangeNotificationW(
+        g_watch_dir, FALSE,
+        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE);
+    if (chg == INVALID_HANDLE_VALUE) return 0;
+    HANDLE waits[2] = { g_watch_stop_event, chg };
+    for (;;) {
+        DWORD res = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        if (res == WAIT_OBJECT_0) break;
+        if (res == WAIT_OBJECT_0 + 1) {
+            pty_notify_wake_window();
+            if (!FindNextChangeNotification(chg)) break;
+        } else {
+            break;
+        }
+    }
+    FindCloseChangeNotification(chg);
+    return 0;
+}
+void kova_pal_pty_set_wake_window(void* win_ptr) {
+    atomic_store_explicit(&g_pty_wake_win, (uintptr_t)win_ptr, memory_order_release);
+}
+void kova_pal_pty_stop_settings_watcher(void) {
+    if (g_watch_stop_event) SetEvent(g_watch_stop_event);
+    if (g_watch_thread) {
+        WaitForSingleObject(g_watch_thread, 250);
+        CloseHandle(g_watch_thread);
+        g_watch_thread = NULL;
+    }
+    if (g_watch_stop_event) {
+        CloseHandle(g_watch_stop_event);
+        g_watch_stop_event = NULL;
+    }
+}
+bool kova_pal_pty_start_settings_watcher(const char* dir_path, void* win_ptr) {
+    kova_pal_pty_stop_settings_watcher();
+    if (!dir_path || !*dir_path || !win_ptr) return false;
+    atomic_store_explicit(&g_pty_wake_win, (uintptr_t)win_ptr, memory_order_release);
+    int n = MultiByteToWideChar(CP_UTF8, 0, dir_path, -1, g_watch_dir, MAX_PATH);
+    if (n <= 0) return false;
+    for (int i = 0; i < n; ++i) if (g_watch_dir[i] == L'/') g_watch_dir[i] = L'\\';
+    DWORD attrs = GetFileAttributesW(g_watch_dir);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return false;
+    g_watch_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_watch_stop_event) return false;
+    g_watch_thread = CreateThread(NULL, 0, settings_watcher_main, NULL, 0, NULL);
+    if (!g_watch_thread) {
+        CloseHandle(g_watch_stop_event);
+        g_watch_stop_event = NULL;
+        return false;
+    }
+    return true;
 }
 #endif

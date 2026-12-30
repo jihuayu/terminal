@@ -37,6 +37,11 @@ bool kova_pty_pal_query_tty_flags(const kova_pal_pty_t* pty, uint32_t* flags_out
 /* Copies the foreground process name (UTF-8, NUL-terminated when cap > 0) into `out_buf`.
  * Returns the number of bytes written (excluding NUL), or 0 if unavailable. */
 size_t kova_pal_pty_foreground_process(const kova_pal_pty_t* pty, char* out_buf, size_t cap);
+/* Registers a window handle to be woken via kova_win_wake(win) when PTY data/EOF arrives. */
+void kova_pal_pty_set_wake_window(void* win_ptr);
+/* Starts a zero-polling background watcher on the settings directory that calls kova_win_wake(win). */
+bool kova_pal_pty_start_settings_watcher(const char* dir_path, void* win_ptr);
+void kova_pal_pty_stop_settings_watcher(void);
 #ifdef __cplusplus
 }
 #endif

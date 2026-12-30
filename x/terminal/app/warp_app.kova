@@ -29,7 +29,8 @@ import x.terminal.app.agent_cards_view.{
     AgentTurnVM, CARD_DIFF, CARD_ERROR, CARD_MESSAGE, CARD_PLAN, CARD_THOUGHT, CARD_TOOL_CALL,
     empty_cards_model,
 }
-import x.terminal.app.motion.{TerminalMotionState, TOAST_INFO, TOAST_SUCCESS, TOAST_WARN, scale_rgba_alpha}
+import x.terminal.app.motion.{TerminalMotionState, TOAST_INFO, TOAST_SUCCESS, TOAST_WARN, WAIT_INFINITE_MS, scale_rgba_alpha}
+import x.terminal.app.workflows.{WorkflowPromptState, has_template_params}
 import x.terminal.app.keymap.{TerminalKeyAction, resolve_platform_shortcut}
 import x.terminal.app.find_bar.{FindBar}
 import x.terminal.app.panes.{Panes, Area}
@@ -40,6 +41,7 @@ import x.terminal.app.sidebar_view.{
     Sidebar, Layout, Hit, ChromeStatus, TabStatus, paint_band, paint_band_with_status, workflow, preset_key, directory_command, TOGGLE, TAB, TAB_CLOSE, SPLIT, DOWN, ADD, PALETTE, THEME, TELEMETRY,
     COLLAPSE, NEW_SESSION, SECTION, SESSION, CLOSE, SHELL, WORKFLOW, WORKSPACE, fit_label,
     AGENT_LAUNCH, AGENT_APPROVAL_JUMP, AGENT_VIEW_TOGGLE, AGENT_INSPECTOR_TOGGLE,
+    VIEW_MODE_BLOCKS, VIEW_MODE_RAW, BROADCAST_TOGGLE,
     agent_launch_cmd, agent_launch_label,
 }
 import std.bytes.{Bytes}
@@ -82,7 +84,10 @@ import x.terminal.core.input_encoder.{
     osc52_base64_encode, sanitize_paste_payload,
 }
 import x.terminal.core.vt_session.{VtModeFlags}
-import x.terminal.core.raw_mem.{VtCellC, kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.raw_mem.{
+    VtCellC, kova_pty_pal_calloc, kova_pty_pal_free,
+    kova_pal_pty_set_wake_window, kova_pal_pty_start_settings_watcher, kova_pal_pty_stop_settings_watcher,
+}
 import x.terminal.core.session_v2.{TerminalSessionV2}
 import x.terminal.core.types.{ATTR_WIDE_CONT, SHELL_PHASE_COMMAND_IDLE}
 import x.terminal.surface.command_input_surface.{
@@ -339,10 +344,12 @@ fn rect_contains(r: SurfaceRect, x: f32, y: f32) -> bool {
     return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
+const STATUS_BAR_H: f32 = 24.0
+
 fn pane_header_btn_rect(a: Area, idx: i64) -> SurfaceRect {
-    if idx == 0 { return bounds(a.x + a.w - 72.0, a.y + 3.0, 20.0, 20.0) } // Split
-    if idx == 1 { return bounds(a.x + a.w - 48.0, a.y + 3.0, 20.0, 20.0) } // Zoom/Unzoom
-    return bounds(a.x + a.w - 24.0, a.y + 3.0, 20.0, 20.0)                // Close
+    if idx == 0 { return bounds(a.x + a.w - 80.0, a.y + 3.0, 20.0, 20.0) } // Split
+    if idx == 1 { return bounds(a.x + a.w - 56.0, a.y + 3.0, 20.0, 20.0) } // Zoom/Unzoom
+    return bounds(a.x + a.w - 32.0, a.y + 3.0, 20.0, 20.0)                // Close (12px right padding)
 }
 
 /// Real Unified Warp Desktop Application owning live `TerminalPipeline` + `kova-ui` surfaces.
@@ -423,6 +430,12 @@ pub struct WarpDesktopApp {
     pub last_agent_anim_ms: u64 = 0,
     pub last_dock_y: f32 = 0.0,
     pub last_dock_h: f32 = 0.0,
+    pub broadcast_input: bool = false,
+    pub workflow_prompt: WorkflowPromptState,
+    pub kmux_connected: bool = true,
+    pub ssh_rtt_ms: i64 = 0,
+    pub last_block_count_seen: usize = 0,
+    pub trace_phase_label: String = "0 JSON · Direct",
     pub file_preview: FilePreviewView,
     pub preview_popup: FilePreviewPopup,
     pub onboarding: TerminalOnboardingState,
@@ -521,6 +534,7 @@ impl WarpDesktopApp {
             file_preview: FilePreviewView.create(),
             preview_popup: FilePreviewPopup.create(),
             onboarding: TerminalOnboardingState.create(settings),
+            workflow_prompt: WorkflowPromptState.empty(),
         }
         app.sync_osc52_policy_to_sessions()
         return Ok(move app)
@@ -1235,6 +1249,26 @@ impl WarpDesktopApp {
         }
         let vis_sl = self.pool.visible()
         let vis_has_agent = vis_sl[0].effective_agent_kind() != AgentKind.None || vis_sl[0].transcript.protocol != WireProtocol.Unknown
+        let mut dots: [4]u8 = [0, 0, 0, 0]
+        let mut pend: [4]i32 = [0, 0, 0, 0]
+        let tn_ag = self.pool.panes.tabs.len()
+        let mut ai: i64 = 0
+        while ai < tn_ag {
+            let s_idx = self.pool.tab_slot(ai)
+            let sl = self.pool.at(s_idx)
+            let ak = sl[0].effective_agent_kind()
+            let ast = sl[0].effective_agent_state()
+            let p_idx: i64 = if ak == AgentKind.Codex { 0 } else if ak == AgentKind.Claude { 1 } else if ak == AgentKind.Gemini { 2 } else if ak != AgentKind.None { 3 } else { -1 }
+            if p_idx >= 0 {
+                if ast == AgentRunState.NeedsApproval {
+                    dots[p_idx as usize] = 2
+                    pend[p_idx as usize] += 1
+                } else if ast == AgentRunState.Thinking || ast == AgentRunState.ToolRunning {
+                    if dots[p_idx as usize] < 1 { dots[p_idx as usize] = 1 }
+                }
+            }
+            ai += 1
+        }
         return ChromeStatus {
             tabs: move tabs,
             editing_tab_index: self.editing_tab_index,
@@ -1245,6 +1279,11 @@ impl WarpDesktopApp {
             agent_cards_mode: vis_sl[0].agent_cards_mode,
             inspector_open: self.agent_inspector.open,
             agent_active: vis_has_agent,
+            raw_vt_mode: self.raw_vt_forced,
+            broadcast_on: self.broadcast_input,
+            is_split: self.divided(),
+            agent_dots: dots,
+            agent_pending: pend,
             bg_alpha: self.effective_backdrop_alpha(),
         }
     }
@@ -1620,10 +1659,15 @@ impl WarpDesktopApp {
         return if self.chrome.view.drawer_open && avail > 640.0 { 268.0 } else { 0.0 }
     }
 
+    fn status_bar_height(self) -> f32 {
+        return if self.logical_height() >= 400.0 { STATUS_BAR_H } else { 0.0 }
+    }
+
     @io
     fn resize_sessions(mut self) -> void {
         let l = self.layout()
-        let rect = Area { x: l.side, y: TITLEBAR_H, w: l.width - l.side - self.drawer_width(), h: l.height - TITLEBAR_H }
+        let sb_h = self.status_bar_height()
+        let rect = Area { x: l.side, y: TITLEBAR_H, w: l.width - l.side - self.drawer_width(), h: l.height - TITLEBAR_H - sb_h }
         self.pool.panes.layout(rect)
         let use_full_raw = self.direct_input() || self.find.opened || gate_is_full_raw_pty(self.last_gate)
         for i in 0..self.pool.panes.nodes.len() {
@@ -1773,6 +1817,18 @@ impl WarpDesktopApp {
             self.dirty_dock = true
         }
         if redraw || (total > 0 && self.divided()) { self.dirty_timeline = true }
+        let cur_bc = self.pool.visible()[0].pipeline.session.block_count()
+        if cur_bc > self.last_block_count_seen {
+            if cur_bc > 0 {
+                if let Some(last_b) = self.pool.visible()[0].pipeline.session.block_at(cur_bc - 1) {
+                    if last_b.finished {
+                        self.motion.trigger_block_glow(last_b.exit_code == 0)
+                        self.dirty_timeline = true
+                    }
+                }
+            }
+            self.last_block_count_seen = cur_bc
+        }
         return total
     }
 
@@ -1867,6 +1923,31 @@ impl WarpDesktopApp {
             self.mono_driver.invalidate_live_cache()
             self.mark_all_dirty()
             return true
+        } else if hit.kind == VIEW_MODE_BLOCKS {
+            if self.raw_vt_forced {
+                self.raw_vt_forced = false
+                self.mono_driver.invalidate_live_cache()
+                self.resize_sessions()
+                self.mark_all_dirty()
+                self.show_toast("Blocks mode", TOAST_INFO)
+            }
+            return true
+        } else if hit.kind == VIEW_MODE_RAW {
+            if !self.raw_vt_forced {
+                self.raw_vt_forced = true
+                self.mono_driver.invalidate_live_cache()
+                self.resize_sessions()
+                self.mark_all_dirty()
+                self.show_toast("Raw VT mode", TOAST_INFO)
+            }
+            return true
+        } else if hit.kind == BROADCAST_TOGGLE {
+            self.broadcast_input = !self.broadcast_input
+            self.dirty_titlebar = true
+            self.dirty_timeline = true
+            self.show_toast(if self.broadcast_input { "Broadcast input ON (all panes)" } else { "Broadcast input OFF" },
+                if self.broadcast_input { TOAST_WARN } else { TOAST_INFO })
+            return true
         } else if hit.kind == AGENT_INSPECTOR_TOGGLE {
             return self.toggle_agent_inspector()
         } else if hit.kind == WORKSPACE && separate {
@@ -1883,6 +1964,11 @@ impl WarpDesktopApp {
             if hit.kind == WORKFLOW {
                 let cmd = workflow(self.pool, i)
                 let _ = self.chrome.presets.select(self.chrome.write, Some(preset_key(WORKFLOW, i)))
+                if has_template_params(cmd) {
+                    self.workflow_prompt.open_for("Workflow", cmd)
+                    self.dirty_timeline = true
+                    return true
+                }
                 if !self.direct_input() && gate == EditorFallbackReason.None {
                     self.pool.current()[0].editor.set_text(cmd)
                     self.dirty_dock = true
@@ -1903,11 +1989,29 @@ impl WarpDesktopApp {
         return true
     }
 
-    /// Writes raw UTF-8 bytes directly to the live persistent shell PTY.
+    /// Writes raw UTF-8 bytes directly to the live persistent shell PTY
+    /// (or to ALL panes in the active tab when Broadcast Input is enabled).
     @io
     pub fn write_pty_string(mut self, payload: String) -> bool {
         let bytes = payload.as_bytes()
         if bytes.len() == 0 { return false }
+        if self.broadcast_input && self.divided() {
+            let tab = self.pool.panes.root().tab
+            let mut any_ok = false
+            for i in 0..self.pool.panes.nodes.len() {
+                let n = self.pool.panes.nodes.index_get(i)
+                if n.tab != tab || n.id == 0 { continue }
+                let idx = self.pool.index_of(n.id)
+                if idx >= 0 {
+                    let mut slots = self.pool.items.as_mut_slice()
+                    if slots[idx as usize].running {
+                        let _ = slots[idx as usize].pipeline.session.write_key(bytes) catch {}
+                        any_ok = true
+                    }
+                }
+            }
+            return any_ok
+        }
         if !self.pool.visible()[0].running { return false }
         let _ = self.pool.current()[0].pipeline.session.write_key(bytes) catch { return false }
         return true
@@ -2138,6 +2242,48 @@ impl WarpDesktopApp {
             }
             return false
         }
+        if self.workflow_prompt.opened {
+            if ev.kind == WIN_EV_TEXT {
+                let txt = extract_ev_utf8(ev)
+                if byte_len(txt) > 0 {
+                    self.workflow_prompt.type_text(txt)
+                    self.dirty_timeline = true
+                    return true
+                }
+                return false
+            }
+            if ev.kind == WIN_EV_KEYDOWN {
+                if ev.key_code == WIN_VKEY_ESC {
+                    self.workflow_prompt.close()
+                    self.mark_all_dirty()
+                    return true
+                }
+                if ev.key_code == WIN_VKEY_TAB {
+                    self.workflow_prompt.cycle_field()
+                    self.dirty_timeline = true
+                    return true
+                }
+                if ev.key_code == WIN_VKEY_BACKSPACE {
+                    self.workflow_prompt.backspace()
+                    self.dirty_timeline = true
+                    return true
+                }
+                if ev.key_code == WIN_VKEY_ENTER {
+                    let resolved = self.workflow_prompt.resolved()
+                    self.workflow_prompt.close()
+                    let gate = self.evaluate_current_gate()
+                    if !self.direct_input() && gate == EditorFallbackReason.None {
+                        self.pool.current()[0].editor.set_text(resolved)
+                        self.dirty_dock = true
+                    } else {
+                        let _ = self.write_pty_string(resolved)
+                    }
+                    self.mark_all_dirty()
+                    return true
+                }
+                return true
+            }
+        }
         if self.editing_tab_index >= 0 {
             if ev.kind == WIN_EV_TEXT {
                 let txt = extract_ev_utf8(ev)
@@ -2316,6 +2462,7 @@ impl WarpDesktopApp {
         if ev.kind == WIN_EV_MOUSE_MOVE && self.pool.panes.drag >= 0 {
             self.pool.panes.resize(ev.mouse_x, ev.mouse_y)
             self.resize_sessions()
+            self.motion.mark_split_resized()
             self.mark_all_dirty()
             return true
         }
@@ -3253,8 +3400,9 @@ impl WarpDesktopApp {
             self.resize_sessions()
         }
         self.damage = next
+        let status_h = self.status_bar_height()
         let work_y: f32 = TITLEBAR_H
-        let work_h: f32 = if log_h > TITLEBAR_H { log_h - TITLEBAR_H } else { 100.0 }
+        let work_h: f32 = if log_h > TITLEBAR_H + status_h { log_h - TITLEBAR_H - status_h } else { 100.0 }
         let use_full_raw = self.direct_input() || self.find.opened || gate_is_full_raw_pty(gate) ||
             (self.pool.current()[0].pipeline.session.block_count() == 0 && gate != EditorFallbackReason.None)
         let mut sess_fg = self.pool.current()[0].pipeline.session.frame_generation()
@@ -3516,8 +3664,52 @@ impl WarpDesktopApp {
             dirty_y0 = 0
             dirty_y1 = self.fb_h_px
         }
+        if self.motion.block_glow_t.active && self.motion.block_glow_t.value > 0.01 {
+            let ga = self.motion.block_glow_t.value
+            let gcol = scale_rgba_alpha(if self.motion.block_glow_ok { 0x10b98188 } else { 0xf8717188 }, ga)
+            let mut gp = Painter.create(log_w, log_h) catch { return WarpAppFrameStats {} }
+            gp.save_transform(Affine2D.scale(sc, sc))
+            gp.draw_rect(bounds(main_x, work_y, 3.0, work_h), Paint.fill(gcol))
+            gp.draw_rect(bounds(main_x, work_y, 18.0, work_h), Paint.fill(scale_rgba_alpha(if self.motion.block_glow_ok { 0x10b98122 } else { 0xf8717122 }, ga)))
+            let _ = gp.restore_transform() catch {}
+            let mut gt = Bytes.with_capacity(512)
+            match gp.finish() {
+                Ok(rec) => { let _ = rec.bake_resolved_tape_into(mut gt, 0.0, 0.0, None); rec.destroy() },
+                Err(_) => { gp.destroy() },
+            }
+            if gt.len() > 0 {
+                let _ = pal_replay_tape_band_rgba(self.fb_ptr, self.fb_w_px, self.fb_h_px, stride,
+                    builtin.lossy_to[u32](work_y * sc), builtin.lossy_to[u32]((work_y + work_h) * sc),
+                    main_x * sc, (main_x + 24.0) * sc, gt.as_slice())
+            }
+            dirty_y0 = 0
+            dirty_y1 = self.fb_h_px
+        }
+        if self.workflow_prompt.opened {
+            let mut wp = Painter.create(log_w, log_h) catch { return WarpAppFrameStats {} }
+            wp.save_transform(Affine2D.scale(sc, sc))
+            self.workflow_prompt.paint(mut wp, ShadcnTheme.from_dark(t_tl.is_dark), log_w, log_h, sc)
+            let _ = wp.restore_transform() catch {}
+            let mut wt = Bytes.with_capacity(4096)
+            match wp.finish() {
+                Ok(rec) => { let _ = rec.bake_resolved_tape_into(mut wt, 0.0, 0.0, None); rec.destroy() },
+                Err(_) => { wp.destroy() },
+            }
+            if wt.len() > 0 {
+                let _ = pal_replay_tape_band_rgba(self.fb_ptr, self.fb_w_px, self.fb_h_px, stride,
+                    0, self.fb_h_px, 0.0, log_w * sc, wt.as_slice())
+            }
+            dirty_y0 = 0
+            dirty_y1 = self.fb_h_px
+        }
+        if status_h > 0.0 {
+            self.render_status_bar(log_w, log_h, status_h, sc, stride, t_tl.is_dark, cwd_short)
+            let sby = builtin.lossy_to[u32]((log_h - status_h) * sc)
+            if sby < dirty_y0 { dirty_y0 = sby }
+            dirty_y1 = self.fb_h_px
+        }
         if self.motion.toast.active {
-            let toast_bottom: f32 = if !use_full_raw { self.last_rendered_dock_h + 14.0 } else { 18.0 }
+            let toast_bottom: f32 = if !use_full_raw { self.last_rendered_dock_h + status_h + 14.0 } else { status_h + 14.0 }
             self.render_toast(log_w, log_h, sc, stride, t_tl.is_dark, toast_bottom)
             let wy_z = builtin.lossy_to[u32](work_y * sc)
             if wy_z < dirty_y0 { dirty_y0 = wy_z }
@@ -3700,9 +3892,18 @@ impl WarpDesktopApp {
                     pt.draw_circle(a.x + 12.0, a.y + 13.0, 3.0, Paint.fill(dot_col))
                     let cwd_raw = self.pool.items.as_slice()[self.pool.index_of(n.id) as usize].cwd
                     let label = shorten_home_cwd(cwd_raw)
-                    let max_lbl_w = if a.w > 160.0 { a.w - 102.0 } else { a.w - 28.0 }
+                    let max_lbl_w = if a.w > 190.0 { a.w - (if self.broadcast_input { 186.0 } else { 114.0 }) } else { a.w - 28.0 }
                     paint_label(mut pt, a.x + 22.0, a.y + 13.0, fit_label(label, max_lbl_w, z.text_xs),
                                 z.text_xs, if active { z.foreground } else { z.muted_fg }, true)
+                    if self.broadcast_input && a.w > 210.0 {
+                        let bx = a.x + a.w - 166.0
+                        pt.draw_rrect(RRect.uniform(bounds(bx, a.y + 4.0, 78.0, 18.0), 9.0),
+                            Paint.fill(if z.is_dark { 0x451a03e6 } else { 0xfef3c7ff }))
+                        pt.draw_rrect(RRect.uniform(bounds(bx, a.y + 4.0, 78.0, 18.0), 9.0),
+                            Paint.stroke_inside(0xf59e0bff, 1.0))
+                        paint_label(mut pt, bx + 8.0, a.y + 13.0, "BROADCAST", 9.0,
+                            if z.is_dark { 0xfbbf24ff } else { 0x92400eff }, true)
+                    }
                 }
                 if a.w > 120.0 && (active || self.hovered_pane_header_id == n.id) {
                     let is_hdr_hot = self.hovered_pane_header_id == n.id
@@ -3762,9 +3963,30 @@ impl WarpDesktopApp {
                     if (row as f32) * ch >= a.h { break }
                     let rect = bounds(a.x + 8.0 + (span.start as f32) * cw, a.y + header + 8.0 + (row as f32) * ch,
                                       ((span.end - span.start) as f32) * cw, ch)
-                    pt.draw_rect(rect, Paint.fill(if j == self.find.current { 0xf59e0b99 } else { 0xfbbf2444 }))
-                    if j == self.find.current { pt.draw_rect(rect, Paint.stroke_inside(0xfbbf24ff, 1.0)) }
+                    if j == self.find.current {
+                        // High-contrast orange focus ring + outer glow for active match (e.g. 3 / 6)
+                        let glow = bounds(rect.x - 2.0, rect.y - 2.0, rect.w + 4.0, rect.h + 4.0)
+                        pt.draw_rrect(RRect.uniform(glow, 4.0), Paint.fill(0xf9731644))
+                        pt.draw_rrect(RRect.uniform(rect, 2.5), Paint.fill(0xf97316e6))
+                        pt.draw_rrect(RRect.uniform(rect, 2.5), Paint.stroke_inside(0xffedd5ff, 1.5))
+                    } else {
+                        // Soft amber tint for non-focused matches
+                        pt.draw_rrect(RRect.uniform(rect, 2.0), Paint.fill(0xfbbf242e))
+                        pt.draw_rrect(RRect.uniform(rect, 2.0), Paint.stroke_inside(0xf59e0b55, 0.75))
+                    }
                 }
+            }
+            if self.motion.split_resize_capsule_ms > 0.0 && header > 0.0 {
+                let s_idx = self.pool.index_of(n.id) as usize
+                let p_cols = self.pool.items.as_slice()[s_idx].pipeline.session.cols()
+                let p_rows = self.pool.items.as_slice()[s_idx].pipeline.session.rows()
+                let dim = fmt_u64(p_cols as u64) + "×" + fmt_u64(p_rows as u64)
+                let dw = label_width(dim, z.text_xs, true) + 18.0
+                let dx = a.x + (a.w - dw) * 0.5
+                let dy = a.y + header + (a.h - header - 24.0) * 0.5
+                pt.draw_rrect(RRect.uniform(bounds(dx, dy, dw, 24.0), 12.0), Paint.fill(if z.is_dark { 0x18181be8 } else { 0xffffffeb }))
+                pt.draw_rrect(RRect.uniform(bounds(dx, dy, dw, 24.0), 12.0), Paint.stroke_inside(0x60a5faff, 1.0))
+                paint_label(mut pt, dx + 9.0, dy + 12.0, dim, z.text_xs, z.foreground, true)
             }
             if self.preedit != "" {
                 let x = self.input_surface.caret_world_x
@@ -3797,25 +4019,27 @@ impl WarpDesktopApp {
         }
         if self.find.opened {
             let find_p = self.effective_overlay_progress(true, self.motion.find_t.value, self.motion.find_t.active)
-            let find_y: f32 = 34.0 + 16.0 * find_p
-            let left: f32 = if log_w > 456.0 { log_w - 456.0 } else { 4.0 }
-            let bar = bounds(left, find_y, log_w - left - 14.0, 46.0)
+            let find_base_y: f32 = if self.divided() { 54.0 } else { 34.0 }
+            let find_y: f32 = find_base_y + 14.0 * find_p
+            let bar_w: f32 = if self.divided() && log_w > 1100.0 { 386.0 } else { 442.0 }
+            let left: f32 = if log_w > bar_w + 22.0 { log_w - bar_w - 18.0 } else { 4.0 }
+            let bar = bounds(left, find_y, log_w - left - 18.0, 44.0)
             pt.draw_backdrop_blur(bar, z.radius_md, 12.0, 0x18181b00 | builtin.lossy_to[u32](self.settings.opacity * 255.0))
             paint_card(mut pt, z, bar, sc)
-            let field = log_w - left - 260.0
-            paint_input(mut pt, z, bounds(left + 8.0, find_y + 8.0, field, 30.0), fit_label(self.find.query, field - 20.0, z.text_base),
+            let field = log_w - left - 252.0
+            paint_input(mut pt, z, bounds(left + 8.0, find_y + 7.0, field, 30.0), fit_label(self.find.query, field - 20.0, z.text_base),
                         "Find in terminal", true, false, sc)
             let count = if self.find.invalid { "Invalid" } else { fmt_i64(self.find.current + 1) + " / " + fmt_i64(self.find.hits.len()) }
-            paint_label(mut pt, log_w - 237.0, find_y + 23.0, count, z.text_xs, z.muted_fg, false)
+            paint_label(mut pt, log_w - 229.0, find_y + 22.0, count, z.text_xs, z.muted_fg, false)
             for j in 0..5 {
                 let x = log_w - 164.0 + (j as f32) * 28.0
                 if j < 2 {
                     let on = if j == 0 { self.find.exact } else { self.find.regex }
-                    if on { pt.draw_rrect(RRect.uniform(bounds(x, find_y + 10.0, 26.0, 26.0), z.radius_sm), Paint.fill(z.accent)) }
-                    paint_label(mut pt, x + 5.0, find_y + 23.0, if j == 0 { "Aa" } else { ".*" }, z.text_sm, if on { z.foreground } else { z.muted_fg }, true)
+                    if on { pt.draw_rrect(RRect.uniform(bounds(x, find_y + 9.0, 26.0, 26.0), z.radius_sm), Paint.fill(z.accent)) }
+                    paint_label(mut pt, x + 5.0, find_y + 22.0, if j == 0 { "Aa" } else { ".*" }, z.text_sm, if on { z.foreground } else { z.muted_fg }, true)
                 } else {
                     paint_icon(mut pt, if j == 2 { IconId.ChevronUp } else if j == 3 { IconId.ChevronDown } else { IconId.Close },
-                               x + 6.0, find_y + 15.0, 16.0, z.foreground, sc)
+                               x + 6.0, find_y + 14.0, 16.0, z.foreground, sc)
                 }
             }
         }
@@ -4209,6 +4433,72 @@ impl WarpDesktopApp {
     }
 
     @io
+    fn render_status_bar(
+        self, log_w: f32, log_h: f32, status_h: f32, sc: f32, stride: u32, is_dark: bool, cwd_short: String,
+    ) -> void {
+        let sy = log_h - status_h
+        let z = ShadcnTheme.from_dark(is_dark)
+        let mut pt = Painter.create(log_w, log_h) catch { return }
+        pt.save_transform(Affine2D.scale(sc, sc))
+        let sb_bg: u32 = if is_dark { 0x111114ff } else { z.sidebar }
+        pt.draw_rect(bounds(0.0, sy, log_w, status_h), Paint.fill(sb_bg))
+        pt.draw_rect(bounds(0.0, sy, log_w, 1.0 / sc), Paint.fill(z.border))
+        let cy = sy + status_h * 0.5
+        let mut lx: f32 = 12.0
+        // Git branch pill (pure vector dot + clean label, zero tofu glyph)
+        let br = if byte_len(self.cached_git_branch) > 0 { self.cached_git_branch } else { "main" }
+        let br_col: u32 = if is_dark { 0x38bdf8ff } else { 0x0284c7ff }
+        pt.draw_circle(lx + 4.0, cy, 3.0, Paint.fill(br_col))
+        paint_label(mut pt, lx + 12.0, cy, br, 11.0, br_col, true)
+        lx += label_width(br, 11.0, true) + 26.0
+        // CWD
+        let cwd_lbl = fit_label(cwd_short, if log_w > 900.0 { 260.0 } else { 150.0 }, 11.0)
+        paint_label(mut pt, lx, cy, cwd_lbl, 11.0, z.muted_fg, false)
+        lx += label_width(cwd_lbl, 11.0, false) + 14.0
+        // kmux status dot
+        let kmux_col: u32 = if self.kmux_connected { 0x10b981ff } else { z.subtle_fg }
+        pt.draw_circle(lx + 3.0, cy, 2.75, Paint.fill(kmux_col))
+        paint_label(mut pt, lx + 10.0, cy, if self.kmux_connected { "kmux: ready" } else { "kmux: off" }, 10.5, z.muted_fg, false)
+        // Right side: SSH RTT + Broadcast + Trace pill
+        let mut rx: f32 = log_w - 12.0
+        let us_lbl = if self.last_render_us > 0 { fmt_u64(self.last_render_us) + "µs" } else { "<1ms" }
+        let tr_lbl = us_lbl + " · " + self.trace_phase_label
+        let tr_w = label_width(tr_lbl, 10.0, true) + 14.0
+        rx -= tr_w
+        pt.draw_rrect(RRect.uniform(bounds(rx, sy + 4.0, tr_w, status_h - 8.0), 8.0),
+            Paint.fill(if is_dark { 0x18181bff } else { z.muted }))
+        pt.draw_rrect(RRect.uniform(bounds(rx, sy + 4.0, tr_w, status_h - 8.0), 8.0),
+            Paint.stroke_inside(z.border, 0.75))
+        paint_label(mut pt, rx + 7.0, cy, tr_lbl, 10.0, 0x10b981ff, true)
+        rx -= 10.0
+        let rtt_lbl = if self.ssh_rtt_ms > 0 { "SSH " + fmt_i64(self.ssh_rtt_ms) + "ms" } else { "local" }
+        let rtt_w = label_width(rtt_lbl, 10.5, false) + 12.0
+        rx -= rtt_w
+        paint_label(mut pt, rx + 6.0, cy, rtt_lbl, 10.5, if self.ssh_rtt_ms > 0 { 0xfbbf24ff } else { z.muted_fg }, false)
+        if self.broadcast_input {
+            rx -= 10.0
+            let bw = label_width("BROADCAST", 9.5, true) + 12.0
+            rx -= bw
+            pt.draw_rrect(RRect.uniform(bounds(rx, sy + 4.0, bw, status_h - 8.0), 8.0), Paint.fill(0x451a03e6))
+            pt.draw_rrect(RRect.uniform(bounds(rx, sy + 4.0, bw, status_h - 8.0), 8.0), Paint.stroke_inside(0xf59e0bff, 0.75))
+            paint_label(mut pt, rx + 6.0, cy, "BROADCAST", 9.5, 0xfbbf24ff, true)
+        }
+        let _ = pt.restore_transform() catch { pt.destroy(); return }
+        let mut tape = Bytes.with_capacity(2048)
+        match pt.finish() {
+            Ok(rec) => {
+                let _ = rec.bake_resolved_tape_into(mut tape, 0.0, 0.0, None)
+                rec.destroy()
+            },
+            Err(_) => { pt.destroy(); return },
+        }
+        let _ = pal_replay_tape_band_rgba(
+            self.fb_ptr, self.fb_w_px, self.fb_h_px, stride,
+            builtin.lossy_to[u32](sy * sc), self.fb_h_px, 0.0, log_w * sc, tape.as_slice(),
+        )
+    }
+
+    @io
     pub fn save_screenshot_png(self, path: String) -> bool {
         return win_save_png(self.fb_ptr, self.fb_w_px, self.fb_h_px, path)
     }
@@ -4325,6 +4615,23 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
         win = create(cfg.title, app.fb_w_px, app.fb_h_px)
         if win == 0 { return Err("Native window creation failed") }
         app.win_handle = win
+        unsafe { kova_pal_pty_set_wake_window(win) }
+        let cfg_base = config_base()
+        if byte_len(cfg_base) > 0 {
+            let watch_dir = cfg_base + "/kova-terminal"
+            let wbytes = watch_dir.as_bytes()
+            let wn = wbytes.len()
+            let wbuf = unsafe { kova_pty_pal_calloc(1, builtin.lossy_to[usize](wn + 1)) }
+            if wbuf != 0 {
+                let mut wi: i64 = 0
+                while wi < wn {
+                    unsafe { ptr_store[u8](builtin.lossy_to[i64](wbuf), wi, wbytes[wi as usize]) }
+                    wi += 1
+                }
+                let _ = unsafe { kova_pal_pty_start_settings_watcher(wbuf, win) }
+                unsafe { kova_pty_pal_free(wbuf) }
+            }
+        }
         set_appearance(win, app.chrome.view.is_dark, backdrop_code(app.settings.backdrop))
         hz = refresh_rate_hz(win)
         if hz == 0 { hz = 60 }
@@ -4351,6 +4658,8 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
             } else {
                 app.motion.next_wait_ms(hz)
             }
+            if app.drawer_pending && wait_ms > 250 { wait_ms = 250 }
+            if app.zoom_toast_text != "" && wait_ms == WAIT_INFINITE_MS { wait_ms = 250 }
             if app.preview_popup.is_open() && (app.preview_popup.has_pending_events() || has_events(win)) {
                 wait_ms = 0
             }
@@ -4460,6 +4769,12 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
     }
     app.file_preview.release_images()
     app.preview_popup.destroy()
-    if win != 0 { destroy(win) }
+    if win != 0 {
+        unsafe {
+            kova_pal_pty_stop_settings_watcher()
+            kova_pal_pty_set_wake_window(0)
+        }
+        destroy(win)
+    }
     return Ok(last_stats)
 }

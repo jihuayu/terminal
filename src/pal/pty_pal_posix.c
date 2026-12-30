@@ -35,6 +35,11 @@ __attribute__((weak)) bool kova_pal_read_sandboxed_transfer(
     if (out_len) *out_len = 0;
     return false;
 }
+__attribute__((weak)) void kova_pal_pty_set_wake_window(void* win_ptr) { (void)win_ptr; }
+__attribute__((weak)) bool kova_pal_pty_start_settings_watcher(const char* dir_path, void* win_ptr) {
+    (void)dir_path; (void)win_ptr; return false;
+}
+__attribute__((weak)) void kova_pal_pty_stop_settings_watcher(void) {}
 #if defined(__APPLE__)
 uint32_t kova_pal_pty_backend_kind(void) { return 2u; }
 #else

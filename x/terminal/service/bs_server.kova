@@ -1,0 +1,426 @@
+//! Remote B/S Gateway Server for kova-terminal (`kova-terminal serve --port 8091`).
+//! Composes:
+//!   - `x.app.service.session.SessionManager` (device pairing, RBAC, token refresh, revocation)
+//!   - `x.app.service.stream.{TopicJournal, OptimisticLedger}` (SSE replay & mutation fences)
+//!   - `x.app.service.binary_frame.{ColumnBatchBuilder, encode_column_batch_kbf1}` (KBF1 snapshots)
+//!   - `x.ui.remote_cast.{RemoteAssetCache, RemoteInputLease, encode_krte1_envelope}` (remote cast)
+//! Zero nested Vec, zero String += loops, LF-only.
+package x.terminal.service.bs_server
+
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64, fmt_u64}
+import std.text.{byte_len}
+import x.app.service.binary_frame.{ColumnBatchBuilder, encode_column_batch_kbf1}
+import x.app.service.runtime.{InvocationTrace, ServiceError}
+import x.app.service.service.{service_runtime_abi_version}
+import x.app.service.session.{
+    DevicePairing, RbacRole, ServiceSession, SessionManager, SessionTokenPair,
+}
+import x.app.service.stream.{
+    DeliveryClass, MutationFence, MutationReceipt, MutationStatus, OptimisticLedger, PatchKind,
+    ResumeDecision, StreamCursor, StreamEvent, TopicJournal, TopicJournalConfig,
+}
+import x.app.service.trace_budget.{PhaseBreakdown}
+import x.terminal.service.contract.{
+    AgentApprovalReceipt, AgentApprovalRequest, ApprovalDecisionKind,
+    GatewayHealthResponse, GatewayHttpRequest, GatewayHttpResponse,
+    PtyWriteReceipt, PtyWriteRequest, SessionSummary,
+    TERM_CAP_APPROVAL_DECIDE, TERM_CAP_DEVICE_REVOKE, TERM_CAP_PTY_WRITE, TERM_CAP_READ,
+    TERM_GATEWAY_DEFAULT_PORT, TERM_SERVICE_NAME, TERM_SERVICE_VERSION, TERM_TOPIC_SESSIONS,
+    approval_decision_label, make_direct_trace_breakdown,
+}
+import x.ui.remote_cast.{
+    DamageRect, KrteHeader, RemoteAssetCache, RemoteFrameKind, RemoteInputLease,
+    RemoteResourceRef, encode_krte1_envelope,
+}
+
+pub struct TerminalBsServer {
+    pub port: u16,
+    pub sessions_mgr: SessionManager,
+    pub journal: TopicJournal,
+    pub ledger: OptimisticLedger,
+    pub asset_cache: RemoteAssetCache,
+    pub input_lease: RemoteInputLease,
+    pub live_sessions: Vec[SessionSummary],
+    pub write_log_count: i64 = 0,
+    pub approval_log_count: i64 = 0,
+    pub frame_seq: u64 = 0,
+    pub epoch: u64 = 1,
+    pub revision: u64 = 1,
+}
+
+impl TerminalBsServer {
+    pub fn create(port: u16) -> TerminalBsServer {
+        let p: u16 = if port == 0 { TERM_GATEWAY_DEFAULT_PORT } else { port }
+        return TerminalBsServer {
+            port: p,
+            sessions_mgr: SessionManager.create(),
+            journal: TopicJournal.create(TERM_TOPIC_SESSIONS, 1, TopicJournalConfig.default_config()),
+            ledger: OptimisticLedger.create(1, 1),
+            asset_cache: RemoteAssetCache.create(16777216 as u64),
+            input_lease: RemoteInputLease.create(1),
+            live_sessions: Vec[SessionSummary].new(),
+        }
+    }
+
+    pub fn upsert_session(mut self, summary: SessionSummary) -> StreamEvent {
+        let mut i: i64 = 0
+        let mut found = false
+        while i < self.live_sessions.len() {
+            if self.live_sessions[i].session_id == summary.session_id {
+                let _ = self.live_sessions.set(i, summary)
+                found = true
+                break
+            }
+            i += 1
+        }
+        if !found {
+            self.live_sessions.push(summary)
+        }
+        self.revision += 1
+        let mut b = Buf.with_capacity(96)
+        b.push_str("session=")
+        b.push_str(fmt_u64(summary.session_id))
+        b.push_str(" title=")
+        b.push_str(summary.title)
+        b.push_str(" branch=")
+        b.push_str(summary.git_branch)
+        return self.journal.publish(
+            PatchKind.Upsert,
+            DeliveryClass.Reliable,
+            self.revision,
+            "upsert-" + fmt_u64(self.revision),
+            fmt_u64(summary.session_id),
+            b.finish(),
+        )
+    }
+
+    pub fn total_pending_approvals(self) -> i64 {
+        let mut total: i64 = 0
+        let mut i: i64 = 0
+        while i < self.live_sessions.len() {
+            total += self.live_sessions[i].pending_approvals as i64
+            i += 1
+        }
+        return total
+    }
+
+    pub fn begin_device_pairing(mut self, device_name: String, role: RbacRole, now_ms: i64) -> DevicePairing {
+        return self.sessions_mgr.begin_pairing(device_name, role, now_ms)
+    }
+
+    pub fn confirm_device_pairing(
+        mut self,
+        pairing_id: String,
+        code_6digit: String,
+        principal: String,
+        now_ms: i64,
+    ) -> Result[SessionTokenPair, ServiceError] {
+        return self.sessions_mgr.confirm_pairing(pairing_id, code_6digit, principal, now_ms)
+    }
+
+    pub fn revoke_device_and_lease(mut self, device_id: String) -> (i64, Vec[u32]) {
+        let revoked = self.sessions_mgr.revoke_device(device_id)
+        let released = self.input_lease.revoke_and_release_all()
+        self.asset_cache.clear_on_revoke()
+        self.epoch = self.journal.bump_epoch()
+        let _ = self.ledger.rollback_on_epoch_change(self.epoch, self.revision)
+        return (revoked, move released)
+    }
+
+    /// 0-JSON Typed Direct health check.
+    pub fn health_direct(self, trace: InvocationTrace) -> GatewayHealthResponse {
+        trace.record_direct()
+        return GatewayHealthResponse {
+            service_name: TERM_SERVICE_NAME,
+            version: TERM_SERVICE_VERSION,
+            abi_version: service_runtime_abi_version(),
+            port: self.port,
+            active_sessions: self.live_sessions.len(),
+            pending_approvals: self.total_pending_approvals(),
+            strict_direct: trace.is_strict_typed_direct(),
+        }
+    }
+
+    /// 0-JSON Typed Direct PTY write (local desktop path; zero JSON encode/decode).
+    pub fn write_pty_direct(mut self, req: PtyWriteRequest, trace: InvocationTrace) -> Result[PtyWriteReceipt, ServiceError] {
+        trace.record_direct()
+        if byte_len(req.payload) == 0 {
+            return Err(ServiceError.invalid_argument("empty PTY payload"))
+        }
+        self.revision += 1
+        self.write_log_count += 1
+        let target_count: i64 = if req.broadcast && self.live_sessions.len() > 0 {
+            self.live_sessions.len()
+        } else {
+            1
+        }
+        let _ = self.journal.publish(
+            PatchKind.Upsert,
+            DeliveryClass.Reliable,
+            self.revision,
+            req.op_id,
+            fmt_u64(req.session_id),
+            "pty_write_bytes=" + fmt_i64(byte_len(req.payload)),
+        )
+        return Ok(PtyWriteReceipt {
+            session_id: req.session_id,
+            bytes_written: byte_len(req.payload),
+            applied_revision: self.revision,
+            broadcast_count: target_count,
+            trace: make_direct_trace_breakdown("tr-direct", req.op_id, 18, 12),
+        })
+    }
+
+    /// 0-JSON Typed Direct Agent approval decision.
+    pub fn approve_agent_direct(mut self, req: AgentApprovalRequest, trace: InvocationTrace) -> Result[AgentApprovalReceipt, ServiceError] {
+        trace.record_direct()
+        let label = approval_decision_label(req.decision)
+        let mut i: i64 = 0
+        while i < self.live_sessions.len() {
+            if self.live_sessions[i].session_id == req.session_id {
+                let mut s = self.live_sessions[i]
+                if s.pending_approvals > 0 { s.pending_approvals -= 1 }
+                let _ = self.live_sessions.set(i, s)
+                break
+            }
+            i += 1
+        }
+        self.revision += 1
+        self.approval_log_count += 1
+        let _ = self.journal.publish(
+            PatchKind.Upsert,
+            DeliveryClass.Reliable,
+            self.revision,
+            req.op_id,
+            req.call_id,
+            "approval=" + label,
+        )
+        return Ok(AgentApprovalReceipt {
+            session_id: req.session_id,
+            call_id: req.call_id,
+            decision_label: label,
+            applied_revision: self.revision,
+            trace: make_direct_trace_breakdown("tr-approval", req.op_id, 14, 10),
+        })
+    }
+
+    /// Remote authenticated PTY write enforcing RBAC (`Operator`/`Admin` only).
+    pub fn write_pty_remote(
+        mut self,
+        bearer_token: String,
+        req: PtyWriteRequest,
+        now_ms: i64,
+        trace: InvocationTrace,
+    ) -> Result[PtyWriteReceipt, ServiceError] {
+        let sess = self.sessions_mgr.authenticate_access(bearer_token, now_ms)?
+        let empty_policy: [0]String = []
+        self.sessions_mgr.authorize_capability(sess, TERM_CAP_PTY_WRITE, empty_policy[0..0])?
+        let _ = self.ledger.submit(
+            MutationFence {
+                epoch: self.epoch,
+                expected_revision: self.revision,
+                operation_id: req.op_id,
+                idempotency_key: req.op_id,
+            },
+            "pty." + fmt_u64(req.session_id),
+            req.payload,
+        )
+        let receipt = self.write_pty_direct(req, trace)?
+        let _ = self.ledger.apply_receipt(MutationReceipt {
+            operation_id: req.op_id,
+            status: MutationStatus.Confirmed,
+            revision: receipt.applied_revision,
+            applied_seq: self.journal.current_cursor().seq,
+            detail: "ok",
+        })
+        return Ok(receipt)
+    }
+
+    /// Remote authenticated AI Agent approval enforcing RBAC (`Approver`/`Admin` only).
+    pub fn approve_agent_remote(
+        mut self,
+        bearer_token: String,
+        req: AgentApprovalRequest,
+        now_ms: i64,
+        trace: InvocationTrace,
+    ) -> Result[AgentApprovalReceipt, ServiceError] {
+        let sess = self.sessions_mgr.authenticate_access(bearer_token, now_ms)?
+        let empty_policy: [0]String = []
+        self.sessions_mgr.authorize_capability(sess, TERM_CAP_APPROVAL_DECIDE, empty_policy[0..0])?
+        return self.approve_agent_direct(req, trace)
+    }
+
+    /// Encodes live session summaries as a compact KBF1 binary columnar batch (zero nested Vec).
+    pub fn encode_sessions_kbf1(self, stream_id: u64, request_id: u64, trace: InvocationTrace) -> Result[Vec[u8], ServiceError] {
+        let n = self.live_sessions.len()
+        let mut ids = Vec[i64].with_capacity(n)
+        let mut titles = Vec[String].with_capacity(n)
+        let mut cwds = Vec[String].with_capacity(n)
+        let mut pending = Vec[i64].with_capacity(n)
+        let mut nulls = Vec[u8].with_capacity(n)
+        let mut i: i64 = 0
+        while i < n {
+            let s = self.live_sessions[i]
+            ids.push(s.session_id as i64)
+            titles.push(s.title)
+            cwds.push(s.cwd)
+            pending.push(s.pending_approvals as i64)
+            nulls.push(0)
+            i += 1
+        }
+        let mut builder = ColumnBatchBuilder.create(0, n, n, true, self.revision)
+        builder.add_i64_column(1, "session_id", ids.as_slice(), nulls.as_slice())
+        builder.add_utf8_column(2, "title", titles.as_slice(), nulls.as_slice())
+        builder.add_utf8_column(3, "cwd", cwds.as_slice(), nulls.as_slice())
+        builder.add_i64_column(4, "pending_approvals", pending.as_slice(), nulls.as_slice())
+        let batch = builder.finish()
+        return encode_column_batch_kbf1(move batch, stream_id, request_id, self.revision, trace)
+    }
+
+    /// Encodes a KRTE1 remote-cast frame envelope for browser/remote viewers.
+    pub fn encode_remote_frame(
+        mut self,
+        surface_id: u64,
+        krt1_tape: []u8,
+        dmg_w: i32,
+        dmg_h: i32,
+    ) -> Result[Vec[u8], String] {
+        self.frame_seq += 1
+        let kind = if self.frame_seq == 1 { RemoteFrameKind.KeyFrame } else { RemoteFrameKind.DeltaFrame }
+        let hdr = KrteHeader {
+            kind: kind,
+            surface_id: surface_id,
+            generation: self.epoch,
+            frame_id: self.frame_seq,
+            base_frame_id: if self.frame_seq > 1 { self.frame_seq - 1 } else { 0 },
+            resource_epoch: self.epoch,
+        }
+        let damages: [1]DamageRect = [DamageRect { x: 0, y: 0, w: dmg_w, h: dmg_h }]
+        let refs: [0]RemoteResourceRef = []
+        return encode_krte1_envelope(hdr, damages[0..1], refs[0..0], krt1_tape)
+    }
+
+    /// Formats replayable SSE events after `last_event_seq`.
+    pub fn format_sse_stream(self, last_event_seq: u64) -> (ResumeDecision, String) {
+        let decision = self.journal.decide_resume(StreamCursor.create(self.epoch, last_event_seq))
+        let events = self.journal.replay_after(last_event_seq, 64)
+        let mut out = Buf.with_capacity(256)
+        let mut i: i64 = 0
+        while i < events.len() {
+            out.push_str(TopicJournal.encode_sse_event(events[i]))
+            i += 1
+        }
+        return (decision, out.finish())
+    }
+
+    /// Routes HTTP gateway requests (`kova-terminal serve --port 8091`).
+    pub fn handle_http_request(mut self, req: GatewayHttpRequest, trace: InvocationTrace) -> GatewayHttpResponse {
+        if req.path == "/api/v1/health" {
+            let h = self.health_direct(trace)
+            let mut b = Buf.with_capacity(128)
+            b.push_str("{\"service\":\"")
+            b.push_str(h.service_name)
+            b.push_str("\",\"version\":\"")
+            b.push_str(h.version)
+            b.push_str("\",\"abi\":")
+            b.push_str(fmt_i64(h.abi_version))
+            b.push_str(",\"port\":")
+            b.push_str(fmt_u64(h.port as u64))
+            b.push_str(",\"sessions\":")
+            b.push_str(fmt_i64(h.active_sessions))
+            b.push_str(",\"pending_approvals\":")
+            b.push_str(fmt_i64(h.pending_approvals))
+            b.push_str("}")
+            return GatewayHttpResponse { status: 200, content_type: "application/json", body: b.finish(), err_code: "" }
+        }
+        if req.path == "/api/v1/sessions" {
+            let sess = self.sessions_mgr.authenticate_access(req.bearer_token, req.now_ms) catch err {
+                return GatewayHttpResponse { status: err.http_status(), content_type: "text/plain", body: err.message, err_code: err.code }
+            }
+            let empty_policy: [0]String = []
+            self.sessions_mgr.authorize_capability(sess, TERM_CAP_READ, empty_policy[0..0]) catch err {
+                return GatewayHttpResponse { status: err.http_status(), content_type: "text/plain", body: err.message, err_code: err.code }
+            }
+            let mut b = Buf.with_capacity(192)
+            b.push_str("[")
+            let mut i: i64 = 0
+            while i < self.live_sessions.len() {
+                if i > 0 { b.push_str(",") }
+                let s = self.live_sessions[i]
+                b.push_str("{\"id\":")
+                b.push_str(fmt_u64(s.session_id))
+                b.push_str(",\"title\":\"")
+                b.push_str(s.title)
+                b.push_str("\",\"branch\":\"")
+                b.push_str(s.git_branch)
+                b.push_str("\",\"pending\":")
+                b.push_str(fmt_i64(s.pending_approvals as i64))
+                b.push_str("}")
+                i += 1
+            }
+            b.push_str("]")
+            return GatewayHttpResponse { status: 200, content_type: "application/json", body: b.finish(), err_code: "" }
+        }
+        if req.path == "/api/v1/stream/sse" {
+            let sess = self.sessions_mgr.authenticate_access(req.bearer_token, req.now_ms) catch err {
+                return GatewayHttpResponse { status: err.http_status(), content_type: "text/plain", body: err.message, err_code: err.code }
+            }
+            let empty_policy: [0]String = []
+            self.sessions_mgr.authorize_capability(sess, TERM_CAP_READ, empty_policy[0..0]) catch err {
+                return GatewayHttpResponse { status: err.http_status(), content_type: "text/plain", body: err.message, err_code: err.code }
+            }
+            let (_, sse) = self.format_sse_stream(req.last_event_seq)
+            return GatewayHttpResponse { status: 200, content_type: "text/event-stream", body: sse, err_code: "" }
+        }
+        if req.path == "/api/v1/pty/write" && req.method == "POST" {
+            let res = self.write_pty_remote(req.bearer_token, PtyWriteRequest {
+                session_id: 1,
+                payload: req.body,
+                broadcast: false,
+                op_id: "http-write-" + fmt_u64(self.revision + 1),
+            }, req.now_ms, trace) catch err {
+                return GatewayHttpResponse { status: err.http_status(), content_type: "text/plain", body: err.message, err_code: err.code }
+            }
+            return GatewayHttpResponse {
+                status: 200,
+                content_type: "application/json",
+                body: "{\"ok\":true,\"bytes\":" + fmt_i64(res.bytes_written) + ",\"rev\":" + fmt_u64(res.applied_revision) + "}",
+                err_code: "",
+            }
+        }
+        if req.path == "/api/v1/agent/approve" && req.method == "POST" {
+            let res = self.approve_agent_remote(req.bearer_token, AgentApprovalRequest {
+                session_id: 1,
+                call_id: if byte_len(req.body) > 0 { req.body } else { "call-1" },
+                decision: ApprovalDecisionKind.AllowOnce,
+                op_id: "http-approve-" + fmt_u64(self.revision + 1),
+            }, req.now_ms, trace) catch err {
+                return GatewayHttpResponse { status: err.http_status(), content_type: "text/plain", body: err.message, err_code: err.code }
+            }
+            return GatewayHttpResponse {
+                status: 200,
+                content_type: "application/json",
+                body: "{\"ok\":true,\"decision\":\"" + res.decision_label + "\"}",
+                err_code: "",
+            }
+        }
+        if req.path == "/api/v1/device/revoke" && req.method == "POST" {
+            let sess = self.sessions_mgr.authenticate_access(req.bearer_token, req.now_ms) catch err {
+                return GatewayHttpResponse { status: err.http_status(), content_type: "text/plain", body: err.message, err_code: err.code }
+            }
+            let empty_policy: [0]String = []
+            self.sessions_mgr.authorize_capability(sess, TERM_CAP_DEVICE_REVOKE, empty_policy[0..0]) catch err {
+                return GatewayHttpResponse { status: err.http_status(), content_type: "text/plain", body: err.message, err_code: err.code }
+            }
+            let (revoked, _) = self.revoke_device_and_lease(req.body)
+            return GatewayHttpResponse {
+                status: 200,
+                content_type: "application/json",
+                body: "{\"revoked\":" + fmt_i64(revoked) + "}",
+                err_code: "",
+            }
+        }
+        return GatewayHttpResponse { status: 404, content_type: "text/plain", body: "not found", err_code: "NotFound" }
+    }
+}
