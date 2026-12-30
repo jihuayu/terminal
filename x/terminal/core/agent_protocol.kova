@@ -1,0 +1,1134 @@
+//! Layer 3 Structured Agent Wire Protocol Engine (ACP JSON-RPC 2.0 + Codex CLI JSONL +
+//! Claude Code `stream-json` + Gemini CLI `stream-json`).
+//! Uses `std.json.{JsonCursor, JsonBuilder}`; zero UI imports; zero external DLLs.
+
+package x.terminal.core.agent_protocol
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.{byte_at, byte_len}
+import x.terminal.core.agent_observer.{
+    AgentRunState, ChangedFile, DiffFile, DiffHunkLine,
+    ensure_diff_file, upsert_changed_file,
+}
+
+pub enum WireProtocol {
+    Unknown,
+    Acp,
+    CodexJsonl,
+    ClaudeStreamJson,
+    GeminiStreamJson,
+}
+
+impl WireProtocol {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Unknown => 0,
+            .Acp => 1,
+            .CodexJsonl => 2,
+            .ClaudeStreamJson => 3,
+            .GeminiStreamJson => 4,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn label(self) -> String {
+        return match self {
+            .Unknown => "Unknown",
+            .Acp => "ACP",
+            .CodexJsonl => "Codex",
+            .ClaudeStreamJson => "Claude",
+            .GeminiStreamJson => "Gemini",
+        }
+    }
+}
+
+pub enum CardBlockKind {
+    Thought,
+    ToolCall,
+    Diff,
+    Message,
+    Plan,
+    Error,
+}
+
+impl CardBlockKind {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Thought => 0,
+            .ToolCall => 1,
+            .Diff => 2,
+            .Message => 3,
+            .Plan => 4,
+            .Error => 5,
+        }
+    }
+}
+
+pub struct PermissionOpt {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String, // allow_once | allow_always | reject_once | reject_always
+}
+
+pub struct PermissionReq {
+    pub rpc_id: String,
+    pub tool_call_id: String,
+    pub title: String,
+    pub options: Vec[PermissionOpt],
+}
+
+pub struct AgentCardBlock {
+    pub id: u32,
+    pub call_id: String,
+    pub kind: CardBlockKind,
+    pub title: String,
+    pub text: String,
+    pub detail: String,
+    pub status: u8, // 0=pending, 1=running, 2=done, 3=failed
+    pub is_mcp: bool,
+    pub mcp_server: String,
+    pub file_path: String,
+    pub added: i32,
+    pub removed: i32,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+}
+
+// Flat turn struct (references slice of `AgentTranscript.blocks` — zero nested Vec inside Vec!).
+pub struct AgentTurn {
+    pub user_prompt: String,
+    pub block_start: i64,
+    pub block_count: i64,
+    pub stop_reason: String,
+    pub duration_ms: u64,
+}
+
+pub struct AgentTranscript {
+    pub protocol: WireProtocol = WireProtocol.Unknown,
+    pub session_id: String = "",
+    pub model: String = "",
+    pub mcp_servers: Vec[String],
+    pub turns: Vec[AgentTurn],
+    pub blocks: Vec[AgentCardBlock],
+    pub pending_permission: Option[PermissionReq] = None,
+    pub total_input_tokens: u64 = 0,
+    pub total_output_tokens: u64 = 0,
+    pub total_cost_usd: f64 = 0.0,
+    pub state: AgentRunState = AgentRunState.Idle,
+    pub diff_files: Vec[DiffFile],
+    pub diff_lines: Vec[DiffHunkLine],
+    pub changed_files: Vec[ChangedFile],
+    pub next_block_id: u32 = 1,
+    line_buf: String = "",
+}
+
+// ============================================================================
+// String & JSON Helpers
+// ============================================================================
+
+fn slice_str(s: String, start: i64, end: i64) -> String {
+    let n = byte_len(s)
+    let s0: i64 = if start < 0 { 0 } else if start > n { n } else { start }
+    let e0: i64 = if end < s0 { s0 } else if end > n { n } else { end }
+    let len = e0 - s0
+    if len <= 0 { return "" }
+    let mut out = Bytes.try_with_capacity(len + 1) catch { return "" }
+    let mut i = s0
+    while i < e0 {
+        out.push_byte(builtin.truncate[u8](byte_at(s, i))) catch { break }
+        i = i + 1
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn trim_str(s: String) -> String {
+    let n = byte_len(s)
+    let mut lo: i64 = 0
+    while lo < n {
+        let b = byte_at(s, lo)
+        if b == 32 || b == 9 || b == 13 || b == 10 { lo = lo + 1 } else { break }
+    }
+    let mut hi: i64 = n
+    while hi > lo {
+        let b = byte_at(s, hi - 1)
+        if b == 32 || b == 9 || b == 13 || b == 10 { hi = hi - 1 } else { break }
+    }
+    return slice_str(s, lo, hi)
+}
+
+fn starts_with(s: String, prefix: String) -> bool {
+    let sl = byte_len(s)
+    let pl = byte_len(prefix)
+    if sl < pl { return false }
+    let mut i: i64 = 0
+    while i < pl {
+        if byte_at(s, i) != byte_at(prefix, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn is_all_digits(s: String) -> bool {
+    let n = byte_len(s)
+    if n <= 0 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b < 48 || b > 57 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn split_mcp_tool_name(name: String) -> (bool, String, String) {
+    // Claude Code MCP tools follow `mcp__<server>__<tool>`.
+    if !starts_with(name, "mcp__") {
+        return (false, "", name)
+    }
+    let n = byte_len(name)
+    let mut i: i64 = 5
+    while (i + 1) < n {
+        if byte_at(name, i) == 95 && byte_at(name, i + 1) == 95 { // "__"
+            let srv = slice_str(name, 5, i)
+            let tool = slice_str(name, i + 2, n)
+            return (true, srv, srv + "/" + tool)
+        }
+        i = i + 1
+    }
+    return (true, "", name)
+}
+
+fn read_str_or_raw(cur: JsonCursor) -> String {
+    cur.skip_ws()
+    let b = cur.peek_byte()
+    if b == 34 { // '"'
+        return cur.read_string() catch { "" }
+    }
+    if b < 0 { return "" }
+    return cur.read_raw_value() catch { "" }
+}
+
+fn status_code_from_str(s: String) -> u8 {
+    if s == "pending" { return 0 }
+    if s == "in_progress" || s == "running" { return 1 }
+    if s == "completed" || s == "success" || s == "ok" || s == "done" { return 2 }
+    if s == "failed" || s == "error" || s == "cancelled" { return 3 }
+    return 1
+}
+
+fn json_get_top_str(json: String, target_key: String) -> String {
+    let cur = JsonCursor.new(json)
+    cur.expect_object_start() catch { return "" }
+    while true {
+        let maybe_k = cur.next_object_field() catch { break }
+        if maybe_k.is_none() { break }
+        let k = maybe_k ?? ""
+        if k == target_key {
+            return read_str_or_raw(cur)
+        }
+        cur.skip_value() catch { break }
+    }
+    return ""
+}
+
+fn json_has_top_key(json: String, target_key: String) -> bool {
+    let cur = JsonCursor.new(json)
+    cur.expect_object_start() catch { return false }
+    while true {
+        let maybe_k = cur.next_object_field() catch { break }
+        if maybe_k.is_none() { break }
+        let k = maybe_k ?? ""
+        if k == target_key { return true }
+        cur.skip_value() catch { break }
+    }
+    return false
+}
+
+fn detect_protocol(line: String) -> WireProtocol {
+    let rpc = json_get_top_str(line, "jsonrpc")
+    let method = json_get_top_str(line, "method")
+    if rpc == "2.0" || method == "session/update" || method == "session/request_permission" {
+        return WireProtocol.Acp
+    }
+    let ty = json_get_top_str(line, "type")
+    if ty == "thread.started" || ty == "turn.started" || ty == "turn.completed" ||
+        ty == "turn.failed" || ty == "item.started" || ty == "item.updated" || ty == "item.completed" {
+        return WireProtocol.CodexJsonl
+    }
+    if ty == "system" || ty == "assistant" || ty == "user" || ty == "stream_event" {
+        return WireProtocol.ClaudeStreamJson
+    }
+    if ty == "init" || ty == "message" || ty == "tool_use" || ty == "tool_result" {
+        return WireProtocol.GeminiStreamJson
+    }
+    if ty == "result" {
+        if json_has_top_key(line, "total_cost_usd") || json_has_top_key(line, "cost_usd") || json_has_top_key(line, "num_turns") {
+            return WireProtocol.ClaudeStreamJson
+        }
+        if json_has_top_key(line, "stats") {
+            return WireProtocol.GeminiStreamJson
+        }
+    }
+    return WireProtocol.Unknown
+}
+
+fn count_lines_in(s: String) -> i64 {
+    let n = byte_len(s)
+    if n <= 0 { return 0 }
+    let mut cnt: i64 = 1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(s, i) == 10 { cnt = cnt + 1 }
+        i = i + 1
+    }
+    return cnt
+}
+
+fn push_text_lines_as_diff(
+    mut diff_lines: Vec[DiffHunkLine],
+    kind: u8,
+    text: String,
+    start_ln: i32,
+) -> (i64, i32) {
+    let n = byte_len(text)
+    if n <= 0 { return (0, 0) }
+    let mut added_cnt: i64 = 0
+    let mut line_start: i64 = 0
+    let mut ln = start_ln
+    let mut i: i64 = 0
+    while i <= n {
+        if i == n || byte_at(text, i) == 10 {
+            let mut end = i
+            if end > line_start && byte_at(text, end - 1) == 13 { end = end - 1 }
+            diff_lines.push(DiffHunkLine {
+                kind: kind,
+                old_ln: if kind == 1 { 0 } else { ln },
+                new_ln: if kind == 2 { 0 } else { ln },
+                text: slice_str(text, line_start, end),
+            })
+            added_cnt = added_cnt + 1
+            ln = ln + 1
+            line_start = i + 1
+        }
+        i = i + 1
+    }
+    return (added_cnt, builtin.truncate[i32](added_cnt))
+}
+
+fn parse_usage_obj(mut t: AgentTranscript, raw: String) -> void {
+    let cur = JsonCursor.new(raw)
+    cur.expect_object_start() catch { return }
+    while true {
+        let mk = cur.next_object_field() catch { break }
+        if mk.is_none() { break }
+        let k = mk ?? ""
+        if k == "input_tokens" || k == "cache_read_input_tokens" || k == "cache_creation_input_tokens" {
+            let v = cur.read_u64() catch { 0 }
+            t.total_input_tokens = t.total_input_tokens + v
+        } else if k == "output_tokens" {
+            let v = cur.read_u64() catch { 0 }
+            t.total_output_tokens = t.total_output_tokens + v
+        } else {
+            cur.skip_value() catch { break }
+        }
+    }
+}
+
+fn parse_mcp_servers_array(mut t: AgentTranscript, raw: String) -> void {
+    let cur = JsonCursor.new(raw)
+    cur.expect_array_start() catch { return }
+    while true {
+        let has = cur.next_array_elem() catch { break }
+        if !has { break }
+        cur.skip_ws()
+        let b = cur.peek_byte()
+        if b == 34 {
+            let s = cur.read_string() catch { "" }
+            if byte_len(s) > 0 { t.mcp_servers.push(s) }
+        } else if b == 123 { // '{'
+            let item_raw = cur.read_raw_value() catch { "" }
+            let name = json_get_top_str(item_raw, "name")
+            if byte_len(name) > 0 { t.mcp_servers.push(name) }
+        } else {
+            cur.skip_value() catch { break }
+        }
+    }
+}
+
+// ============================================================================
+// Transcript Implementation
+// ============================================================================
+
+impl AgentTranscript {
+    pub fn new() -> AgentTranscript {
+        return AgentTranscript {
+            mcp_servers: Vec[String].new(),
+            turns: Vec[AgentTurn].new(),
+            blocks: Vec[AgentCardBlock].new(),
+            diff_files: Vec[DiffFile].new(),
+            diff_lines: Vec[DiffHunkLine].new(),
+            changed_files: Vec[ChangedFile].new(),
+        }
+    }
+
+    fn ensure_active_turn(mut self) -> i64 {
+        if self.turns.len() == 0 {
+            self.turns.push(AgentTurn {
+                user_prompt: "",
+                block_start: self.blocks.len(),
+                block_count: 0,
+                stop_reason: "",
+                duration_ms: 0,
+            })
+        }
+        return self.turns.len() - 1
+    }
+
+    fn start_new_turn(mut self, prompt: String) -> void {
+        self.turns.push(AgentTurn {
+            user_prompt: prompt,
+            block_start: self.blocks.len(),
+            block_count: 0,
+            stop_reason: "",
+            duration_ms: 0,
+        })
+    }
+
+    fn push_block(mut self, mut blk: AgentCardBlock) -> i64 {
+        let tidx = self.ensure_active_turn()
+        let id = self.next_block_id
+        self.next_block_id = self.next_block_id + 1
+        blk.id = id
+        let idx = self.blocks.len()
+        self.blocks.push(blk)
+        let mut turn = self.turns[tidx]
+        if turn.block_count == 0 { turn.block_start = idx }
+        turn.block_count = turn.block_count + 1
+        self.turns[tidx] = turn
+        return idx
+    }
+
+    fn find_block_by_call_id(self, call_id: String) -> i64 {
+        if byte_len(call_id) == 0 { return -1 }
+        let mut i: i64 = self.blocks.len() - 1
+        while i >= 0 {
+            if self.blocks[i].call_id == call_id { return i }
+            i = i - 1
+        }
+        return -1
+    }
+
+    fn append_or_push_text(mut self, kind: CardBlockKind, chunk: String) -> void {
+        if byte_len(chunk) == 0 { return }
+        let n = self.blocks.len()
+        if n > 0 && self.blocks[n - 1].kind.code() == kind.code() && byte_len(self.blocks[n - 1].call_id) == 0 {
+            let mut b = self.blocks[n - 1]
+            b.text = b.text + chunk
+            self.blocks[n - 1] = b
+            return
+        }
+        let _ = self.push_block(AgentCardBlock {
+            id: 0, call_id: "", kind: kind,
+            title: if kind.code() == CardBlockKind.Thought.code() { "Thinking" } else { "" },
+            text: chunk, detail: "", status: 1,
+            is_mcp: false, mcp_server: "", file_path: "",
+            added: 0, removed: 0, exit_code: 0, duration_ms: 0,
+        })
+    }
+
+    fn record_diff_payload(mut self, path: String, old_text: String, new_text: String) -> (i32, i32) {
+        if byte_len(path) == 0 { return (0, 0) }
+        let idx = ensure_diff_file(mut self.diff_files, self.diff_lines.len(), path)
+        if idx < 0 { return (0, 0) }
+        let mut df = self.diff_files[idx]
+        let (dc, rem) = push_text_lines_as_diff(mut self.diff_lines, 2, old_text, 1)
+        let (ac, add) = push_text_lines_as_diff(mut self.diff_lines, 1, new_text, 1)
+        df.removed = df.removed + rem
+        df.added = df.added + add
+        df.line_count = df.line_count + dc + ac
+        self.diff_files[idx] = df
+        upsert_changed_file(mut self.changed_files, path, 1, add, rem)
+        return (add, rem)
+    }
+
+    pub fn clear_permission(mut self) -> void {
+        self.pending_permission = None
+        if self.state.code() == AgentRunState.NeedsApproval.code() {
+            self.state = AgentRunState.ToolRunning
+        }
+    }
+
+    pub fn pending_permission_summary(self) -> (bool, String, String, String) {
+        if let Some(req) = self.pending_permission {
+            return (true, req.rpc_id, req.title, req.tool_call_id)
+        }
+        return (false, "", "", "")
+    }
+
+    pub fn resolve_permission_option(self, kind_pref: String) -> String {
+        if let Some(req) = self.pending_permission {
+            let n = req.options.len()
+            let mut i: i64 = 0
+            while i < n {
+                if req.options[i].kind == kind_pref {
+                    return req.options[i].option_id
+                }
+                i = i + 1
+            }
+            if n > 0 { return req.options[0].option_id }
+        }
+        return ""
+    }
+
+    // ---- ACP JSON-RPC 2.0 Parser ----
+    fn parse_acp_tool_update(mut self, update_raw: String) -> void {
+        let mut call_id = ""
+        let mut name = ""
+        let mut title = ""
+        let mut status: u8 = 1
+        let mut raw_in = ""
+        let mut raw_out = ""
+        let mut loc_path = ""
+        let mut loc_line: i32 = 1
+        let mut diff_add: i32 = 0
+        let mut diff_rem: i32 = 0
+        let mut diff_path = ""
+        let mut content_text = ""
+
+        let cur = JsonCursor.new(update_raw)
+        cur.expect_object_start() catch { return }
+        while true {
+            let mk = cur.next_object_field() catch { break }
+            if mk.is_none() { break }
+            let k = mk ?? ""
+            if k == "toolCallId" { call_id = read_str_or_raw(cur) }
+            else if k == "name" { name = read_str_or_raw(cur) }
+            else if k == "title" { title = read_str_or_raw(cur) }
+            else if k == "status" { status = status_code_from_str(read_str_or_raw(cur)) }
+            else if k == "rawInput" { raw_in = read_str_or_raw(cur) }
+            else if k == "rawOutput" { raw_out = read_str_or_raw(cur) }
+            else if k == "locations" {
+                let lraw = cur.read_raw_value() catch { "" }
+                let lc = JsonCursor.new(lraw)
+                lc.expect_array_start() catch {}
+                while true {
+                    let has = lc.next_array_elem() catch { break }
+                    if !has { break }
+                    let er = lc.read_raw_value() catch { "" }
+                    let p = json_get_top_str(er, "path")
+                    if byte_len(p) > 0 {
+                        loc_path = p
+                        let ls = json_get_top_str(er, "line")
+                        if is_all_digits(ls) {
+                            let lc2 = JsonCursor.new(ls)
+                            loc_line = builtin.truncate[i32](lc2.read_i64() catch { 1 })
+                        }
+                        upsert_changed_file(mut self.changed_files, p, loc_line, 0, 0)
+                    }
+                }
+            } else if k == "content" {
+                let craw = cur.read_raw_value() catch { "" }
+                let cc = JsonCursor.new(craw)
+                cc.expect_array_start() catch {}
+                while true {
+                    let has = cc.next_array_elem() catch { break }
+                    if !has { break }
+                    let item_raw = cc.read_raw_value() catch { "" }
+                    let ity = json_get_top_str(item_raw, "type")
+                    if ity == "diff" {
+                        let p = json_get_top_str(item_raw, "path")
+                        let old_t = json_get_top_str(item_raw, "oldText")
+                        let new_t = json_get_top_str(item_raw, "newText")
+                        let (a, r) = self.record_diff_payload(p, old_t, new_t)
+                        diff_path = p
+                        diff_add = diff_add + a
+                        diff_rem = diff_rem + r
+                    } else if ity == "content" {
+                        let inner = json_get_top_str(item_raw, "content")
+                        let txt = json_get_top_str(inner, "text")
+                        if byte_len(txt) > 0 {
+                            content_text = if byte_len(content_text) > 0 { content_text + "\n" + txt } else { txt }
+                        }
+                    }
+                }
+            } else {
+                cur.skip_value() catch { break }
+            }
+        }
+
+        let (is_mcp, mcp_srv, disp_name) = split_mcp_tool_name(name)
+        let eff_title = if byte_len(title) > 0 { title } else if byte_len(disp_name) > 0 { disp_name } else { "Tool Call" }
+        let existing = self.find_block_by_call_id(call_id)
+        if existing >= 0 {
+            let mut blk = self.blocks[existing]
+            if byte_len(title) > 0 { blk.title = title }
+            if byte_len(raw_out) > 0 { blk.detail = raw_out }
+            else if byte_len(content_text) > 0 { blk.detail = content_text }
+            if byte_len(diff_path) > 0 { blk.file_path = diff_path }
+            else if byte_len(loc_path) > 0 { blk.file_path = loc_path }
+            blk.added = blk.added + diff_add
+            blk.removed = blk.removed + diff_rem
+            blk.status = status
+            self.blocks[existing] = blk
+        } else {
+            let _ = self.push_block(AgentCardBlock {
+                id: 0, call_id: call_id, kind: CardBlockKind.ToolCall,
+                title: eff_title,
+                text: raw_in,
+                detail: if byte_len(raw_out) > 0 { raw_out } else { content_text },
+                status: status,
+                is_mcp: is_mcp,
+                mcp_server: mcp_srv,
+                file_path: if byte_len(diff_path) > 0 { diff_path } else { loc_path },
+                added: diff_add,
+                removed: diff_rem,
+                exit_code: 0,
+                duration_ms: 0,
+            })
+        }
+        self.state = if status == 3 { AgentRunState.Error } else { AgentRunState.ToolRunning }
+    }
+
+    fn parse_acp_permission_req(mut self, rpc_id: String, params_raw: String) -> void {
+        let mut tool_call_id = ""
+        let mut title = "Permission required"
+        let mut opts = Vec[PermissionOpt].new()
+
+        let cur = JsonCursor.new(params_raw)
+        cur.expect_object_start() catch { return }
+        while true {
+            let mk = cur.next_object_field() catch { break }
+            if mk.is_none() { break }
+            let k = mk ?? ""
+            if k == "toolCall" {
+                let tc = cur.read_raw_value() catch { "" }
+                let tid = json_get_top_str(tc, "toolCallId")
+                let tt = json_get_top_str(tc, "title")
+                if byte_len(tid) > 0 { tool_call_id = tid }
+                if byte_len(tt) > 0 { title = tt }
+            } else if k == "options" {
+                let oraw = cur.read_raw_value() catch { "" }
+                let oc = JsonCursor.new(oraw)
+                oc.expect_array_start() catch {}
+                while true {
+                    let has = oc.next_array_elem() catch { break }
+                    if !has { break }
+                    let er = oc.read_raw_value() catch { "" }
+                    opts.push(PermissionOpt {
+                        option_id: json_get_top_str(er, "optionId"),
+                        name: json_get_top_str(er, "name"),
+                        kind: json_get_top_str(er, "kind"),
+                    })
+                }
+            } else {
+                cur.skip_value() catch { break }
+            }
+        }
+        self.pending_permission = Some(PermissionReq {
+            rpc_id: rpc_id,
+            tool_call_id: tool_call_id,
+            title: title,
+            options: opts,
+        })
+        self.state = AgentRunState.NeedsApproval
+    }
+
+    fn parse_acp_line(mut self, line: String) -> bool {
+        let rpc_id = json_get_top_str(line, "id")
+        let method = json_get_top_str(line, "method")
+        if byte_len(method) > 0 {
+            let params_raw = json_get_top_str(line, "params")
+            if method == "session/update" {
+                let sid = json_get_top_str(params_raw, "sessionId")
+                if byte_len(sid) > 0 { self.session_id = sid }
+                let upd_raw = json_get_top_str(params_raw, "update")
+                let variant = json_get_top_str(upd_raw, "sessionUpdate")
+                if variant == "agent_message_chunk" {
+                    let c = json_get_top_str(upd_raw, "content")
+                    self.append_or_push_text(CardBlockKind.Message, json_get_top_str(c, "text"))
+                    self.state = AgentRunState.ToolRunning
+                } else if variant == "agent_thought_chunk" {
+                    let c = json_get_top_str(upd_raw, "content")
+                    self.append_or_push_text(CardBlockKind.Thought, json_get_top_str(c, "text"))
+                    self.state = AgentRunState.Thinking
+                } else if variant == "user_message_chunk" {
+                    let c = json_get_top_str(upd_raw, "content")
+                    self.start_new_turn(json_get_top_str(c, "text"))
+                } else if variant == "tool_call" || variant == "tool_call_update" {
+                    self.parse_acp_tool_update(upd_raw)
+                } else if variant == "plan" || variant == "plan_update" {
+                    let _ = self.push_block(AgentCardBlock {
+                        id: 0, call_id: "", kind: CardBlockKind.Plan,
+                        title: "Plan", text: json_get_top_str(upd_raw, "entries"), detail: "",
+                        status: 1, is_mcp: false, mcp_server: "", file_path: "",
+                        added: 0, removed: 0, exit_code: 0, duration_ms: 0,
+                    })
+                }
+                return true
+            }
+            if method == "session/request_permission" {
+                self.parse_acp_permission_req(rpc_id, params_raw)
+                return true
+            }
+            return true
+        }
+        // JSON-RPC result response (e.g. initialize / session/new / session/prompt)
+        let res_raw = json_get_top_str(line, "result")
+        if byte_len(res_raw) > 0 {
+            let sid = json_get_top_str(res_raw, "sessionId")
+            if byte_len(sid) > 0 { self.session_id = sid }
+            let sr = json_get_top_str(res_raw, "stopReason")
+            if byte_len(sr) > 0 {
+                let tidx = self.ensure_active_turn()
+                let mut turn = self.turns[tidx]
+                turn.stop_reason = sr
+                self.turns[tidx] = turn
+                self.state = AgentRunState.Done
+            }
+            return true
+        }
+        return false
+    }
+
+    // ---- Codex CLI JSONL Parser ----
+    fn parse_codex_line(mut self, line: String) -> bool {
+        let ty = json_get_top_str(line, "type")
+        if ty == "thread.started" {
+            let tid = json_get_top_str(line, "thread_id")
+            if byte_len(tid) > 0 { self.session_id = tid }
+            self.state = AgentRunState.Thinking
+            return true
+        }
+        if ty == "turn.started" {
+            self.start_new_turn("")
+            self.state = AgentRunState.Thinking
+            return true
+        }
+        if ty == "turn.completed" {
+            let uraw = json_get_top_str(line, "usage")
+            if byte_len(uraw) > 0 { parse_usage_obj(mut self, uraw) }
+            self.state = AgentRunState.Done
+            return true
+        }
+        if ty == "turn.failed" || ty == "error" {
+            let err_raw = json_get_top_str(line, "error")
+            let msg = if byte_len(err_raw) > 0 && byte_at(err_raw, 0) == 123 {
+                json_get_top_str(err_raw, "message")
+            } else {
+                json_get_top_str(line, "message")
+            }
+            let _ = self.push_block(AgentCardBlock {
+                id: 0, call_id: "", kind: CardBlockKind.Error,
+                title: "Error", text: msg, detail: "", status: 3,
+                is_mcp: false, mcp_server: "", file_path: "",
+                added: 0, removed: 0, exit_code: 1, duration_ms: 0,
+            })
+            self.state = AgentRunState.Error
+            return true
+        }
+        if ty == "item.started" || ty == "item.updated" || ty == "item.completed" {
+            let item = json_get_top_str(line, "item")
+            let id = json_get_top_str(item, "id")
+            let itype = json_get_top_str(item, "type")
+            let st_str = json_get_top_str(item, "status")
+            let status: u8 = if byte_len(st_str) > 0 { status_code_from_str(st_str) } else if ty == "item.completed" { 2 } else { 1 }
+            if itype == "agent_message" {
+                let txt = json_get_top_str(item, "text")
+                let ex = self.find_block_by_call_id(id)
+                if ex >= 0 {
+                    let mut b = self.blocks[ex]; b.text = txt; b.status = status; self.blocks[ex] = b
+                } else {
+                    let _ = self.push_block(AgentCardBlock {
+                        id: 0, call_id: id, kind: CardBlockKind.Message,
+                        title: "", text: txt, detail: "", status: status,
+                        is_mcp: false, mcp_server: "", file_path: "",
+                        added: 0, removed: 0, exit_code: 0, duration_ms: 0,
+                    })
+                }
+            } else if itype == "reasoning" {
+                let txt = json_get_top_str(item, "text")
+                let ex = self.find_block_by_call_id(id)
+                if ex >= 0 {
+                    let mut b = self.blocks[ex]; b.text = txt; b.status = status; self.blocks[ex] = b
+                } else {
+                    let _ = self.push_block(AgentCardBlock {
+                        id: 0, call_id: id, kind: CardBlockKind.Thought,
+                        title: "Reasoning", text: txt, detail: "", status: status,
+                        is_mcp: false, mcp_server: "", file_path: "",
+                        added: 0, removed: 0, exit_code: 0, duration_ms: 0,
+                    })
+                }
+            } else if itype == "command_execution" {
+                let cmd = json_get_top_str(item, "command")
+                let out = json_get_top_str(item, "aggregated_output")
+                let ec_s = json_get_top_str(item, "exit_code")
+                let mut ec: i32 = 0
+                if is_all_digits(ec_s) {
+                    let c2 = JsonCursor.new(ec_s)
+                    ec = builtin.truncate[i32](c2.read_i64() catch { 0 })
+                }
+                let ex = self.find_block_by_call_id(id)
+                if ex >= 0 {
+                    let mut b = self.blocks[ex]
+                    b.detail = out; b.exit_code = ec; b.status = status
+                    self.blocks[ex] = b
+                } else {
+                    let _ = self.push_block(AgentCardBlock {
+                        id: 0, call_id: id, kind: CardBlockKind.ToolCall,
+                        title: cmd, text: cmd, detail: out, status: status,
+                        is_mcp: false, mcp_server: "", file_path: "",
+                        added: 0, removed: 0, exit_code: ec, duration_ms: 0,
+                    })
+                }
+                self.state = if status == 3 { AgentRunState.Error } else { AgentRunState.ToolRunning }
+            } else if itype == "mcp_tool_call" {
+                let srv = json_get_top_str(item, "server")
+                let tool = json_get_top_str(item, "tool")
+                let args = json_get_top_str(item, "arguments")
+                let res = json_get_top_str(item, "result")
+                let ex = self.find_block_by_call_id(id)
+                if ex >= 0 {
+                    let mut b = self.blocks[ex]; b.detail = res; b.status = status; self.blocks[ex] = b
+                } else {
+                    let _ = self.push_block(AgentCardBlock {
+                        id: 0, call_id: id, kind: CardBlockKind.ToolCall,
+                        title: srv + "/" + tool, text: args, detail: res, status: status,
+                        is_mcp: true, mcp_server: srv, file_path: "",
+                        added: 0, removed: 0, exit_code: 0, duration_ms: 0,
+                    })
+                }
+                self.state = AgentRunState.ToolRunning
+            } else if itype == "file_change" {
+                let craw = json_get_top_str(item, "changes")
+                let cc = JsonCursor.new(craw)
+                cc.expect_array_start() catch {}
+                while true {
+                    let has = cc.next_array_elem() catch { break }
+                    if !has { break }
+                    let ch = cc.read_raw_value() catch { "" }
+                    let p = json_get_top_str(ch, "path")
+                    if byte_len(p) > 0 { upsert_changed_file(mut self.changed_files, p, 1, 0, 0) }
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    // ---- Claude Code `stream-json` Parser ----
+    fn parse_claude_line(mut self, line: String) -> bool {
+        let ty = json_get_top_str(line, "type")
+        let sid = json_get_top_str(line, "session_id")
+        if byte_len(sid) > 0 { self.session_id = sid }
+
+        if ty == "system" {
+            let m = json_get_top_str(line, "model")
+            if byte_len(m) > 0 { self.model = m }
+            let mcps = json_get_top_str(line, "mcp_servers")
+            if byte_len(mcps) > 0 { parse_mcp_servers_array(mut self, mcps) }
+            self.state = AgentRunState.Thinking
+            return true
+        }
+        if ty == "assistant" || ty == "user" {
+            let msg = json_get_top_str(line, "message")
+            let uraw = json_get_top_str(msg, "usage")
+            if byte_len(uraw) > 0 { parse_usage_obj(mut self, uraw) }
+            let content_raw = json_get_top_str(msg, "content")
+            let cc = JsonCursor.new(content_raw)
+            cc.expect_array_start() catch { return true }
+            while true {
+                let has = cc.next_array_elem() catch { break }
+                if !has { break }
+                let blk_raw = cc.read_raw_value() catch { "" }
+                let bt = json_get_top_str(blk_raw, "type")
+                if bt == "text" {
+                    self.append_or_push_text(CardBlockKind.Message, json_get_top_str(blk_raw, "text"))
+                } else if bt == "thinking" {
+                    self.append_or_push_text(CardBlockKind.Thought, json_get_top_str(blk_raw, "thinking"))
+                    self.state = AgentRunState.Thinking
+                } else if bt == "tool_use" {
+                    let tid = json_get_top_str(blk_raw, "id")
+                    let tname = json_get_top_str(blk_raw, "name")
+                    let tin = json_get_top_str(blk_raw, "input")
+                    let (is_mcp, srv, disp) = split_mcp_tool_name(tname)
+                    let _ = self.push_block(AgentCardBlock {
+                        id: 0, call_id: tid, kind: CardBlockKind.ToolCall,
+                        title: disp, text: tin, detail: "", status: 1,
+                        is_mcp: is_mcp, mcp_server: srv, file_path: "",
+                        added: 0, removed: 0, exit_code: 0, duration_ms: 0,
+                    })
+                    self.state = AgentRunState.ToolRunning
+                } else if bt == "tool_result" {
+                    let tid = json_get_top_str(blk_raw, "tool_use_id")
+                    let out = json_get_top_str(blk_raw, "content")
+                    let is_err = json_get_top_str(blk_raw, "is_error") == "true"
+                    let ex = self.find_block_by_call_id(tid)
+                    if ex >= 0 {
+                        let mut b = self.blocks[ex]
+                        b.detail = out
+                        b.status = if is_err { 3 } else { 2 }
+                        self.blocks[ex] = b
+                    }
+                }
+            }
+            return true
+        }
+        if ty == "stream_event" {
+            let mut ev_raw = json_get_top_str(line, "event")
+            if byte_len(ev_raw) == 0 { ev_raw = json_get_top_str(line, "stream_event") }
+            let d_raw = json_get_top_str(ev_raw, "delta")
+            let dt = json_get_top_str(d_raw, "type")
+            if dt == "text_delta" {
+                self.append_or_push_text(CardBlockKind.Message, json_get_top_str(d_raw, "text"))
+            } else if dt == "thinking_delta" {
+                self.append_or_push_text(CardBlockKind.Thought, json_get_top_str(d_raw, "thinking"))
+                self.state = AgentRunState.Thinking
+            }
+            return true
+        }
+        if ty == "result" {
+            let uraw = json_get_top_str(line, "usage")
+            if byte_len(uraw) > 0 { parse_usage_obj(mut self, uraw) }
+            let mut cost_s = json_get_top_str(line, "total_cost_usd")
+            if byte_len(cost_s) == 0 { cost_s = json_get_top_str(line, "cost_usd") }
+            if byte_len(cost_s) > 0 {
+                let c2 = JsonCursor.new(cost_s)
+                self.total_cost_usd = c2.read_f64() catch { self.total_cost_usd }
+            }
+            let dur_s = json_get_top_str(line, "duration_ms")
+            if is_all_digits(dur_s) {
+                let c2 = JsonCursor.new(dur_s)
+                let dur = c2.read_u64() catch { 0 }
+                let tidx = self.ensure_active_turn()
+                let mut t0 = self.turns[tidx]; t0.duration_ms = dur; self.turns[tidx] = t0
+            }
+            let is_err = json_get_top_str(line, "is_error") == "true"
+            self.state = if is_err { AgentRunState.Error } else { AgentRunState.Done }
+            return true
+        }
+        return false
+    }
+
+    // ---- Gemini CLI `stream-json` Parser ----
+    fn parse_gemini_line(mut self, line: String) -> bool {
+        let ty = json_get_top_str(line, "type")
+        if ty == "init" {
+            let sid = json_get_top_str(line, "session_id")
+            let m = json_get_top_str(line, "model")
+            if byte_len(sid) > 0 { self.session_id = sid }
+            if byte_len(m) > 0 { self.model = m }
+            self.state = AgentRunState.Thinking
+            return true
+        }
+        if ty == "message" {
+            let role = json_get_top_str(line, "role")
+            let content = json_get_top_str(line, "content")
+            if role == "user" {
+                self.start_new_turn(content)
+            } else {
+                self.append_or_push_text(CardBlockKind.Message, content)
+            }
+            return true
+        }
+        if ty == "tool_use" {
+            let mut tname = json_get_top_str(line, "tool_name")
+            if byte_len(tname) == 0 { tname = json_get_top_str(line, "tool") }
+            let mut tid = json_get_top_str(line, "tool_id")
+            if byte_len(tid) == 0 { tid = json_get_top_str(line, "call_id") }
+            let mut params = json_get_top_str(line, "parameters")
+            if byte_len(params) == 0 { params = json_get_top_str(line, "arguments") }
+            let _ = self.push_block(AgentCardBlock {
+                id: 0, call_id: tid, kind: CardBlockKind.ToolCall,
+                title: tname, text: params, detail: "", status: 1,
+                is_mcp: false, mcp_server: "", file_path: "",
+                added: 0, removed: 0, exit_code: 0, duration_ms: 0,
+            })
+            self.state = AgentRunState.ToolRunning
+            return true
+        }
+        if ty == "tool_result" {
+            let mut tid = json_get_top_str(line, "tool_id")
+            if byte_len(tid) == 0 { tid = json_get_top_str(line, "call_id") }
+            let mut out = json_get_top_str(line, "output")
+            if byte_len(out) == 0 { out = json_get_top_str(line, "result") }
+            let status = status_code_from_str(json_get_top_str(line, "status"))
+            let ex = self.find_block_by_call_id(tid)
+            if ex >= 0 {
+                let mut b = self.blocks[ex]; b.detail = out; b.status = status; self.blocks[ex] = b
+            }
+            return true
+        }
+        if ty == "error" {
+            let msg = json_get_top_str(line, "message")
+            let _ = self.push_block(AgentCardBlock {
+                id: 0, call_id: "", kind: CardBlockKind.Error,
+                title: "Error", text: msg, detail: "", status: 3,
+                is_mcp: false, mcp_server: "", file_path: "",
+                added: 0, removed: 0, exit_code: 1, duration_ms: 0,
+            })
+            self.state = AgentRunState.Error
+            return true
+        }
+        if ty == "result" {
+            let stats_raw = json_get_top_str(line, "stats")
+            if byte_len(stats_raw) > 0 { parse_usage_obj(mut self, stats_raw) }
+            let st = json_get_top_str(line, "status")
+            self.state = if st == "error" { AgentRunState.Error } else { AgentRunState.Done }
+            return true
+        }
+        return false
+    }
+
+    pub fn feed_line(mut self, raw_line: String, now_ms: u64) -> bool {
+        let _ = now_ms
+        let line = trim_str(raw_line)
+        if byte_len(line) < 2 || byte_at(line, 0) != 123 { // '{'
+            return false
+        }
+        let det = detect_protocol(line)
+        if det.code() != WireProtocol.Unknown.code() {
+            self.protocol = det
+        }
+        return match self.protocol {
+            .Acp => self.parse_acp_line(line),
+            .CodexJsonl => self.parse_codex_line(line),
+            .ClaudeStreamJson => self.parse_claude_line(line),
+            .GeminiStreamJson => self.parse_gemini_line(line),
+            .Unknown => false,
+        }
+    }
+
+    pub fn feed_bytes(mut self, bytes: String, now_ms: u64) -> bool {
+        let n = byte_len(bytes)
+        if n <= 0 { return false }
+        let mut parsed_any = false
+        let mut cur_buf = Bytes.try_with_capacity(256) catch { return false }
+        let prev_len = byte_len(self.line_buf)
+        let mut pi: i64 = 0
+        while pi < prev_len {
+            cur_buf.push_byte(builtin.truncate[u8](byte_at(self.line_buf, pi))) catch { break }
+            pi = pi + 1
+        }
+        let mut i: i64 = 0
+        while i < n {
+            let b = byte_at(bytes, i)
+            if b == 10 { // '\n'
+                let line = cur_buf.to_str() catch { "" }
+                cur_buf = Bytes.try_with_capacity(256) catch { Bytes.new() }
+                if self.feed_line(line, now_ms) { parsed_any = true }
+            } else if b != 13 {
+                cur_buf.push_byte(builtin.truncate[u8](b)) catch {}
+            }
+            i = i + 1
+        }
+        self.line_buf = cur_buf.to_str() catch { "" }
+        return parsed_any
+    }
+}
+
+// ============================================================================
+// ACP JSON-RPC 2.0 Encoders (via std.json.JsonBuilder)
+// ============================================================================
+
+pub fn encode_acp_initialize(id: i64) -> String {
+    let mut jb = JsonBuilder.new()
+    jb.begin_object()
+    jb.field_str("jsonrpc", "2.0")
+    jb.field_i64("id", id)
+    jb.field_str("method", "initialize")
+    jb.begin_field_object("params")
+    jb.field_i64("protocolVersion", 1)
+    jb.begin_field_object("clientCapabilities")
+    jb.begin_field_object("fs")
+    jb.field_bool("readTextFile", true)
+    jb.field_bool("writeTextFile", true)
+    jb.end_object()
+    jb.field_bool("terminal", true)
+    jb.end_object()
+    jb.begin_field_object("clientInfo")
+    jb.field_str("name", "terminal")
+    jb.field_str("version", "1.0.0")
+    jb.end_object()
+    jb.end_object()
+    jb.end_object()
+    return jb.finish()
+}
+
+pub fn encode_acp_session_new(id: i64, cwd: String) -> String {
+    let mut jb = JsonBuilder.new()
+    jb.begin_object()
+    jb.field_str("jsonrpc", "2.0")
+    jb.field_i64("id", id)
+    jb.field_str("method", "session/new")
+    jb.begin_field_object("params")
+    jb.field_str("cwd", cwd)
+    jb.begin_field_array("mcpServers")
+    jb.end_array()
+    jb.end_object()
+    jb.end_object()
+    return jb.finish()
+}
+
+pub fn encode_acp_session_prompt(id: i64, session_id: String, text: String) -> String {
+    let mut jb = JsonBuilder.new()
+    jb.begin_object()
+    jb.field_str("jsonrpc", "2.0")
+    jb.field_i64("id", id)
+    jb.field_str("method", "session/prompt")
+    jb.begin_field_object("params")
+    jb.field_str("sessionId", session_id)
+    jb.begin_field_array("prompt")
+    jb.begin_object()
+    jb.field_str("type", "text")
+    jb.field_str("text", text)
+    jb.end_object()
+    jb.end_array()
+    jb.end_object()
+    jb.end_object()
+    return jb.finish()
+}
+
+pub fn encode_acp_session_cancel(session_id: String) -> String {
+    let mut jb = JsonBuilder.new()
+    jb.begin_object()
+    jb.field_str("jsonrpc", "2.0")
+    jb.field_str("method", "session/cancel")
+    jb.begin_field_object("params")
+    jb.field_str("sessionId", session_id)
+    jb.end_object()
+    jb.end_object()
+    return jb.finish()
+}
+
+pub fn encode_acp_permission_reply(rpc_id: String, option_id: String, cancelled: bool) -> String {
+    let mut jb = JsonBuilder.new()
+    jb.begin_object()
+    jb.field_str("jsonrpc", "2.0")
+    if is_all_digits(rpc_id) {
+        jb.field_raw("id", rpc_id)
+    } else {
+        jb.field_str("id", rpc_id)
+    }
+    jb.begin_field_object("result")
+    jb.begin_field_object("outcome")
+    if cancelled {
+        jb.field_str("outcome", "cancelled")
+    } else {
+        jb.field_str("outcome", "selected")
+        jb.field_str("optionId", option_id)
+    }
+    jb.end_object()
+    jb.end_object()
+    jb.end_object()
+    return jb.finish()
+}

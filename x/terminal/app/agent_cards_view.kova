@@ -1,0 +1,617 @@
+//! Native Warp-style Structured Agent Cards View (Thinking, Tool/MCP, Diff, Plan, Message, Approval).
+//! Uses flat ViewModel arrays (zero nested Vec-in-Vec structs) for clean Kova 0.5.0 compilation.
+package x.terminal.app.agent_cards_view
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, split_vec, starts_with}
+import x.terminal.app.agent_inspector.{
+    DIFF_ADD, DIFF_DEL, InspectorApprovalVM, InspectorDiffLineVM,
+    STATE_APPROVAL, STATE_DONE, STATE_ERROR, STATE_RUNNING, STATE_THINKING,
+    STEP_STATUS_APPROVAL, STEP_STATUS_DONE, STEP_STATUS_ERROR, STEP_STATUS_RUNNING,
+    clip_text_fit, format_duration_short,
+}
+import x.terminal.surface.command_input_surface.{pal_replay_tape_band_rgba}
+import x.ui.kit.vector_icons.{IconId, paint_icon}
+import x.ui.paint.{Affine2D, Paint, Painter, RRect}
+import x.ui.shadcn.components.{
+    BadgeVariant, ButtonVariant, UiState, bounds, label_width, paint_badge, paint_button,
+    paint_label, paint_separator_h,
+}
+import x.ui.shadcn.theme.{ShadcnTheme, alpha_tint}
+import x.ui.surfaces.types.{SurfaceRect}
+
+pub const CARD_THOUGHT: u8 = 0
+pub const CARD_TOOL_CALL: u8 = 1
+pub const CARD_DIFF: u8 = 2
+pub const CARD_MESSAGE: u8 = 3
+pub const CARD_PLAN: u8 = 4
+pub const CARD_ERROR: u8 = 5
+
+pub struct AgentCardVM {
+    pub id: u32 = 0,
+    pub kind: u8 = CARD_MESSAGE,
+    pub title: String = "",
+    pub body: String = "",
+    pub status: u8 = STEP_STATUS_DONE,
+    pub duration_ms: u64 = 0,
+    pub exit_code: i32 = 0,
+    pub has_exit_code: bool = false,
+    pub is_mcp: bool = false,
+    pub mcp_server: String = "",
+    pub diff_path: String = "",
+    pub added: i32 = 0,
+    pub removed: i32 = 0,
+    pub diff_line_start: i64 = 0,
+    pub diff_line_count: i64 = 0,
+}
+
+pub struct AgentTurnVM {
+    pub user_prompt: String = "",
+    pub stop_reason: String = "",
+    pub duration_ms: u64 = 0,
+    pub card_start: i64 = 0,
+    pub card_count: i64 = 0,
+}
+
+pub struct AgentCardsModel {
+    pub agent_label: String = "",
+    pub model_name: String = "",
+    pub state: u8 = 0,
+    pub turns: Vec[AgentTurnVM],
+    pub cards: Vec[AgentCardVM],
+    pub diff_lines: Vec[InspectorDiffLineVM],
+    pub has_approval: bool = false,
+    pub approval: InspectorApprovalVM,
+}
+
+pub fn empty_cards_model() -> AgentCardsModel {
+    return AgentCardsModel {
+        turns: Vec[AgentTurnVM].new(),
+        cards: Vec[AgentCardVM].new(),
+        diff_lines: Vec[InspectorDiffLineVM].new(),
+        approval: InspectorApprovalVM {},
+    }
+}
+
+pub enum AgentCardHit {
+    None,
+    ToggleThought(u32),
+    ToggleTool(u32),
+    ApproveOnce,
+    AllowSession,
+    Deny,
+    CopyCode(u32),
+}
+
+const HDR_H: f32 = 38.0
+const COL_MAX_W: f32 = 880.0
+const PROMPT_H: f32 = 34.0
+const CARD_HDR_H: f32 = 34.0
+const LINE_H: f32 = 17.5
+const DIFF_LINE_H: f32 = 18.0
+const APPROVAL_H: f32 = 90.0
+const GAP: f32 = 10.0
+
+fn in_rect(r: SurfaceRect, x: f32, y: f32) -> bool {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+fn col_bounds(r: SurfaceRect) -> (f32, f32) {
+    let pad: f32 = 20.0
+    let avail = if r.w > pad * 2.0 { r.w - pad * 2.0 } else { 200.0 }
+    let w = if avail > COL_MAX_W { COL_MAX_W } else { avail }
+    let x = r.x + (r.w - w) * 0.5
+    return (x, w)
+}
+
+fn line_count(text: String) -> i64 {
+    if text == "" { return 0 }
+    let mut count: i64 = 1
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(text, i) == 10 { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+fn has_code_fence(text: String) -> bool {
+    let lines = split_vec(text, "\n")
+    let mut i: i64 = 0
+    while i < lines.len() {
+        if starts_with(lines.index_get(i), "```") { return true }
+        i += 1
+    }
+    return false
+}
+
+fn body_height_for(card: AgentCardVM, expanded: bool) -> f32 {
+    if card.kind == CARD_THOUGHT {
+        if !expanded { return CARD_HDR_H }
+        let lc = line_count(card.body)
+        let vis = if lc > 16 { 16 } else if lc < 1 { 1 } else { lc }
+        return CARD_HDR_H + builtin.lossy_to[f32](vis) * LINE_H + 14.0
+    }
+    if card.kind == CARD_TOOL_CALL {
+        if !expanded { return CARD_HDR_H }
+        let lc = line_count(card.body)
+        let vis = if lc > 18 { 18 } else if lc < 1 { 1 } else { lc }
+        return CARD_HDR_H + builtin.lossy_to[f32](vis) * LINE_H + 14.0
+    }
+    if card.kind == CARD_DIFF {
+        let vis = if card.diff_line_count > 24 { 24 } else { card.diff_line_count }
+        return CARD_HDR_H + builtin.lossy_to[f32](vis) * DIFF_LINE_H + 8.0
+    }
+    if card.kind == CARD_PLAN || card.kind == CARD_ERROR {
+        let lc = line_count(card.body)
+        let vis = if lc > 16 { 16 } else if lc < 1 { 1 } else { lc }
+        return CARD_HDR_H + builtin.lossy_to[f32](vis) * LINE_H + 12.0
+    }
+    // CARD_MESSAGE
+    let lc = line_count(card.body)
+    let vis = if lc > 40 { 40 } else if lc < 1 { 1 } else { lc }
+    let extra: f32 = if has_code_fence(card.body) { 12.0 } else { 0.0 }
+    return builtin.lossy_to[f32](vis) * LINE_H + 24.0 + extra
+}
+
+fn contains_id(list: Vec[u32], id: u32) -> bool {
+    let n = list.len()
+    let mut i: i64 = 0
+    while i < n {
+        if list.index_get(i) == id { return true }
+        i += 1
+    }
+    return false
+}
+
+fn status_dot_color(z: ShadcnTheme, status: u8) -> u32 {
+    if status == STEP_STATUS_RUNNING { return 0x3b82f6ff }
+    if status == STEP_STATUS_DONE { return 0x10b981ff }
+    if status == STEP_STATUS_ERROR { return z.danger }
+    if status == STEP_STATUS_APPROVAL { return 0xf59e0bff }
+    return z.subtle_fg
+}
+
+fn header_state_color(z: ShadcnTheme, state: u8) -> u32 {
+    if state == STATE_RUNNING || state == STATE_THINKING { return 0x3b82f6ff }
+    if state == STATE_APPROVAL { return 0xf59e0bff }
+    if state == STATE_DONE { return 0x10b981ff }
+    if state == STATE_ERROR { return z.danger }
+    return z.subtle_fg
+}
+
+fn approval_btns(bx: f32, by: f32) -> (SurfaceRect, SurfaceRect, SurfaceRect) {
+    return (
+        bounds(bx, by, 106.0, 28.0),
+        bounds(bx + 114.0, by, 118.0, 28.0),
+        bounds(bx + 240.0, by, 76.0, 28.0),
+    )
+}
+
+pub struct AgentCardsView {
+    pub scroll_y: f32 = 0.0,
+    pub expanded_thoughts: Vec[u32],
+    pub expanded_tools: Vec[u32],
+    pub hovered_id: u32 = 0,
+}
+
+impl AgentCardsView {
+    pub fn create() -> AgentCardsView {
+        return AgentCardsView {
+            expanded_thoughts: Vec[u32].new(),
+            expanded_tools: Vec[u32].new(),
+        }
+    }
+
+    pub fn scroll_by(mut self, dy: f32) -> void {
+        let next = self.scroll_y + dy
+        self.scroll_y = if next < 0.0 { 0.0 } else { next }
+    }
+
+    pub fn is_thought_expanded(self, id: u32) -> bool {
+        return contains_id(self.expanded_thoughts, id)
+    }
+
+    pub fn toggle_thought(mut self, id: u32) -> void {
+        let mut i: i64 = 0
+        while i < self.expanded_thoughts.len() {
+            if self.expanded_thoughts.index_get(i) == id {
+                let _ = self.expanded_thoughts.remove(i)
+                return
+            }
+            i += 1
+        }
+        self.expanded_thoughts.push(id)
+    }
+
+    pub fn is_tool_expanded(self, id: u32) -> bool {
+        return contains_id(self.expanded_tools, id)
+    }
+
+    pub fn toggle_tool(mut self, id: u32) -> void {
+        let mut i: i64 = 0
+        while i < self.expanded_tools.len() {
+            if self.expanded_tools.index_get(i) == id {
+                let _ = self.expanded_tools.remove(i)
+                return
+            }
+            i += 1
+        }
+        self.expanded_tools.push(id)
+    }
+
+    pub fn hit_test(self, x: f32, y: f32, rect: SurfaceRect, model: AgentCardsModel) -> AgentCardHit {
+        if !in_rect(rect, x, y) { return AgentCardHit.None }
+        let br = bounds(rect.x, rect.y + HDR_H, rect.w, if rect.h > HDR_H { rect.h - HDR_H } else { 0.0 })
+        if !in_rect(br, x, y) { return AgentCardHit.None }
+        let (cx, cw) = col_bounds(br)
+        let mut cur_y: f32 = br.y + 14.0 - self.scroll_y
+        let tsl = model.turns.as_slice()
+        let csl = model.cards.as_slice()
+
+        let mut ti: i64 = 0
+        while ti < model.turns.len() {
+            let turn = tsl[ti as usize]
+            if turn.user_prompt != "" {
+                cur_y = cur_y + PROMPT_H + GAP
+            }
+            let mut ci: i64 = 0
+            while ci < turn.card_count {
+                let abs_ci = turn.card_start + ci
+                if abs_ci >= 0 && abs_ci < model.cards.len() {
+                    let card = csl[abs_ci as usize]
+                    let exp = if card.kind == CARD_THOUGHT {
+                        self.is_thought_expanded(card.id)
+                    } else if card.kind == CARD_TOOL_CALL {
+                        self.is_tool_expanded(card.id)
+                    } else { true }
+                    let ch = body_height_for(card, exp)
+                    if card.kind == CARD_THOUGHT && in_rect(bounds(cx, cur_y, cw, CARD_HDR_H), x, y) {
+                        return AgentCardHit.ToggleThought(card.id)
+                    }
+                    if card.kind == CARD_TOOL_CALL && in_rect(bounds(cx, cur_y, cw, CARD_HDR_H), x, y) {
+                        return AgentCardHit.ToggleTool(card.id)
+                    }
+                    if card.kind == CARD_MESSAGE && has_code_fence(card.body) {
+                        let copy_r = bounds(cx + cw - 62.0, cur_y + 8.0, 52.0, 22.0)
+                        if in_rect(copy_r, x, y) { return AgentCardHit.CopyCode(card.id) }
+                    }
+                    cur_y = cur_y + ch + GAP
+                }
+                ci += 1
+            }
+            cur_y = cur_y + 8.0
+            ti += 1
+        }
+
+        if model.has_approval {
+            let (b_once, b_sess, b_deny) = approval_btns(cx + 14.0, cur_y + 52.0)
+            if in_rect(b_once, x, y) { return AgentCardHit.ApproveOnce }
+            if in_rect(b_sess, x, y) { return AgentCardHit.AllowSession }
+            if in_rect(b_deny, x, y) { return AgentCardHit.Deny }
+        }
+        return AgentCardHit.None
+    }
+
+    pub fn click(mut self, x: f32, y: f32, rect: SurfaceRect, model: AgentCardsModel) -> AgentCardHit {
+        let hit = self.hit_test(x, y, rect, model)
+        match hit {
+            .ToggleThought(id) => { self.toggle_thought(id) },
+            .ToggleTool(id) => { self.toggle_tool(id) },
+            _ => {},
+        }
+        return hit
+    }
+
+    pub fn paint(
+        self,
+        mut p: Painter,
+        z: ShadcnTheme,
+        rect: SurfaceRect,
+        model: AgentCardsModel,
+        anim_ms: u64,
+        sc: f32,
+    ) -> void {
+        if rect.w <= 8.0 || rect.h <= 20.0 { return }
+        let outer = p.push_clip_rect(rect)
+        p.draw_rect(rect, Paint.fill(z.background))
+
+        // Top strip
+        p.draw_rect(bounds(rect.x, rect.y, rect.w, HDR_H), Paint.fill(z.sidebar))
+        let h_col = header_state_color(z, model.state)
+        let alpha: u8 = if (model.state == STATE_RUNNING || model.state == STATE_THINKING) && (anim_ms % 1000) > 500 {
+            150
+        } else { 255 }
+        p.draw_circle(rect.x + 20.0, rect.y + 19.0, 4.0, Paint.fill(alpha_tint(h_col, alpha)))
+        let lbl = if model.agent_label != "" { model.agent_label } else { "Agent Cards" }
+        paint_label(mut p, rect.x + 32.0, rect.y + 19.0, lbl, z.text_sm, z.foreground, true)
+        if model.model_name != "" {
+            let lx = rect.x + 42.0 + label_width(lbl, z.text_sm, true)
+            let mw = label_width(model.model_name, z.text_xs, true) + 14.0
+            paint_badge(mut p, z, bounds(lx, rect.y + 9.0, mw, 20.0), model.model_name, BadgeVariant.Secondary, false, sc)
+        }
+        let hint = "Structured View"
+        paint_label(mut p, rect.x + rect.w - label_width(hint, z.text_xs, false) - 16.0,
+            rect.y + 19.0, hint, z.text_xs, z.muted_fg, false)
+        paint_separator_h(mut p, z, rect.x, rect.y + HDR_H, rect.w, sc)
+
+        // Scrollable cards stream
+        let br = bounds(rect.x, rect.y + HDR_H, rect.w, if rect.h > HDR_H { rect.h - HDR_H } else { 0.0 })
+        let bclip = p.push_clip_rect(br)
+        let (cx, cw) = col_bounds(br)
+        let mut cur_y: f32 = br.y + 14.0 - self.scroll_y
+        let tsl = model.turns.as_slice()
+        let csl = model.cards.as_slice()
+        let dsl = model.diff_lines.as_slice()
+
+        if model.turns.len() == 0 && !model.has_approval {
+            paint_label(mut p, cx, cur_y + 20.0, "Send a prompt below to start an agent session.",
+                z.text_sm, z.muted_fg, false)
+        }
+
+        let mut ti: i64 = 0
+        while ti < model.turns.len() {
+            let turn = tsl[ti as usize]
+            if turn.user_prompt != "" {
+                if cur_y + PROMPT_H >= br.y && cur_y <= br.y + br.h {
+                    let pr = bounds(cx, cur_y, cw, PROMPT_H)
+                    p.draw_rrect(RRect.uniform(pr, z.radius_lg), Paint.fill(z.muted))
+                    p.draw_rrect(RRect.uniform(pr, z.radius_lg), Paint.stroke_inside(z.border, 1.0))
+                    paint_badge(mut p, z, bounds(pr.x + 8.0, pr.y + 8.0, 42.0, 18.0), "You", BadgeVariant.Secondary, false, sc)
+                    paint_label(mut p, pr.x + 58.0, pr.y + 17.0,
+                        clip_text_fit(turn.user_prompt, pr.w - 72.0, z.text_sm, true),
+                        z.text_sm, z.foreground, true)
+                }
+                cur_y = cur_y + PROMPT_H + GAP
+            }
+
+            let mut ci: i64 = 0
+            while ci < turn.card_count {
+                let abs_ci = turn.card_start + ci
+                if abs_ci >= 0 && abs_ci < model.cards.len() {
+                    let card = csl[abs_ci as usize]
+                    let exp = if card.kind == CARD_THOUGHT {
+                        self.is_thought_expanded(card.id)
+                    } else if card.kind == CARD_TOOL_CALL {
+                        self.is_tool_expanded(card.id)
+                    } else { true }
+                    let ch = body_height_for(card, exp)
+                    if cur_y + ch >= br.y && cur_y <= br.y + br.h {
+                        let cr = bounds(cx, cur_y, cw, ch)
+                        if card.kind == CARD_THOUGHT {
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.fill(z.sidebar))
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.stroke_inside(z.border_subtle, 1.0))
+                            paint_icon(mut p, if exp { IconId.ChevronDown } else { IconId.ChevronRight },
+                                cr.x + 10.0, cr.y + 10.0, 14.0, z.muted_fg, sc)
+                            paint_badge(mut p, z, bounds(cr.x + 28.0, cr.y + 8.0, 62.0, 18.0),
+                                "Thinking", BadgeVariant.Outline, false, sc)
+                            let preview = if card.title != "" { card.title } else { card.body }
+                            paint_label(mut p, cr.x + 98.0, cr.y + 17.0,
+                                clip_text_fit(preview, cr.w - 114.0, z.text_xs, false),
+                                z.text_xs, z.muted_fg, false)
+                            if exp && card.body != "" {
+                                paint_separator_h(mut p, z, cr.x, cr.y + CARD_HDR_H, cr.w, sc)
+                                let lines = split_vec(card.body, "\n")
+                                let mut li: i64 = 0
+                                while li < lines.len() && li < 16 {
+                                    paint_label(mut p, cr.x + 14.0, cr.y + CARD_HDR_H + 14.0 + builtin.lossy_to[f32](li) * LINE_H,
+                                        clip_text_fit(lines.index_get(li), cr.w - 28.0, z.text_xs, false),
+                                        z.text_xs, z.muted_fg, false)
+                                    li += 1
+                                }
+                            }
+                        } else if card.kind == CARD_TOOL_CALL {
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.fill(z.card))
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.stroke_inside(z.border, 1.0))
+                            paint_icon(mut p, if exp { IconId.ChevronDown } else { IconId.ChevronRight },
+                                cr.x + 10.0, cr.y + 10.0, 14.0, z.muted_fg, sc)
+                            p.draw_circle(cr.x + 32.0, cr.y + 17.0, 3.5, Paint.fill(status_dot_color(z, card.status)))
+                            let tag = if card.is_mcp {
+                                if card.mcp_server != "" { "MCP · " + card.mcp_server } else { "MCP" }
+                            } else { "Command" }
+                            let tw = label_width(tag, z.text_xs, true) + 12.0
+                            p.draw_rrect(RRect.uniform(bounds(cr.x + 42.0, cr.y + 8.0, tw, 18.0), 4.0),
+                                Paint.fill(if card.is_mcp { alpha_tint(z.info, 36) } else { z.muted }))
+                            paint_label(mut p, cr.x + 48.0, cr.y + 17.0, tag, z.text_xs,
+                                if card.is_mcp { z.info } else { z.muted_fg }, true)
+
+                            let mut rx = cr.x + cr.w - 10.0
+                            if card.has_exit_code {
+                                let ex = "exit " + fmt_i64(card.exit_code as i64)
+                                let ew = label_width(ex, z.text_xs, true) + 10.0
+                                rx = rx - ew
+                                paint_badge(mut p, z, bounds(rx, cr.y + 8.0, ew, 18.0), ex,
+                                    if card.exit_code == 0 { BadgeVariant.Success } else { BadgeVariant.Destructive }, false, sc)
+                                rx = rx - 8.0
+                            }
+                            if card.duration_ms > 0 {
+                                let dl = format_duration_short(card.duration_ms)
+                                let dw = label_width(dl, z.text_xs, false)
+                                rx = rx - dw
+                                paint_label(mut p, rx, cr.y + 17.0, dl, z.text_xs, z.subtle_fg, false)
+                                rx = rx - 8.0
+                            }
+                            let tx = cr.x + 48.0 + tw
+                            paint_label(mut p, tx, cr.y + 17.0,
+                                clip_text_fit(card.title, if rx > tx + 10.0 { rx - tx } else { 80.0 }, z.text_sm, true),
+                                z.text_sm, z.foreground, true)
+                            if exp && card.body != "" {
+                                paint_separator_h(mut p, z, cr.x, cr.y + CARD_HDR_H, cr.w, sc)
+                                p.draw_rect(bounds(cr.x + 1.0, cr.y + CARD_HDR_H + 1.0, cr.w - 2.0, ch - CARD_HDR_H - 2.0),
+                                    Paint.fill(z.background))
+                                let lines = split_vec(card.body, "\n")
+                                let mut li: i64 = 0
+                                while li < lines.len() && li < 18 {
+                                    paint_label(mut p, cr.x + 14.0, cr.y + CARD_HDR_H + 14.0 + builtin.lossy_to[f32](li) * LINE_H,
+                                        clip_text_fit(lines.index_get(li), cr.w - 28.0, 11.5, false),
+                                        11.5, z.foreground, false)
+                                    li += 1
+                                }
+                            }
+                        } else if card.kind == CARD_DIFF {
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.fill(z.card))
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.stroke_inside(z.border, 1.0))
+                            paint_icon(mut p, IconId.FileCode, cr.x + 10.0, cr.y + 9.0, 16.0, z.muted_fg, sc)
+                            let dpath = if card.diff_path != "" { card.diff_path } else { card.title }
+                            paint_label(mut p, cr.x + 32.0, cr.y + 17.0,
+                                clip_text_fit(dpath, cr.w - 140.0, z.text_sm, true),
+                                z.text_sm, z.foreground, true)
+                            let stat = "+" + fmt_i64(card.added as i64) + " -" + fmt_i64(card.removed as i64)
+                            paint_label(mut p, cr.x + cr.w - label_width(stat, z.text_xs, true) - 12.0,
+                                cr.y + 17.0, stat, z.text_xs, 0x10b981ff, true)
+                            paint_separator_h(mut p, z, cr.x, cr.y + CARD_HDR_H, cr.w, sc)
+                            let mut li: i64 = 0
+                            let mut ly = cr.y + CARD_HDR_H + 4.0
+                            while li < card.diff_line_count && li < 24 {
+                                let abs_li = card.diff_line_start + li
+                                if abs_li >= 0 && abs_li < model.diff_lines.len() {
+                                    let dl = dsl[abs_li as usize]
+                                    let bg: u32 = if dl.kind == DIFF_ADD {
+                                        if z.is_dark { 0x052e16b0 } else { 0xdcfce7ff }
+                                    } else if dl.kind == DIFF_DEL {
+                                        if z.is_dark { 0x450a0ab0 } else { 0xfee2e2ff }
+                                    } else { 0 }
+                                    if bg != 0 { p.draw_rect(bounds(cr.x + 1.0, ly, cr.w - 2.0, DIFF_LINE_H), Paint.fill(bg)) }
+                                    let fg: u32 = if dl.kind == DIFF_ADD {
+                                        if z.is_dark { 0x4ade80ff } else { 0x166534ff }
+                                    } else if dl.kind == DIFF_DEL {
+                                        if z.is_dark { 0xfca5a5ff } else { 0x991b1bff }
+                                    } else { z.muted_fg }
+                                    let pfx = if dl.kind == DIFF_ADD { "+" } else if dl.kind == DIFF_DEL { "-" } else { " " }
+                                    paint_label(mut p, cr.x + 10.0, ly + 9.0,
+                                        if dl.old_ln > 0 { fmt_i64(dl.old_ln as i64) } else { "" }, 10.5, z.subtle_fg, false)
+                                    paint_label(mut p, cr.x + 38.0, ly + 9.0,
+                                        if dl.new_ln > 0 { fmt_i64(dl.new_ln as i64) } else { "" }, 10.5, z.subtle_fg, false)
+                                    paint_label(mut p, cr.x + 68.0, ly + 9.0,
+                                        clip_text_fit(pfx + dl.text, cr.w - 80.0, 11.5, false), 11.5, fg, false)
+                                }
+                                ly = ly + DIFF_LINE_H
+                                li += 1
+                            }
+                        } else if card.kind == CARD_ERROR {
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.fill(if z.is_dark { 0x450a0a66 } else { 0xfee2e2ff }))
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.stroke_inside(z.danger, 1.0))
+                            paint_badge(mut p, z, bounds(cr.x + 10.0, cr.y + 8.0, 52.0, 18.0),
+                                "Error", BadgeVariant.Destructive, true, sc)
+                            paint_label(mut p, cr.x + 70.0, cr.y + 17.0,
+                                clip_text_fit(card.title, cr.w - 84.0, z.text_sm, true), z.text_sm, z.foreground, true)
+                            let lines = split_vec(card.body, "\n")
+                            let mut li: i64 = 0
+                            while li < lines.len() && li < 16 {
+                                paint_label(mut p, cr.x + 12.0, cr.y + CARD_HDR_H + 12.0 + builtin.lossy_to[f32](li) * LINE_H,
+                                    clip_text_fit(lines.index_get(li), cr.w - 24.0, 11.5, false), 11.5, z.foreground, false)
+                                li += 1
+                            }
+                        } else if card.kind == CARD_PLAN {
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.fill(z.card))
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.stroke_inside(z.border, 1.0))
+                            paint_badge(mut p, z, bounds(cr.x + 10.0, cr.y + 8.0, 46.0, 18.0),
+                                "Plan", BadgeVariant.Info, false, sc)
+                            paint_label(mut p, cr.x + 64.0, cr.y + 17.0,
+                                clip_text_fit(card.title, cr.w - 78.0, z.text_sm, true), z.text_sm, z.foreground, true)
+                            let lines = split_vec(card.body, "\n")
+                            let mut li: i64 = 0
+                            while li < lines.len() && li < 16 {
+                                paint_label(mut p, cr.x + 14.0, cr.y + CARD_HDR_H + 12.0 + builtin.lossy_to[f32](li) * LINE_H,
+                                    clip_text_fit(lines.index_get(li), cr.w - 28.0, z.text_xs, false), z.text_xs, z.foreground, false)
+                                li += 1
+                            }
+                        } else {
+                            // CARD_MESSAGE with fenced code block styling
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.fill(z.card))
+                            p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.stroke_inside(z.border_subtle, 1.0))
+                            let fenced = has_code_fence(card.body)
+                            if fenced {
+                                paint_button(mut p, z, bounds(cr.x + cr.w - 62.0, cr.y + 8.0, 52.0, 22.0),
+                                    "Copy", ButtonVariant.Outline, UiState {}, sc)
+                            }
+                            let lines = split_vec(card.body, "\n")
+                            let mut in_code = false
+                            let mut ly = cr.y + 18.0
+                            let mut li: i64 = 0
+                            while li < lines.len() && li < 40 {
+                                let ln = lines.index_get(li)
+                                if starts_with(ln, "```") {
+                                    in_code = !in_code
+                                    ly = ly + LINE_H * 0.65
+                                } else {
+                                    if in_code {
+                                        p.draw_rect(bounds(cr.x + 10.0, ly - 9.0, cr.w - 20.0, LINE_H),
+                                            Paint.fill(z.sidebar))
+                                    }
+                                    let is_hdr = !in_code && starts_with(ln, "#")
+                                    paint_label(mut p, cr.x + (if in_code { 18.0 } else { 14.0 }), ly,
+                                        clip_text_fit(ln, cr.w - (if fenced { 78.0 } else { 28.0 }), if in_code { 11.5 } else { z.text_sm }, is_hdr),
+                                        if in_code { 11.5 } else { z.text_sm },
+                                        if in_code { z.info } else { z.foreground }, is_hdr)
+                                    ly = ly + LINE_H
+                                }
+                                li += 1
+                            }
+                        }
+                    }
+                    cur_y = cur_y + ch + GAP
+                }
+                ci += 1
+            }
+            cur_y = cur_y + 8.0
+            ti += 1
+        }
+
+        // Inline Permission Approval card pinned right after active step
+        if model.has_approval {
+            if cur_y + APPROVAL_H >= br.y && cur_y <= br.y + br.h {
+                let ar = bounds(cx, cur_y, cw, APPROVAL_H)
+                p.draw_rrect(RRect.uniform(ar, z.radius_lg), Paint.fill(if z.is_dark { 0x451a0366 } else { 0xfef3c7ff }))
+                p.draw_rrect(RRect.uniform(ar, z.radius_lg), Paint.stroke_inside(0xf59e0bff, 1.5))
+                paint_badge(mut p, z, bounds(ar.x + 14.0, ar.y + 10.0, 128.0, 18.0),
+                    "PERMISSION REQUIRED", BadgeVariant.Warning, true, sc)
+                paint_label(mut p, ar.x + 14.0, ar.y + 39.0,
+                    clip_text_fit(model.approval.prompt, ar.w - 28.0, z.text_sm, true),
+                    z.text_sm, z.foreground, true)
+                let (b_once, b_sess, b_deny) = approval_btns(ar.x + 14.0, ar.y + 52.0)
+                paint_button(mut p, z, b_once, model.approval.allow_once_label, ButtonVariant.Default, UiState {}, sc)
+                paint_button(mut p, z, b_sess, model.approval.allow_session_label, ButtonVariant.Outline, UiState {}, sc)
+                paint_button(mut p, z, b_deny, model.approval.deny_label, ButtonVariant.Destructive, UiState {}, sc)
+            }
+        }
+
+        p.pop_clip_rect(bclip)
+        p.pop_clip_rect(outer)
+    }
+
+    @io
+    pub fn paint_to_fb(
+        self,
+        is_dark: bool,
+        fb: usize,
+        w: u32,
+        h: u32,
+        log_w: f32,
+        log_h: f32,
+        rect: SurfaceRect,
+        model: AgentCardsModel,
+        anim_ms: u64,
+        sc: f32,
+    ) -> void {
+        if rect.w <= 4.0 || rect.h <= 4.0 { return }
+        let mut p = Painter.create(log_w, log_h) catch { return }
+        p.save_transform(Affine2D.scale(sc, sc))
+        self.paint(mut p, ShadcnTheme.from_dark(is_dark), rect, model, anim_ms, sc)
+        let _ = p.restore_transform() catch { p.destroy(); return }
+        let mut tape = Bytes.with_capacity(16384)
+        match p.finish() {
+            Ok(rec) => {
+                let _ = rec.bake_resolved_tape_into(mut tape, 0.0, 0.0, None)
+                rec.destroy()
+            },
+            Err(_) => { p.destroy(); return },
+        }
+        let y0 = builtin.lossy_to[u32](if rect.y > 0.0 { rect.y * sc } else { 0.0 })
+        let bh = builtin.lossy_to[u32](rect.h * sc + 1.0)
+        let _ = pal_replay_tape_band_rgba(fb, w, h, w * 4, y0, bh, rect.x * sc, rect.w * sc, tape.as_slice())
+    }
+}

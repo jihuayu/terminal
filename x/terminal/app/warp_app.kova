@@ -13,6 +13,21 @@ import x.terminal.app.settings.{Settings, SettingsWatcher, ansi, scheme, config_
 import x.terminal.app.settings_panel.{SettingsPanel, SettingsPanelAction}
 import x.terminal.app.context_menu_view.{ContextMenuView, ContextMenuAction}
 import x.terminal.app.datalens_panel.{DataLensPanel, DataLensAction, panel_rect_inset as datalens_panel_rect_inset}
+import x.terminal.app.file_preview_view.{PREVIEW_DRAWER_WIDTH, FilePreviewView, PreviewAction}
+import x.terminal.app.file_preview_popup.{FilePreviewPopup}
+import x.terminal.core.file_preview.{parse_file_target}
+import x.terminal.app.agent_inspector.{
+    INSPECTOR_WIDTH, AgentInspectorModel, AgentInspectorPanel,
+    InspectorApprovalVM, InspectorDiffFileVM, InspectorDiffLineVM,
+    InspectorFileVM, InspectorHit, InspectorStepVM,
+    STEP_STATUS_APPROVAL, STEP_STATUS_DONE, STEP_STATUS_ERROR, STEP_STATUS_RUNNING,
+    empty_inspector_model,
+}
+import x.terminal.app.agent_cards_view.{
+    AgentCardHit, AgentCardVM, AgentCardsModel, AgentCardsView,
+    AgentTurnVM, CARD_DIFF, CARD_ERROR, CARD_MESSAGE, CARD_PLAN, CARD_THOUGHT, CARD_TOOL_CALL,
+    empty_cards_model,
+}
 import x.terminal.app.motion.{TerminalMotionState, TOAST_INFO, TOAST_SUCCESS, TOAST_WARN, scale_rgba_alpha}
 import x.terminal.app.keymap.{TerminalKeyAction, resolve_platform_shortcut}
 import x.terminal.app.find_bar.{FindBar}
@@ -23,6 +38,8 @@ import x.terminal.app.session_pool.{LiveSession, SessionPool, grid_size}
 import x.terminal.app.sidebar_view.{
     Sidebar, Layout, Hit, ChromeStatus, TabStatus, paint_band, paint_band_with_status, workflow, preset_key, directory_command, TOGGLE, TAB, TAB_CLOSE, SPLIT, DOWN, ADD, PALETTE, THEME, TELEMETRY,
     COLLAPSE, NEW_SESSION, SECTION, SESSION, CLOSE, SHELL, WORKFLOW, WORKSPACE, fit_label,
+    AGENT_LAUNCH, AGENT_APPROVAL_JUMP, AGENT_VIEW_TOGGLE, AGENT_INSPECTOR_TOGGLE,
+    agent_launch_cmd, agent_launch_label,
 }
 import std.bytes.{Bytes}
 import std.fmt.{fmt_i64, fmt_u64}
@@ -46,9 +63,11 @@ import x.ui.window_shell.{
     WIN_VKEY_UP, WinEventC, create, destroy, kova_win_monotonic_ms,
     kova_win_monotonic_ns, poll_dropped_file, poll_event, poll_resize, kova_win_present_subrect_dirty,
     kova_win_set_ime_caret_rect, kova_win_sleep_ms, set_appearance, supported, sync_generic_chrome,
-    system_dark_mode, system_reduced_motion, refresh_rate_hz, wait_events, win_clipboard_copy, win_clipboard_paste,
+    system_dark_mode, system_reduced_motion, refresh_rate_hz, has_events, wait_events, win_clipboard_copy, win_clipboard_paste,
     WIN_EV_NONE, win_save_png,
 }
+import x.terminal.core.agent_observer.{AgentKind, AgentRunState, ApprovalAction}
+import x.terminal.core.agent_protocol.{CardBlockKind, WireProtocol, encode_acp_permission_reply, encode_acp_session_prompt}
 import x.terminal.core.command_editor.{
     EditorFallbackReason, evaluate_editor_gate,
 }
@@ -57,7 +76,7 @@ import x.terminal.core.input_encoder.{
     FINE_MOUSE_ACT_WHEEL_DOWN, FINE_MOUSE_ACT_WHEEL_UP,
     KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_BACKSPACE, KEY_DELETE,
     KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_HOME, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_TAB,
-    encode_desktop_pty_key, encode_fine_mouse_sequence, encode_owner_bracketed_paste,
+    encode_desktop_pty_key, encode_desktop_pty_key_ext, encode_fine_mouse_sequence, encode_owner_bracketed_paste,
     encode_owner_focus_report, escape_dropped_path_for_shell, osc52_base64_decode,
     osc52_base64_encode, sanitize_paste_payload,
 }
@@ -66,8 +85,9 @@ import x.terminal.core.raw_mem.{VtCellC, kova_pty_pal_calloc, kova_pty_pal_free}
 import x.terminal.core.session_v2.{TerminalSessionV2}
 import x.terminal.core.types.{ATTR_WIDE_CONT, SHELL_PHASE_COMMAND_IDLE}
 import x.terminal.surface.command_input_surface.{
-    CommandInputSurface, dark_input_dock_theme, emit_colored_text_to_tape, light_input_dock_theme,
-    pal_replay_tape_band_rgba,
+    CommandInputSurface, DockAgentConfig, DockHitRegions, dark_input_dock_theme,
+    emit_colored_text_to_tape, empty_dock_agent_config, empty_dock_hit_regions,
+    light_input_dock_theme, pal_replay_tape_band_rgba,
 }
 import x.terminal.surface.inline_images.{InlineImages}
 import x.terminal.surface.mono_grid_driver.{
@@ -382,11 +402,24 @@ pub struct WarpDesktopApp {
     pub motion_prev_menu_open: bool = false,
     pub motion_prev_datalens_open: bool = false,
     pub motion_prev_drawer_open: bool = false,
+    pub agent_inspector: AgentInspectorPanel,
+    pub agent_cards: AgentCardsView,
+    pub last_dock_hits: DockHitRegions,
+    pub acp_rpc_seq: i64 = 1,
+    pub last_agent_anim_ms: u64 = 0,
+    pub last_dock_y: f32 = 0.0,
+    pub last_dock_h: f32 = 0.0,
+    pub file_preview: FilePreviewView,
+    pub preview_popup: FilePreviewPopup,
 }
 
 impl Drop for WarpDesktopApp {
     @io
     fn drop(move self) {
+        let mut fp = move self.file_preview
+        fp.release_images()
+        let mut pop = move self.preview_popup
+        pop.destroy()
         if self.fb_ptr != 0 {
             unsafe { kova_pty_pal_free(self.fb_ptr) }
         }
@@ -467,6 +500,11 @@ impl WarpDesktopApp {
             cached_git_cwd: cwd,
             motion: TerminalMotionState.create(init_side, false),
             motion_prev_sidebar_target: init_side,
+            agent_inspector: AgentInspectorPanel.create(),
+            agent_cards: AgentCardsView.create(),
+            last_dock_hits: empty_dock_hit_regions(),
+            file_preview: FilePreviewView.create(),
+            preview_popup: FilePreviewPopup.create(),
         }
         app.sync_osc52_policy_to_sessions()
         return Ok(move app)
@@ -580,6 +618,25 @@ impl WarpDesktopApp {
             self.motion_prev_drawer_open = dr_open
             self.motion.drawer_t.start(if dr_open { 1.0 } else { 0.0 }, rm)
         }
+        let insp_target: f32 = if self.agent_inspector.open { INSPECTOR_WIDTH } else { 0.0 }
+        if insp_target != self.motion.agent_inspector.target {
+            self.motion.agent_inspector.set_target(insp_target, rm)
+        }
+        let prev_target: f32 = if self.file_preview.open && !self.file_preview.popped_out { PREVIEW_DRAWER_WIDTH } else { 0.0 }
+        if prev_target != self.motion.file_preview_drawer.target {
+            self.motion.file_preview_drawer.set_target(prev_target, rm)
+        }
+        let mut any_running_agent = false
+        let items_sl = self.pool.items.as_slice()
+        let mut ai: usize = 0
+        while ai < (items_sl.len() as usize) {
+            if items_sl[ai].has_agent_activity() {
+                any_running_agent = true
+                break
+            }
+            ai += 1
+        }
+        self.motion.has_running_agent = any_running_agent
         let active_ps = self.pool.visible()[0].progress_state
         let active_pct: f32 = builtin.lossy_to[f32](self.pool.visible()[0].progress_pct)
         self.motion.indeterminate_progress = active_ps == 3
@@ -597,21 +654,478 @@ impl WarpDesktopApp {
     pub fn advance_motion(mut self, dt_ms: f32) -> bool {
         self.sync_motion_targets()
         let prev_side = self.visual_sidebar_width()
+        let prev_insp = self.motion.agent_inspector.value
+        let prev_fp = self.motion.file_preview_drawer.value
         let prev_drawer = self.motion.drawer_t.value
         let changed = self.motion.advance(dt_ms)
         if changed {
-            if self.visual_sidebar_width() != prev_side || self.motion.sidebar.active {
+            if self.visual_sidebar_width() != prev_side || self.motion.sidebar.active ||
+               self.motion.agent_inspector.value != prev_insp || self.motion.agent_inspector.active ||
+               self.motion.file_preview_drawer.value != prev_fp || self.motion.file_preview_drawer.active {
                 self.mark_all_dirty()
                 self.mono_driver.invalidate_live_cache()
             } else if self.motion.drawer_t.value != prev_drawer || self.motion.drawer_t.active {
                 self.mark_all_dirty()
             } else if self.motion.progress_lerp.active || self.motion.indeterminate_progress {
                 self.dirty_titlebar = true
+            } else if self.motion.has_running_agent {
+                self.dirty_titlebar = true
+                self.dirty_sidebar = true
+                self.dirty_timeline = true
             } else {
                 self.dirty_timeline = true
             }
         }
         return changed
+    }
+
+    pub fn visual_inspector_width(self) -> f32 {
+        let v = self.motion.agent_inspector.value
+        if v <= 0.5 { return 0.0 }
+        if v >= INSPECTOR_WIDTH - 0.5 { return INSPECTOR_WIDTH }
+        return v
+    }
+
+    pub fn visual_preview_width(self) -> f32 {
+        let v = self.motion.file_preview_drawer.value
+        if v <= 0.5 { return 0.0 }
+        if v >= PREVIEW_DRAWER_WIDTH - 0.5 { return PREVIEW_DRAWER_WIDTH }
+        return v
+    }
+
+    @io
+    pub fn open_file_preview(mut self, raw_target: String, pop_out: bool) -> bool {
+        let cwd = self.effective_cwd()
+        let (path, line, _) = parse_file_target(raw_target, cwd)
+        if byte_len(path) == 0 { return false }
+        self.file_preview.load_file(path, line)
+        if pop_out || self.file_preview.popped_out {
+            return self.pop_out_file_preview()
+        }
+        self.file_preview.open = true
+        self.file_preview.popped_out = false
+        self.agent_inspector.open = false
+        self.motion.agent_inspector.set_target(0.0, self.motion.reduce_motion)
+        self.chrome.view.drawer_open = false
+        self.settings_panel.close()
+        self.motion.file_preview_drawer.set_target(PREVIEW_DRAWER_WIDTH, self.motion.reduce_motion)
+        self.resize_sessions()
+        self.mono_driver.invalidate_live_cache()
+        self.mark_all_dirty()
+        return true
+    }
+
+    @io
+    pub fn pop_out_file_preview(mut self) -> bool {
+        self.file_preview.open = false
+        self.file_preview.popped_out = true
+        self.motion.file_preview_drawer.set_target(0.0, self.motion.reduce_motion)
+        let title = if byte_len(self.file_preview.doc.filename) > 0 {
+            self.file_preview.doc.filename + " — Preview"
+        } else {
+            "File Preview"
+        }
+        if self.win_handle != 0 {
+            let _ = self.preview_popup.open_or_focus(
+                self.win_handle, title, self.chrome.view.is_dark,
+                backdrop_code(self.settings.backdrop), self.file_preview.pinned_topmost,
+            )
+        }
+        self.resize_sessions()
+        self.mono_driver.invalidate_live_cache()
+        self.mark_all_dirty()
+        return true
+    }
+
+    @io
+    pub fn dock_back_file_preview(mut self) -> bool {
+        self.preview_popup.destroy()
+        self.file_preview.popped_out = false
+        self.file_preview.open = true
+        self.agent_inspector.open = false
+        self.motion.agent_inspector.set_target(0.0, self.motion.reduce_motion)
+        self.chrome.view.drawer_open = false
+        self.settings_panel.close()
+        self.motion.file_preview_drawer.set_target(PREVIEW_DRAWER_WIDTH, self.motion.reduce_motion)
+        self.resize_sessions()
+        self.mono_driver.invalidate_live_cache()
+        self.mark_all_dirty()
+        return true
+    }
+
+    @io
+    pub fn close_file_preview(mut self) -> bool {
+        self.preview_popup.destroy()
+        self.file_preview.release_images()
+        self.file_preview.open = false
+        self.file_preview.popped_out = false
+        self.motion.file_preview_drawer.set_target(0.0, self.motion.reduce_motion)
+        self.resize_sessions()
+        self.mono_driver.invalidate_live_cache()
+        self.mark_all_dirty()
+        return true
+    }
+
+    @io
+    pub fn handle_preview_action(mut self, act: PreviewAction) -> bool {
+        return match act {
+            .None => false,
+            .Dirty => { self.dirty_timeline = true; self.preview_popup.dirty = true; true },
+            .Close => self.close_file_preview(),
+            .PopOut => self.pop_out_file_preview(),
+            .DockBack => self.dock_back_file_preview(),
+            .TogglePin => {
+                self.preview_popup.set_pinned(self.file_preview.pinned_topmost)
+                self.dirty_timeline = true
+                self.preview_popup.dirty = true
+                true
+            },
+            .CopyAll => {
+                let txt = self.file_preview.document_text_all()
+                if byte_len(txt) > 0 {
+                    win_clipboard_copy(txt)
+                    self.show_toast("Copied to clipboard", TOAST_SUCCESS)
+                }
+                true
+            },
+            .CopyPath => {
+                if byte_len(self.file_preview.doc.path) > 0 {
+                    win_clipboard_copy(self.file_preview.doc.path)
+                    self.show_toast("Copied path", TOAST_SUCCESS)
+                }
+                true
+            },
+        }
+    }
+
+    fn provider_label_for(code: u8) -> String {
+        if code == 1 { return "Claude" }
+        if code == 2 { return "Gemini" }
+        if code == 3 { return "ACP" }
+        return "Codex"
+    }
+
+    @io
+    pub fn toggle_agent_inspector(mut self) -> bool {
+        self.agent_inspector.toggle()
+        if self.agent_inspector.open {
+            self.chrome.view.drawer_open = false
+            self.settings_panel.close()
+            if self.file_preview.open && !self.file_preview.popped_out {
+                self.file_preview.open = false
+                self.motion.file_preview_drawer.set_target(0.0, self.motion.reduce_motion)
+            }
+        }
+        self.motion.agent_inspector.set_target(if self.agent_inspector.open { INSPECTOR_WIDTH } else { 0.0 }, self.motion.reduce_motion)
+        self.resize_sessions()
+        self.mono_driver.invalidate_live_cache()
+        self.mark_all_dirty()
+        return true
+    }
+
+    @io
+    pub fn jump_to_next_approval(mut self) -> bool {
+        let tn = self.pool.panes.tabs.len()
+        if tn == 0 { return false }
+        let start = self.pool.panes.active
+        let mut step: i64 = 1
+        while step <= tn {
+            let ti = (start + step) % tn
+            let slot_idx = self.pool.tab_slot(ti)
+            let slot = self.pool.at(slot_idx)
+            if slot[0].effective_agent_state() == AgentRunState.NeedsApproval {
+                let target_id = slot[0].id
+                let _ = self.switch_session(target_id)
+                if !self.agent_inspector.open {
+                    let _ = self.toggle_agent_inspector()
+                }
+                self.show_toast("Agent needs approval", TOAST_WARN)
+                return true
+            }
+            step += 1
+        }
+        // Fallback: jump to any tab with bell_unread
+        step = 1
+        while step <= tn {
+            let ti = (start + step) % tn
+            let slot_idx = self.pool.tab_slot(ti)
+            let slot = self.pool.at(slot_idx)
+            if slot[0].bell_unread {
+                let _ = self.switch_session(slot[0].id)
+                return true
+            }
+            step += 1
+        }
+        return false
+    }
+
+    @io
+    pub fn dispatch_agent_approval(mut self, action: ApprovalAction, now_ms: u64) -> bool {
+        let mut has_acp = false
+        let mut rpc_id = ""
+        let mut opt_id = ""
+        let pref = match action {
+            .ApproveOnce => "allow_once",
+            .AllowSession => "allow_always",
+            .Deny => "reject_once",
+        }
+        {
+            let slots = self.pool.items.as_slice()
+            let cur = &slots[self.pool.active]
+            let (p_ok, p_rpc, _, _) = cur.transcript.pending_permission_summary()
+            has_acp = p_ok
+            if has_acp {
+                opt_id = cur.transcript.resolve_permission_option(pref)
+                rpc_id = p_rpc
+            }
+        }
+        if has_acp {
+            let cancelled = action == ApprovalAction.Deny
+            let msg = encode_acp_permission_reply(rpc_id, opt_id, cancelled) + "\n"
+            self.pool.current()[0].transcript.clear_permission()
+            let _ = self.write_pty_string(msg)
+        } else {
+            let reply = self.pool.items.as_slice()[self.pool.active].observer.suggested_approval_reply(action)
+            self.pool.current()[0].observer.clear_approval(now_ms)
+            if byte_len(reply) > 0 {
+                let _ = self.write_pty_string(reply)
+            }
+        }
+        let toast_msg = match action {
+            .ApproveOnce => "Approved once",
+            .AllowSession => "Allowed for session",
+            .Deny => "Denied",
+        }
+        self.show_toast(toast_msg, if action == ApprovalAction.Deny { TOAST_WARN } else { TOAST_SUCCESS })
+        self.dirty_titlebar = true
+        self.dirty_sidebar = true
+        self.dirty_timeline = true
+        return true
+    }
+
+    pub fn build_inspector_model(self, now_ms: u64) -> AgentInspectorModel {
+        let slots = self.pool.items.as_slice()
+        let slot = &slots[self.pool.active]
+        let mut m = empty_inspector_model()
+        let kind = slot.effective_agent_kind()
+        let state = slot.effective_agent_state()
+        m.agent_label = if kind != AgentKind.None { kind.label() } else { "Agent" }
+        m.model_name = slot.transcript.model
+        m.state = state.code()
+        m.elapsed_ms = slot.observer.elapsed_ms(now_ms)
+        m.context_pct = slot.observer.context_pct
+        let total_tok = slot.transcript.total_input_tokens + slot.transcript.total_output_tokens
+        if total_tok > 0 {
+            m.tokens_label = fmt_u64(total_tok) + " tok"
+        } else if slot.observer.tokens_used > 0 {
+            if slot.observer.tokens_limit > 0 {
+                m.tokens_label = fmt_u64(slot.observer.tokens_used) + "/" + fmt_u64(slot.observer.tokens_limit)
+            } else {
+                m.tokens_label = fmt_u64(slot.observer.tokens_used) + " tok"
+            }
+        }
+        if slot.transcript.total_cost_usd > 0.0001 {
+            let cents = builtin.lossy_to[i64](slot.transcript.total_cost_usd * 100.0 + 0.5)
+            let dollars = cents / 100
+            let rem = cents % 100
+            let rem_s = if rem < 10 { "0" + fmt_i64(rem) } else { fmt_i64(rem) }
+            m.cost_label = "$" + fmt_i64(dollars) + "." + rem_s
+        }
+        for i in 0..slot.transcript.mcp_servers.len() {
+            m.mcp_servers.push(slot.transcript.mcp_servers.index_get(i))
+        }
+        let (has_perm_x, _, perm_title_x, perm_cid_x) = slot.transcript.pending_permission_summary()
+        if has_perm_x {
+            m.has_approval = true
+            m.approval = InspectorApprovalVM {
+                prompt: if perm_title_x != "" { perm_title_x } else { "Permission requested" },
+                detail: perm_cid_x,
+                is_acp: true,
+                allow_once_label: "Allow Once",
+                allow_session_label: "Allow Session",
+                deny_label: "Deny",
+            }
+        } else if slot.observer.state == AgentRunState.NeedsApproval {
+            m.has_approval = true
+            m.approval = InspectorApprovalVM {
+                prompt: if slot.observer.active_tool_label != "" { slot.observer.active_tool_label } else { "Approval required" },
+                detail: slot.observer.approval_prompt,
+                is_acp: false,
+                allow_once_label: "Allow Once",
+                allow_session_label: "Allow Session",
+                deny_label: "Deny",
+            }
+        }
+        let use_tx = slot.transcript.protocol != WireProtocol.Unknown
+        if use_tx && slot.transcript.blocks.len() > 0 {
+            let blks = slot.transcript.blocks.as_slice()
+            for i in 0..blks.len() {
+                let b = &blks[i]
+                let st_code: u8 = if b.status == 1 {
+                    STEP_STATUS_RUNNING
+                } else if b.status == 3 {
+                    STEP_STATUS_ERROR
+                } else {
+                    STEP_STATUS_DONE
+                }
+                m.steps.push(InspectorStepVM {
+                    id: b.id,
+                    title: b.title,
+                    detail: if byte_len(b.detail) > 0 { b.detail } else { b.text },
+                    status: st_code,
+                    duration_ms: b.duration_ms,
+                    exit_code: b.exit_code,
+                    has_exit_code: b.exit_code != 0 || b.status == 2,
+                    is_mcp: b.is_mcp,
+                    mcp_server: b.mcp_server,
+                })
+            }
+        } else {
+            let sts = slot.observer.steps.as_slice()
+            for i in 0..sts.len() {
+                let st = &sts[i]
+                let st_code: u8 = if st.status == 1 {
+                    STEP_STATUS_RUNNING
+                } else if st.status == 3 {
+                    STEP_STATUS_ERROR
+                } else {
+                    STEP_STATUS_DONE
+                }
+                m.steps.push(InspectorStepVM {
+                    id: st.id,
+                    title: st.title,
+                    detail: st.detail,
+                    status: st_code,
+                    duration_ms: st.duration_ms,
+                    exit_code: st.exit_code,
+                    has_exit_code: st.exit_code != 0 || st.status == 2,
+                    is_mcp: st.is_mcp,
+                    mcp_server: st.mcp_server,
+                })
+            }
+        }
+        let df_src = if use_tx && slot.transcript.diff_files.len() > 0 {
+            slot.transcript.diff_files.as_slice()
+        } else {
+            slot.observer.diff_files.as_slice()
+        }
+        let dl_src = if use_tx && slot.transcript.diff_files.len() > 0 {
+            slot.transcript.diff_lines.as_slice()
+        } else {
+            slot.observer.diff_lines.as_slice()
+        }
+        for i in 0..df_src.len() {
+            let f = &df_src[i]
+            m.diff_files.push(InspectorDiffFileVM {
+                path: f.path,
+                added: f.added,
+                removed: f.removed,
+                line_start: f.line_start,
+                line_count: f.line_count,
+            })
+        }
+        for i in 0..dl_src.len() {
+            let l = &dl_src[i]
+            m.diff_lines.push(InspectorDiffLineVM {
+                kind: l.kind,
+                old_ln: l.old_ln,
+                new_ln: l.new_ln,
+                text: l.text,
+            })
+        }
+        let cf_src = if use_tx && slot.transcript.changed_files.len() > 0 {
+            slot.transcript.changed_files.as_slice()
+        } else {
+            slot.observer.changed_files.as_slice()
+        }
+        for i in 0..cf_src.len() {
+            let c = &cf_src[i]
+            m.files.push(InspectorFileVM {
+                path: c.path,
+                line: c.line,
+                added: c.added,
+                removed: c.removed,
+            })
+        }
+        return move m
+    }
+
+    pub fn build_cards_model(self) -> AgentCardsModel {
+        let slots = self.pool.items.as_slice()
+        let slot = &slots[self.pool.active]
+        let mut m = empty_cards_model()
+        let kind = slot.effective_agent_kind()
+        m.agent_label = if kind != AgentKind.None { kind.label() } else { "Agent" }
+        m.model_name = slot.transcript.model
+        m.state = slot.effective_agent_state().code()
+        let trs = slot.transcript.turns.as_slice()
+        for i in 0..trs.len() {
+            let tr = &trs[i]
+            m.turns.push(AgentTurnVM {
+                user_prompt: tr.user_prompt,
+                stop_reason: tr.stop_reason,
+                duration_ms: tr.duration_ms,
+                card_start: tr.block_start,
+                card_count: tr.block_count,
+            })
+        }
+        let df_sl = slot.transcript.diff_files.as_slice()
+        let blks = slot.transcript.blocks.as_slice()
+        for i in 0..blks.len() {
+            let b = &blks[i]
+            let mut ls: i64 = 0
+            let mut lc: i64 = 0
+            if byte_len(b.file_path) > 0 {
+                for di in 0..df_sl.len() {
+                    if df_sl[di].path == b.file_path {
+                        ls = df_sl[di].line_start
+                        lc = df_sl[di].line_count
+                        break
+                    }
+                }
+            }
+            let body_txt = if byte_len(b.text) > 0 { b.text } else { b.detail }
+            m.cards.push(AgentCardVM {
+                id: b.id,
+                kind: b.kind.code(),
+                title: b.title,
+                body: body_txt,
+                status: b.status,
+                duration_ms: b.duration_ms,
+                exit_code: b.exit_code,
+                has_exit_code: b.exit_code != 0 || b.status == 2,
+                is_mcp: b.is_mcp,
+                mcp_server: b.mcp_server,
+                diff_path: b.file_path,
+                added: b.added,
+                removed: b.removed,
+                diff_line_start: ls,
+                diff_line_count: lc,
+            })
+        }
+        let dl_sl = slot.transcript.diff_lines.as_slice()
+        for i in 0..dl_sl.len() {
+            let l = &dl_sl[i]
+            m.diff_lines.push(InspectorDiffLineVM {
+                kind: l.kind,
+                old_ln: l.old_ln,
+                new_ln: l.new_ln,
+                text: l.text,
+            })
+        }
+        let (has_perm_x, _, perm_title_x, perm_cid_x) = slot.transcript.pending_permission_summary()
+        if has_perm_x {
+            m.has_approval = true
+            m.approval = InspectorApprovalVM {
+                prompt: if perm_title_x != "" { perm_title_x } else { "Permission requested" },
+                detail: perm_cid_x,
+                is_acp: true,
+                allow_once_label: "Allow Once",
+                allow_session_label: "Allow Session",
+                deny_label: "Deny",
+            }
+        }
+        return move m
     }
 
     @io
@@ -645,6 +1159,7 @@ impl WarpDesktopApp {
 
     pub fn build_chrome_status(self, now_ms: u64) -> ChromeStatus {
         let mut tabs = Vec[TabStatus].new()
+        let mut pending: i32 = 0
         let tn = self.pool.panes.tabs.len()
         let mut i: i64 = 0
         while i < tn {
@@ -660,21 +1175,35 @@ impl WarpDesktopApp {
             } else {
                 -1.0
             }
+            let ag_kind = slot[0].effective_agent_kind()
+            let ag_state = slot[0].effective_agent_state()
+            if ag_state == AgentRunState.NeedsApproval { pending += 1 }
             tabs.push(TabStatus {
                 progress_state: slot[0].progress_state,
                 progress_pct: slot[0].progress_pct,
                 progress_pct_f: pct_f,
                 bell_unread: slot[0].bell_unread,
                 custom_title: slot[0].custom_title,
+                agent_kind: ag_kind.code(),
+                agent_state: ag_state.code(),
+                agent_elapsed_ms: slot[0].observer.elapsed_ms(now_ms),
+                agent_changed_files: slot[0].effective_agent_changed_files(),
+                agent_label: if ag_kind != AgentKind.None { ag_kind.label() } else { "" },
             })
             i += 1
         }
+        let vis_sl = self.pool.visible()
+        let vis_has_agent = vis_sl[0].effective_agent_kind() != AgentKind.None || vis_sl[0].transcript.protocol != WireProtocol.Unknown
         return ChromeStatus {
             tabs: move tabs,
             editing_tab_index: self.editing_tab_index,
             editing_tab_text: self.editing_tab_text,
             is_zoomed: self.pool.panes.is_zoomed(),
             anim_phase_ms: now_ms,
+            pending_approvals: pending,
+            agent_cards_mode: vis_sl[0].agent_cards_mode,
+            inspector_open: self.agent_inspector.open,
+            agent_active: vis_has_agent,
         }
     }
 
@@ -837,6 +1366,8 @@ impl WarpDesktopApp {
                 let _ = open_target(target, cwd, if starts_with(target, "http") { 1 } else { 0 })
                 true
             },
+            .PreviewFile(target) => self.open_file_preview(target, false),
+            .PreviewInWindow(target) => self.open_file_preview(target, true),
             .Find => self.search_action(5),
             .ClearScreen => {
                 self.reset_raw_view_on_input()
@@ -1039,7 +1570,10 @@ impl WarpDesktopApp {
 
     fn drawer_width(self) -> f32 {
         let l = self.layout()
-        return if self.chrome.view.drawer_open && l.width - l.side > 640.0 { 268.0 } else { 0.0 }
+        let avail = l.width - l.side
+        if self.file_preview.open && !self.file_preview.popped_out && avail > 640.0 { return PREVIEW_DRAWER_WIDTH }
+        if self.agent_inspector.open && avail > 640.0 { return INSPECTOR_WIDTH }
+        return if self.chrome.view.drawer_open && avail > 640.0 { 268.0 } else { 0.0 }
     }
 
     @io
@@ -1155,6 +1689,37 @@ impl WarpDesktopApp {
         if changed {
             self.chrome.view.list_revision += 1
             self.dirty_titlebar = true
+            self.dirty_sidebar = true
+        }
+        // Drain OSC 9 / 99 / 777 notifications into unified toast banner
+        let mut toast_msg = ""
+        let mut toast_kind: u8 = TOAST_INFO
+        {
+            let mut slots = self.pool.items.as_mut_slice()
+            let mut ni: usize = 0
+            while ni < (slots.len() as usize) {
+                if slots[ni].pending_notif_ready {
+                    let nt = slots[ni].pending_notif_title
+                    let nb = slots[ni].pending_notif_body
+                    let nu = slots[ni].pending_notif_urgency
+                    slots[ni].pending_notif_ready = false
+                    slots[ni].pending_notif_title = ""
+                    slots[ni].pending_notif_body = ""
+                    slots[ni].pending_notif_urgency = 0
+                    toast_msg = if nt != "" && nb != "" {
+                        nt + ": " + nb
+                    } else if nt != "" {
+                        nt
+                    } else {
+                        nb
+                    }
+                    toast_kind = if nu >= 2 { TOAST_WARN } else { TOAST_INFO }
+                }
+                ni += 1
+            }
+        }
+        if byte_len(toast_msg) > 0 {
+            self.show_toast(toast_msg, toast_kind)
         }
         let _ = self.poll_osc52_requests()
         if total > 0 && self.link.target != "" {
@@ -1235,6 +1800,31 @@ impl WarpDesktopApp {
             if id != 0 {
                 let _ = self.chrome.presets.select(self.chrome.write, Some(preset_key(SHELL, i)))
             }
+        } else if hit.kind == AGENT_LAUNCH {
+            let lbl = agent_launch_label(i)
+            let cmd = agent_launch_cmd(i)
+            let id = self.new_session("", self.effective_cwd(), lbl)
+            if id != 0 {
+                self.pool.current()[0].dock_agent_mode = true
+                self.pool.current()[0].agent_provider = builtin.truncate[u8](if i >= 0 && i <= 3 { i } else { 0 })
+                self.pool.current()[0].observer.observe_process_and_title(cmd, lbl, cmd, 0)
+                if byte_len(cmd) > 0 && self.pool.visible()[0].running {
+                    let _ = self.write_pty_string(cmd + "\r")
+                }
+                if !self.agent_inspector.open {
+                    let _ = self.toggle_agent_inspector()
+                }
+                self.mark_all_dirty()
+            }
+        } else if hit.kind == AGENT_APPROVAL_JUMP {
+            return self.jump_to_next_approval()
+        } else if hit.kind == AGENT_VIEW_TOGGLE {
+            self.pool.current()[0].agent_cards_mode = !self.pool.current()[0].agent_cards_mode
+            self.mono_driver.invalidate_live_cache()
+            self.mark_all_dirty()
+            return true
+        } else if hit.kind == AGENT_INSPECTOR_TOGGLE {
+            return self.toggle_agent_inspector()
         } else if hit.kind == WORKSPACE && separate {
             let _ = self.new_session("", self.sidebar.spaces.index_get(i), "")
         } else if hit.kind == WORKFLOW || hit.kind == WORKSPACE {
@@ -1319,7 +1909,12 @@ impl WarpDesktopApp {
             return if self.palette_row(x, y) >= 0 { WIN_CURSOR_POINTER } else { WIN_CURSOR_DEFAULT }
         }
         if y < TITLEBAR_H || x < l.side {
-            return if l.hit(x, y).kind != 0 { WIN_CURSOR_POINTER } else { WIN_CURSOR_DEFAULT }
+            let st = self.build_chrome_status(0)
+            let badge = gate_badge_label(self.last_gate, self.raw_vt_forced)
+            return if l.hit_with_status(x, y, st, badge).kind != 0 { WIN_CURSOR_POINTER } else { WIN_CURSOR_DEFAULT }
+        }
+        if self.agent_inspector.open && x >= l.width - INSPECTOR_WIDTH {
+            return WIN_CURSOR_POINTER
         }
         if self.drawer_action(x, y) >= 0 { return WIN_CURSOR_POINTER }
         if self.find.opened && y >= 50.0 && y < 96.0 && x >= l.width - 164.0 { return WIN_CURSOR_POINTER }
@@ -1667,8 +2262,12 @@ impl WarpDesktopApp {
             let ctrl = (ev.mods & (WIN_MOD_CTRL | WIN_MOD_SUPER)) != 0
             let link = if ctrl && ev.kind != WIN_EV_MOUSE_LEAVE { self.target_at(ev.mouse_x, ev.mouse_y) } else { Link {} }
             if ev.kind == WIN_EV_MOUSE_DOWN && link.target != "" {
+                if !link.web {
+                    let alt_down = (ev.mods & WIN_MOD_ALT) != 0
+                    return self.open_file_preview(link.target, alt_down)
+                }
                 let cwd = self.pool.at(self.pool.index_of(link.pane) as usize)[0].cwd
-                return open_target(link.target, cwd, if link.web { 1 } else { 0 })
+                return open_target(link.target, cwd, 1)
             }
             if self.link.target != link.target || (link.target != "" && (self.link.timeline_y != link.timeline_y || self.link.row != link.row || self.link.start != link.start || self.link.pane != link.pane)) {
                 self.dirty_dock = true
@@ -1689,6 +2288,16 @@ impl WarpDesktopApp {
         }
         if ev.kind == WIN_EV_MOUSE_MOVE {
             if self.chrome.view.palette_open { return self.chrome.hover(0, -1) }
+            if self.file_preview.open && !self.file_preview.popped_out && ev.mouse_y >= TITLEBAR_H && ev.mouse_x >= self.logical_width() - PREVIEW_DRAWER_WIDTH {
+                let lw = self.logical_width()
+                let lh = self.logical_height()
+                let pr = bounds(lw - PREVIEW_DRAWER_WIDTH, TITLEBAR_H, PREVIEW_DRAWER_WIDTH, lh - TITLEBAR_H)
+                if self.file_preview.mouse_move(ev.mouse_x, ev.mouse_y, pr, false) {
+                    self.dirty_timeline = true
+                    return true
+                }
+                return false
+            }
             let mut hover_dirty = false
             if self.divided() {
                 let mut next_div: i64 = -1
@@ -1719,7 +2328,20 @@ impl WarpDesktopApp {
             }
             let action = self.drawer_action(ev.mouse_x, ev.mouse_y)
             if action >= 0 { return self.chrome.hover(DRAWER_ACTION, action) || hover_dirty }
-            let hit = self.layout().hit(ev.mouse_x, ev.mouse_y)
+            if self.agent_inspector.open && ev.mouse_y >= TITLEBAR_H && ev.mouse_x >= self.logical_width() - INSPECTOR_WIDTH {
+                let lw = self.logical_width()
+                let lh = self.logical_height()
+                let ir = bounds(lw - INSPECTOR_WIDTH, TITLEBAR_H, INSPECTOR_WIDTH, lh - TITLEBAR_H)
+                let model = self.build_inspector_model(now_ms)
+                if self.agent_inspector.mouse_move(ev.mouse_x, ev.mouse_y, ir, model) {
+                    self.dirty_timeline = true
+                    hover_dirty = true
+                }
+                return hover_dirty
+            }
+            let st = self.build_chrome_status(now_ms)
+            let badge = gate_badge_label(self.last_gate, self.raw_vt_forced)
+            let hit = self.layout().hit_with_status(ev.mouse_x, ev.mouse_y, st, badge)
             return self.chrome.hover(hit.kind, hit.index) || hover_dirty
         }
         if ev.kind == WIN_EV_MOUSE_MOVE && !self.pool.current()[0].sel_dragging && ev.mouse_y >= TITLEBAR_H && ev.mouse_x >= self.layout().side {
@@ -1760,8 +2382,28 @@ impl WarpDesktopApp {
                 let n = l.scroll + (if ev.delta_y > 0 { -2 } else { 2 })
                 self.sidebar.scroll = if n < 0 { 0 } else if n > l.max_scroll() { l.max_scroll() } else { n }
                 self.chrome.view.sidebar_revision += 1
-                let hit = self.layout().hit(ev.mouse_x, ev.mouse_y)
+                let st = self.build_chrome_status(now_ms)
+                let badge = gate_badge_label(self.last_gate, self.raw_vt_forced)
+                let hit = self.layout().hit_with_status(ev.mouse_x, ev.mouse_y, st, badge)
                 let _ = self.chrome.hover(hit.kind, hit.index)
+                return true
+            }
+            if self.agent_inspector.open && ev.mouse_x >= l.width - INSPECTOR_WIDTH && ev.mouse_y >= TITLEBAR_H {
+                self.agent_inspector.scroll_by(if ev.delta_y > 0 { -36.0 } else { 36.0 })
+                self.dirty_timeline = true
+                return true
+            }
+            if self.file_preview.open && !self.file_preview.popped_out && ev.mouse_x >= l.width - PREVIEW_DRAWER_WIDTH && ev.mouse_y >= TITLEBAR_H {
+                let dy: f32 = if ev.delta_y > 0 { -40.0 } else { 40.0 }
+                let ctrl = (ev.mods & WIN_MOD_CTRL) != 0
+                if self.file_preview.wheel(0.0, dy, ctrl) {
+                    self.dirty_timeline = true
+                }
+                return true
+            }
+            if self.pool.visible()[0].agent_cards_mode && ev.mouse_y >= TITLEBAR_H {
+                self.agent_cards.scroll_by(if ev.delta_y > 0 { -42.0 } else { 42.0 })
+                self.dirty_timeline = true
                 return true
             }
             let gate = self.evaluate_current_gate()
@@ -1935,7 +2577,9 @@ impl WarpDesktopApp {
         }
         let layout = self.layout()
         if y < TITLEBAR_H || x < layout.side {
-            let h = layout.hit(x, y)
+            let st = self.build_chrome_status(now_ms)
+            let badge = gate_badge_label(self.last_gate, self.raw_vt_forced)
+            let h = layout.hit_with_status(x, y, st, badge)
             if h.kind == TAB && ev_click_count == 2 && h.index >= 0 && h.index < self.pool.panes.tabs.len() {
                 let slot_idx = self.pool.tab_slot(h.index)
                 let slot = self.pool.at(slot_idx)
@@ -1947,6 +2591,51 @@ impl WarpDesktopApp {
             return self.run_item(h, separate)
         }
         let drawer_w = self.drawer_width()
+        if self.file_preview.open && !self.file_preview.popped_out && drawer_w > 0.0 && x >= log_w - drawer_w {
+            let pr = bounds(log_w - drawer_w, TITLEBAR_H, drawer_w, log_h - TITLEBAR_H)
+            let act = self.file_preview.click(x, y, pr, false)
+            return self.handle_preview_action(act)
+        }
+        if self.agent_inspector.open && drawer_w > 0.0 && x >= log_w - drawer_w {
+            let ir = bounds(log_w - drawer_w, TITLEBAR_H, drawer_w, log_h - TITLEBAR_H)
+            let model = self.build_inspector_model(now_ms)
+            let ih = self.agent_inspector.click(x, y, ir, model)
+            match ih {
+                .Close => { return self.toggle_agent_inspector() },
+                .SelectTab(_) => { self.dirty_timeline = true; return true },
+                .ApproveOnce => { return self.dispatch_agent_approval(ApprovalAction.ApproveOnce, now_ms) },
+                .AllowSession => { return self.dispatch_agent_approval(ApprovalAction.AllowSession, now_ms) },
+                .Deny => { return self.dispatch_agent_approval(ApprovalAction.Deny, now_ms) },
+                .ToggleDiff(_) => { self.dirty_timeline = true; return true },
+                .CopyDiff(idx) => {
+                    if idx >= 0 && idx < model.diff_files.len() {
+                        let df = model.diff_files.index_get(idx)
+                        let sb = sb_new()
+                        let mut li: i64 = df.line_start
+                        while li < df.line_start + df.line_count && li < model.diff_lines.len() {
+                            let ln = model.diff_lines.index_get(li)
+                            if ln.kind == 1 { sb_byte(sb, 43) } else if ln.kind == 2 { sb_byte(sb, 45) } else { sb_byte(sb, 32) }
+                            let tb = ln.text.as_bytes()
+                            for bi in 0..tb.len() { sb_byte(sb, tb[bi]) }
+                            sb_byte(sb, 10)
+                            li += 1
+                        }
+                        win_clipboard_copy(sb_finish(sb))
+                        self.show_toast("Diff copied", TOAST_SUCCESS)
+                    }
+                    return true
+                },
+                .SelectFile(idx) => {
+                    if idx >= 0 && idx < model.files.len() {
+                        let p = model.files.index_get(idx).path
+                        return self.open_file_preview(p, false)
+                    }
+                    return true
+                },
+                .SelectStep(_) => { self.dirty_timeline = true; return true },
+                .None => { return true },
+            }
+        }
         if drawer_w > 0.0 && x >= log_w - drawer_w {
             let action = self.drawer_action(x, y)
             if action >= 0 {
@@ -1954,6 +2643,59 @@ impl WarpDesktopApp {
                 return self.run_item(Hit { kind: if action == 0 { PALETTE } else { TELEMETRY } }, false)
             }
             return false
+        }
+        // Check Universal Input Dock agent pill hits when visible
+        if self.last_dock_h > 0.0 && y >= self.last_dock_y {
+            if rect_contains(self.last_dock_hits.mode_shell_rect, x, y) {
+                self.pool.current()[0].dock_agent_mode = false
+                self.dirty_dock = true
+                return true
+            }
+            if rect_contains(self.last_dock_hits.mode_agent_rect, x, y) {
+                self.pool.current()[0].dock_agent_mode = true
+                self.dirty_dock = true
+                return true
+            }
+            if rect_contains(self.last_dock_hits.provider_rect, x, y) {
+                let next_p: u8 = (self.pool.visible()[0].agent_provider + 1) % 4
+                self.pool.current()[0].agent_provider = next_p
+                self.dirty_dock = true
+                return true
+            }
+            for fi in 0..self.last_dock_hits.file_close_rects.len() {
+                if rect_contains(self.last_dock_hits.file_close_rects.index_get(fi), x, y) {
+                    if fi < self.pool.current()[0].attached_files.len() {
+                        let _ = self.pool.current()[0].attached_files.remove(fi)
+                        self.dirty_dock = true
+                    }
+                    return true
+                }
+            }
+        }
+        if self.pool.visible()[0].agent_cards_mode {
+            let cards_h = if log_h - TITLEBAR_H > self.last_dock_h { log_h - TITLEBAR_H - self.last_dock_h } else { 100.0 }
+            let crect = bounds(layout.side, TITLEBAR_H, log_w - layout.side - drawer_w, cards_h)
+            let cmodel = self.build_cards_model()
+            let ch = self.agent_cards.click(x, y, crect, cmodel)
+            match ch {
+                .ToggleThought(_) => { self.dirty_timeline = true; return true },
+                .ToggleTool(_) => { self.dirty_timeline = true; return true },
+                .ApproveOnce => { return self.dispatch_agent_approval(ApprovalAction.ApproveOnce, now_ms) },
+                .AllowSession => { return self.dispatch_agent_approval(ApprovalAction.AllowSession, now_ms) },
+                .Deny => { return self.dispatch_agent_approval(ApprovalAction.Deny, now_ms) },
+                .CopyCode(cid) => {
+                    for ci in 0..cmodel.cards.len() {
+                        let card = cmodel.cards.index_get(ci)
+                        if card.id == cid {
+                            win_clipboard_copy(card.body)
+                            self.show_toast("Copied to clipboard", TOAST_SUCCESS)
+                            break
+                        }
+                    }
+                    return true
+                },
+                .None => { return false },
+            }
         }
         let gate = self.evaluate_current_gate()
         if !is_middle && (self.divided() || self.raw_vt_forced || gate_is_full_raw_pty(gate)) {
@@ -2129,6 +2871,25 @@ impl WarpDesktopApp {
             if plat_act.code() != 0 {
                 return self.dispatch_terminal_action(plat_act, now_ms)
             }
+            let mod_agent = if host_os() == "macos" { super_down } else { ctrl_down }
+            if mod_agent && shift_down && !alt_down && k_low == 97 { // Ctrl/Cmd+Shift+A: Toggle Agent Inspector
+                return self.toggle_agent_inspector()
+            }
+            if mod_agent && shift_down && !alt_down && k_low == 117 { // Ctrl/Cmd+Shift+U: Jump to next approval
+                return self.jump_to_next_approval()
+            }
+            if mod_agent && shift_down && !alt_down && k_low == 111 { // Ctrl/Cmd+Shift+O: Toggle File Preview Drawer
+                if self.file_preview.open || self.file_preview.popped_out {
+                    return self.close_file_preview()
+                }
+                return self.open_file_preview("README.md", false)
+            }
+            if ctrl_down && !shift_down && !alt_down && !super_down && k_low == 105 && !self.direct_input() {
+                // Ctrl+I in Blocks/Cards mode toggles Universal Dock [Shell | Agent]
+                self.pool.current()[0].dock_agent_mode = !self.pool.current()[0].dock_agent_mode
+                self.dirty_dock = true
+                return true
+            }
             if super_down && shift_down && k_low == 98 { // Cmd+Shift+B
                 self.toggle_pin()
                 return true
@@ -2220,6 +2981,28 @@ impl WarpDesktopApp {
                 self.pool.current()[0].timeline.snap_to_bottom()
                 self.dirty_dock = true
                 self.dirty_timeline = true
+                if self.pool.visible()[0].dock_agent_mode {
+                    let clean_txt = if byte_len(payload) > 0 && byte_at(payload, byte_len(payload) - 1) == 13 {
+                        byte_slice(payload, 0, byte_len(payload) - 1)
+                    } else { payload }
+                    if self.pool.visible()[0].transcript.protocol == WireProtocol.Acp &&
+                       self.pool.visible()[0].transcript.session_id != "" {
+                        let rpc_id = self.acp_rpc_seq
+                        self.acp_rpc_seq += 1
+                        let sid = self.pool.visible()[0].transcript.session_id
+                        let acp_msg = encode_acp_session_prompt(rpc_id, sid, clean_txt) + "\n"
+                        return self.write_pty_string(acp_msg)
+                    }
+                    let mut prefix = ""
+                    let af = self.pool.visible()[0].attached_files.as_slice()
+                    for fi in 0..af.len() {
+                        prefix = prefix + "@" + af[fi] + " "
+                    }
+                    if byte_len(clean_txt) > 0 {
+                        return self.write_pty_string(prefix + clean_txt + "\r")
+                    }
+                    return true
+                }
                 if byte_len(payload) > 1 {
                     self.pool.current()[0].pending_exec_submit = true
                     self.pool.current()[0].pending_exec_since_ms = now_ms
@@ -2311,7 +3094,8 @@ impl WarpDesktopApp {
         if host_os() == "windows" && ctrl_down && alt_down && enc_key >= 32 && enc_key < 0x110000 {
             return false
         }
-        let seq = encode_desktop_pty_key(kitty_flags, mod_other, app_cur, enc_key, shift_down, ctrl_down, alt_down, super_down)
+        let legacy_agent_ml = self.pool.visible()[0].effective_agent_kind() != AgentKind.None
+        let seq = encode_desktop_pty_key_ext(kitty_flags, mod_other, app_cur, enc_key, shift_down, ctrl_down, alt_down, super_down, legacy_agent_ml)
         if byte_len(seq) > 0 {
             let _ = now_ms
             self.reset_raw_view_on_input()
@@ -2416,17 +3200,57 @@ impl WarpDesktopApp {
         let redraw_terminal = self.dirty_timeline || self.dirty_dock
         let mut tl_stats = self.last_timeline_stats
         let mut mono_stats = MonoGridRenderStats {}
+        // DECSET 2026 safety flush (250ms timeout so hung/crashed apps never freeze UI)
+        let _ = self.pool.current()[0].pipeline.session.expire_hold(now_ms, 250)
+        let cards_mode = self.pool.visible()[0].agent_cards_mode
 
-        if use_full_raw && redraw_terminal {
-            if self.find.opened && self.find.generation != sess_fg { let _ = self.search_action(5) }
-            mono_stats = self.render_grid(t_tl)
-            if !mono_stats.skipped_idle {
-                let wy_px = builtin.lossy_to[u32](work_y * sc)
-                if wy_px < dirty_y0 { dirty_y0 = wy_px }
-                dirty_y1 = self.fb_h_px
+        if cards_mode && redraw_terminal {
+            self.mono_driver.invalidate_live_cache()
+            let dock_h: f32 = 112.0
+            let stream_h = if work_h > dock_h + 48.0 { work_h - dock_h } else { 48.0 }
+            let dock_y = work_y + stream_h
+            let cmodel = self.build_cards_model()
+            let crect = bounds(main_x, work_y, main_w, stream_h)
+            self.agent_cards.paint_to_fb(
+                t_tl.is_dark, self.fb_ptr, self.fb_w_px, self.fb_h_px,
+                log_w, log_h, crect, cmodel, now_ms, sc,
+            )
+            let shell = self.pool.visible()[0].shell
+            let mut dcfg = empty_dock_agent_config()
+            dcfg.agent_mode = self.pool.visible()[0].dock_agent_mode
+            dcfg.provider_label = WarpDesktopApp.provider_label_for(self.pool.visible()[0].agent_provider)
+            for af_i in 0..self.pool.visible()[0].attached_files.len() {
+                dcfg.attached_files.push(self.pool.visible()[0].attached_files.index_get(af_i))
             }
+            let (_, hits) = self.input_surface.render_dock_with_agent(
+                self.fb_ptr, self.fb_w_px, self.fb_h_px, sc,
+                main_x, dock_y, main_w, dock_h,
+                cwd_short, self.cached_git_branch, if shell == "" { "Default shell" } else { shell },
+                !self.chrome.view.palette_open, t_in, dcfg,
+            )
+            self.last_dock_hits = move hits
+            self.last_dock_y = dock_y
+            self.last_dock_h = dock_h
+            self.last_rendered_dock_h = dock_h
+            let wy_px = builtin.lossy_to[u32](work_y * sc)
+            if wy_px < dirty_y0 { dirty_y0 = wy_px }
+            dirty_y1 = self.fb_h_px
             self.dirty_timeline = false
             self.dirty_dock = false
+        } else if use_full_raw && redraw_terminal {
+            if self.pool.visible()[0].pipeline.session.sync_output_active() && self.frame_seq > 0 {
+                // Hold frame publish until DECSET 2026 ESU or 250ms safety timeout expires (tear-free!)
+            } else {
+                if self.find.opened && self.find.generation != sess_fg { let _ = self.search_action(5) }
+                mono_stats = self.render_grid(t_tl)
+                if !mono_stats.skipped_idle {
+                    let wy_px = builtin.lossy_to[u32](work_y * sc)
+                    if wy_px < dirty_y0 { dirty_y0 = wy_px }
+                    dirty_y1 = self.fb_h_px
+                }
+                self.dirty_timeline = false
+                self.dirty_dock = false
+            }
         } else if redraw_terminal {
             self.mono_driver.invalidate_live_cache()
             let show_input_dock = gate == EditorFallbackReason.None
@@ -2463,14 +3287,25 @@ impl WarpDesktopApp {
             if self.dirty_dock {
                 if show_input_dock {
                     let shell = self.pool.visible()[0].shell
-                    let _ = self.input_surface.render_dock(
+                    let mut dcfg = empty_dock_agent_config()
+                    dcfg.agent_mode = self.pool.visible()[0].dock_agent_mode
+                    dcfg.provider_label = WarpDesktopApp.provider_label_for(self.pool.visible()[0].agent_provider)
+                    for af_i in 0..self.pool.visible()[0].attached_files.len() {
+                        dcfg.attached_files.push(self.pool.visible()[0].attached_files.index_get(af_i))
+                    }
+                    let (_, hits) = self.input_surface.render_dock_with_agent(
                         self.fb_ptr, self.fb_w_px, self.fb_h_px, sc,
                         main_x, dock_y, main_w, dock_h,
                         cwd_short, self.cached_git_branch, if shell == "" { "Default shell" } else { shell },
-                        !self.chrome.view.palette_open, t_in,
+                        !self.chrome.view.palette_open, t_in, dcfg,
                     )
+                    self.last_dock_hits = move hits
+                    self.last_dock_y = dock_y
+                    self.last_dock_h = dock_h
                 } else {
                     self.render_live_running_footer(main_x, dock_y, main_w, dock_h, sc, stride, t_in)
+                    self.last_dock_y = dock_y
+                    self.last_dock_h = dock_h
                 }
                 if dock_y0_px < dirty_y0 { dirty_y0 = dock_y0_px }
                 if self.fb_h_px > dirty_y1 { dirty_y1 = self.fb_h_px }
@@ -2490,18 +3325,48 @@ impl WarpDesktopApp {
             }
         }
 
-        // Sample live counters at most four times per second during PTY bursts.
-        // Chrome changes and full repaints must still restore the drawer immediately.
-        if drawer_w == 0.0 { self.drawer_pending = false }
-        else if redraw_terminal { self.drawer_pending = true }
-        if drawer_w > 0.0 && (redraw_drawer || (self.drawer_pending && now_ms >= self.last_drawer_ms + 250)) {
-            // One trailing update includes the last burst and the first frame's timing.
-            self.drawer_pending = self.frame_seq == 0
-            self.last_drawer_ms = now_ms
-            self.render_inspector_drawer(main_x + main_w, work_y, drawer_w, work_h, sc, stride, t_tl, tl_stats)
+        // File Preview Drawer (440px), Agent Inspector Drawer (360px), or Telemetry Drawer
+        if self.file_preview.open && !self.file_preview.popped_out && drawer_w > 0.0 {
+            let vis_w = if self.motion.file_preview_drawer.active && self.motion.file_preview_drawer.value > 1.0 {
+                self.visual_preview_width()
+            } else {
+                drawer_w
+            }
+            let pr = bounds(log_w - vis_w, work_y, drawer_w, work_h)
+            self.file_preview.paint_to_fb(
+                t_tl.is_dark, self.fb_ptr, self.fb_w_px, self.fb_h_px,
+                log_w, log_h, pr, false, sc,
+            )
             let wy = builtin.lossy_to[u32](work_y * sc)
             if wy < dirty_y0 { dirty_y0 = wy }
             dirty_y1 = self.fb_h_px
+        } else if self.agent_inspector.open && drawer_w > 0.0 {
+            let insp_model = self.build_inspector_model(now_ms)
+            let vis_w = if self.motion.agent_inspector.active && self.motion.agent_inspector.value > 1.0 {
+                self.visual_inspector_width()
+            } else {
+                drawer_w
+            }
+            let ir = bounds(log_w - vis_w, work_y, drawer_w, work_h)
+            self.agent_inspector.paint_to_fb(
+                t_tl.is_dark, self.fb_ptr, self.fb_w_px, self.fb_h_px,
+                log_w, log_h, ir, insp_model, now_ms, sc,
+            )
+            let wy = builtin.lossy_to[u32](work_y * sc)
+            if wy < dirty_y0 { dirty_y0 = wy }
+            dirty_y1 = self.fb_h_px
+        } else {
+            if drawer_w == 0.0 { self.drawer_pending = false }
+            else if redraw_terminal { self.drawer_pending = true }
+            if drawer_w > 0.0 && (redraw_drawer || (self.drawer_pending && now_ms >= self.last_drawer_ms + 250)) {
+                // One trailing update includes the last burst and the first frame's timing.
+                self.drawer_pending = self.frame_seq == 0
+                self.last_drawer_ms = now_ms
+                self.render_inspector_drawer(main_x + main_w, work_y, drawer_w, work_h, sc, stride, t_tl, tl_stats)
+                let wy = builtin.lossy_to[u32](work_y * sc)
+                if wy < dirty_y0 { dirty_y0 = wy }
+                dirty_y1 = self.fb_h_px
+            }
         }
         if self.chrome.view.palette_open {
             let pal_p = self.effective_overlay_progress(true, self.motion.palette_t.value, self.motion.palette_t.active)
@@ -3289,7 +4154,10 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
     let mut pointer_y: f32 = -1.0
     while running {
         if win != 0 {
-            let wait_ms = app.motion.next_wait_ms(hz)
+            let mut wait_ms = app.motion.next_wait_ms(hz)
+            if app.preview_popup.is_open() && (app.preview_popup.has_pending_events() || has_events(win)) {
+                wait_ms = 0
+            }
             let _ = wait_events(win, wait_ms)
             let ev_now_ms = unsafe { kova_win_monotonic_ms() }
             while true {
@@ -3341,6 +4209,13 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
         }
         if app.drawer_pending && now_ms >= app.last_drawer_ms + 250 { dirty = true }
 
+        if app.preview_popup.is_open() {
+            let p_act = app.preview_popup.pump_events(mut app.file_preview)
+            if app.handle_preview_action(p_act) { dirty = true }
+            if app.preview_popup.is_open() {
+                let _ = app.preview_popup.render_if_dirty(mut app.file_preview, app.chrome.view.is_dark)
+            }
+        }
         if app.quit { running = false }
         if app.chrome.view.list_revision != last_revision {
             last_revision = app.chrome.view.list_revision
@@ -3387,6 +4262,8 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
     if byte_len(cfg.screenshot_path) > 0 {
         let _ = app.save_screenshot_png(cfg.screenshot_path)
     }
+    app.file_preview.release_images()
+    app.preview_popup.destroy()
     if win != 0 { destroy(win) }
     return Ok(last_stats)
 }

@@ -1,0 +1,278 @@
+//! Slice AG1 tests: Layer 1 VT/PTY/Input (DECSET 2026, DECRQM, modifyOtherKeys query,
+//! OSC 9/9;4/99/777, Shift+Enter), Layer 2 Passive Observer, Layer 3 ACP/Codex/Claude/Gemini.
+
+package tests.test_agent_protocols
+
+import std.text.{byte_at, byte_len}
+import x.terminal.core.agent_observer.{
+    AgentKind, AgentObserver, AgentRunState, ApprovalAction,
+}
+import x.terminal.core.agent_protocol.{
+    AgentTranscript, CardBlockKind, WireProtocol,
+    encode_acp_initialize, encode_acp_permission_reply, encode_acp_session_cancel,
+    encode_acp_session_new, encode_acp_session_prompt,
+}
+import x.terminal.core.input_encoder.{
+    KEY_ENTER, KITTY_KBD_DISAMBIGUATE, encode_desktop_pty_key_ext,
+}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.vt_engine.{
+    vt_session_create_obj, vt_session_destroy_obj, vt_session_feed_fast,
+    vt_session_progress, vt_session_sync_output_active, vt_session_take_notification,
+    vt_session_take_pty_replies,
+}
+
+@io
+fn feed_lit(sp: usize, text: String) -> void {
+    let n = builtin.bitcast[usize](byte_len(text))
+    let buf = unsafe { kova_pty_pal_calloc(n + 1, 1) }
+    let mut i: i64 = 0
+    while i < byte_len(text) {
+        unsafe { ptr_store[u8](builtin.bitcast[i64](buf), i, builtin.truncate[u8](byte_at(text, i))) }
+        i = i + 1
+    }
+    let _ = vt_session_feed_fast(sp, buf, n)
+    unsafe { kova_pty_pal_free(buf) }
+}
+
+@test("DECRQM 2026, Kitty CSI ? u, modifyOtherKeys CSI ? 4 m replies & DECSET 2026 resets")
+@io
+fn test_vt_replies_and_sync_2026() {
+    let sp = vt_session_create_obj(80, 24)
+    assert(sp != 0)
+    defer vt_session_destroy_obj(sp)
+
+    // Initially reset -> DECRQM 2026 replies ;2$y
+    assert(!vt_session_sync_output_active(sp))
+    feed_lit(sp, "\x1b[?2026$p")
+    assert_eq(vt_session_take_pty_replies(sp), "\x1b[?2026;2$y")
+    assert_eq(vt_session_take_pty_replies(sp), "")
+
+    // Set 2026 -> active + DECRQM replies ;1$y
+    feed_lit(sp, "\x1b[?2026h")
+    assert(vt_session_sync_output_active(sp))
+    feed_lit(sp, "\x1b[?2026$p")
+    assert_eq(vt_session_take_pty_replies(sp), "\x1b[?2026;1$y")
+
+    // RIS clears sync 2026
+    feed_lit(sp, "\x1bc")
+    assert(!vt_session_sync_output_active(sp))
+
+    // DECSTR clears sync 2026
+    feed_lit(sp, "\x1b[?2026h")
+    assert(vt_session_sync_output_active(sp))
+    feed_lit(sp, "\x1b[!p")
+    assert(!vt_session_sync_output_active(sp))
+
+    // Alt-screen enter/exit clears sync 2026
+    feed_lit(sp, "\x1b[?2026h\x1b[?1049h")
+    assert(!vt_session_sync_output_active(sp))
+    feed_lit(sp, "\x1b[?2026h\x1b[?1049l")
+    assert(!vt_session_sync_output_active(sp))
+
+    // Kitty CSI ? u and modifyOtherKeys CSI ? 4 m queries
+    feed_lit(sp, "\x1b[>1u\x1b[?u")
+    assert_eq(vt_session_take_pty_replies(sp), "\x1b[?1u")
+    feed_lit(sp, "\x1b[>4;2m\x1b[?4m")
+    assert_eq(vt_session_take_pty_replies(sp), "\x1b[>4;2m")
+}
+
+@test("OSC 9 vs 9;4 vs 99 chunked/query vs 777 notifications")
+@io
+fn test_notifications_and_osc99() {
+    let sp = vt_session_create_obj(80, 24)
+    assert(sp != 0)
+    defer vt_session_destroy_obj(sp)
+
+    // OSC 9;4 sets progress and does NOT enqueue a notification
+    feed_lit(sp, "\x1b]9;4;1;65\x07")
+    let s0 = unsafe { ptr_load[x.terminal.core.vt_engine.VtSessionObj](builtin.bitcast[i64](sp), 0) }
+    let (ps, pp) = vt_session_progress(s0)
+    assert(ps == 1 && pp == 65)
+    assert(vt_session_take_notification(sp).is_none())
+
+    // Plain OSC 9 enqueues notification (source=1)
+    feed_lit(sp, "\x1b]9;Task complete\x07")
+    let n1 = vt_session_take_notification(sp)
+    assert(n1.is_some())
+    if let Some(nn) = n1 {
+        assert_eq(nn.source, 1)
+        assert_eq(nn.body, "Task complete")
+    }
+
+    // OSC 99 capability query
+    feed_lit(sp, "\x1b]99;i=q1:p=?;\x1b\\")
+    assert_eq(vt_session_take_pty_replies(sp), "\x1b]99;i=q1:p=?;p=title,body:e=0,1:d=0,1:u=0,1,2\x1b\\")
+
+    // OSC 99 chunked title + base64 body
+    feed_lit(sp, "\x1b]99;i=c1:p=title:d=0:u=2;Claude\x1b\\")
+    assert(vt_session_take_notification(sp).is_none())
+    feed_lit(sp, "\x1b]99;i=c1:p=body:e=1:d=1;T2s=\x1b\\") // "Ok"
+    let n2 = vt_session_take_notification(sp)
+    assert(n2.is_some())
+    if let Some(nn) = n2 {
+        assert_eq(nn.source, 2)
+        assert_eq(nn.id, "c1")
+        assert_eq(nn.title, "Claude")
+        assert_eq(nn.body, "Ok")
+        assert_eq(nn.urgency, 2)
+    }
+
+    // OSC 777 notification (source=3)
+    feed_lit(sp, "\x1b]777;notify;Codex;Needs approval\x07")
+    let n3 = vt_session_take_notification(sp)
+    assert(n3.is_some())
+    if let Some(nn) = n3 {
+        assert_eq(nn.source, 3)
+        assert_eq(nn.title, "Codex")
+        assert_eq(nn.body, "Needs approval")
+    }
+    assert(vt_session_take_notification(sp).is_none())
+}
+
+@test("Shift+Enter priority across Kitty, modifyOtherKeys, legacy agent, and plain shell")
+fn test_shift_enter_encoding() {
+    assert_eq(encode_desktop_pty_key_ext(KITTY_KBD_DISAMBIGUATE, 0, false, KEY_ENTER, true, false, false, false, false), "\x1b[13;2u")
+    assert_eq(encode_desktop_pty_key_ext(KITTY_KBD_DISAMBIGUATE, 0, false, KEY_ENTER, false, true, false, false, false), "\x1b[13;5u")
+    assert_eq(encode_desktop_pty_key_ext(KITTY_KBD_DISAMBIGUATE, 0, false, KEY_ENTER, false, false, true, false, false), "\x1b[13;3u")
+    assert_eq(encode_desktop_pty_key_ext(0, 1, false, KEY_ENTER, true, false, false, false, false), "\x1b[27;2;13~")
+    assert_eq(encode_desktop_pty_key_ext(0, 0, false, KEY_ENTER, true, false, false, false, true), "\x1b\r")
+    assert_eq(encode_desktop_pty_key_ext(0, 0, false, KEY_ENTER, true, false, false, false, false), "\r")
+}
+
+@test("Passive AgentObserver detects agent, approval, context/tokens, and unified diffs")
+fn test_agent_observer() {
+    let mut obs = AgentObserver.new()
+    obs.observe_process_and_title("codex.exe", "", "", 1000)
+    assert_eq(obs.kind.code(), AgentKind.Codex.code())
+    assert_eq(obs.elapsed_ms(2500), 1500)
+
+    obs.observe_pty_bytes("\x1b[32m12.4k / 200k tokens\x1b[0m\r\n", 1200)
+    assert_eq(obs.tokens_used, 12400)
+    assert_eq(obs.tokens_limit, 200000)
+    assert_eq(obs.context_pct, 6)
+
+    obs.observe_pty_bytes("context: 42%\r\n", 1300)
+    assert_eq(obs.context_pct, 42)
+    obs.observe_pty_bytes("35% left\r\n", 1350)
+    assert_eq(obs.context_pct, 65)
+
+    // Unified diff stream
+    let diff = "diff --git a/src/main.rs b/src/main.rs\r\n" +
+        "--- a/src/main.rs\r\n" +
+        "+++ b/src/main.rs\r\n" +
+        "@@ -10,2 +10,3 @@\r\n" +
+        " fn main() {\r\n" +
+        "-    old();\r\n" +
+        "+    new_a();\r\n" +
+        "+    new_b();\r\n"
+    obs.observe_pty_bytes(diff, 1500)
+    assert_eq(obs.diff_files.len(), 1)
+    assert_eq(obs.diff_files[0].path, "src/main.rs")
+    let (add_n, rem_n) = obs.total_diff_counts()
+    assert(add_n == 2 && rem_n == 1)
+    let (_ds, dc) = obs.diff_lines_for_file(0)
+    assert_eq(dc, 4)
+
+    // Approval prompt (numeric options)
+    obs.observe_pty_bytes("Do you want to run cargo test?\n1. Yes\n2. Yes, allow session\n3. No\n", 1800)
+    assert_eq(obs.state.code(), AgentRunState.NeedsApproval.code())
+    assert_eq(obs.suggested_approval_reply(ApprovalAction.ApproveOnce), "1\r")
+    assert_eq(obs.suggested_approval_reply(ApprovalAction.AllowSession), "2\r")
+    assert_eq(obs.suggested_approval_reply(ApprovalAction.Deny), "\x1b")
+
+    obs.clear_approval(1900)
+    assert_eq(obs.state.code(), AgentRunState.ToolRunning.code())
+
+    // OSC progress & notification
+    obs.observe_osc_progress(2, 0, 2000)
+    assert_eq(obs.state.code(), AgentRunState.Error.code())
+    obs.observe_notification("Claude", "Action required", 2100)
+    assert_eq(obs.state.code(), AgentRunState.NeedsApproval.code())
+}
+
+@test("AgentTranscript parses ACP JSON-RPC 2.0 + permission reply roundtrip")
+fn test_protocol_acp() {
+    let mut tr = AgentTranscript.new()
+    let init_req = encode_acp_initialize(1)
+    let new_req = encode_acp_session_new(2, "/repo")
+    let prompt_req = encode_acp_session_prompt(3, "sess_1", "Fix bug")
+    let cancel_req = encode_acp_session_cancel("sess_1")
+    assert(byte_len(init_req) > 20 && byte_len(new_req) > 20 && byte_len(prompt_req) > 20 && byte_len(cancel_req) > 20)
+
+    let ok1 = tr.feed_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess_1\"}}", 100)
+    assert(ok1)
+    assert_eq(tr.protocol.code(), WireProtocol.Acp.code())
+    assert_eq(tr.session_id, "sess_1")
+
+    // Partial chunk streaming via feed_bytes
+    assert(!tr.feed_bytes("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",", 110))
+    assert(tr.feed_bytes("\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Analyzing...\"}}}}\n", 120))
+    assert_eq(tr.blocks.len(), 1)
+    assert_eq(tr.blocks[0].kind.code(), CardBlockKind.Thought.code())
+
+    // Tool call with diff content + location
+    let tc = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess_1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc1\",\"name\":\"mcp__fs__edit\",\"title\":\"Edit lib.rs\",\"status\":\"completed\",\"locations\":[{\"path\":\"src/lib.rs\",\"line\":12}],\"content\":[{\"type\":\"diff\",\"path\":\"src/lib.rs\",\"oldText\":\"a\\n\",\"newText\":\"b\\nc\\n\"}]}}}"
+    assert(tr.feed_line(tc, 130))
+    assert_eq(tr.blocks.len(), 2)
+    assert(tr.blocks[1].is_mcp)
+    assert_eq(tr.blocks[1].mcp_server, "fs")
+    assert_eq(tr.diff_files.len(), 1)
+    assert_eq(tr.diff_files[0].path, "src/lib.rs")
+
+    // Request permission -> NeedsApproval -> encode reply
+    let pr = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess_1\",\"toolCall\":{\"toolCallId\":\"tc2\",\"title\":\"Run tests\"},\"options\":[{\"optionId\":\"opt_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"opt_no\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}}"
+    assert(tr.feed_line(pr, 140))
+    assert_eq(tr.state.code(), AgentRunState.NeedsApproval.code())
+    assert_eq(tr.resolve_permission_option("allow_once"), "opt_once")
+    let reply = encode_acp_permission_reply("42", "opt_once", false)
+    assert_eq(reply, "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"opt_once\"}}}")
+    let cancel_reply = encode_acp_permission_reply("42", "", true)
+    assert_eq(cancel_reply, "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}")
+    tr.clear_permission()
+    assert(tr.pending_permission.is_none())
+}
+
+@test("AgentTranscript parses Codex JSONL, Claude stream-json, and Gemini stream-json")
+fn test_protocol_codex_claude_gemini() {
+    // 1. Codex
+    let mut cx = AgentTranscript.new()
+    assert(cx.feed_line("{\"type\":\"thread.started\",\"thread_id\":\"th_1\"}", 1))
+    assert_eq(cx.protocol.code(), WireProtocol.CodexJsonl.code())
+    assert(cx.feed_line("{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"command_execution\",\"command\":\"cargo test\",\"aggregated_output\":\"ok\",\"exit_code\":0,\"status\":\"completed\"}}", 2))
+    assert(cx.feed_line("{\"type\":\"item.completed\",\"item\":{\"id\":\"i2\",\"type\":\"mcp_tool_call\",\"server\":\"git\",\"tool\":\"diff\",\"arguments\":\"{}\",\"result\":\"+1\",\"status\":\"completed\"}}", 3))
+    assert(cx.feed_line("{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":25}}", 4))
+    assert_eq(cx.blocks.len(), 2)
+    assert(cx.blocks[1].is_mcp && cx.blocks[1].mcp_server == "git")
+    assert_eq(cx.total_input_tokens, 100)
+    assert_eq(cx.total_output_tokens, 25)
+    assert_eq(cx.state.code(), AgentRunState.Done.code())
+
+    // 2. Claude stream-json
+    let mut cl = AgentTranscript.new()
+    assert(cl.feed_line("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cl_1\",\"model\":\"claude-opus\",\"mcp_servers\":[{\"name\":\"github\",\"status\":\"connected\"}]}", 1))
+    assert_eq(cl.protocol.code(), WireProtocol.ClaudeStreamJson.code())
+    assert_eq(cl.model, "claude-opus")
+    assert_eq(cl.mcp_servers.len(), 1)
+    assert_eq(cl.mcp_servers[0], "github")
+    assert(cl.feed_line("{\"type\":\"assistant\",\"session_id\":\"cl_1\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"},{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"mcp__github__list_prs\",\"input\":{}},{\"type\":\"text\",\"text\":\"Done!\"}]}}", 2))
+    assert(cl.feed_line("{\"type\":\"user\",\"session_id\":\"cl_1\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\",\"content\":\"[]\"}]}}", 3))
+    assert(cl.feed_line("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":0.12,\"duration_ms\":500,\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}", 4))
+    assert_eq(cl.blocks.len(), 3)
+    assert(cl.blocks[1].is_mcp && cl.blocks[1].mcp_server == "github" && cl.blocks[1].detail == "[]")
+    assert_eq(cl.total_input_tokens, 50)
+    assert_eq(cl.state.code(), AgentRunState.Done.code())
+
+    // 3. Gemini stream-json
+    let mut gm = AgentTranscript.new()
+    assert(gm.feed_line("{\"type\":\"init\",\"session_id\":\"gm_1\",\"model\":\"gemini-2.5-pro\"}", 1))
+    assert_eq(gm.protocol.code(), WireProtocol.GeminiStreamJson.code())
+    assert(gm.feed_line("{\"type\":\"message\",\"role\":\"user\",\"content\":\"Hi\"}", 2))
+    assert(gm.feed_line("{\"type\":\"tool_use\",\"tool_name\":\"read_file\",\"tool_id\":\"g1\",\"parameters\":{\"path\":\"a.txt\"}}", 3))
+    assert(gm.feed_line("{\"type\":\"tool_result\",\"tool_id\":\"g1\",\"status\":\"success\",\"output\":\"hello\"}", 4))
+    assert(gm.feed_line("{\"type\":\"result\",\"status\":\"success\",\"stats\":{\"input_tokens\":40,\"output_tokens\":10,\"total_tokens\":50}}", 5))
+    assert_eq(gm.blocks.len(), 1)
+    assert_eq(gm.blocks[0].detail, "hello")
+    assert_eq(gm.total_input_tokens, 40)
+    assert_eq(gm.state.code(), AgentRunState.Done.code())
+}

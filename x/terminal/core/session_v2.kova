@@ -14,15 +14,17 @@ import std.time.{Deadline}
 import x.terminal.core.obs_metrics.{TerminalObsMetrics, TerminalObsSnapshot, start_feed_span}
 import x.terminal.core.pty_actor.{PtyActorState}
 import x.terminal.core.raw_mem.{
-    RawBuf, VtCellC, VtSearchMatchC, kova_pal_pty_destroy, kova_pal_pty_is_echo_enabled, kova_pal_pty_poll_exit,
+    RawBuf, VtCellC, VtSearchMatchC, kova_pal_pty_destroy, kova_pal_pty_foreground_process,
+    kova_pal_pty_is_echo_enabled, kova_pal_pty_poll_exit,
     kova_pal_pty_read, kova_pal_pty_resize, kova_pal_pty_spawn_shell_integrated, kova_pal_pty_write,
     kova_pty_pal_calloc, kova_pty_pal_free, kova_pty_pal_query_tty_flags,
 }
 import x.terminal.core.vt_engine.{
-    ensure_session_palette, HyperlinkSlotRaw, KittyImageRaw, total_scrollback_pushed_abs, CommandBlockRaw, VtSessionObj, plane_phys_row, vt_session_active_kitty_kbd_flags,
+    ensure_session_palette, HyperlinkSlotRaw, KittyImageRaw, total_scrollback_pushed_abs, CommandBlockRaw, VtNotification, VtSessionObj, plane_phys_row, vt_session_active_kitty_kbd_flags,
     vt_session_active_modify_other_keys, vt_session_bell_state, vt_session_create_obj, vt_session_destroy_obj,
     vt_session_feed_fast, vt_session_focus_reporting, vt_session_mouse_modes, vt_session_progress,
-    vt_session_resize_obj, vt_session_set_osc52_policy, vt_session_take_osc52_pending,
+    vt_session_resize_obj, vt_session_set_osc52_policy, vt_session_sync_output_active,
+    vt_session_take_notification, vt_session_take_osc52_pending, vt_session_take_pty_replies,
 }
 import x.terminal.core.recording_snapshot.{SnapshotRestoreError, kvts_bytes}
 import x.terminal.core.scrollback_arena.{
@@ -150,6 +152,8 @@ pub struct TerminalSessionV2 {
     transport_echo_hidden: bool = false,
     tty_flag_buf: usize = 0,
     pty_rx_buf: usize = 0,
+    pub capture_rx: bool = false,
+    rx_capture: String = "",
 }
 
 impl Drop for TerminalSessionV2 {
@@ -360,6 +364,35 @@ impl TerminalSessionV2 {
     pub fn bell_state(self, now_ms: u64) -> (u32, bool) { return vt_session_bell_state(self.state(), now_ms) }
     pub fn mouse_modes(self) -> (u8, bool, bool) { return vt_session_mouse_modes(self.state()) }
     pub fn focus_reporting(self) -> bool { return vt_session_focus_reporting(self.state()) }
+    pub fn sync_output_active(self) -> bool { return vt_session_sync_output_active(self.engine) }
+
+    @io
+    pub fn take_pty_replies(mut self) -> String {
+        return vt_session_take_pty_replies(self.engine)
+    }
+
+    @io
+    pub fn take_notification(mut self) -> Option[VtNotification] {
+        return vt_session_take_notification(self.engine)
+    }
+
+    @io
+    pub fn take_recent_rx(mut self) -> String {
+        let out = self.rx_capture
+        self.rx_capture = ""
+        return out
+    }
+
+    @io
+    pub fn foreground_process(self) -> String {
+        if self.pty == 0 { return "" }
+        let buf = unsafe { kova_pty_pal_calloc(1, 256) }
+        if buf == 0 { return "" }
+        let n = unsafe { kova_pal_pty_foreground_process(self.pty, buf, 255) }
+        let out = if n > 0 { ptr_to_string_len(buf, n) } else { "" }
+        unsafe { kova_pty_pal_free(buf) }
+        return out
+    }
 
     @io
     pub fn take_osc52_pending(mut self) -> (u8, String) {
@@ -706,6 +739,16 @@ impl TerminalSessionV2 {
                 }
                 buf.set_len(n)
                 self.feed(buf.as_slice(), now_ms)?
+                // Auto-drain VT protocol replies (DECRQM 2026, Kitty CSI ? u, modifyOtherKeys, OSC 99 p=?, DA1/DSR) directly to live PTY.
+                let reply = vt_session_take_pty_replies(self.engine)
+                let rlen = byte_len(reply)
+                if rlen > 0 {
+                    let rbytes = reply.as_bytes()
+                    let _ = unsafe { kova_pal_pty_write(self.pty, builtin.addr(rbytes.as_ptr()), builtin.lossy_to[usize](rlen)) }
+                }
+                if self.capture_rx && byte_len(self.rx_capture) < 262144 {
+                    self.rx_capture = self.rx_capture + ptr_to_string_len(self.pty_rx_buf, builtin.lossy_to[usize](n))
+                }
                 total += n
             } else if n < 0 {
                 if total > 0 { return Ok(total) }

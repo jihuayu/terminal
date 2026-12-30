@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #include "kova/pal/kova_pty_pal.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -365,5 +366,85 @@ kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
     }
     free(dir);
     return child;
+}
+static bool is_conhost_exe(const wchar_t* name) {
+    if (!name || !*name) return false;
+    const wchar_t* a = L"conhost.exe";
+    const wchar_t* b = L"openconsole.exe";
+    bool ma = true, mb = true;
+    for (size_t i = 0; name[i] || a[i]; ++i) {
+        if (wlower_ascii(name[i]) != a[i]) { ma = false; break; }
+        if (!name[i] || !a[i]) { ma = (name[i] == a[i]); break; }
+    }
+    if (ma) return true;
+    for (size_t i = 0; name[i] || b[i]; ++i) {
+        if (wlower_ascii(name[i]) != b[i]) { mb = false; break; }
+        if (!name[i] || !b[i]) { mb = (name[i] == b[i]); break; }
+    }
+    return mb;
+}
+size_t kova_pal_pty_foreground_process(const kova_pal_pty_t* pty, char* out_buf, size_t cap) {
+    if (!out_buf || cap == 0) return 0u;
+    out_buf[0] = '\0';
+    if (!pty || pty->child_pid == 0 || pty->exited) return 0u;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0u;
+    enum { MAX_PROCS = 256 };
+    DWORD pids[MAX_PROCS];
+    DWORD ppids[MAX_PROCS];
+    wchar_t names[MAX_PROCS][MAX_PATH];
+    size_t count = 0;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (count < MAX_PROCS) {
+                pids[count] = pe.th32ProcessID;
+                ppids[count] = pe.th32ParentProcessID;
+                wcsncpy_s(names[count], MAX_PATH, pe.szExeFile, _TRUNCATE);
+                ++count;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    int root_idx = -1;
+    for (size_t i = 0; i < count; ++i) {
+        if (pids[i] == pty->child_pid) { root_idx = (int)i; break; }
+    }
+    if (root_idx < 0) return 0u;
+    int q_idx[MAX_PROCS];
+    int q_depth[MAX_PROCS];
+    bool visited[MAX_PROCS];
+    memset(visited, 0, sizeof(visited));
+    size_t qh = 0, qt = 0;
+    q_idx[qt] = root_idx; q_depth[qt] = 0; ++qt;
+    visited[root_idx] = true;
+    int best_idx = -1;
+    int best_depth = -1;
+    while (qh < qt) {
+        int cur = q_idx[qh];
+        int cd = q_depth[qh];
+        ++qh;
+        if (!is_conhost_exe(names[cur]) && cd >= best_depth) {
+            best_idx = cur;
+            best_depth = cd;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (!visited[i] && ppids[i] == pids[cur] && qt < MAX_PROCS) {
+                visited[i] = true;
+                q_idx[qt] = (int)i;
+                q_depth[qt] = cd + 1;
+                ++qt;
+            }
+        }
+    }
+    int chosen = (best_idx >= 0) ? best_idx : root_idx;
+    int need = WideCharToMultiByte(CP_UTF8, 0, names[chosen], -1, out_buf, (int)cap, NULL, NULL);
+    if (need <= 1) {
+        out_buf[0] = '\0';
+        return 0u;
+    }
+    out_buf[cap - 1] = '\0';
+    return strlen(out_buf);
 }
 #endif

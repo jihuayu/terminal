@@ -34,6 +34,9 @@ bool kova_pal_pty_is_echo_enabled(const kova_pal_pty_t* pty);
 #define KOVA_TTY_FLAG_ICANON (1u << 1)
 #define KOVA_TTY_FLAG_KNOWN  (1u << 2)
 bool kova_pty_pal_query_tty_flags(const kova_pal_pty_t* pty, uint32_t* flags_out);
+/* Copies the foreground process name (UTF-8, NUL-terminated when cap > 0) into `out_buf`.
+ * Returns the number of bytes written (excluding NUL), or 0 if unavailable. */
+size_t kova_pal_pty_foreground_process(const kova_pal_pty_t* pty, char* out_buf, size_t cap);
 #ifdef __cplusplus
 }
 #endif

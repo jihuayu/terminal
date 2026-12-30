@@ -1,0 +1,181 @@
+//! End-to-End Agent-Native Terminal Tests (Layers 1 + 2 + 3) & 4 Multi-DPI Visual Captures.
+package main
+
+import std.os.{host_os}
+import std.text.{byte_len}
+import x.terminal.app.agent_inspector.{TAB_DIFF, TAB_STEPS}
+import x.terminal.app.warp_app.{WarpAppConfig, WarpDesktopApp}
+import x.terminal.core.agent_observer.{AgentKind, AgentRunState, ApprovalAction}
+import x.terminal.core.agent_protocol.{WireProtocol, encode_acp_permission_reply}
+import x.terminal.core.input_encoder.{KEY_ENTER, encode_desktop_pty_key_ext}
+import x.ui.window_shell.{
+    WIN_EV_KEYDOWN, WIN_MOD_CTRL, WIN_MOD_SHIFT, WinEventC,
+}
+
+@test
+fn test_decset_2026_decrqm_and_osc99_notifications() -> void {
+    let mut app = WarpDesktopApp.create(WarpAppConfig {
+        width_px: 1280, height_px: 800, dpi_scale: 1.0, headless: true, raw_vt_mode: true,
+    }) catch { assert(false); return }
+    // 1. DECSET 2026 BSU + DECRQM query + 250ms safety flush timeout
+    app.pool.current()[0].pipeline.session.feed("\x1b[?2026h\x1b[?2026$p".as_bytes(), 1000) catch { assert(false); return }
+    assert_msg(app.pool.visible()[0].pipeline.session.sync_output_active(), "sync 2026 active")
+    let reply = app.pool.current()[0].pipeline.session.take_pty_replies()
+    if app.pool.visible()[0].pipeline.session.owns_pty(0) {
+        let _ = reply
+    }
+    assert_msg(!app.pool.current()[0].pipeline.session.expire_hold(1100, 250), "hold stays active at +100ms")
+    assert_msg(app.pool.current()[0].pipeline.session.expire_hold(1300, 250), "hold auto-flushes at +300ms")
+    assert_msg(!app.pool.visible()[0].pipeline.session.sync_output_active(), "sync 2026 cleared")
+
+    // 2. OSC 99 chunked notification
+    let nseq = "\x1b]99;i=job1:d=0:p=title;Build Done\x1b\\\x1b]99;i=job1:d=1:p=body:u=1;21/21 suites passed\x1b\\"
+    app.pool.current()[0].pipeline.session.feed(nseq.as_bytes(), 1400) catch { assert(false); return }
+    if let Some(n) = app.pool.current()[0].pipeline.session.take_notification() {
+        assert_msg(n.title == "Build Done" && n.body == "21/21 suites passed", "OSC 99 merged")
+    } else {
+        assert_msg(false, "expected OSC 99 notification")
+    }
+
+    // 3. Shift+Enter encoding priority
+    assert_msg(encode_desktop_pty_key_ext(1, 0, false, KEY_ENTER, true, false, false, false, false) == "\x1b[13;2u", "kitty shift+enter")
+    assert_msg(encode_desktop_pty_key_ext(0, 1, false, KEY_ENTER, true, false, false, false, false) == "\x1b[27;2;13~", "modifyOtherKeys shift+enter")
+    assert_msg(encode_desktop_pty_key_ext(0, 0, false, KEY_ENTER, true, false, false, false, true) == "\x1b\r", "legacy agent shift+enter")
+    assert_msg(encode_desktop_pty_key_ext(0, 0, false, KEY_ENTER, true, false, false, false, false) == "\r", "plain shell shift+enter")
+}
+
+@test
+fn test_agent_e2e_observer_acp_and_radar_jump() -> void {
+    let mut app = WarpDesktopApp.create(WarpAppConfig {
+        width_px: 1920, height_px: 1200, dpi_scale: 1.5, headless: true, raw_vt_mode: true,
+    }) catch { assert(false); return }
+    // Tab 1: Codex running
+    app.pool.current()[0].observer.observe_process_and_title("codex.exe", "Codex CLI", "codex", 100)
+    app.pool.current()[0].observer.observe_pty_bytes("context: 42%\nThinking through refactor...\n", 200)
+    assert_msg(app.pool.visible()[0].effective_agent_kind() == AgentKind.Codex, "codex detected")
+
+    // Tab 2: Claude waiting for approval
+    let id2 = app.new_session("", app.effective_cwd(), "Claude Code")
+    assert_msg(id2 != 0, "spawned tab 2")
+    app.pool.current()[0].observer.observe_process_and_title("claude", "Claude Code", "claude", 300)
+    app.pool.current()[0].observer.observe_pty_bytes("Do you want to run `cargo test`? (y/n)\n", 400)
+    assert_msg(app.pool.visible()[0].effective_agent_state() == AgentRunState.NeedsApproval, "approval detected")
+
+    // Switch back to Tab 1 and jump with Ctrl+Shift+U
+    let id1 = app.pool.items.as_slice()[0].id
+    assert_msg(app.switch_session(id1))
+    let st = app.build_chrome_status(500)
+    assert_msg(st.pending_approvals == 1, "radar counts 1 pending approval")
+    assert_msg(app.handle_event(WinEventC { kind: WIN_EV_KEYDOWN, key_code: 85, mods: WIN_MOD_CTRL | WIN_MOD_SHIFT }, 501))
+    assert_msg(app.chrome.view.active_session_id == id2, "Ctrl+Shift+U jumped to approval tab")
+    assert_msg(app.agent_inspector.open, "inspector opened automatically on jump")
+
+    // Approve once clears approval
+    assert_msg(app.dispatch_agent_approval(ApprovalAction.ApproveOnce, 510))
+    assert_msg(app.pool.visible()[0].effective_agent_state() != AgentRunState.NeedsApproval, "approval cleared")
+
+    // ACP JSON-RPC 2.0 transcript + Cards View model + permission reply encoding
+    let acp_lines = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Checking VT ring buffer bounds\"}}}}\n" +
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc1\",\"title\":\"mcp__git__diff\",\"kind\":\"execute\",\"status\":\"completed\"}}}\n" +
+        "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"tc2\",\"title\":\"Apply patch to warp_app.kova\"},\"options\":[{\"optionId\":\"opt_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"opt_deny\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}}\n"
+    let _ = app.pool.current()[0].transcript.feed_bytes(acp_lines, 600)
+    assert_msg(app.pool.visible()[0].transcript.protocol == WireProtocol.Acp, "ACP detected")
+    let cmodel = app.build_cards_model()
+    assert_msg(cmodel.cards.len() >= 2 && cmodel.has_approval, "cards model populated with approval")
+    let reply_json = encode_acp_permission_reply("77", "opt_once", false)
+    assert_msg(byte_len(reply_json) > 10, "ACP permission reply encoded")
+}
+
+@test
+fn test_agent_captures_all_4_views() -> void {
+    // Capture 1: Dark 1.5x — Multi-Agent Sidebar Radar + Codex PTY + 360px Inspector Steps tab
+    let mut app = WarpDesktopApp.create(WarpAppConfig {
+        width_px: 2160, height_px: 1320, dpi_scale: 1.5, headless: true, raw_vt_mode: true,
+    }) catch { assert(false); return }
+    let t1_screen = "PS D:\\oss\\terminal> codex \"fix DECSET 2026 sync hold\"\r\n\r\n" +
+        "\x1b[36m•\x1b[0m Reading x/terminal/core/vt_engine.kova...\r\n" +
+        "\x1b[32m✓\x1b[0m Added CSI ? 4 m modifyOtherKeys reply\r\n" +
+        "\x1b[32m✓\x1b[0m Cleared sync_output_2026 on RIS / DECSTR / alt-screen\r\n" +
+        "\x1b[33m⟳\x1b[0m Running kova test --sanitize=mem tests/test_agent_protocols.kova\r\n"
+    app.pool.current()[0].pipeline.session.feed(t1_screen.as_bytes(), 1000) catch { assert(false); return }
+    app.pool.current()[0].custom_title = "Codex · sync2026"
+    app.pool.current()[0].progress_state = 1
+    app.pool.current()[0].progress_pct = 68
+    app.motion.progress_lerp.snap(68.0)
+    app.pool.current()[0].observer.observe_process_and_title("codex.exe", "Codex CLI", "codex", 1000)
+    app.pool.current()[0].observer.observe_pty_bytes("context: 42%\nThinking about DECSET 2026...\n", 1100)
+    app.pool.current()[0].observer.observe_pty_bytes("Running kova test tests/test_agent_protocols.kova\n", 1200)
+    app.pool.current()[0].transcript.mcp_servers.push("goldendb")
+    app.pool.current()[0].transcript.mcp_servers.push("git")
+    app.pool.current()[0].transcript.total_input_tokens = 24800
+    app.pool.current()[0].transcript.total_output_tokens = 3920
+    app.pool.current()[0].transcript.total_cost_usd = 0.42
+    // Add background tab waiting for approval
+    let _ = app.new_session("", app.effective_cwd(), "Claude · refactor")
+    app.pool.current()[0].observer.observe_process_and_title("claude", "Claude Code", "claude", 1050)
+    app.pool.current()[0].observer.observe_pty_bytes("Do you want to apply edits to warp_app.kova? (y/n)\n", 1150)
+    let id1 = app.pool.items.as_slice()[0].id
+    let _ = app.switch_session(id1)
+    let _ = app.toggle_agent_inspector()
+    app.agent_inspector.set_tab(TAB_STEPS)
+    let _ = app.render_frame(1400)
+    if host_os() == "windows" {
+        assert_msg(app.save_screenshot_png("kova-out/agent-verify/agent-01-codex-radar-inspector.png"), "save agent-01")
+    }
+
+    // Capture 2: Dark 1.5x — Inspector Diff Tab + Sticky Needs Approval + Universal [Shell | Agent] Dock
+    app.raw_vt_forced = false
+    app.pool.current()[0].pipeline.session.set_shell_integration(true)
+    let blk_seq = "\x1b]133;A\x07PS D:\\oss\\terminal> \x1b]133;B\x07codex diff\x1b]133;C\x07" +
+        "Updated x/terminal/core/vt_engine.kova (+2/-1)\r\n" +
+        "  + s.sync_output_2026 = false\r\n" +
+        "  + s.sync_2026_started_ms = 0\r\n" +
+        "  - // previously left sync hold active\r\n" +
+        "\x1b]133;D;0\x07\x1b]133;A\x07PS D:\\oss\\terminal> \x1b]133;B\x07"
+    let _ = app.pool.current()[0].pipeline.session.feed(blk_seq.as_bytes(), 1450) catch {}
+    let diff_stream = "diff --git a/x/terminal/core/vt_engine.kova b/x/terminal/core/vt_engine.kova\n" +
+        "--- a/x/terminal/core/vt_engine.kova\n" +
+        "+++ b/x/terminal/core/vt_engine.kova\n" +
+        "@@ -1895,5 +1895,7 @@\n" +
+        " if mode == 1049 {\n" +
+        "+    s.sync_output_2026 = false\n" +
+        "+    s.sync_2026_started_ms = 0\n" +
+        "-    // previously left sync hold active\n" +
+        " }\n" +
+        "Do you want to apply this patch to vt_engine.kova? (y/n)\n"
+    app.pool.current()[0].observer.observe_pty_bytes(diff_stream, 1500)
+    app.pool.current()[0].dock_agent_mode = true
+    app.pool.current()[0].agent_provider = 0
+    app.pool.current()[0].attached_files.push("vt_engine.kova")
+    app.pool.current()[0].attached_files.push("warp_app.kova")
+    app.agent_inspector.set_tab(TAB_DIFF)
+    app.mark_all_dirty()
+    let _ = app.render_frame(1600)
+    if host_os() == "windows" {
+        assert_msg(app.save_screenshot_png("kova-out/agent-verify/agent-02-diff-approval.png"), "save agent-02")
+    }
+
+    // Capture 3: Dark 1.5x — Native Warp Structured Agent Cards View (ACP JSON-RPC 2.0)
+    let acp_demo = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s9\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Analyzing DECSET 2026 edge cases across RIS, DECSTR, and alt-screen transitions.\"}}}}\n" +
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s9\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc1\",\"title\":\"mcp__git__diff x/terminal/core/vt_engine.kova\",\"kind\":\"execute\",\"status\":\"completed\"}}}\n" +
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s9\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"I hardened synchronized output handling (`CSI ? 2026 h/l`) and added `CSI ? 4 m` query support. Ready to run the full 21-suite regression check.\"}}}}\n" +
+        "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s9\",\"toolCall\":{\"toolCallId\":\"tc2\",\"title\":\"Run kova build --release && scripts/test.ps1\"},\"options\":[{\"optionId\":\"allow_1\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"allow_all\",\"name\":\"Allow session\",\"kind\":\"allow_always\"},{\"optionId\":\"deny_1\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}}\n"
+    let _ = app.pool.current()[0].transcript.feed_bytes(acp_demo, 1700)
+    app.pool.current()[0].agent_cards_mode = true
+    app.agent_cards.toggle_tool(2)
+    app.agent_inspector.set_tab(TAB_STEPS)
+    app.mark_all_dirty()
+    let _ = app.render_frame(1800)
+    if host_os() == "windows" {
+        assert_msg(app.save_screenshot_png("kova-out/agent-verify/agent-03-structured-cards-acp.png"), "save agent-03")
+    }
+
+    // Capture 4: Light Theme 1.5x — Sidebar Radar + Cards View + Inspector
+    app.chrome.view.is_dark = false
+    app.settings.theme = "zinc-light"
+    app.mark_all_dirty()
+    let _ = app.render_frame(1900)
+    if host_os() == "windows" {
+        assert_msg(app.save_screenshot_png("kova-out/agent-verify/agent-04-light-mode-agent.png"), "save agent-04")
+    }
+}

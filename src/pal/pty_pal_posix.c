@@ -357,4 +357,28 @@ kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
     p->child_pid = pid;
     return p;
 }
+size_t kova_pal_pty_foreground_process(const kova_pal_pty_t* pty, char* out_buf, size_t cap) {
+    if (!out_buf || cap == 0) return 0u;
+    out_buf[0] = '\0';
+    if (!pty || pty->master_fd < 0 || pty->exited) return 0u;
+#if defined(__linux__)
+    pid_t pgid = tcgetpgrp(pty->master_fd);
+    if (pgid <= 0) pgid = pty->child_pid;
+    if (pgid <= 0) return 0u;
+    char path[64];
+    int pn = snprintf(path, sizeof(path), "/proc/%ld/comm", (long)pgid);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) return 0u;
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0u;
+    size_t got = fread(out_buf, 1, cap - 1, f);
+    fclose(f);
+    out_buf[got] = '\0';
+    while (got > 0 && (out_buf[got - 1] == '\n' || out_buf[got - 1] == '\r')) {
+        out_buf[--got] = '\0';
+    }
+    return got;
+#else
+    return 0u;
+#endif
+}
 #endif

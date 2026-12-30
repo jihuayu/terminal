@@ -1,0 +1,1446 @@
+//! Layer 1 Pure-Kova File / Document / Image Preview Core.
+//! Supports Images (PNG/JPEG/BMP/GIF/WebP header probe), Code/Text with syntax tokenization
+//! and search, Markdown blocks + local image refs, DOCX/XLSX (via std.compress.ZipReader),
+//! CSV/TSV (RFC-4180), DOC/XLS (OLE2 best-effort text extraction), and PDF (uncompressed + FlateDecode).
+//! Zero UI imports; flat Vec structs only; zero external DLLs.
+
+package x.terminal.core.file_preview
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.compress.types.{DecompressLimits}
+import std.compress.zip.{ZipReader}
+import std.compress.zlib.{zlib_decompress_bytes}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.fs.{OsFs}
+import std.text.{byte_at, byte_len}
+
+pub const MAX_PREVIEW_FILE_BYTES: u64 = 33554432 // 32 MiB
+pub const MAX_PREVIEW_LINES: i64 = 20000
+pub const MAX_PREVIEW_BLOCKS: i64 = 4096
+pub const MAX_SHEET_CELLS: i64 = 20000
+
+pub const DOC_BLK_PARA: u8 = 0
+pub const DOC_BLK_HEADING: u8 = 1
+pub const DOC_BLK_CODE: u8 = 2
+pub const DOC_BLK_LIST: u8 = 3
+pub const DOC_BLK_QUOTE: u8 = 4
+pub const DOC_BLK_TABLE_ROW: u8 = 5
+pub const DOC_BLK_IMAGE_REF: u8 = 6
+pub const DOC_BLK_HR: u8 = 7
+pub const DOC_BLK_PAGE_BREAK: u8 = 8
+
+pub enum PreviewKind {
+    Empty,
+    Image,
+    Code,
+    Markdown,
+    WordDoc,
+    Spreadsheet,
+    Pdf,
+    BinaryInfo,
+    Error,
+}
+
+impl PreviewKind {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Empty => 0,
+            .Image => 1,
+            .Code => 2,
+            .Markdown => 3,
+            .WordDoc => 4,
+            .Spreadsheet => 5,
+            .Pdf => 6,
+            .BinaryInfo => 7,
+            .Error => 8,
+        }
+    }
+}
+
+pub enum CodeTokenKind {
+    Normal,
+    Keyword,
+    StringLit,
+    Comment,
+    Number,
+    TypeName,
+}
+
+impl CodeTokenKind {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Normal => 0,
+            .Keyword => 1,
+            .StringLit => 2,
+            .Comment => 3,
+            .Number => 4,
+            .TypeName => 5,
+        }
+    }
+}
+
+pub struct CodeSpan {
+    pub start: i64,
+    pub end: i64,
+    pub kind: CodeTokenKind,
+}
+
+pub struct DocBlock {
+    pub kind: u8,
+    pub level: u8,
+    pub meta: String,
+    pub text: String,
+}
+
+pub struct SheetMeta {
+    pub name: String,
+    pub row_count: i32,
+    pub col_count: i32,
+    pub cell_start: i64,
+    pub cell_count: i64,
+}
+
+pub struct SheetCell {
+    pub row: i32,
+    pub col: i32,
+    pub text: String,
+}
+
+pub struct PdfPageMeta {
+    pub page_num: i32,
+    pub width_pt: i32,
+    pub height_pt: i32,
+    pub line_start: i64,
+    pub line_count: i64,
+}
+
+pub struct FilePreviewDoc {
+    pub path: String = "",
+    pub filename: String = "",
+    pub ext: String = "",
+    pub kind: PreviewKind = PreviewKind.Empty,
+    pub file_size: u64 = 0,
+    pub format_badge: String = "",
+    pub error_msg: String = "",
+    pub target_line: i32 = 0,
+
+    // Image header metadata
+    pub img_w: u32 = 0,
+    pub img_h: u32 = 0,
+    pub img_bpp: u8 = 0,
+    pub img_has_alpha: bool = false,
+
+    // Code / Text / Markdown / PDF lines
+    pub lang: String = "",
+    pub lines: Vec[String],
+
+    // Markdown / Word structured blocks (flat)
+    pub blocks: Vec[DocBlock],
+
+    // Spreadsheet (flat)
+    pub sheets: Vec[SheetMeta],
+    pub cells: Vec[SheetCell],
+
+    // PDF metadata (flat; lines live in `lines`)
+    pub pdf_version: String = "",
+    pub pdf_title: String = "",
+    pub pdf_author: String = "",
+    pub pdf_pages: Vec[PdfPageMeta],
+}
+
+pub fn empty_file_preview_doc() -> FilePreviewDoc {
+    return FilePreviewDoc {
+        lines: Vec[String].new(),
+        blocks: Vec[DocBlock].new(),
+        sheets: Vec[SheetMeta].new(),
+        cells: Vec[SheetCell].new(),
+        pdf_pages: Vec[PdfPageMeta].new(),
+    }
+}
+
+// ============================================================================
+// String / Byte / Path Helpers
+// ============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn lower_ascii(b: i64) -> i64 {
+    return if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn slice_str(s: String, start: i64, end: i64) -> String {
+    let n = byte_len(s)
+    let s0: i64 = if start < 0 { 0 } else if start > n { n } else { start }
+    let e0: i64 = if end < s0 { s0 } else if end > n { n } else { end }
+    let len = e0 - s0
+    if len <= 0 { return "" }
+    let mut out = Bytes.try_with_capacity(len + 1) catch { return "" }
+    let mut i = s0
+    while i < e0 {
+        out.push_byte(builtin.truncate[u8](byte_at(s, i))) catch { break }
+        i = i + 1
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn slice_bytes_to_str(data: []u8, start: i64, end: i64) -> String {
+    let n = data.len()
+    let s0: i64 = if start < 0 { 0 } else if start > n { n } else { start }
+    let e0: i64 = if end < s0 { s0 } else if end > n { n } else { end }
+    let len = e0 - s0
+    if len <= 0 { return "" }
+    let mut out = Bytes.try_with_capacity(len + 1) catch { return "" }
+    let mut i = s0
+    while i < e0 {
+        out.push_byte(data[i]) catch { break }
+        i = i + 1
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn trim_str(s: String) -> String {
+    let n = byte_len(s)
+    let mut lo: i64 = 0
+    while lo < n {
+        let b = byte_at(s, lo)
+        if b == 32 || b == 9 || b == 13 || b == 10 { lo = lo + 1 } else { break }
+    }
+    let mut hi: i64 = n
+    while hi > lo {
+        let b = byte_at(s, hi - 1)
+        if b == 32 || b == 9 || b == 13 || b == 10 { hi = hi - 1 } else { break }
+    }
+    return slice_str(s, lo, hi)
+}
+
+fn to_lower_str(s: String) -> String {
+    let n = byte_len(s)
+    if n <= 0 { return "" }
+    let mut out = Bytes.try_with_capacity(n + 1) catch { return "" }
+    let mut i: i64 = 0
+    while i < n {
+        out.push_byte(builtin.truncate[u8](lower_ascii(byte_at(s, i)))) catch { break }
+        i = i + 1
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn starts_with(s: String, prefix: String) -> bool {
+    let sl = byte_len(s)
+    let pl = byte_len(prefix)
+    if sl < pl { return false }
+    let mut i: i64 = 0
+    while i < pl {
+        if byte_at(s, i) != byte_at(prefix, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn find_lit(hay: String, needle: String, start: i64) -> i64 {
+    let hl = byte_len(hay)
+    let nl = byte_len(needle)
+    if nl <= 0 { return start }
+    if hl < nl || start < 0 || start > hl - nl { return -1 }
+    let limit = hl - nl
+    let mut p = start
+    while p <= limit {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < nl {
+            if byte_at(hay, p + k) != byte_at(needle, k) { ok = false; break }
+            k = k + 1
+        }
+        if ok { return p }
+        p = p + 1
+    }
+    return -1
+}
+
+fn find_ci(hay: String, needle: String, start: i64) -> i64 {
+    let hl = byte_len(hay)
+    let nl = byte_len(needle)
+    if nl <= 0 { return start }
+    if hl < nl || start < 0 || start > hl - nl { return -1 }
+    let limit = hl - nl
+    let mut p = start
+    while p <= limit {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < nl {
+            if lower_ascii(byte_at(hay, p + k)) != lower_ascii(byte_at(needle, k)) { ok = false; break }
+            k = k + 1
+        }
+        if ok { return p }
+        p = p + 1
+    }
+    return -1
+}
+
+fn find_bytes_lit(hay: []u8, needle: String, start: i64) -> i64 {
+    let hl = hay.len()
+    let nl = byte_len(needle)
+    if nl <= 0 { return start }
+    if hl < nl || start < 0 || start > hl - nl { return -1 }
+    let limit = hl - nl
+    let mut p = start
+    while p <= limit {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < nl {
+            if (hay[p + k] as i64) != byte_at(needle, k) { ok = false; break }
+            k = k + 1
+        }
+        if ok { return p }
+        p = p + 1
+    }
+    return -1
+}
+
+fn parse_pos_int(s: String) -> i32 {
+    let n = byte_len(s)
+    if n <= 0 { return 0 }
+    let mut v: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b < 48 || b > 57 { return 0 }
+        v = v * 10 + (b - 48)
+        if v > 2000000000 { return 0 }
+        i = i + 1
+    }
+    return builtin.truncate[i32](v)
+}
+
+fn split_dir_and_name(path: String) -> (String, String) {
+    let n = byte_len(path)
+    let mut last_sep: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(path, i)
+        if b == 47 || b == 92 { last_sep = i }
+        i = i + 1
+    }
+    if last_sep < 0 { return (".", path) }
+    if last_sep == 0 { return ("/", slice_str(path, 1, n)) }
+    if last_sep == 2 && byte_at(path, 1) == 58 {
+        return (slice_str(path, 0, 3), slice_str(path, 3, n))
+    }
+    return (slice_str(path, 0, last_sep), slice_str(path, last_sep + 1, n))
+}
+
+fn extract_ext_lower(filename: String) -> String {
+    let n = byte_len(filename)
+    let mut dot: i64 = -1
+    let mut i: i64 = n - 1
+    while i >= 0 {
+        let b = byte_at(filename, i)
+        if b == 46 { dot = i; break }
+        if b == 47 || b == 92 { break }
+        i = i - 1
+    }
+    if dot < 0 || dot >= n - 1 { return "" }
+    return to_lower_str(slice_str(filename, dot + 1, n))
+}
+
+fn is_abs_path(p: String) -> bool {
+    let n = byte_len(p)
+    if n <= 0 { return false }
+    if byte_at(p, 0) == 47 || byte_at(p, 0) == 92 { return true }
+    if n >= 3 && byte_at(p, 1) == 58 && (byte_at(p, 2) == 92 || byte_at(p, 2) == 47) {
+        return true
+    }
+    return false
+}
+
+pub fn resolve_relative_path(base_dir: String, rel: String) -> String {
+    if is_abs_path(rel) || byte_len(base_dir) == 0 || base_dir == "." {
+        return rel
+    }
+    let bl = byte_len(base_dir)
+    let last = byte_at(base_dir, bl - 1)
+    let sep = if last == 47 || last == 92 { "" } else { "/" }
+    return base_dir + sep + rel
+}
+
+/// Parses `path`, `path:line`, or `path:line:col` and resolves relative paths against `cwd`.
+pub fn parse_file_target(raw: String, cwd: String) -> (String, i32, i32) {
+    let t = trim_str(raw)
+    let n = byte_len(t)
+    if n <= 0 { return ("", 0, 0) }
+    let mut path_end = n
+    let mut line_no: i32 = 0
+    let mut col_no: i32 = 0
+
+    // Scan up to two trailing `:digits` groups (do not confuse Windows drive `C:`!).
+    let mut last_colon: i64 = -1
+    let mut i: i64 = n - 1
+    while i >= 0 {
+        let b = byte_at(t, i)
+        if b == 58 { last_colon = i; break }
+        if b == 47 || b == 92 { break }
+        i = i - 1
+    }
+    if last_colon > 1 {
+        let tail = slice_str(t, last_colon + 1, n)
+        let v1 = parse_pos_int(tail)
+        if v1 > 0 {
+            let mut prev_colon: i64 = -1
+            let mut j = last_colon - 1
+            while j >= 0 {
+                let b = byte_at(t, j)
+                if b == 58 { prev_colon = j; break }
+                if b == 47 || b == 92 { break }
+                j = j - 1
+            }
+            if prev_colon > 1 {
+                let mid = slice_str(t, prev_colon + 1, last_colon)
+                let v0 = parse_pos_int(mid)
+                if v0 > 0 {
+                    path_end = prev_colon
+                    line_no = v0
+                    col_no = v1
+                } else {
+                    path_end = last_colon
+                    line_no = v1
+                }
+            } else {
+                path_end = last_colon
+                line_no = v1
+            }
+        }
+    }
+    let raw_path = slice_str(t, 0, path_end)
+    let resolved = resolve_relative_path(cwd, raw_path)
+    return (resolved, line_no, col_no)
+}
+
+// ============================================================================
+// Image Header Probe (PNG / JPEG / BMP / GIF / WebP)
+// ============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn u16_be(d: []u8, off: i64) -> u32 {
+    return ((d[off] as u32) << 8) | (d[off + 1] as u32)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn u16_le(d: []u8, off: i64) -> u32 {
+    return (d[off] as u32) | ((d[off + 1] as u32) << 8)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn u32_be(d: []u8, off: i64) -> u32 {
+    return ((d[off] as u32) << 24) | ((d[off + 1] as u32) << 16) |
+           ((d[off + 2] as u32) << 8) | (d[off + 3] as u32)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn u32_le(d: []u8, off: i64) -> u32 {
+    return (d[off] as u32) | ((d[off + 1] as u32) << 8) |
+           ((d[off + 2] as u32) << 16) | ((d[off + 3] as u32) << 24)
+}
+
+pub fn probe_image_header(data: []u8) -> (bool, String, u32, u32, u8, bool) {
+    let n = data.len()
+    // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR
+    if n >= 26 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4e && data[3] == 0x47 {
+        let w = u32_be(data, 16)
+        let h = u32_be(data, 20)
+        let bd = data[24]
+        let ct = data[25]
+        let alpha = ct == 4 || ct == 6
+        let bpp: u8 = if ct == 6 { bd * 4 } else if ct == 2 { bd * 3 } else if ct == 4 { bd * 2 } else { bd }
+        return (true, "PNG", w, h, bpp, alpha)
+    }
+    // GIF: GIF87a / GIF89a
+    if n >= 10 && data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46 {
+        let w = u16_le(data, 6)
+        let h = u16_le(data, 8)
+        return (true, "GIF", w, h, 8, true)
+    }
+    // BMP: 'BM'
+    if n >= 30 && data[0] == 0x42 && data[1] == 0x4d {
+        let w = u32_le(data, 18)
+        let h_raw = u32_le(data, 22)
+        let h = if h_raw >= 0x80000000 { 0 - h_raw } else { h_raw }
+        let bpp = builtin.truncate[u8](u16_le(data, 28))
+        return (true, "BMP", w, h, bpp, bpp == 32)
+    }
+    // WebP: RIFF....WEBP
+    if n >= 30 && data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46 &&
+        data[8] == 0x57 && data[9] == 0x45 && data[10] == 0x42 && data[11] == 0x50 {
+        if data[12] == 0x56 && data[13] == 0x50 && data[14] == 0x38 && data[15] == 0x58 {
+            // VP8X extended
+            let flags = data[20]
+            let w = 1 + ((data[24] as u32) | ((data[25] as u32) << 8) | ((data[26] as u32) << 16))
+            let h = 1 + ((data[27] as u32) | ((data[28] as u32) << 8) | ((data[29] as u32) << 16))
+            return (true, "WEBP", w, h, 32, (flags & 0x10) != 0)
+        }
+        return (true, "WEBP", 0, 0, 24, false)
+    }
+    // JPEG: FF D8 -> scan SOF0..SOF3
+    if n >= 4 && data[0] == 0xff && data[1] == 0xd8 {
+        let mut i: i64 = 2
+        while i + 9 < n {
+            if data[i] != 0xff { i = i + 1; continue }
+            let marker = data[i + 1]
+            if marker == 0xd9 || marker == 0xda { break }
+            if marker == 0xc0 || marker == 0xc1 || marker == 0xc2 {
+                let h = u16_be(data, i + 5)
+                let w = u16_be(data, i + 7)
+                let comps = data[i + 9]
+                return (true, "JPEG", w, h, comps * 8, false)
+            }
+            if marker == 0x00 || marker == 0xff || (marker >= 0xd0 && marker <= 0xd7) {
+                i = i + 2
+                continue
+            }
+            let seg_len = u16_be(data, i + 2) as i64
+            if seg_len < 2 { break }
+            i = i + 2 + seg_len
+        }
+        return (true, "JPEG", 0, 0, 24, false)
+    }
+    return (false, "", 0, 0, 0, false)
+}
+
+// ============================================================================
+// Code Line Split, Syntax Tokenizer & Search
+// ============================================================================
+
+fn lang_from_ext(ext: String) -> String {
+    if ext == "kova" { return "kova" }
+    if ext == "rs" { return "rust" }
+    if ext == "ts" || ext == "tsx" { return "ts" }
+    if ext == "js" || ext == "jsx" { return "js" }
+    if ext == "py" { return "python" }
+    if ext == "c" || ext == "h" || ext == "cpp" || ext == "hpp" || ext == "cc" { return "c" }
+    if ext == "json" { return "json" }
+    if ext == "toml" || ext == "yaml" || ext == "yml" || ext == "ini" { return "config" }
+    if ext == "ps1" || ext == "sh" || ext == "bash" || ext == "zsh" { return "shell" }
+    if ext == "md" || ext == "markdown" { return "markdown" }
+    return "text"
+}
+
+fn is_code_or_text_ext(ext: String) -> bool {
+    return ext == "kova" || ext == "rs" || ext == "ts" || ext == "tsx" ||
+        ext == "js" || ext == "jsx" || ext == "py" || ext == "c" || ext == "h" ||
+        ext == "cpp" || ext == "hpp" || ext == "cc" || ext == "mm" || ext == "m" ||
+        ext == "json" || ext == "toml" || ext == "yaml" || ext == "yml" || ext == "ini" ||
+        ext == "ps1" || ext == "sh" || ext == "bash" || ext == "zsh" ||
+        ext == "xml" || ext == "html" || ext == "css" || ext == "sql" ||
+        ext == "log" || ext == "txt" || ext == "cfg" || ext == "env" || ext == ""
+}
+
+fn is_ident_start(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_ident_char(b: i64) -> bool {
+    return is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn is_keyword(word: String) -> bool {
+    return word == "fn" || word == "pub" || word == "let" || word == "mut" ||
+        word == "struct" || word == "enum" || word == "impl" || word == "return" ||
+        word == "if" || word == "else" || word == "while" || word == "for" ||
+        word == "match" || word == "import" || word == "package" || word == "const" ||
+        word == "true" || word == "false" || word == "defer" || word == "catch" ||
+        word == "def" || word == "class" || word == "function" || word == "async" ||
+        word == "await" || word == "var" || word == "export" || word == "unsafe" ||
+        word == "extern" || word == "type" || word == "trait" || word == "use" ||
+        word == "from" || word == "null" || word == "None" || word == "Some"
+}
+
+pub fn tokenize_code_line(lang: String, line: String) -> Vec[CodeSpan] {
+    let mut spans = Vec[CodeSpan].new()
+    let n = byte_len(line)
+    if n <= 0 { return spans }
+    let hash_comment = lang == "python" || lang == "shell" || lang == "config"
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(line, i)
+        // Line comment: // or #
+        if (b == 47 && (i + 1) < n && byte_at(line, i + 1) == 47) ||
+            (hash_comment && b == 35) {
+            spans.push(CodeSpan { start: i, end: n, kind: CodeTokenKind.Comment })
+            break
+        }
+        // String literal "..." or '...'
+        if b == 34 || b == 39 {
+            let quote = b
+            let s0 = i
+            i = i + 1
+            while i < n {
+                let c = byte_at(line, i)
+                if c == 92 && (i + 1) < n { i = i + 2; continue }
+                if c == quote { i = i + 1; break }
+                i = i + 1
+            }
+            spans.push(CodeSpan { start: s0, end: i, kind: CodeTokenKind.StringLit })
+            continue
+        }
+        // Number
+        if b >= 48 && b <= 57 {
+            let s0 = i
+            while i < n && (is_ident_char(byte_at(line, i)) || byte_at(line, i) == 46) {
+                i = i + 1
+            }
+            spans.push(CodeSpan { start: s0, end: i, kind: CodeTokenKind.Number })
+            continue
+        }
+        // Identifier / keyword / PascalCase type
+        if is_ident_start(b) {
+            let s0 = i
+            while i < n && is_ident_char(byte_at(line, i)) { i = i + 1 }
+            let word = slice_str(line, s0, i)
+            let kind = if is_keyword(word) {
+                CodeTokenKind.Keyword
+            } else if b >= 65 && b <= 90 {
+                CodeTokenKind.TypeName
+            } else {
+                CodeTokenKind.Normal
+            }
+            spans.push(CodeSpan { start: s0, end: i, kind: kind })
+            continue
+        }
+        let s0 = i
+        while i < n {
+            let c = byte_at(line, i)
+            if c == 47 || c == 35 || c == 34 || c == 39 || (c >= 48 && c <= 57) || is_ident_start(c) {
+                break
+            }
+            i = i + 1
+        }
+        spans.push(CodeSpan { start: s0, end: i, kind: CodeTokenKind.Normal })
+    }
+    return spans
+}
+
+fn split_bytes_into_lines(data: []u8, mut out: Vec[String]) -> void {
+    let n = data.len()
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n && out.len() < MAX_PREVIEW_LINES {
+        if i == n || data[i] == 10 {
+            let mut end = i
+            if end > start && data[end - 1] == 13 { end = end - 1 }
+            out.push(slice_bytes_to_str(data, start, end))
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+pub fn search_lines(doc: FilePreviewDoc, query: String) -> Vec[i32] {
+    let mut hits = Vec[i32].new()
+    if byte_len(query) == 0 { return hits }
+    let n = doc.lines.len()
+    let mut i: i64 = 0
+    while i < n {
+        if find_ci(doc.lines[i], query, 0) >= 0 {
+            hits.push(builtin.truncate[i32](i + 1))
+        }
+        i = i + 1
+    }
+    return hits
+}
+
+// ============================================================================
+// Markdown Block Parser
+// ============================================================================
+
+fn parse_markdown_blocks(lines: Vec[String], base_dir: String, mut blocks: Vec[DocBlock]) -> void {
+    let n = lines.len()
+    let mut i: i64 = 0
+    let mut in_code = false
+    let mut code_lang = ""
+    let mut code_buf = ""
+    while i < n && blocks.len() < MAX_PREVIEW_BLOCKS {
+        let line = lines[i]
+        let t = trim_str(line)
+        if starts_with(t, "```") {
+            if in_code {
+                blocks.push(DocBlock { kind: DOC_BLK_CODE, level: 0, meta: code_lang, text: code_buf })
+                in_code = false
+                code_lang = ""
+                code_buf = ""
+            } else {
+                in_code = true
+                code_lang = trim_str(slice_str(t, 3, byte_len(t)))
+                code_buf = ""
+            }
+            i = i + 1
+            continue
+        }
+        if in_code {
+            code_buf = if byte_len(code_buf) > 0 { code_buf + "\n" + line } else { line }
+            i = i + 1
+            continue
+        }
+        if byte_len(t) == 0 {
+            i = i + 1
+            continue
+        }
+        // Horizontal rule
+        if t == "---" || t == "***" || t == "___" {
+            blocks.push(DocBlock { kind: DOC_BLK_HR, level: 0, meta: "", text: "" })
+            i = i + 1
+            continue
+        }
+        // Headings
+        if starts_with(t, "### ") {
+            blocks.push(DocBlock { kind: DOC_BLK_HEADING, level: 3, meta: "", text: slice_str(t, 4, byte_len(t)) })
+        } else if starts_with(t, "## ") {
+            blocks.push(DocBlock { kind: DOC_BLK_HEADING, level: 2, meta: "", text: slice_str(t, 3, byte_len(t)) })
+        } else if starts_with(t, "# ") {
+            blocks.push(DocBlock { kind: DOC_BLK_HEADING, level: 1, meta: "", text: slice_str(t, 2, byte_len(t)) })
+        } else if starts_with(t, "![") {
+            // ![alt](path)
+            let mid = find_lit(t, "](", 2)
+            let endp = if mid >= 0 { find_lit(t, ")", mid + 2) } else { -1 }
+            if mid >= 0 && endp > mid + 2 {
+                let alt = slice_str(t, 2, mid)
+                let rel = trim_str(slice_str(t, mid + 2, endp))
+                let abs_img = resolve_relative_path(base_dir, rel)
+                blocks.push(DocBlock { kind: DOC_BLK_IMAGE_REF, level: 0, meta: abs_img, text: alt })
+            } else {
+                blocks.push(DocBlock { kind: DOC_BLK_PARA, level: 0, meta: "", text: t })
+            }
+        } else if starts_with(t, "> ") {
+            blocks.push(DocBlock { kind: DOC_BLK_QUOTE, level: 0, meta: "", text: slice_str(t, 2, byte_len(t)) })
+        } else if starts_with(t, "- ") || starts_with(t, "* ") {
+            blocks.push(DocBlock { kind: DOC_BLK_LIST, level: 0, meta: "•", text: slice_str(t, 2, byte_len(t)) })
+        } else if starts_with(t, "|") {
+            blocks.push(DocBlock { kind: DOC_BLK_TABLE_ROW, level: 0, meta: "", text: t })
+        } else {
+            blocks.push(DocBlock { kind: DOC_BLK_PARA, level: 0, meta: "", text: t })
+        }
+        i = i + 1
+    }
+    if in_code && byte_len(code_buf) > 0 {
+        blocks.push(DocBlock { kind: DOC_BLK_CODE, level: 0, meta: code_lang, text: code_buf })
+    }
+}
+
+// ============================================================================
+// XML & Office (DOCX / XLSX / CSV / OLE2 DOC/XLS) Pure-Kova Parsers
+// ============================================================================
+
+fn decode_xml_entities(s: String) -> String {
+    let n = byte_len(s)
+    if n <= 0 || find_lit(s, "&", 0) < 0 { return s }
+    let mut out = Bytes.try_with_capacity(n + 1) catch { return s }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b == 38 { // '&'
+            let semi = find_lit(s, ";", i + 1)
+            if semi > i && (semi - i) <= 10 {
+                let ent = slice_str(s, i + 1, semi)
+                if ent == "amp" { out.push_byte(38) catch {}; i = semi + 1; continue }
+                if ent == "lt" { out.push_byte(60) catch {}; i = semi + 1; continue }
+                if ent == "gt" { out.push_byte(62) catch {}; i = semi + 1; continue }
+                if ent == "quot" { out.push_byte(34) catch {}; i = semi + 1; continue }
+                if ent == "apos" { out.push_byte(39) catch {}; i = semi + 1; continue }
+                if starts_with(ent, "#") {
+                    let code = parse_pos_int(slice_str(ent, 1, byte_len(ent)))
+                    if code > 0 && code < 128 {
+                        out.push_byte(builtin.truncate[u8](code)) catch {}
+                        i = semi + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(builtin.truncate[u8](b)) catch { break }
+        i = i + 1
+    }
+    return out.to_str() catch { s }
+}
+
+fn parse_docx_xml(xml: String, mut blocks: Vec[DocBlock]) -> void {
+    let n = byte_len(xml)
+    let mut pos: i64 = 0
+    while pos < n && blocks.len() < MAX_PREVIEW_BLOCKS {
+        let p_start = find_lit(xml, "<w:p", pos)
+        if p_start < 0 { break }
+        let after_tag = p_start + 4
+        if after_tag < n {
+            let nb = byte_at(xml, after_tag)
+            // Skip <w:pPr>, <w:pStyle>, etc.
+            if nb != 32 && nb != 62 && nb != 47 {
+                pos = after_tag
+                continue
+            }
+        }
+        let p_end = find_lit(xml, "</w:p>", p_start)
+        if p_end < 0 { break }
+        let para = slice_str(xml, p_start, p_end + 6)
+        pos = p_end + 6
+
+        let mut heading_lvl: u8 = 0
+        let st_idx = find_lit(para, "<w:pStyle", 0)
+        if st_idx >= 0 {
+            let vi = find_lit(para, "Heading", st_idx)
+            if vi >= 0 && vi < st_idx + 40 {
+                let d = byte_at(para, vi + 7)
+                if d >= 49 && d <= 54 { heading_lvl = builtin.truncate[u8](d - 48) }
+            }
+        }
+
+        let mut text = ""
+        let mut tpos: i64 = 0
+        let plen = byte_len(para)
+        while tpos < plen {
+            let ts = find_lit(para, "<w:t", tpos)
+            if ts < 0 { break }
+            let gt = find_lit(para, ">", ts)
+            if gt < 0 { break }
+            let te = find_lit(para, "</w:t>", gt)
+            if te < 0 { break }
+            let chunk = decode_xml_entities(slice_str(para, gt + 1, te))
+            text = text + chunk
+            tpos = te + 6
+        }
+        let trimmed = trim_str(text)
+        if byte_len(trimmed) > 0 {
+            if heading_lvl > 0 {
+                blocks.push(DocBlock { kind: DOC_BLK_HEADING, level: heading_lvl, meta: "", text: trimmed })
+            } else {
+                blocks.push(DocBlock { kind: DOC_BLK_PARA, level: 0, meta: "", text: trimmed })
+            }
+        }
+    }
+}
+
+fn col_letters_to_idx(ref_str: String) -> i32 {
+    let n = byte_len(ref_str)
+    let mut col: i32 = 0
+    let mut seen = false
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(ref_str, i)
+        if b >= 65 && b <= 90 {
+            col = col * 26 + builtin.truncate[i32](b - 64)
+            seen = true
+        } else if b >= 97 && b <= 122 {
+            col = col * 26 + builtin.truncate[i32](b - 96)
+            seen = true
+        } else {
+            break
+        }
+        i = i + 1
+    }
+    return if seen { col - 1 } else { 0 }
+}
+
+fn xml_attr_val(tag: String, attr: String) -> String {
+    let pat = attr + "=\""
+    let p = find_lit(tag, pat, 0)
+    if p < 0 { return "" }
+    let v0 = p + byte_len(pat)
+    let v1 = find_lit(tag, "\"", v0)
+    if v1 < 0 { return "" }
+    return decode_xml_entities(slice_str(tag, v0, v1))
+}
+
+fn parse_xlsx_shared_strings(xml: String, mut shared: Vec[String]) -> void {
+    let n = byte_len(xml)
+    let mut pos: i64 = 0
+    while pos < n {
+        let s0 = find_lit(xml, "<si", pos)
+        if s0 < 0 { break }
+        let s1 = find_lit(xml, "</si>", s0)
+        if s1 < 0 { break }
+        let si = slice_str(xml, s0, s1 + 5)
+        pos = s1 + 5
+        let mut txt = ""
+        let mut tp: i64 = 0
+        while tp < byte_len(si) {
+            let t0 = find_lit(si, "<t", tp)
+            if t0 < 0 { break }
+            let gt = find_lit(si, ">", t0)
+            if gt < 0 { break }
+            let t1 = find_lit(si, "</t>", gt)
+            if t1 < 0 { break }
+            txt = txt + decode_xml_entities(slice_str(si, gt + 1, t1))
+            tp = t1 + 4
+        }
+        shared.push(txt)
+    }
+}
+
+fn parse_xlsx_workbook_names(xml: String, mut names: Vec[String]) -> void {
+    let n = byte_len(xml)
+    let mut pos: i64 = 0
+    while pos < n {
+        let s0 = find_lit(xml, "<sheet ", pos)
+        if s0 < 0 { break }
+        let s1 = find_lit(xml, ">", s0)
+        if s1 < 0 { break }
+        let tag = slice_str(xml, s0, s1 + 1)
+        let nm = xml_attr_val(tag, "name")
+        if byte_len(nm) > 0 { names.push(nm) }
+        pos = s1 + 1
+    }
+}
+
+fn parse_xlsx_sheet_xml(
+    xml: String,
+    shared: Vec[String],
+    sheet_name: String,
+    mut sheets: Vec[SheetMeta],
+    mut cells: Vec[SheetCell],
+) -> void {
+    let cell_start = cells.len()
+    let mut max_row: i32 = 0
+    let mut max_col: i32 = 0
+    let mut cur_row: i32 = 0
+    let mut pos: i64 = 0
+    let n = byte_len(xml)
+    while pos < n && cells.len() < MAX_SHEET_CELLS {
+        let r0 = find_lit(xml, "<row ", pos)
+        if r0 < 0 { break }
+        let rgt = find_lit(xml, ">", r0)
+        if rgt < 0 { break }
+        let rtag = slice_str(xml, r0, rgt + 1)
+        let rn = parse_pos_int(xml_attr_val(rtag, "r"))
+        cur_row = if rn > 0 { rn - 1 } else { cur_row }
+        if cur_row + 1 > max_row { max_row = cur_row + 1 }
+        let rend = find_lit(xml, "</row>", rgt)
+        if rend < 0 { break }
+        let row_xml = slice_str(xml, rgt + 1, rend)
+        pos = rend + 6
+
+        let mut cp: i64 = 0
+        let mut col_cursor: i32 = 0
+        while cp < byte_len(row_xml) && cells.len() < MAX_SHEET_CELLS {
+            let c0 = find_lit(row_xml, "<c", cp)
+            if c0 < 0 { break }
+            let after_c = c0 + 2
+            if after_c < byte_len(row_xml) {
+                let nb = byte_at(row_xml, after_c)
+                if nb != 32 && nb != 62 && nb != 47 { cp = after_c; continue }
+            }
+            let cgt = find_lit(row_xml, ">", c0)
+            if cgt < 0 { break }
+            let ctag = slice_str(row_xml, c0, cgt + 1)
+            if byte_at(row_xml, cgt - 1) == 47 {
+                cp = cgt + 1
+                col_cursor = col_cursor + 1
+                continue
+            }
+            let cend = find_lit(row_xml, "</c>", cgt)
+            if cend < 0 { break }
+            let body = slice_str(row_xml, cgt + 1, cend)
+            cp = cend + 4
+
+            let ref_s = xml_attr_val(ctag, "r")
+            let col_idx = if byte_len(ref_s) > 0 { col_letters_to_idx(ref_s) } else { col_cursor }
+            col_cursor = col_idx + 1
+            if col_idx + 1 > max_col { max_col = col_idx + 1 }
+            let ctype = xml_attr_val(ctag, "t")
+            let mut val = ""
+            if ctype == "inlineStr" {
+                let t0 = find_lit(body, "<t", 0)
+                if t0 >= 0 {
+                    let tgt = find_lit(body, ">", t0)
+                    let t1 = if tgt >= 0 { find_lit(body, "</t>", tgt) } else { -1 }
+                    if tgt >= 0 && t1 >= 0 {
+                        val = decode_xml_entities(slice_str(body, tgt + 1, t1))
+                    }
+                }
+            } else {
+                let v0 = find_lit(body, "<v>", 0)
+                let v1 = if v0 >= 0 { find_lit(body, "</v>", v0 + 3) } else { -1 }
+                if v0 >= 0 && v1 >= 0 {
+                    let raw_v = decode_xml_entities(slice_str(body, v0 + 3, v1))
+                    if ctype == "s" {
+                        let sidx = parse_pos_int(raw_v) as i64
+                        val = if sidx >= 0 && sidx < shared.len() { shared[sidx] } else { raw_v }
+                    } else if ctype == "b" {
+                        val = if raw_v == "1" { "TRUE" } else { "FALSE" }
+                    } else {
+                        val = raw_v
+                    }
+                }
+            }
+            if byte_len(val) > 0 {
+                cells.push(SheetCell { row: cur_row, col: col_idx, text: val })
+            }
+        }
+        cur_row = cur_row + 1
+    }
+    sheets.push(SheetMeta {
+        name: sheet_name,
+        row_count: max_row,
+        col_count: max_col,
+        cell_start: cell_start,
+        cell_count: cells.len() - cell_start,
+    })
+}
+
+fn parse_csv_or_tsv(data: []u8, delim: u8, name: String, mut doc: FilePreviewDoc) -> void {
+    let n = data.len()
+    let mut row: i32 = 0
+    let mut col: i32 = 0
+    let mut max_col: i32 = 0
+    let mut in_quotes = false
+    let mut field = Bytes.try_with_capacity(64) catch { return }
+    let mut i: i64 = 0
+    while i < n && doc.cells.len() < MAX_SHEET_CELLS {
+        let b = data[i]
+        if in_quotes {
+            if b == 34 {
+                if (i + 1) < n && data[i + 1] == 34 {
+                    field.push_byte(34) catch {}
+                    i = i + 2
+                    continue
+                }
+                in_quotes = false
+            } else {
+                field.push_byte(b) catch {}
+            }
+        } else {
+            if b == 34 && field.len() == 0 {
+                in_quotes = true
+            } else if b == delim {
+                let s = field.to_str() catch { "" }
+                field = Bytes.try_with_capacity(64) catch { Bytes.new() }
+                if byte_len(s) > 0 { doc.cells.push(SheetCell { row: row, col: col, text: s }) }
+                col = col + 1
+                if col > max_col { max_col = col }
+            } else if b == 10 {
+                let s = field.to_str() catch { "" }
+                field = Bytes.try_with_capacity(64) catch { Bytes.new() }
+                if byte_len(s) > 0 { doc.cells.push(SheetCell { row: row, col: col, text: s }) }
+                if col + 1 > max_col { max_col = col + 1 }
+                row = row + 1
+                col = 0
+            } else if b != 13 {
+                field.push_byte(b) catch {}
+            }
+        }
+        i = i + 1
+    }
+    if field.len() > 0 && doc.cells.len() < MAX_SHEET_CELLS {
+        let s = field.to_str() catch { "" }
+        if byte_len(s) > 0 { doc.cells.push(SheetCell { row: row, col: col, text: s }) }
+        if col + 1 > max_col { max_col = col + 1 }
+        row = row + 1
+    }
+    doc.sheets.push(SheetMeta {
+        name: name,
+        row_count: row,
+        col_count: max_col,
+        cell_start: 0,
+        cell_count: doc.cells.len(),
+    })
+}
+
+fn extract_ole2_text_runs(data: []u8, mut blocks: Vec[DocBlock]) -> void {
+    // Best-effort extraction of printable ASCII/UTF-16LE runs from legacy .doc/.xls OLE2 blobs.
+    let n = data.len()
+    let mut cur = Bytes.try_with_capacity(128) catch { return }
+    let mut i: i64 = 512
+    while i < n && blocks.len() < 128 {
+        let b = data[i]
+        if b >= 32 && b <= 126 {
+            cur.push_byte(b) catch {}
+            // Skip NUL byte in UTF-16LE pairs
+            if (i + 1) < n && data[i + 1] == 0 {
+                i = i + 2
+                continue
+            }
+        } else {
+            if cur.len() >= 12 {
+                let s = trim_str(cur.to_str() catch { "" })
+                if byte_len(s) >= 8 {
+                    blocks.push(DocBlock { kind: DOC_BLK_PARA, level: 0, meta: "", text: s })
+                }
+            }
+            cur = Bytes.try_with_capacity(128) catch { Bytes.new() }
+        }
+        i = i + 1
+    }
+    if cur.len() >= 12 && blocks.len() < 128 {
+        let s = trim_str(cur.to_str() catch { "" })
+        if byte_len(s) >= 8 {
+            blocks.push(DocBlock { kind: DOC_BLK_PARA, level: 0, meta: "", text: s })
+        }
+    }
+}
+
+// ============================================================================
+// Pure-Kova PDF Parser (Uncompressed + /FlateDecode via std.compress.zlib)
+// ============================================================================
+
+fn extract_pdf_info_str(header: String, key: String) -> String {
+    let p = find_lit(header, key, 0)
+    if p < 0 { return "" }
+    let v0 = find_lit(header, "(", p + byte_len(key))
+    if v0 < 0 || v0 > p + byte_len(key) + 12 { return "" }
+    let mut out = Bytes.try_with_capacity(64) catch { return "" }
+    let mut i = v0 + 1
+    let n = byte_len(header)
+    while i < n {
+        let b = byte_at(header, i)
+        if b == 92 && (i + 1) < n {
+            out.push_byte(builtin.truncate[u8](byte_at(header, i + 1))) catch {}
+            i = i + 2
+            continue
+        }
+        if b == 41 { break }
+        out.push_byte(builtin.truncate[u8](b)) catch { break }
+        i = i + 1
+    }
+    return out.to_str() catch { "" }
+}
+
+fn decode_pdf_stream_text(text: String, mut out_lines: Vec[String]) -> void {
+    let n = byte_len(text)
+    let mut cur = Bytes.try_with_capacity(128) catch { return }
+    let mut i: i64 = 0
+    while i < n && out_lines.len() < MAX_PREVIEW_LINES {
+        if byte_at(text, i) == 40 { // '(' literal string inside Tj / TJ
+            i = i + 1
+            let mut depth: i32 = 1
+            while i < n && depth > 0 {
+                let b = byte_at(text, i)
+                if b == 92 && (i + 1) < n {
+                    let nb = byte_at(text, i + 1)
+                    if nb == 110 { cur.push_byte(10) catch {} }
+                    else if nb == 114 { cur.push_byte(13) catch {} }
+                    else if nb == 116 { cur.push_byte(9) catch {} }
+                    else { cur.push_byte(builtin.truncate[u8](nb)) catch {} }
+                    i = i + 2
+                    continue
+                }
+                if b == 40 { depth = depth + 1 }
+                else if b == 41 {
+                    depth = depth - 1
+                    if depth == 0 { i = i + 1; break }
+                }
+                if b >= 32 && b < 127 { cur.push_byte(builtin.truncate[u8](b)) catch {} }
+                i = i + 1
+            }
+            cur.push_byte(32) catch {}
+            continue
+        }
+        if i + 2 <= n && byte_at(text, i) == 84 && (byte_at(text, i + 1) == 42 || byte_at(text, i + 1) == 100 || byte_at(text, i + 1) == 68) {
+            // T* / Td / TD -> newline
+            if cur.len() > 0 {
+                let line = trim_str(cur.to_str() catch { "" })
+                if byte_len(line) > 0 { out_lines.push(line) }
+                cur = Bytes.try_with_capacity(128) catch { Bytes.new() }
+            }
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+    if cur.len() > 0 && out_lines.len() < MAX_PREVIEW_LINES {
+        let line = trim_str(cur.to_str() catch { "" })
+        if byte_len(line) > 0 { out_lines.push(line) }
+    }
+}
+
+fn slice_bytes_ascii_safe(data: []u8, start: i64, end: i64) -> String {
+    let n = data.len()
+    let s0: i64 = if start < 0 { 0 } else if start > n { n } else { start }
+    let e0: i64 = if end < s0 { s0 } else if end > n { n } else { end }
+    let len = e0 - s0
+    if len <= 0 { return "" }
+    let mut out = Bytes.try_with_capacity(len + 1) catch { return "" }
+    let mut i = s0
+    while i < e0 {
+        let b = data[i]
+        let safe_b: u8 = if (b >= 32 && b < 127) || b == 10 || b == 13 || b == 9 { b } else { 32 }
+        out.push_byte(safe_b) catch { break }
+        i = i + 1
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn parse_pdf_bytes(data: []u8, mut doc: FilePreviewDoc) -> (String, String, String) {
+    let n = data.len()
+    let hdr_len = if n < 4096 { n } else { 4096 }
+    let hdr = slice_bytes_ascii_safe(data, 0, hdr_len)
+    let pdf_ver = if starts_with(hdr, "%PDF-") {
+        slice_str(hdr, 5, if byte_len(hdr) < 8 { byte_len(hdr) } else { 8 })
+    } else {
+        "1.x"
+    }
+    let pdf_title = extract_pdf_info_str(hdr, "/Title")
+    let pdf_author = extract_pdf_info_str(hdr, "/Author")
+
+    let limits = DecompressLimits.default()
+    let mut pos: i64 = 0
+    let mut page_num: i32 = 1
+    while pos < n {
+        let s0 = find_bytes_lit(data, "stream", pos)
+        if s0 < 0 { break }
+        let dict_start = if s0 > 256 { s0 - 256 } else { 0 }
+        let dict = slice_bytes_ascii_safe(data, dict_start, s0)
+        let is_flate = find_lit(dict, "/FlateDecode", 0) >= 0
+
+        let mut d0 = s0 + 6
+        if d0 < n && data[d0] == 13 { d0 = d0 + 1 }
+        if d0 < n && data[d0] == 10 { d0 = d0 + 1 }
+        let e0 = find_bytes_lit(data, "endstream", d0)
+        if e0 < 0 { break }
+        let mut d1 = e0
+        while d1 > d0 && (data[d1 - 1] == 10 || data[d1 - 1] == 13) { d1 = d1 - 1 }
+        pos = e0 + 9
+
+        let line_start = doc.lines.len()
+        if is_flate {
+            let comp = data[d0..d1]
+            match zlib_decompress_bytes(comp, limits) {
+                Ok(dec) => {
+                    let s = dec.to_str() catch { "" }
+                    dec.drop()
+                    if find_lit(s, "BT", 0) >= 0 || find_lit(s, "Tj", 0) >= 0 || find_lit(s, "TJ", 0) >= 0 {
+                        decode_pdf_stream_text(s, mut doc.lines)
+                    }
+                },
+                Err(_) => {},
+            }
+        } else {
+            let s = slice_bytes_to_str(data, d0, d1)
+            if find_lit(s, "BT", 0) >= 0 || find_lit(s, "Tj", 0) >= 0 || find_lit(s, "TJ", 0) >= 0 {
+                decode_pdf_stream_text(s, mut doc.lines)
+            }
+        }
+        let added = doc.lines.len() - line_start
+        if added > 0 {
+            doc.pdf_pages.push(PdfPageMeta {
+                page_num: page_num,
+                width_pt: 612,
+                height_pt: 792,
+                line_start: line_start,
+                line_count: added,
+            })
+            page_num = page_num + 1
+        }
+    }
+
+    if doc.pdf_pages.len() == 0 {
+        let summary = "PDF " + pdf_ver + " (" + fmt_u64(doc.file_size) + " bytes) — no extractable text streams (encrypted or image-only)."
+        doc.lines.push(summary)
+        doc.pdf_pages.push(PdfPageMeta {
+            page_num: 1,
+            width_pt: 612,
+            height_pt: 792,
+            line_start: 0,
+            line_count: 1,
+        })
+    }
+    return (pdf_ver, pdf_title, pdf_author)
+}
+
+// ============================================================================
+// Public Loaders (from bytes or from OS filesystem)
+// ============================================================================
+
+pub fn load_file_preview_from_bytes(path: String, data: []u8, target_line: i32) -> FilePreviewDoc {
+    let mut doc = empty_file_preview_doc()
+    let (base_dir, filename) = split_dir_and_name(path)
+    let ext = extract_ext_lower(filename)
+    doc.path = path
+    doc.filename = filename
+    doc.ext = ext
+    doc.file_size = builtin.lossy_to[u64](data.len())
+    doc.target_line = target_line
+
+    // 1. Sniff/load Images
+    let (is_img, fmt_name, iw, ih, bpp, alpha) = probe_image_header(data)
+    if is_img || ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "bmp" || ext == "gif" || ext == "webp" {
+        doc.kind = PreviewKind.Image
+        doc.format_badge = if byte_len(fmt_name) > 0 { fmt_name } else { "IMG" }
+        doc.img_w = iw
+        doc.img_h = ih
+        doc.img_bpp = bpp
+        doc.img_has_alpha = alpha
+        return doc
+    }
+
+    // 2. PDF
+    if ext == "pdf" || (data.len() >= 5 && data[0] == 0x25 && data[1] == 0x50 && data[2] == 0x44 && data[3] == 0x46) {
+        doc.kind = PreviewKind.Pdf
+        doc.format_badge = "PDF"
+        let (pv, pt, pa) = parse_pdf_bytes(data, mut doc)
+        doc.pdf_version = pv
+        doc.pdf_title = pt
+        doc.pdf_author = pa
+        return doc
+    }
+
+    // 3. DOCX (pure-Kova ZipReader)
+    if ext == "docx" {
+        doc.kind = PreviewKind.WordDoc
+        doc.format_badge = "DOCX"
+        let limits = DecompressLimits.default()
+        match ZipReader.new(data, limits) {
+            Ok(mut zr) => {
+                while true {
+                    match zr.next_entry(limits) {
+                        Ok(Some(ent)) => {
+                            if ent.path == "word/document.xml" {
+                                let xml = ent.data.to_str() catch { "" }
+                                parse_docx_xml(xml, mut doc.blocks)
+                            }
+                            ent.drop()
+                        },
+                        _ => { break },
+                    }
+                }
+            },
+            Err(_) => {
+                doc.error_msg = "Failed to open DOCX archive"
+            },
+        }
+        if doc.blocks.len() == 0 {
+            doc.blocks.push(DocBlock { kind: DOC_BLK_PARA, level: 0, meta: "", text: "(Empty Word document)" })
+        }
+        return doc
+    }
+
+    // 4. XLSX (pure-Kova ZipReader)
+    if ext == "xlsx" {
+        doc.kind = PreviewKind.Spreadsheet
+        doc.format_badge = "XLSX"
+        let limits = DecompressLimits.default()
+        let mut shared = Vec[String].new()
+        let mut sheet_names = Vec[String].new()
+        let mut sheet_xmls = Vec[String].new()
+        match ZipReader.new(data, limits) {
+            Ok(mut zr) => {
+                while true {
+                    match zr.next_entry(limits) {
+                        Ok(Some(ent)) => {
+                            if ent.path == "xl/sharedStrings.xml" {
+                                let xml = ent.data.to_str() catch { "" }
+                                parse_xlsx_shared_strings(xml, mut shared)
+                            } else if ent.path == "xl/workbook.xml" {
+                                let xml = ent.data.to_str() catch { "" }
+                                parse_xlsx_workbook_names(xml, mut sheet_names)
+                            } else if starts_with(ent.path, "xl/worksheets/sheet") {
+                                let xml = ent.data.to_str() catch { "" }
+                                sheet_xmls.push(xml)
+                            }
+                            ent.drop()
+                        },
+                        _ => { break },
+                    }
+                }
+            },
+            Err(_) => {
+                doc.error_msg = "Failed to open XLSX archive"
+            },
+        }
+        let mut si: i64 = 0
+        while si < sheet_xmls.len() {
+            let sname = if si < sheet_names.len() { sheet_names[si] } else { "Sheet" + fmt_i64(si + 1) }
+            parse_xlsx_sheet_xml(sheet_xmls[si], shared, sname, mut doc.sheets, mut doc.cells)
+            si = si + 1
+        }
+        if doc.sheets.len() == 0 {
+            doc.sheets.push(SheetMeta { name: "Sheet1", row_count: 0, col_count: 0, cell_start: 0, cell_count: 0 })
+        }
+        return doc
+    }
+
+    // 5. Legacy OLE2 .doc / .xls
+    if ext == "doc" || ext == "xls" ||
+        (data.len() >= 8 && data[0] == 0xd0 && data[1] == 0xcf && data[2] == 0x11 && data[3] == 0xe0) {
+        doc.kind = if ext == "xls" { PreviewKind.Spreadsheet } else { PreviewKind.WordDoc }
+        doc.format_badge = if ext == "xls" { "XLS" } else { "DOC" }
+        extract_ole2_text_runs(data, mut doc.blocks)
+        if doc.blocks.len() == 0 {
+            doc.blocks.push(DocBlock {
+                kind: DOC_BLK_PARA, level: 0, meta: "",
+                text: "Legacy OLE2 binary document (" + fmt_u64(doc.file_size) + " bytes).",
+            })
+        }
+        return doc
+    }
+
+    // 6. CSV / TSV
+    if ext == "csv" || ext == "tsv" {
+        doc.kind = PreviewKind.Spreadsheet
+        doc.format_badge = if ext == "tsv" { "TSV" } else { "CSV" }
+        let delim: u8 = if ext == "tsv" { 9 } else { 44 }
+        parse_csv_or_tsv(data, delim, filename, mut doc)
+        return doc
+    }
+
+    // 7. Markdown
+    if ext == "md" || ext == "markdown" {
+        doc.kind = PreviewKind.Markdown
+        doc.lang = "markdown"
+        doc.format_badge = "MD"
+        split_bytes_into_lines(data, mut doc.lines)
+        parse_markdown_blocks(doc.lines, base_dir, mut doc.blocks)
+        return doc
+    }
+
+    // 8. Code / Plain Text
+    if is_code_or_text_ext(ext) {
+        doc.kind = PreviewKind.Code
+        doc.lang = lang_from_ext(ext)
+        doc.format_badge = if byte_len(ext) > 0 { ext } else { "TXT" }
+        split_bytes_into_lines(data, mut doc.lines)
+        return doc
+    }
+
+    // 9. Binary fallback metadata
+    doc.kind = PreviewKind.BinaryInfo
+    doc.format_badge = "BIN"
+    return doc
+}
+
+@io
+pub fn load_file_preview(path: String, target_line: i32) -> FilePreviewDoc {
+    let (dir, name) = split_dir_and_name(path)
+    let fs = OsFs.open(dir) catch {
+        let mut d = empty_file_preview_doc()
+        d.path = path
+        d.filename = name
+        d.kind = PreviewKind.Error
+        d.format_badge = "ERR"
+        d.error_msg = "Cannot open directory: " + dir
+        return d
+    }
+    let data = fs.read_bytes(name, ByteSize.b(MAX_PREVIEW_FILE_BYTES)) catch {
+        let mut d = empty_file_preview_doc()
+        d.path = path
+        d.filename = name
+        d.kind = PreviewKind.Error
+        d.format_badge = "ERR"
+        d.error_msg = "Cannot read file: " + path
+        return d
+    }
+    let doc = load_file_preview_from_bytes(path, data.as_slice(), target_line)
+    data.drop()
+    return doc
+}

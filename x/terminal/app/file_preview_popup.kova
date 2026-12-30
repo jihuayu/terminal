@@ -1,0 +1,275 @@
+//! Standalone native OS pop-out window host for `FilePreviewView`.
+//! Uses `x.ui.window_shell` multi-window owned/topmost APIs (`create_owned`, `focus`,
+//! `set_topmost`, `has_events`). Closing the popup NEVER closes the owner terminal window.
+package x.terminal.app.file_preview_popup
+
+import std.bytes.{Bytes}
+import x.terminal.app.file_preview_view.{FilePreviewView, PreviewAction}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
+import x.ui.surfaces.types.{SurfaceRect}
+import x.ui.window_shell.{
+    WIN_EV_CLOSE, WIN_EV_FOCUS, WIN_EV_KEYDOWN, WIN_EV_MOUSE_DOWN, WIN_EV_MOUSE_MOVE,
+    WIN_EV_MOUSE_UP, WIN_EV_NONE, WIN_EV_RESIZE, WIN_EV_TEXT, WIN_EV_THEME_CHANGE, WIN_EV_WHEEL,
+    WIN_MOD_CTRL, WIN_MOUSE_LEFT, WIN_POPUP_OWNED, WIN_POPUP_TOPMOST,
+    WinEventC, create_owned, destroy as win_destroy, focus, has_events,
+    kova_win_present_rgba, poll_event, poll_resize, set_appearance, set_title, set_topmost,
+}
+
+const DEFAULT_POPUP_W: u32 = 960
+const DEFAULT_POPUP_H: u32 = 720
+const MAX_PUMP_EVENTS: i32 = 64
+
+fn decode_utf8_event(ev: WinEventC) -> String {
+    let n = ev.utf8_len as usize
+    if n == 0 || n > 96 { return "" }
+    let mut out = Bytes.try_with_capacity((n + 1) as i64) catch { return "" }
+    let mut i: usize = 0
+    while i < n {
+        out.push_byte(ev.utf8_bytes[i]) catch { break }
+        i = i + 1
+    }
+    return out.to_str() catch { return "" }
+}
+
+pub struct FilePreviewPopup {
+    pub win: usize = 0,
+    pub fb_ptr: usize = 0,
+    pub fb_cap_bytes: usize = 0,
+    pub fb_w_px: u32 = 0,
+    pub fb_h_px: u32 = 0,
+    pub dpi_scale: f32 = 1.0,
+    pub dirty: bool = false,
+    pub title: String = "",
+    pub pinned: bool = false,
+}
+
+impl FilePreviewPopup {
+    pub fn create() -> FilePreviewPopup {
+        return FilePreviewPopup {}
+    }
+
+    pub fn is_open(self) -> bool {
+        return self.win != 0
+    }
+
+    pub fn has_pending_events(self) -> bool {
+        if self.win == 0 { return false }
+        return has_events(self.win)
+    }
+
+    @io
+    pub fn open_or_focus(
+        mut self,
+        owner_win: usize,
+        title: String,
+        is_dark: bool,
+        backdrop: u32,
+        pinned: bool,
+    ) -> bool {
+        let safe_title = if title != "" { title } else { "Preview" }
+        if self.win != 0 {
+            set_title(self.win, safe_title)
+            set_appearance(self.win, is_dark, backdrop)
+            set_topmost(self.win, pinned)
+            focus(self.win)
+            self.title = safe_title
+            self.pinned = pinned
+            self.dirty = true
+            return true
+        }
+
+        let flags: u32 = WIN_POPUP_OWNED | (if pinned { WIN_POPUP_TOPMOST } else { 0 })
+        let win = create_owned(owner_win, safe_title, DEFAULT_POPUP_W, DEFAULT_POPUP_H, flags)
+        if win == 0 { return false }
+
+        self.win = win
+        self.title = safe_title
+        self.pinned = pinned
+        self.fb_w_px = DEFAULT_POPUP_W
+        self.fb_h_px = DEFAULT_POPUP_H
+        self.dpi_scale = 1.0
+        if let Some(sz) = poll_resize(win) {
+            if sz.width_px > 0 && sz.height_px > 0 {
+                self.fb_w_px = sz.width_px
+                self.fb_h_px = sz.height_px
+            }
+            if sz.scale >= 0.5 { self.dpi_scale = sz.scale }
+        }
+        set_appearance(win, is_dark, backdrop)
+        self.dirty = true
+        return true
+    }
+
+    @io
+    pub fn set_pinned(mut self, pinned: bool) -> void {
+        self.pinned = pinned
+        if self.win != 0 {
+            set_topmost(self.win, pinned)
+            self.dirty = true
+        }
+    }
+
+    @io
+    pub fn sync_appearance(mut self, is_dark: bool, backdrop: u32) -> void {
+        if self.win != 0 {
+            set_appearance(self.win, is_dark, backdrop)
+            self.dirty = true
+        }
+    }
+
+    fn logical_rect(self) -> (f32, f32, f32) {
+        let sc: f32 = if self.dpi_scale >= 0.5 { self.dpi_scale } else { 1.0 }
+        let pw: f32 = builtin.lossy_to[f32](if self.fb_w_px > 0 { self.fb_w_px } else { DEFAULT_POPUP_W })
+        let ph: f32 = builtin.lossy_to[f32](if self.fb_h_px > 0 { self.fb_h_px } else { DEFAULT_POPUP_H })
+        return (pw / sc, ph / sc, sc)
+    }
+
+    @io
+    pub fn pump_events(mut self, mut view: FilePreviewView) -> PreviewAction {
+        if self.win == 0 { return PreviewAction.None }
+
+        if let Some(sz) = poll_resize(self.win) {
+            if sz.width_px > 0 && sz.height_px > 0 &&
+               (sz.width_px != self.fb_w_px || sz.height_px != self.fb_h_px) {
+                self.fb_w_px = sz.width_px
+                self.fb_h_px = sz.height_px
+                self.dirty = true
+            }
+            if sz.scale >= 0.5 && (sz.scale - self.dpi_scale > 0.01 || self.dpi_scale - sz.scale > 0.01) {
+                self.dpi_scale = sz.scale
+                self.dirty = true
+            }
+        }
+
+        let mut any_dirty = self.dirty
+        let mut count: i32 = 0
+        while count < MAX_PUMP_EVENTS {
+            let ev = poll_event(self.win)
+            if ev.kind == WIN_EV_NONE { break }
+            count = count + 1
+
+            if ev.kind == WIN_EV_CLOSE {
+                return PreviewAction.Close
+            }
+            if ev.kind == WIN_EV_RESIZE {
+                if ev.width_px > 0 && ev.height_px > 0 {
+                    self.fb_w_px = ev.width_px
+                    self.fb_h_px = ev.height_px
+                }
+                if ev.scale >= 0.5 { self.dpi_scale = ev.scale }
+                self.dirty = true
+                any_dirty = true
+            } else if ev.kind == WIN_EV_THEME_CHANGE || ev.kind == WIN_EV_FOCUS {
+                self.dirty = true
+                any_dirty = true
+            } else if ev.kind == WIN_EV_MOUSE_DOWN && ev.mouse_button == WIN_MOUSE_LEFT {
+                let (log_w, log_h, _) = self.logical_rect()
+                let rect = SurfaceRect { x: 0.0, y: 0.0, w: log_w, h: log_h }
+                let act = view.click(ev.mouse_x, ev.mouse_y, rect, true)
+                let code = act.code()
+                if code == 5 { // TogglePin
+                    self.set_pinned(view.pinned_topmost)
+                    return PreviewAction.TogglePin
+                }
+                if code == 2 || code == 4 || code == 6 || code == 7 {
+                    return act
+                }
+                if code == 1 {
+                    self.dirty = true
+                    any_dirty = true
+                }
+            } else if ev.kind == WIN_EV_MOUSE_MOVE {
+                let (log_w, log_h, _) = self.logical_rect()
+                let rect = SurfaceRect { x: 0.0, y: 0.0, w: log_w, h: log_h }
+                if view.mouse_move(ev.mouse_x, ev.mouse_y, rect, true) {
+                    self.dirty = true
+                    any_dirty = true
+                }
+            } else if ev.kind == WIN_EV_MOUSE_UP {
+                view.mouse_up()
+            } else if ev.kind == WIN_EV_WHEEL {
+                let ctrl = (ev.mods & WIN_MOD_CTRL) != 0
+                if view.wheel(builtin.lossy_to[f32](ev.delta_x), builtin.lossy_to[f32](ev.delta_y), ctrl) {
+                    self.dirty = true
+                    any_dirty = true
+                }
+            } else if ev.kind == WIN_EV_KEYDOWN {
+                let mods8 = builtin.truncate[u8](ev.mods & 0xff)
+                let act = view.key(ev.key_code, mods8, "")
+                let code = act.code()
+                if code == 5 {
+                    self.set_pinned(view.pinned_topmost)
+                    return PreviewAction.TogglePin
+                }
+                if code == 2 || code == 4 || code == 6 || code == 7 {
+                    return act
+                }
+                if code == 1 {
+                    self.dirty = true
+                    any_dirty = true
+                }
+            } else if ev.kind == WIN_EV_TEXT {
+                let txt = decode_utf8_event(ev)
+                if txt != "" {
+                    let mods8 = builtin.truncate[u8](ev.mods & 0xff)
+                    let act = view.key(0, mods8, txt)
+                    let code = act.code()
+                    if code == 5 {
+                        self.set_pinned(view.pinned_topmost)
+                        return PreviewAction.TogglePin
+                    }
+                    if code == 2 || code == 4 || code == 6 || code == 7 {
+                        return act
+                    }
+                    if code == 1 {
+                        self.dirty = true
+                        any_dirty = true
+                    }
+                }
+            }
+        }
+        return if any_dirty { PreviewAction.Dirty } else { PreviewAction.None }
+    }
+
+    @io
+    pub fn render_if_dirty(mut self, mut view: FilePreviewView, is_dark: bool) -> bool {
+        if self.win == 0 || !self.dirty { return false }
+        let w = if self.fb_w_px > 0 { self.fb_w_px } else { DEFAULT_POPUP_W }
+        let h = if self.fb_h_px > 0 { self.fb_h_px } else { DEFAULT_POPUP_H }
+        let need_bytes = (w as usize) * (h as usize) * 4
+        if self.fb_ptr == 0 || self.fb_cap_bytes < need_bytes {
+            if self.fb_ptr != 0 {
+                unsafe { kova_pty_pal_free(self.fb_ptr) }
+                self.fb_ptr = 0
+                self.fb_cap_bytes = 0
+            }
+            let buf = unsafe { kova_pty_pal_calloc(need_bytes, 1) }
+            if buf == 0 { return false }
+            self.fb_ptr = buf
+            self.fb_cap_bytes = need_bytes
+        }
+
+        let (log_w, log_h, sc) = self.logical_rect()
+        let rect = SurfaceRect { x: 0.0, y: 0.0, w: log_w, h: log_h }
+        view.paint_to_fb(is_dark, self.fb_ptr, w, h, log_w, log_h, rect, true, sc)
+        let _ = unsafe { kova_win_present_rgba(self.win, self.fb_ptr, w, h) }
+        self.dirty = false
+        return true
+    }
+
+    @io
+    pub fn destroy(mut self) -> void {
+        if self.fb_ptr != 0 {
+            unsafe { kova_pty_pal_free(self.fb_ptr) }
+            self.fb_ptr = 0
+            self.fb_cap_bytes = 0
+        }
+        if self.win != 0 {
+            win_destroy(self.win)
+            self.win = 0
+        }
+        self.fb_w_px = 0
+        self.fb_h_px = 0
+        self.dirty = false
+    }
+}

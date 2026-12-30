@@ -3,6 +3,7 @@
 
 package x.terminal.core.vt_engine
 
+import x.pal.sys.{ptr_to_string_len}
 import x.terminal.core.grapheme_table.{
     GF_ENDS_WITH_ZWJ, GF_HANGUL_L, GF_HANGUL_V, GF_KEYCAP_BASE,
     GRAPHEME_ID_MASK, GRAPHEME_MAX_BYTES, GRAPHEME_TAG,
@@ -1814,7 +1815,7 @@ fn csi_arg_or(s: VtSessionObj, idx: u32, def_val: u32) -> u32 {
 }
 
 fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
-    if s.csi_prefix == 63 { // '?' DEC private sequences + Kitty keyboard query (`CSI ? u`)
+    if s.csi_prefix == 63 { // '?' DEC private sequences + Kitty keyboard query (`CSI ? u`) + modifyOtherKeys query (`CSI ? 4 m`)
         if s.csi_inter == 0 && final_b == 117 { // CSI ? u (Kitty keyboard protocol query)
             let active_flags = vt_session_active_kitty_kbd_flags(s)
             let mut q = s.pty_reply_queue
@@ -1822,6 +1823,18 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
             q.append_u64_dec(active_flags as u64)
             let _ = q.push_u8(117) // 'u'
             s.pty_reply_queue = q
+            return s
+        }
+        if s.csi_inter == 0 && final_b == 109 { // CSI ? 4 m (xterm modifyOtherKeys query)
+            let p0: u32 = if s.csi_count > 0 { unsafe { ptr_load[u32](builtin.bitcast[i64](s.csi_params_ptr), 0) } } else { 0 }
+            if p0 == 4 {
+                let mk = vt_session_active_modify_other_keys(s)
+                let mut q = s.pty_reply_queue
+                let _ = q.append_lit("\x1b[>4;")
+                q.append_u64_dec(mk as u64)
+                let _ = q.push_u8(109) // 'm'
+                s.pty_reply_queue = q
+            }
             return s
         }
         if s.csi_inter == 36 && final_b == 112 { // CSI ? Ps $ p (DECRQM)
@@ -1881,6 +1894,8 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
                             s.primary.saved_row = s.primary.cursor_row
                         }
                         s.use_alternate = true
+                        s.sync_output_2026 = false
+                        s.sync_2026_started_ms = 0
                         s.kitty_kbd_alternate = KittyKbdStackRaw {}
                         s.modify_other_keys_alt = 0
                         let (a1, id1) = plane_init(s.alternate, s.cols, s.rows, s.next_logical_line_id)
@@ -1890,6 +1905,8 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
                         mark_all_dirty_raw(s)
                     } else if !set_mode && s.use_alternate {
                         s.use_alternate = false
+                        s.sync_output_2026 = false
+                        s.sync_2026_started_ms = 0
                         // Reset alternate-screen keyboard stacks on exit so a crashed TUI never leaks CSI u into Primary!
                         s.kitty_kbd_alternate = KittyKbdStackRaw {}
                         s.modify_other_keys_alt = 0
@@ -1990,6 +2007,21 @@ fn dispatch_csi(mut s: VtSessionObj, final_b: u8) -> VtSessionObj {
             let crow = if s.use_alternate { s.alternate.cursor_row } else { s.primary.cursor_row }
             mark_row_dirty_raw(s, crow)
         }
+        return s
+    }
+
+    if s.csi_inter == 33 && final_b == 112 { // CSI ! p (DECSTR soft terminal reset)
+        s.sync_output_2026 = false
+        s.sync_2026_started_ms = 0
+        s.decom = false
+        s.decawm = true
+        s.irm = false
+        s.cursor_visible = true
+        s.app_cursor_keys = false
+        s.bracketed_paste = false
+        s.focus_reporting = false
+        s.cursor_style = 0
+        s = apply_sgr_reset(s)
         return s
     }
 
@@ -3156,14 +3188,16 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
         } else if bytes_eq_lit(code_ptr, code_len, "99") {
             // Kitty Desktop Notifications: OSC 99 ; <k=v:...> ; <payload>
             let sep2 = find_byte_in_range(pay_ptr, 0, pay_len, 59)
-            if sep2 < pay_len {
+            if sep2 <= pay_len {
                 let meta_ptr = pay_ptr
-                let meta_len = sep2
-                let body_ptr = pay_ptr.wrapping_add(sep2 + 1)
-                let body_len = pay_len - (sep2 + 1)
+                let meta_len = if sep2 < pay_len { sep2 } else { pay_len }
+                let has_body = sep2 < pay_len
+                let body_ptr = if has_body { pay_ptr.wrapping_add(sep2 + 1) } else { 0 }
+                let body_len = if has_body { pay_len - (sep2 + 1) } else { 0 }
 
                 let mut done_flag: i32 = 1
                 let mut part_kind: u8 = 0 // 0=title, 1=body, 2=other
+                let mut is_query = false
                 let mut enc_b64 = false
                 let mut urg: u32 = if s.osc99_active { s.osc99_urgency } else { 1 }
                 let mut id_p: usize = 0
@@ -3192,12 +3226,30 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
                             } else if k == 112 { // 'p'
                                 if bytes_eq_lit(vp, vl, "title") { part_kind = 0 }
                                 else if bytes_eq_lit(vp, vl, "body") { part_kind = 1 }
+                                else if bytes_eq_lit(vp, vl, "?") { is_query = true; part_kind = 2 }
                                 else { part_kind = 2 }
                             }
                         }
                         if col >= meta_len { break }
                         pos = col + 1
                     }
+                }
+
+                if is_query {
+                    let mut q = s.pty_reply_queue
+                    let _ = q.append_lit("\x1b]99;i=")
+                    if id_l > 0 {
+                        let take_id: usize = if id_l < 128 { id_l } else { 128 }
+                        let _ = q.append_bytes(id_p, take_id)
+                    }
+                    let _ = q.append_lit(":p=?;p=title,body:e=0,1:d=0,1:u=0,1,2\x1b\\")
+                    s.pty_reply_queue = q
+                    s.osc_buf.len = 0
+                    return s
+                }
+                if !has_body {
+                    s.osc_buf.len = 0
+                    return s
                 }
 
                 if !s.osc99_active {
@@ -4186,6 +4238,8 @@ fn feed_single_byte(mut s: VtSessionObj, b: u8) -> VtSessionObj {
             s.mouse_track_mode = MOUSE_TRACK_OFF
             s.mouse_sgr_1006 = false
             s.mouse_sgr_pixels_1016 = false
+            s.sync_output_2026 = false
+            s.sync_2026_started_ms = 0
             s.modify_other_keys_primary = 0
             s.modify_other_keys_alt = 0
             s.kitty_kbd_primary = KittyKbdStackRaw {}
@@ -6309,4 +6363,70 @@ pub fn vt_session_set_osc52_policy(engine: usize, allow_write: bool, allow_read:
     s.osc_policy.allow_osc52_write = allow_write
     s.osc_policy.allow_osc52_read = allow_read
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](engine), 0, s) }
+}
+
+// Slice AG1 Layer-1 agent/TUI protocol exports
+
+pub struct VtNotification {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub urgency: u8,
+    pub source: u8, // 1 = OSC 9, 2 = OSC 99, 3 = OSC 777
+}
+
+@io
+pub fn vt_session_take_pty_replies(engine: usize) -> String {
+    if engine == 0 { return "" }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](engine), 0) }
+    let mut q = s.pty_reply_queue
+    if q.ptr == 0 || q.len == 0 { return "" }
+    let out = ptr_to_string_len(q.ptr, q.len)
+    q.len = 0
+    s.pty_reply_queue = q
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](engine), 0, s) }
+    return out
+}
+
+@io
+pub fn vt_session_sync_output_active(engine: usize) -> bool {
+    if engine == 0 { return false }
+    let s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](engine), 0) }
+    return s.sync_output_2026
+}
+
+@io
+pub fn vt_session_take_notification(engine: usize) -> Option[VtNotification] {
+    if engine == 0 { return None }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](engine), 0) }
+    if s.notif_ring_ptr == 0 || s.notif_len == 0 { return None }
+    let idx = s.notif_head
+    let mut raw = unsafe {
+        ptr_load[TerminalNotificationRaw](builtin.bitcast[i64](s.notif_ring_ptr), builtin.bitcast[i64](idx))
+    }
+    let id = if raw.id_buf.ptr != 0 && raw.id_buf.len > 0 { ptr_to_string_len(raw.id_buf.ptr, raw.id_buf.len) } else { "" }
+    let title = if raw.title_buf.ptr != 0 && raw.title_buf.len > 0 { ptr_to_string_len(raw.title_buf.ptr, raw.title_buf.len) } else { "" }
+    let body = if raw.body_buf.ptr != 0 && raw.body_buf.len > 0 { ptr_to_string_len(raw.body_buf.ptr, raw.body_buf.len) } else { "" }
+    let urg: u8 = if raw.urgency >= 2 { 2 } else { builtin.truncate[u8](raw.urgency) }
+    let src: u8 = if raw.protocol == 9 { 1 } else if raw.protocol == 99 { 2 } else if raw.protocol == 777 { 3 } else { 0 }
+    raw.id_buf = free_rawbuf_ptr(raw.id_buf)
+    raw.title_buf = free_rawbuf_ptr(raw.title_buf)
+    raw.body_buf = free_rawbuf_ptr(raw.body_buf)
+    raw.seq = 0
+    raw.protocol = 0
+    raw.urgency = 0
+    raw.timestamp_ms = 0
+    unsafe {
+        ptr_store[TerminalNotificationRaw](builtin.bitcast[i64](s.notif_ring_ptr), builtin.bitcast[i64](idx), raw)
+    }
+    s.notif_head = (idx + 1) % 16
+    s.notif_len = s.notif_len - 1
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](engine), 0, s) }
+    return Some(VtNotification {
+        id: id,
+        title: title,
+        body: body,
+        urgency: urg,
+        source: src,
+    })
 }

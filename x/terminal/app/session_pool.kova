@@ -10,10 +10,13 @@ import x.infra.render.{RectF}
 import x.terminal.app.dev_bridge.{TERMINAL_SNAPSHOT_SCHEMA_HASH}
 import x.terminal.app.dev_env.{TerminalV2LaunchOptions, default_run_env}
 import x.terminal.app.pipeline.{TerminalPipeline}
+import x.terminal.core.agent_observer.{AgentKind, AgentObserver, AgentRunState}
+import x.terminal.core.agent_protocol.{AgentTranscript, WireProtocol}
 import x.terminal.core.command_editor.{CommandEditorState}
 import x.terminal.core.raw_mem.{kova_pal_pty_destroy}
 import x.terminal.core.session_v2.{spawn_integrated_shell_pty}
 import x.terminal.core.types.{SHELL_PHASE_COMMAND_IDLE}
+import x.terminal.core.vt_engine.{VtNotification}
 import x.terminal.surface.canvas_surface.{TerminalSurfaceConfig}
 import x.terminal.surface.mono_grid_driver.{MonoGridDriver}
 import x.terminal.surface.obs_recorder.{TerminalSurfaceObsConfig}
@@ -58,6 +61,19 @@ pub struct LiveSession {
     pub progress_state: u8 = 0,
     pub progress_pct: u8 = 0,
     pub window_focused: bool = true,
+    pub observer: AgentObserver,
+    pub transcript: AgentTranscript,
+    pub agent_cards_mode: bool = false,
+    pub dock_agent_mode: bool = false,
+    pub agent_provider: u8 = 0, // 0=Codex, 1=Claude, 2=Gemini, 3=ACP
+    pub attached_files: Vec[String],
+    pub last_proc_probe_ms: u64 = 0,
+    pub proc_name: String = "",
+    pub pending_notif: Option[VtNotification] = None,
+    pub pending_notif_ready: bool = false,
+    pub pending_notif_title: String = "",
+    pub pending_notif_body: String = "",
+    pub pending_notif_urgency: u8 = 0,
 }
 
 impl Drop for LiveSession {
@@ -96,6 +112,36 @@ impl LiveSession {
                                             x, y, width, height, self.selected_block_id, theme)
     }
 
+    pub fn has_agent_activity(self) -> bool {
+        if self.observer.state == AgentRunState.Thinking || self.observer.state == AgentRunState.ToolRunning { return true }
+        if self.transcript.state == AgentRunState.Thinking || self.transcript.state == AgentRunState.ToolRunning { return true }
+        return false
+    }
+
+    pub fn effective_agent_state(self) -> AgentRunState {
+        if self.transcript.pending_permission.is_some() { return AgentRunState.NeedsApproval }
+        if self.observer.state == AgentRunState.NeedsApproval { return AgentRunState.NeedsApproval }
+        if self.transcript.protocol != WireProtocol.Unknown {
+            return self.transcript.state
+        }
+        return self.observer.state
+    }
+
+    pub fn effective_agent_kind(self) -> AgentKind {
+        if self.transcript.protocol == WireProtocol.Acp { return AgentKind.Acp }
+        if self.transcript.protocol == WireProtocol.CodexJsonl { return AgentKind.Codex }
+        if self.transcript.protocol == WireProtocol.ClaudeStreamJson { return AgentKind.Claude }
+        if self.transcript.protocol == WireProtocol.GeminiStreamJson { return AgentKind.Gemini }
+        return self.observer.kind
+    }
+
+    pub fn effective_agent_changed_files(self) -> i32 {
+        if self.transcript.protocol != WireProtocol.Unknown && self.transcript.changed_files.len() > 0 {
+            return builtin.truncate[i32](self.transcript.changed_files.len())
+        }
+        return builtin.truncate[i32](self.observer.changed_files.len())
+    }
+
     @io
     pub fn poll(mut self, now: u64, background: bool) -> i64 {
         if !self.running { return 0 }
@@ -109,10 +155,32 @@ impl LiveSession {
             let (ps, pp) = self.pipeline.session.progress()
             self.progress_state = ps
             self.progress_pct = pp
+            self.observer.observe_osc_progress(ps, pp, now)
+            let chunk = self.pipeline.session.take_recent_rx()
+            if byte_len(chunk) > 0 {
+                let _ = self.transcript.feed_bytes(chunk, now)
+                self.observer.observe_pty_bytes(chunk, now)
+            }
             let (bc, _) = self.pipeline.session.bell_state(now)
             if bc != self.last_bell_count {
                 self.last_bell_count = bc
                 if background { self.bell_unread = true }
+            }
+        }
+        if let Some(notif) = self.pipeline.session.take_notification() {
+            self.observer.observe_notification(notif.title, notif.body, now)
+            self.pending_notif_title = notif.title
+            self.pending_notif_body = notif.body
+            self.pending_notif_urgency = notif.urgency
+            self.pending_notif_ready = true
+            if background { self.bell_unread = true }
+        }
+        if now >= self.last_proc_probe_ms + 500 || self.last_proc_probe_ms == 0 {
+            self.last_proc_probe_ms = now
+            let pn = self.pipeline.session.foreground_process()
+            if byte_len(pn) > 0 {
+                self.proc_name = pn
+                self.observer.observe_process_and_title(pn, self.title, "", now)
             }
         }
         let (done, code) = self.pipeline.session.poll_exit()
@@ -169,9 +237,12 @@ impl SessionPool {
             let prev_ps = slots[i].progress_state
             let prev_pp = slots[i].progress_pct
             let prev_bell = slots[i].bell_unread
+            let prev_ag = slots[i].effective_agent_state().code()
+            let prev_notif = slots[i].pending_notif_ready
             let got = slots[i].poll(now_ms, i != active)
             if cwd != slots[i].cwd || before != slots[i].running || idle != slots[i].idle || unread != slots[i].unread_output ||
-               prev_ps != slots[i].progress_state || prev_pp != slots[i].progress_pct || prev_bell != slots[i].bell_unread {
+               prev_ps != slots[i].progress_state || prev_pp != slots[i].progress_pct || prev_bell != slots[i].bell_unread ||
+               prev_ag != slots[i].effective_agent_state().code() || (!prev_notif && slots[i].pending_notif_ready) {
                 changed = true
             }
             if got > 0 && i == active { redraw = true }
@@ -245,6 +316,7 @@ impl SessionPool {
         pipeline.session.set_ansi(ansi(self.theme))
         pipeline.session.set_scrollback_limit(self.history)
         pipeline.session.set_shell_integration(!self.raw)
+        pipeline.session.capture_rx = true
         let _ = pipeline.session.resize(cols, rows)
         let id = self.next_id
         self.items.push(LiveSession {
@@ -254,6 +326,9 @@ impl SessionPool {
             pipeline: move pipeline, editor: CommandEditorState.new(),
             timeline: WarpTimelineSurface.create(log_w, log_h - 126.0),
             pins: Vec[String].new(),
+            observer: AgentObserver.new(),
+            transcript: AgentTranscript.new(),
+            attached_files: Vec[String].new(),
         })
         let _ = self.indices.insert(id, self.items.len() - 1)
         self.next_id += 1

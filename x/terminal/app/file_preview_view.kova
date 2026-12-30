@@ -1,0 +1,885 @@
+//! Shared File / Document / Image Preview View (Drawer 440px & Native Pop-Out Window).
+//! Uses Shadcn Zinc theme + `Painter.draw_image` (WIC `x.ui.image_cache`) for Images & Markdown.
+package x.terminal.app.file_preview_view
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len}
+import x.terminal.core.file_preview.{
+    CodeSpan, CodeTokenKind, DOC_BLK_CODE, DOC_BLK_HEADING, DOC_BLK_HR, DOC_BLK_IMAGE_REF,
+    DOC_BLK_LIST, DOC_BLK_PAGE_BREAK, DOC_BLK_PARA, DOC_BLK_QUOTE, DOC_BLK_TABLE_ROW,
+    FilePreviewDoc, PreviewKind, empty_file_preview_doc, load_file_preview,
+    load_file_preview_from_bytes, search_lines, tokenize_code_line,
+}
+import x.terminal.surface.command_input_surface.{pal_replay_tape_band_rgba}
+import x.ui.image_cache.{kova_pal_image_release, register_file}
+import x.ui.kit.vector_icons.{IconId, paint_icon}
+import x.ui.paint.{Affine2D, Paint, Painter, RRect}
+import x.ui.shadcn.components.{
+    BadgeVariant, ButtonVariant, UiState, label_width, paint_badge, paint_button,
+    paint_icon_button, paint_label, paint_separator_h, paint_separator_v,
+}
+import x.ui.shadcn.theme.{ShadcnTheme, alpha_tint}
+import x.ui.surfaces.types.{SurfaceRect}
+
+pub const PREVIEW_DRAWER_WIDTH: f32 = 440.0
+const PREVIEW_IMAGE_CODE: u8 = 1
+const HEADER_H: f32 = 44.0
+const SUBBAR_H: f32 = 34.0
+const CODE_LINE_H: f32 = 19.0
+const GRID_ROW_H: f32 = 24.0
+const GRID_COL_W: f32 = 112.0
+const GRID_GUTTER_W: f32 = 42.0
+const SHEET_BAR_H: f32 = 32.0
+const IMG_META_H: f32 = 28.0
+
+pub enum PreviewAction {
+    None,
+    Dirty,
+    Close,
+    PopOut,
+    DockBack,
+    TogglePin,
+    CopyAll,
+    CopyPath,
+}
+
+impl PreviewAction {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .None => 0,
+            .Dirty => 1,
+            .Close => 2,
+            .PopOut => 3,
+            .DockBack => 4,
+            .TogglePin => 5,
+            .CopyAll => 6,
+            .CopyPath => 7,
+        }
+    }
+}
+
+pub struct FilePreviewView {
+    pub doc: FilePreviewDoc,
+    pub open: bool = false,
+    pub popped_out: bool = false,
+    pub pinned_topmost: bool = false,
+    pub md_source_mode: bool = false,
+    pub img_zoom_mode: u8 = 0, // 0=Fit, 1=100%, 2=200%
+    pub img_pan_x: f32 = 0.0,
+    pub img_pan_y: f32 = 0.0,
+    pub img_handle: u64 = 0,
+    pub img_w: u32 = 0,
+    pub img_h: u32 = 0,
+    pub md_img_paths: Vec[String],
+    pub md_img_handles: Vec[u64],
+    pub md_img_w: Vec[u32],
+    pub md_img_h: Vec[u32],
+    pub active_sheet: i32 = 0,
+    pub active_pdf_page: i32 = 0,
+    pub scroll_y: f32 = 0.0,
+    pub scroll_x: f32 = 0.0,
+    pub find_open: bool = false,
+    pub find_query: String = "",
+    pub find_matches: Vec[i32],
+    pub find_idx: i32 = 0,
+    pub dragging_pan: bool = false,
+    pub drag_last_x: f32 = 0.0,
+    pub drag_last_y: f32 = 0.0,
+}
+
+fn inside(r: SurfaceRect, x: f32, y: f32) -> bool {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+fn slice_str(s: String, start: i64, end: i64) -> String {
+    let n = byte_len(s)
+    let s0: i64 = if start < 0 { 0 } else if start > n { n } else { start }
+    let e0: i64 = if end < s0 { s0 } else if end > n { n } else { end }
+    let len = e0 - s0
+    if len <= 0 { return "" }
+    let mut out = Bytes.try_with_capacity(len + 1) catch { return "" }
+    let mut i = s0
+    while i < e0 {
+        out.push_byte(builtin.truncate[u8](byte_at(s, i))) catch { break }
+        i = i + 1
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn clip_fit(text: String, max_w: f32, size: f32, strong: bool) -> String {
+    if max_w <= 8.0 { return "" }
+    if label_width(text, size, strong) <= max_w { return text }
+    let n = byte_len(text)
+    let mut end = n
+    while end > 0 {
+        end = end - 1
+        let cand = slice_str(text, 0, end) + "..."
+        if label_width(cand, size, strong) <= max_w { return cand }
+    }
+    return ""
+}
+
+fn col_index_label(col: i32) -> String {
+    let c = if col < 0 { 0 } else { col % 26 }
+    let mut out = Bytes.try_with_capacity(4) catch { return "A" }
+    if col >= 26 {
+        let hi = ((col / 26) - 1) % 26
+        out.push_byte(builtin.truncate[u8](65 + hi)) catch {}
+    }
+    out.push_byte(builtin.truncate[u8](65 + c)) catch {}
+    return out.to_str() catch { "A" }
+}
+
+fn token_color(kind: CodeTokenKind, is_dark: bool, z: ShadcnTheme) -> u32 {
+    return match kind {
+        .Normal => z.foreground,
+        .Keyword => if is_dark { 0xc084fcff } else { 0x7e22ceff },
+        .StringLit => if is_dark { 0x4ade80ff } else { 0x15803dff },
+        .Comment => z.muted_fg,
+        .Number => if is_dark { 0xfbbf24ff } else { 0xb45309ff },
+        .TypeName => if is_dark { 0x38bdf8ff } else { 0x0369a1ff },
+    }
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    if bytes < 1024 { return fmt_u64(bytes) + " B" }
+    if bytes < 1048576 { return fmt_u64(bytes / 1024) + " KiB" }
+    return fmt_u64(bytes / 1048576) + " MiB"
+}
+
+struct HeaderRects {
+    close: SurfaceRect,
+    pop_or_dock: SurfaceRect,
+    pin: SurfaceRect,
+    ctrl_a: SurfaceRect,
+    ctrl_b: SurfaceRect,
+    ctrl_c: SurfaceRect,
+}
+
+fn compute_header_rects(rect: SurfaceRect, doc: FilePreviewDoc, is_popup: bool) -> HeaderRects {
+    let mut right = rect.x + rect.w - 8.0
+    let btn_y = rect.y + 8.0
+    let btn_h: f32 = 28.0
+    let close = SurfaceRect { x: right - 28.0, y: btn_y, w: 28.0, h: btn_h }
+    right = close.x - 4.0
+
+    let pop_w: f32 = if is_popup { 74.0 } else { 64.0 }
+    let pop_or_dock = SurfaceRect { x: right - pop_w, y: btn_y, w: pop_w, h: btn_h }
+    right = pop_or_dock.x - 4.0
+
+    let pin = if is_popup {
+        let pr = SurfaceRect { x: right - 44.0, y: btn_y, w: 44.0, h: btn_h }
+        right = pr.x - 4.0
+        pr
+    } else {
+        SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+
+    let mut ctrl_a = SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let mut ctrl_b = SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let mut ctrl_c = SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+    if doc.kind.code() == PREVIEW_IMAGE_CODE {
+        ctrl_c = SurfaceRect { x: right - 44.0, y: btn_y, w: 44.0, h: btn_h }
+        right = ctrl_c.x - 3.0
+        ctrl_b = SurfaceRect { x: right - 44.0, y: btn_y, w: 44.0, h: btn_h }
+        right = ctrl_b.x - 3.0
+        ctrl_a = SurfaceRect { x: right - 34.0, y: btn_y, w: 34.0, h: btn_h }
+    } else if doc.kind.code() == PreviewKind.Markdown.code() {
+        ctrl_b = SurfaceRect { x: right - 54.0, y: btn_y, w: 54.0, h: btn_h }
+        right = ctrl_b.x - 3.0
+        ctrl_a = SurfaceRect { x: right - 66.0, y: btn_y, w: 66.0, h: btn_h }
+    } else if doc.kind.code() == PreviewKind.Code.code() {
+        ctrl_b = SurfaceRect { x: right - 46.0, y: btn_y, w: 46.0, h: btn_h }
+        right = ctrl_b.x - 3.0
+        ctrl_a = SurfaceRect { x: right - 44.0, y: btn_y, w: 44.0, h: btn_h }
+    } else if doc.kind.code() == PreviewKind.Pdf.code() {
+        ctrl_b = SurfaceRect { x: right - 26.0, y: btn_y, w: 26.0, h: btn_h }
+        right = ctrl_b.x - 3.0
+        ctrl_a = SurfaceRect { x: right - 26.0, y: btn_y, w: 26.0, h: btn_h }
+    }
+    return HeaderRects {
+        close: close,
+        pop_or_dock: pop_or_dock,
+        pin: pin,
+        ctrl_a: ctrl_a,
+        ctrl_b: ctrl_b,
+        ctrl_c: ctrl_c,
+    }
+}
+
+impl FilePreviewView {
+    pub fn create() -> FilePreviewView {
+        return FilePreviewView {
+            doc: empty_file_preview_doc(),
+            md_img_paths: Vec[String].new(),
+            md_img_handles: Vec[u64].new(),
+            md_img_w: Vec[u32].new(),
+            md_img_h: Vec[u32].new(),
+            find_matches: Vec[i32].new(),
+        }
+    }
+
+    @io
+    pub fn release_images(mut self) -> void {
+        if self.img_handle != 0 {
+            unsafe { kova_pal_image_release(self.img_handle) }
+            self.img_handle = 0
+            self.img_w = 0
+            self.img_h = 0
+        }
+        let mut i: i64 = 0
+        while i < self.md_img_handles.len() {
+            let h = self.md_img_handles[i]
+            if h != 0 {
+                unsafe { kova_pal_image_release(h) }
+            }
+            i = i + 1
+        }
+        self.md_img_paths = Vec[String].new()
+        self.md_img_handles = Vec[u64].new()
+        self.md_img_w = Vec[u32].new()
+        self.md_img_h = Vec[u32].new()
+    }
+
+    @io
+    fn bind_doc(mut self, move doc: FilePreviewDoc, register_wic: bool) -> void {
+        self.release_images()
+        self.doc = doc
+        self.open = true
+        self.active_sheet = 0
+        self.active_pdf_page = 0
+        self.img_zoom_mode = 0
+        self.img_pan_x = 0.0
+        self.img_pan_y = 0.0
+        self.scroll_x = 0.0
+        self.find_matches = search_lines(self.doc, self.find_query)
+        self.find_idx = 0
+
+        if self.doc.target_line > 1 &&
+            (self.doc.kind.code() == PreviewKind.Code.code() || self.doc.kind.code() == PreviewKind.Markdown.code()) {
+            let y = ((self.doc.target_line - 3) as f32) * CODE_LINE_H
+            self.scroll_y = if y > 0.0 { y } else { 0.0 }
+        } else {
+            self.scroll_y = 0.0
+        }
+
+        if register_wic {
+            if self.doc.kind.code() == PREVIEW_IMAGE_CODE {
+                if let Some(im) = register_file(self.doc.path) {
+                    self.img_handle = im.id
+                    self.img_w = im.width
+                    self.img_h = im.height
+                }
+            } else if self.doc.kind.code() == PreviewKind.Markdown.code() {
+                let mut i: i64 = 0
+                while i < self.doc.blocks.len() {
+                    if self.doc.blocks[i].kind == DOC_BLK_IMAGE_REF {
+                        let p = self.doc.blocks[i].meta
+                        if let Some(im) = register_file(p) {
+                            self.md_img_paths.push(p)
+                            self.md_img_handles.push(im.id)
+                            self.md_img_w.push(im.width)
+                            self.md_img_h.push(im.height)
+                        }
+                    }
+                    i = i + 1
+                }
+            }
+        }
+    }
+
+    @io
+    pub fn load_file(mut self, path: String, target_line: i32) -> void {
+        let doc = load_file_preview(path, target_line)
+        self.bind_doc(doc, true)
+    }
+
+    @io
+    pub fn load_from_bytes(mut self, path: String, data: []u8, target_line: i32) -> void {
+        let doc = load_file_preview_from_bytes(path, data, target_line)
+        self.bind_doc(doc, false)
+    }
+
+    fn find_md_image(self, path: String) -> (u64, u32, u32) {
+        let mut i: i64 = 0
+        while i < self.md_img_paths.len() {
+            if self.md_img_paths[i] == path {
+                return (self.md_img_handles[i], self.md_img_w[i], self.md_img_h[i])
+            }
+            i = i + 1
+        }
+        return (0, 0, 0)
+    }
+
+    pub fn document_text_all(self) -> String {
+        let n = self.doc.lines.len()
+        if n == 0 {
+            let mut out = ""
+            let mut bi: i64 = 0
+            while bi < self.doc.blocks.len() {
+                out = if bi == 0 { self.doc.blocks[bi].text } else { out + "\n" + self.doc.blocks[bi].text }
+                bi = bi + 1
+            }
+            return out
+        }
+        let mut out = ""
+        let mut i: i64 = 0
+        while i < n {
+            out = if i == 0 { self.doc.lines[i] } else { out + "\n" + self.doc.lines[i] }
+            i = i + 1
+        }
+        return out
+    }
+
+    pub fn update_find(mut self, query: String) -> void {
+        self.find_query = query
+        self.find_matches = search_lines(self.doc, query)
+        self.find_idx = 0
+        if self.find_matches.len() > 0 {
+            let ln = self.find_matches[0]
+            let y = ((ln - 2) as f32) * CODE_LINE_H
+            self.scroll_y = if y > 0.0 { y } else { 0.0 }
+        }
+    }
+
+    pub fn wheel(mut self, dx: f32, dy: f32, ctrl: bool) -> bool {
+        if !self.open { return false }
+        if ctrl && self.doc.kind.code() == PREVIEW_IMAGE_CODE {
+            if dy > 0.0 && self.img_zoom_mode < 2 {
+                self.img_zoom_mode = self.img_zoom_mode + 1
+                return true
+            }
+            if dy < 0.0 && self.img_zoom_mode > 0 {
+                self.img_zoom_mode = self.img_zoom_mode - 1
+                return true
+            }
+            return false
+        }
+        let next_y = self.scroll_y - dy * 36.0
+        self.scroll_y = if next_y > 0.0 { next_y } else { 0.0 }
+        let next_x = self.scroll_x - dx * 36.0
+        self.scroll_x = if next_x > 0.0 { next_x } else { 0.0 }
+        return true
+    }
+
+    pub fn mouse_move(mut self, x: f32, y: f32, _rect: SurfaceRect, _is_popup: bool) -> bool {
+        if !self.dragging_pan { return false }
+        self.img_pan_x = self.img_pan_x + (x - self.drag_last_x)
+        self.img_pan_y = self.img_pan_y + (y - self.drag_last_y)
+        self.drag_last_x = x
+        self.drag_last_y = y
+        return true
+    }
+
+    pub fn mouse_up(mut self) -> void {
+        self.dragging_pan = false
+    }
+
+    pub fn click(mut self, x: f32, y: f32, rect: SurfaceRect, is_popup: bool) -> PreviewAction {
+        if !self.open || !inside(rect, x, y) { return PreviewAction.None }
+        let hr = compute_header_rects(rect, self.doc, is_popup)
+        if inside(hr.close, x, y) { return PreviewAction.Close }
+        if inside(hr.pop_or_dock, x, y) {
+            return if is_popup { PreviewAction.DockBack } else { PreviewAction.PopOut }
+        }
+        if is_popup && inside(hr.pin, x, y) {
+            self.pinned_topmost = !self.pinned_topmost
+            return PreviewAction.TogglePin
+        }
+
+        let k = self.doc.kind.code()
+        if k == PREVIEW_IMAGE_CODE {
+            if inside(hr.ctrl_a, x, y) { self.img_zoom_mode = 0; self.img_pan_x = 0.0; self.img_pan_y = 0.0; return PreviewAction.Dirty }
+            if inside(hr.ctrl_b, x, y) { self.img_zoom_mode = 1; return PreviewAction.Dirty }
+            if inside(hr.ctrl_c, x, y) { self.img_zoom_mode = 2; return PreviewAction.Dirty }
+            if y > rect.y + HEADER_H && y < rect.y + rect.h - IMG_META_H {
+                self.dragging_pan = true
+                self.drag_last_x = x
+                self.drag_last_y = y
+                return PreviewAction.Dirty
+            }
+        } else if k == PreviewKind.Markdown.code() {
+            if inside(hr.ctrl_a, x, y) { self.md_source_mode = false; self.scroll_y = 0.0; return PreviewAction.Dirty }
+            if inside(hr.ctrl_b, x, y) { self.md_source_mode = true; self.scroll_y = 0.0; return PreviewAction.Dirty }
+        } else if k == PreviewKind.Code.code() {
+            if inside(hr.ctrl_a, x, y) { self.find_open = !self.find_open; return PreviewAction.Dirty }
+            if inside(hr.ctrl_b, x, y) { return PreviewAction.CopyAll }
+        } else if k == PreviewKind.Pdf.code() {
+            let max_pg = if self.doc.pdf_pages.len() > 0 { self.doc.pdf_pages.len() - 1 } else { 0 }
+            if inside(hr.ctrl_a, x, y) && self.active_pdf_page > 0 {
+                self.active_pdf_page = self.active_pdf_page - 1
+                self.scroll_y = 0.0
+                return PreviewAction.Dirty
+            }
+            if inside(hr.ctrl_b, x, y) && (self.active_pdf_page as i64) < max_pg {
+                self.active_pdf_page = self.active_pdf_page + 1
+                self.scroll_y = 0.0
+                return PreviewAction.Dirty
+            }
+        } else if k == PreviewKind.Spreadsheet.code() {
+            let bar_y = rect.y + rect.h - SHEET_BAR_H
+            if y >= bar_y {
+                let mut tx = rect.x + 8.0
+                let mut i: i64 = 0
+                while i < self.doc.sheets.len() {
+                    let tw = label_width(self.doc.sheets[i].name, 11.5, true) + 20.0
+                    let tr = SurfaceRect { x: tx, y: bar_y + 4.0, w: tw, h: 24.0 }
+                    if inside(tr, x, y) {
+                        self.active_sheet = builtin.truncate[i32](i)
+                        self.scroll_y = 0.0
+                        self.scroll_x = 0.0
+                        return PreviewAction.Dirty
+                    }
+                    tx = tx + tw + 4.0
+                    i = i + 1
+                }
+            }
+        }
+        return PreviewAction.None
+    }
+
+    pub fn key(mut self, key_code: u32, mods: u8, utf8: String) -> PreviewAction {
+        if !self.open { return PreviewAction.None }
+        let ctrl = (mods & 2) != 0 || (mods & 8) != 0
+        // Escape (27 or 0x110002)
+        if key_code == 27 || key_code == 0x110002 {
+            if self.find_open {
+                self.find_open = false
+                return PreviewAction.Dirty
+            }
+            return PreviewAction.Close
+        }
+        // Ctrl+F
+        if ctrl && (key_code == 70 || key_code == 102) && self.doc.kind.code() == PreviewKind.Code.code() {
+            self.find_open = true
+            return PreviewAction.Dirty
+        }
+        if self.find_open {
+            if key_code == 8 || key_code == 0x110003 { // Backspace
+                let ql = byte_len(self.find_query)
+                if ql > 0 { self.update_find(slice_str(self.find_query, 0, ql - 1)) }
+                return PreviewAction.Dirty
+            }
+            if key_code == 13 || key_code == 0x110000 { // Enter -> next match
+                if self.find_matches.len() > 0 {
+                    self.find_idx = builtin.truncate[i32](((self.find_idx as i64) + 1) % self.find_matches.len())
+                    let ln = self.find_matches[self.find_idx as i64]
+                    let y = ((ln - 2) as f32) * CODE_LINE_H
+                    self.scroll_y = if y > 0.0 { y } else { 0.0 }
+                }
+                return PreviewAction.Dirty
+            }
+            if byte_len(utf8) > 0 && !ctrl {
+                self.update_find(self.find_query + utf8)
+                return PreviewAction.Dirty
+            }
+        }
+        return PreviewAction.None
+    }
+
+    @io
+    pub fn paint(
+        self,
+        mut p: Painter,
+        z: ShadcnTheme,
+        rect: SurfaceRect,
+        is_popup: bool,
+        sc: f32,
+    ) -> void {
+        if !self.open || rect.w <= 8.0 || rect.h <= 8.0 { return }
+        let is_dark = z.background == 0x09090bff || z.background == 0x111114ff || z.background == 0x18181bff || (z.background >> 24) < 0x80
+        let outer = p.push_clip_rect(rect)
+        p.draw_rrect(RRect.uniform(rect, 0.0), Paint.fill(z.background))
+        if !is_popup {
+            paint_separator_v(mut p, z, rect.x, rect.y, rect.h, sc)
+        }
+
+        // ---- Header ----
+        let hdr_rect = SurfaceRect { x: rect.x, y: rect.y, w: rect.w, h: HEADER_H }
+        p.draw_rrect(RRect.uniform(hdr_rect, 0.0), Paint.fill(z.card))
+        paint_separator_h(mut p, z, rect.x, rect.y + HEADER_H - 1.0, rect.w, sc)
+
+        let hr = compute_header_rects(rect, self.doc, is_popup)
+        let left_max = (if hr.ctrl_a.w > 0.0 { hr.ctrl_a.x } else { if is_popup { hr.pin.x } else { hr.pop_or_dock.x } }) - rect.x - 16.0
+        let badge_w = label_width(self.doc.format_badge, 10.5, true) + 12.0
+        let badge_r = SurfaceRect { x: rect.x + 10.0, y: rect.y + 12.0, w: badge_w, h: 20.0 }
+        paint_badge(mut p, z, badge_r, self.doc.format_badge, BadgeVariant.Secondary, false, sc)
+        let name_x = rect.x + 16.0 + badge_w
+        let name_max = left_max - badge_w - 6.0
+        if name_max > 16.0 {
+            paint_label(mut p, name_x, rect.y + 26.0, clip_fit(self.doc.filename, name_max, z.text_sm, true), z.text_sm, z.foreground, true)
+        }
+
+        let k = self.doc.kind.code()
+        if k == PREVIEW_IMAGE_CODE {
+            paint_button(mut p, z, hr.ctrl_a, "Fit", if self.img_zoom_mode == 0 { ButtonVariant.Default } else { ButtonVariant.Ghost }, UiState {}, sc)
+            paint_button(mut p, z, hr.ctrl_b, "100%", if self.img_zoom_mode == 1 { ButtonVariant.Default } else { ButtonVariant.Ghost }, UiState {}, sc)
+            paint_button(mut p, z, hr.ctrl_c, "200%", if self.img_zoom_mode == 2 { ButtonVariant.Default } else { ButtonVariant.Ghost }, UiState {}, sc)
+        } else if k == PreviewKind.Markdown.code() {
+            paint_button(mut p, z, hr.ctrl_a, "Rendered", if !self.md_source_mode { ButtonVariant.Default } else { ButtonVariant.Ghost }, UiState {}, sc)
+            paint_button(mut p, z, hr.ctrl_b, "Source", if self.md_source_mode { ButtonVariant.Default } else { ButtonVariant.Ghost }, UiState {}, sc)
+        } else if k == PreviewKind.Code.code() {
+            paint_button(mut p, z, hr.ctrl_a, "Find", if self.find_open { ButtonVariant.Default } else { ButtonVariant.Ghost }, UiState {}, sc)
+            paint_button(mut p, z, hr.ctrl_b, "Copy", ButtonVariant.Outline, UiState {}, sc)
+        } else if k == PreviewKind.Pdf.code() {
+            paint_button(mut p, z, hr.ctrl_a, "<", ButtonVariant.Outline, UiState {}, sc)
+            paint_button(mut p, z, hr.ctrl_b, ">", ButtonVariant.Outline, UiState {}, sc)
+        }
+
+        if is_popup {
+            paint_button(mut p, z, hr.pin, "Pin", if self.pinned_topmost { ButtonVariant.Default } else { ButtonVariant.Outline }, UiState {}, sc)
+            paint_button(mut p, z, hr.pop_or_dock, "Dock Back", ButtonVariant.Outline, UiState {}, sc)
+        } else {
+            paint_button(mut p, z, hr.pop_or_dock, "Pop Out", ButtonVariant.Outline, UiState {}, sc)
+        }
+        paint_icon_button(mut p, z, hr.close, IconId.Close, ButtonVariant.Ghost, UiState {}, sc)
+
+        let body_y = rect.y + HEADER_H
+        let body_h = rect.h - HEADER_H
+        let body = SurfaceRect { x: rect.x + 1.0, y: body_y, w: rect.w - 1.0, h: body_h }
+
+        if k == PREVIEW_IMAGE_CODE {
+            self.paint_image_body(mut p, z, is_dark, body, sc)
+        } else if k == PreviewKind.Code.code() {
+            self.paint_code_body(mut p, z, is_dark, body, sc)
+        } else if k == PreviewKind.Markdown.code() {
+            if self.md_source_mode {
+                self.paint_code_body(mut p, z, is_dark, body, sc)
+            } else {
+                self.paint_markdown_or_word_body(mut p, z, is_dark, body, sc)
+            }
+        } else if k == PreviewKind.WordDoc.code() {
+            self.paint_markdown_or_word_body(mut p, z, is_dark, body, sc)
+        } else if k == PreviewKind.Spreadsheet.code() {
+            self.paint_spreadsheet_body(mut p, z, body, sc)
+        } else if k == PreviewKind.Pdf.code() {
+            self.paint_pdf_body(mut p, z, body, sc)
+        } else if k == PreviewKind.Error.code() {
+            paint_label(mut p, body.x + 16.0, body.y + 34.0, self.doc.error_msg, z.text_sm, 0xef4444ff, false)
+        } else {
+            let msg = "Binary file · " + format_bytes_short(self.doc.file_size)
+            paint_label(mut p, body.x + 16.0, body.y + 34.0, msg, z.text_sm, z.muted_fg, false)
+        }
+
+        p.pop_clip_rect(outer)
+    }
+
+    @io
+    fn paint_image_body(self, mut p: Painter, z: ShadcnTheme, is_dark: bool, body: SurfaceRect, sc: f32) -> void {
+        let view_h = body.h - IMG_META_H
+        let chk_a: u32 = if is_dark { 0x18181bff } else { 0xf4f4f5ff }
+        let chk_b: u32 = if is_dark { 0x222226ff } else { 0xe4e4e7ff }
+        let tile: f32 = 16.0
+        let mut yy = body.y
+        let mut row: i32 = 0
+        while yy < body.y + view_h && row < 80 {
+            let mut xx = body.x
+            let mut col: i32 = 0
+            while xx < body.x + body.w && col < 100 {
+                let c = if ((row + col) & 1) == 0 { chk_a } else { chk_b }
+                let tw = if xx + tile > body.x + body.w { body.x + body.w - xx } else { tile }
+                let th = if yy + tile > body.y + view_h { body.y + view_h - yy } else { tile }
+                p.draw_rrect(RRect.uniform(SurfaceRect { x: xx, y: yy, w: tw, h: th }, 0.0), Paint.fill(c))
+                xx = xx + tile
+                col = col + 1
+            }
+            yy = yy + tile
+            row = row + 1
+        }
+
+        if self.img_handle != 0 && self.img_w > 0 && self.img_h > 0 {
+            let nat_w = self.img_w as f32
+            let nat_h = self.img_h as f32
+            let mut draw_w = nat_w
+            let mut draw_h = nat_h
+            if self.img_zoom_mode == 0 {
+                let sx = (body.w - 24.0) / nat_w
+                let sy = (view_h - 24.0) / nat_h
+                let s = if sx < sy { sx } else { sy }
+                let clamped_s: f32 = if s > 1.0 { 1.0 } else if s < 0.05 { 0.05 } else { s }
+                draw_w = nat_w * clamped_s
+                draw_h = nat_h * clamped_s
+            } else if self.img_zoom_mode == 2 {
+                draw_w = nat_w * 2.0
+                draw_h = nat_h * 2.0
+            }
+            let dx = body.x + (body.w - draw_w) * 0.5 + self.img_pan_x
+            let dy = body.y + (view_h - draw_h) * 0.5 + self.img_pan_y
+            p.draw_image(self.img_handle, dx, dy, draw_w, draw_h, 1.0, 0, 2.0)
+        } else {
+            let fallback = self.doc.format_badge + " image · " + fmt_u64(self.doc.img_w as u64) + "x" + fmt_u64(self.doc.img_h as u64)
+            paint_label(mut p, body.x + 18.0, body.y + 36.0, fallback, z.text_sm, z.muted_fg, false)
+        }
+
+        // Bottom metadata bar
+        let mr = SurfaceRect { x: body.x, y: body.y + view_h, w: body.w, h: IMG_META_H }
+        p.draw_rrect(RRect.uniform(mr, 0.0), Paint.fill(z.card))
+        paint_separator_h(mut p, z, mr.x, mr.y, mr.w, sc)
+        let dims = if self.img_w > 0 {
+            fmt_u64(self.img_w as u64) + " x " + fmt_u64(self.img_h as u64)
+        } else {
+            fmt_u64(self.doc.img_w as u64) + " x " + fmt_u64(self.doc.img_h as u64)
+        }
+        let meta = dims + "  ·  " + format_bytes_short(self.doc.file_size) + "  ·  " +
+            fmt_u64(self.doc.img_bpp as u64) + " bpp" + (if self.doc.img_has_alpha { " · alpha" } else { "" })
+        paint_label(mut p, mr.x + 12.0, mr.y + 18.0, meta, z.text_xs, z.muted_fg, false)
+    }
+
+    fn paint_code_body(self, mut p: Painter, z: ShadcnTheme, is_dark: bool, body: SurfaceRect, sc: f32) -> void {
+        let mut cy = body.y
+        let mut ch = body.h
+        if self.find_open {
+            let bar = SurfaceRect { x: body.x, y: body.y, w: body.w, h: SUBBAR_H }
+            p.draw_rrect(RRect.uniform(bar, 0.0), Paint.fill(z.muted))
+            paint_separator_h(mut p, z, bar.x, bar.y + SUBBAR_H - 1.0, bar.w, sc)
+            let qtxt = if byte_len(self.find_query) > 0 { self.find_query } else { "Type to search..." }
+            let qcol = if byte_len(self.find_query) > 0 { z.foreground } else { z.muted_fg }
+            paint_label(mut p, bar.x + 12.0, bar.y + 21.0, qtxt, z.text_xs, qcol, false)
+            let cnt = fmt_i64(self.find_matches.len()) + " matches"
+            let cw = label_width(cnt, z.text_xs, false)
+            paint_label(mut p, bar.x + bar.w - cw - 12.0, bar.y + 21.0, cnt, z.text_xs, z.muted_fg, false)
+            cy = cy + SUBBAR_H
+            ch = ch - SUBBAR_H
+        }
+
+        let bclip = p.push_clip_rect(SurfaceRect { x: body.x, y: cy, w: body.w, h: ch })
+        let first_idx = builtin.lossy_to[i64](if self.scroll_y > 0.0 { self.scroll_y / CODE_LINE_H } else { 0.0 })
+        let max_vis = builtin.lossy_to[i64](ch / CODE_LINE_H) + 2
+        let gutter_w: f32 = 44.0
+        let total = self.doc.lines.len()
+        let mut i = first_idx
+        while i < total && i < first_idx + max_vis {
+            let ly = cy + (i as f32) * CODE_LINE_H - self.scroll_y
+            let line_no = builtin.truncate[i32](i + 1)
+            if line_no == self.doc.target_line {
+                p.draw_rrect(RRect.uniform(SurfaceRect { x: body.x, y: ly, w: body.w, h: CODE_LINE_H }, 0.0), Paint.fill(alpha_tint(0x3b82f6ff, 0x2a)))
+            }
+            paint_label(mut p, body.x + 8.0, ly + 14.0, fmt_i64(line_no as i64), 11.0, z.muted_fg, false)
+            let line = self.doc.lines[i]
+            let spans = tokenize_code_line(self.doc.lang, line)
+            let mut sx = body.x + gutter_w - self.scroll_x
+            let mut si: i64 = 0
+            while si < spans.len() && sx < body.x + body.w {
+                let sp = spans[si]
+                let chunk = slice_str(line, sp.start, sp.end)
+                let col = token_color(sp.kind, is_dark, z)
+                paint_label(mut p, sx, ly + 14.0, chunk, 11.5, col, false)
+                sx = sx + label_width(chunk, 11.5, false)
+                si = si + 1
+            }
+            i = i + 1
+        }
+        p.pop_clip_rect(bclip)
+    }
+
+    @io
+    fn paint_markdown_or_word_body(self, mut p: Painter, z: ShadcnTheme, is_dark: bool, body: SurfaceRect, sc: f32) -> void {
+        let bclip = p.push_clip_rect(body)
+        let pad: f32 = 16.0
+        let content_w = body.w - pad * 2.0
+        let mut y = body.y + 12.0 - self.scroll_y
+        let mut i: i64 = 0
+        while i < self.doc.blocks.len() {
+            let blk = self.doc.blocks[i]
+            if blk.kind == DOC_BLK_HEADING {
+                let fsz: f32 = if blk.level <= 1 { 18.0 } else if blk.level == 2 { 15.0 } else { 13.5 }
+                if y + 30.0 >= body.y && y <= body.y + body.h {
+                    paint_label(mut p, body.x + pad, y + fsz + 2.0, clip_fit(blk.text, content_w, fsz, true), fsz, z.foreground, true)
+                }
+                y = y + fsz + 14.0
+            } else if blk.kind == DOC_BLK_CODE {
+                let bh: f32 = 40.0
+                if y + bh >= body.y && y <= body.y + body.h {
+                    let cr = SurfaceRect { x: body.x + pad, y: y, w: content_w, h: bh }
+                    p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.fill(z.muted))
+                    p.draw_rrect(RRect.uniform(cr, z.radius_md), Paint.stroke_inside(z.border, 1.0))
+                    paint_label(mut p, cr.x + 10.0, cr.y + 24.0, clip_fit(blk.text, cr.w - 20.0, 11.5, false), 11.5, if is_dark { 0xa5f3fcff } else { 0x0e7490ff }, false)
+                }
+                y = y + bh + 10.0
+            } else if blk.kind == DOC_BLK_IMAGE_REF {
+                let (ih, iw, ihpx) = self.find_md_image(blk.meta)
+                let box_h: f32 = if ih != 0 && iw > 0 && ihpx > 0 {
+                    let raw_h = content_w * ((ihpx as f32) / (iw as f32))
+                    if raw_h > 220.0 { 220.0 } else if raw_h < 60.0 { 60.0 } else { raw_h }
+                } else { 32.0 }
+                if y + box_h >= body.y && y <= body.y + body.h {
+                    let ir = SurfaceRect { x: body.x + pad, y: y, w: content_w, h: box_h }
+                    if ih != 0 {
+                        p.draw_image(ih, ir.x, ir.y, ir.w, ir.h, 1.0, 1, z.radius_md)
+                    } else {
+                        p.draw_rrect(RRect.uniform(ir, z.radius_md), Paint.fill(z.muted))
+                        paint_label(mut p, ir.x + 10.0, ir.y + 20.0, clip_fit("[Image] " + blk.text, ir.w - 20.0, z.text_xs, false), z.text_xs, z.muted_fg, false)
+                    }
+                }
+                y = y + box_h + 10.0
+            } else if blk.kind == DOC_BLK_QUOTE {
+                if y + 24.0 >= body.y && y <= body.y + body.h {
+                    p.draw_rrect(RRect.uniform(SurfaceRect { x: body.x + pad, y: y + 2.0, w: 3.0, h: 18.0 }, 1.5), Paint.fill(z.border))
+                    paint_label(mut p, body.x + pad + 10.0, y + 16.0, clip_fit(blk.text, content_w - 12.0, z.text_sm, false), z.text_sm, z.muted_fg, false)
+                }
+                y = y + 24.0
+            } else if blk.kind == DOC_BLK_LIST {
+                if y + 22.0 >= body.y && y <= body.y + body.h {
+                    paint_label(mut p, body.x + pad + 4.0, y + 15.0, clip_fit("•  " + blk.text, content_w - 8.0, z.text_sm, false), z.text_sm, z.foreground, false)
+                }
+                y = y + 22.0
+            } else if blk.kind == DOC_BLK_HR {
+                if y + 12.0 >= body.y && y <= body.y + body.h {
+                    paint_separator_h(mut p, z, body.x + pad, y + 6.0, content_w, sc)
+                }
+                y = y + 14.0
+            } else if blk.kind == DOC_BLK_TABLE_ROW {
+                if y + 22.0 >= body.y && y <= body.y + body.h {
+                    p.draw_rrect(RRect.uniform(SurfaceRect { x: body.x + pad, y: y, w: content_w, h: 20.0 }, 2.0), Paint.fill(z.card))
+                    paint_label(mut p, body.x + pad + 6.0, y + 14.0, clip_fit(blk.text, content_w - 12.0, 11.0, false), 11.0, z.foreground, false)
+                }
+                y = y + 22.0
+            } else if blk.kind == DOC_BLK_PAGE_BREAK {
+                y = y + 20.0
+            } else {
+                if y + 22.0 >= body.y && y <= body.y + body.h {
+                    paint_label(mut p, body.x + pad, y + 15.0, clip_fit(blk.text, content_w, z.text_sm, false), z.text_sm, z.foreground, false)
+                }
+                y = y + 22.0
+            }
+            i = i + 1
+        }
+        p.pop_clip_rect(bclip)
+    }
+
+    fn paint_spreadsheet_body(self, mut p: Painter, z: ShadcnTheme, body: SurfaceRect, sc: f32) -> void {
+        let grid_h = body.h - SHEET_BAR_H
+        let gclip = p.push_clip_rect(SurfaceRect { x: body.x, y: body.y, w: body.w, h: grid_h })
+        let sidx = self.active_sheet as i64
+        if sidx >= 0 && sidx < self.doc.sheets.len() {
+            let sm = self.doc.sheets[sidx]
+            let cols = if sm.col_count > 0 { sm.col_count } else { 1 }
+            let rows = if sm.row_count > 0 { sm.row_count } else { 1 }
+
+            // Sticky column header row
+            p.draw_rrect(RRect.uniform(SurfaceRect { x: body.x, y: body.y, w: body.w, h: GRID_ROW_H }, 0.0), Paint.fill(z.card))
+            paint_separator_h(mut p, z, body.x, body.y + GRID_ROW_H - 1.0, body.w, sc)
+            let mut c: i32 = 0
+            while c < cols && body.x + GRID_GUTTER_W + (c as f32) * GRID_COL_W - self.scroll_x < body.x + body.w {
+                let cx = body.x + GRID_GUTTER_W + (c as f32) * GRID_COL_W - self.scroll_x
+                if cx + GRID_COL_W > body.x + GRID_GUTTER_W {
+                    paint_label(mut p, cx + 8.0, body.y + 16.0, col_index_label(c), 11.0, z.muted_fg, true)
+                    paint_separator_v(mut p, z, cx, body.y, grid_h, sc)
+                }
+                c = c + 1
+            }
+
+            // Virtualized rows
+            let first_row = builtin.truncate[i32](if self.scroll_y > 0.0 { self.scroll_y / GRID_ROW_H } else { 0.0 })
+            let max_rows = builtin.truncate[i32](grid_h / GRID_ROW_H) + 2
+            let mut r = first_row
+            while r < rows && r < first_row + max_rows {
+                let ry = body.y + GRID_ROW_H + (r as f32) * GRID_ROW_H - self.scroll_y
+                if (r & 1) == 1 {
+                    p.draw_rrect(RRect.uniform(SurfaceRect { x: body.x, y: ry, w: body.w, h: GRID_ROW_H }, 0.0), Paint.fill(alpha_tint(z.muted, 0x60)))
+                }
+                paint_label(mut p, body.x + 8.0, ry + 16.0, fmt_i64((r + 1) as i64), 10.5, z.muted_fg, false)
+                paint_separator_h(mut p, z, body.x, ry + GRID_ROW_H - 1.0, body.w, sc)
+                r = r + 1
+            }
+
+            // Paint visible cells
+            let cend = sm.cell_start + sm.cell_count
+            let mut ci = sm.cell_start
+            while ci < cend && ci < self.doc.cells.len() {
+                let cell = self.doc.cells[ci]
+                if cell.row >= first_row && cell.row < first_row + max_rows {
+                    let cx = body.x + GRID_GUTTER_W + (cell.col as f32) * GRID_COL_W - self.scroll_x
+                    let cy = body.y + GRID_ROW_H + (cell.row as f32) * GRID_ROW_H - self.scroll_y
+                    if cx + GRID_COL_W > body.x + GRID_GUTTER_W && cx < body.x + body.w {
+                        paint_label(mut p, cx + 6.0, cy + 16.0, clip_fit(cell.text, GRID_COL_W - 12.0, 11.5, false), 11.5, z.foreground, false)
+                    }
+                }
+                ci = ci + 1
+            }
+        }
+        p.pop_clip_rect(gclip)
+
+        // Sheet tabs bar
+        let bar = SurfaceRect { x: body.x, y: body.y + grid_h, w: body.w, h: SHEET_BAR_H }
+        p.draw_rrect(RRect.uniform(bar, 0.0), Paint.fill(z.card))
+        paint_separator_h(mut p, z, bar.x, bar.y, bar.w, sc)
+        let mut tx = bar.x + 8.0
+        let mut i: i64 = 0
+        while i < self.doc.sheets.len() {
+            let nm = self.doc.sheets[i].name
+            let tw = label_width(nm, 11.5, true) + 20.0
+            let tr = SurfaceRect { x: tx, y: bar.y + 4.0, w: tw, h: 24.0 }
+            let act = i == (self.active_sheet as i64)
+            paint_button(mut p, z, tr, nm, if act { ButtonVariant.Default } else { ButtonVariant.Ghost }, UiState {}, sc)
+            tx = tx + tw + 4.0
+            i = i + 1
+        }
+    }
+
+    fn paint_pdf_body(self, mut p: Painter, z: ShadcnTheme, body: SurfaceRect, sc: f32) -> void {
+        let pclip = p.push_clip_rect(body)
+        let pg_count = self.doc.pdf_pages.len()
+        let p_idx = self.active_pdf_page as i64
+        let pg_lbl = if byte_len(self.doc.pdf_title) > 0 {
+            self.doc.pdf_title + "  ·  Page " + fmt_i64(p_idx + 1) + "/" + fmt_i64(if pg_count > 0 { pg_count } else { 1 })
+        } else {
+            "Page " + fmt_i64(p_idx + 1) + "/" + fmt_i64(if pg_count > 0 { pg_count } else { 1 }) + "  ·  PDF " + self.doc.pdf_version
+        }
+        let card = SurfaceRect { x: body.x + 16.0, y: body.y + 14.0 - self.scroll_y, w: body.w - 32.0, h: if body.h > 40.0 { body.h - 28.0 } else { 200.0 } }
+        p.draw_rrect(RRect.uniform(card, z.radius_md), Paint.fill(z.card))
+        p.draw_rrect(RRect.uniform(card, z.radius_md), Paint.stroke_inside(z.border, 1.0))
+        paint_label(mut p, card.x + 14.0, card.y + 24.0, clip_fit(pg_lbl, card.w - 28.0, z.text_xs, true), z.text_xs, z.muted_fg, true)
+        paint_separator_h(mut p, z, card.x, card.y + 34.0, card.w, sc)
+
+        if p_idx >= 0 && p_idx < pg_count {
+            let pm = self.doc.pdf_pages[p_idx]
+            let mut ly = card.y + 54.0
+            let mut li = pm.line_start
+            let lend = pm.line_start + pm.line_count
+            while li < lend && li < self.doc.lines.len() && ly < body.y + body.h + 24.0 {
+                paint_label(mut p, card.x + 16.0, ly, clip_fit(self.doc.lines[li], card.w - 32.0, z.text_sm, false), z.text_sm, z.foreground, false)
+                ly = ly + 20.0
+                li = li + 1
+            }
+        }
+        p.pop_clip_rect(pclip)
+    }
+
+    @io
+    pub fn paint_to_fb(
+        self,
+        is_dark: bool,
+        fb: usize,
+        w: u32,
+        h: u32,
+        log_w: f32,
+        log_h: f32,
+        rect: SurfaceRect,
+        is_popup: bool,
+        sc: f32,
+    ) -> void {
+        if !self.open || rect.w <= 8.0 || rect.h <= 8.0 { return }
+        let mut p = Painter.create(log_w, log_h) catch { return }
+        p.save_transform(Affine2D.scale(sc, sc))
+        self.paint(mut p, ShadcnTheme.from_dark(is_dark), rect, is_popup, sc)
+        let _ = p.restore_transform() catch { p.destroy(); return }
+        let mut tape = Bytes.with_capacity(16384)
+        match p.finish() {
+            Ok(rec) => {
+                let _ = rec.bake_resolved_tape_into(mut tape, 0.0, 0.0, None)
+                rec.destroy()
+            },
+            Err(_) => { p.destroy(); return },
+        }
+        let y0 = builtin.lossy_to[u32](if rect.y > 0.0 { rect.y * sc } else { 0.0 })
+        let bh = builtin.lossy_to[u32](rect.h * sc + 1.0)
+        let _ = pal_replay_tape_band_rgba(fb, w, h, w * 4, y0, bh, rect.x * sc, rect.w * sc, tape.as_slice())
+    }
+}

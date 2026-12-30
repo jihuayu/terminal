@@ -1,0 +1,804 @@
+//! Layer 2 Passive PTY Observer: detects coding agents (Codex, Claude, Gemini, Aider, OpenCode),
+//! approval prompts, context/token meters, unified diffs, and step heuristics from raw PTY streams.
+//! Zero UI imports; zero external dependencies.
+
+package x.terminal.core.agent_observer
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+
+pub const MAX_OBSERVER_STEPS: i64 = 256
+pub const MAX_DIFF_FILES: i64 = 128
+pub const MAX_DIFF_LINES: i64 = 2048
+pub const MAX_LINE_BUF_BYTES: i64 = 8192
+
+pub enum AgentKind {
+    None,
+    Codex,
+    Claude,
+    Gemini,
+    Aider,
+    OpenCode,
+    Acp,
+    Generic,
+}
+
+impl AgentKind {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .None => 0,
+            .Codex => 1,
+            .Claude => 2,
+            .Gemini => 3,
+            .Aider => 4,
+            .OpenCode => 5,
+            .Acp => 6,
+            .Generic => 7,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn label(self) -> String {
+        return match self {
+            .None => "",
+            .Codex => "Codex",
+            .Claude => "Claude",
+            .Gemini => "Gemini",
+            .Aider => "Aider",
+            .OpenCode => "OpenCode",
+            .Acp => "ACP",
+            .Generic => "Agent",
+        }
+    }
+}
+
+pub enum AgentRunState {
+    Idle,
+    Thinking,
+    ToolRunning,
+    NeedsApproval,
+    Done,
+    Error,
+}
+
+impl AgentRunState {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn code(self) -> u8 {
+        return match self {
+            .Idle => 0,
+            .Thinking => 1,
+            .ToolRunning => 2,
+            .NeedsApproval => 3,
+            .Done => 4,
+            .Error => 5,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn label(self) -> String {
+        return match self {
+            .Idle => "Idle",
+            .Thinking => "Thinking",
+            .ToolRunning => "Running",
+            .NeedsApproval => "Needs Approval",
+            .Done => "Done",
+            .Error => "Error",
+        }
+    }
+}
+
+pub enum ApprovalAction {
+    ApproveOnce,
+    AllowSession,
+    Deny,
+}
+
+// Flat diff structs (no nested Vec inside Vec structs for Kova 0.5.0 safety).
+pub struct DiffHunkLine {
+    pub kind: u8, // 0 = context, 1 = add, 2 = del
+    pub old_ln: i32,
+    pub new_ln: i32,
+    pub text: String,
+}
+
+pub struct DiffFile {
+    pub path: String,
+    pub added: i32,
+    pub removed: i32,
+    pub line_start: i64,
+    pub line_count: i64,
+}
+
+pub struct AgentStep {
+    pub id: u32,
+    pub kind: u8, // 0 = think, 1 = tool, 2 = cmd, 3 = diff, 4 = msg, 5 = err
+    pub title: String,
+    pub detail: String,
+    pub status: u8, // 0 = pending, 1 = running, 2 = done, 3 = failed
+    pub duration_ms: u64,
+    pub exit_code: i32,
+    pub is_mcp: bool,
+    pub mcp_server: String,
+}
+
+pub struct ChangedFile {
+    pub path: String,
+    pub line: i32,
+    pub added: i32,
+    pub removed: i32,
+}
+
+pub struct AgentObserver {
+    pub kind: AgentKind = AgentKind.None,
+    pub state: AgentRunState = AgentRunState.Idle,
+    pub started_ms: u64 = 0,
+    pub last_activity_ms: u64 = 0,
+    pub approval_prompt: String = "",
+    pub approval_uses_numbers: bool = false,
+    pub active_tool_label: String = "",
+    pub context_pct: i32 = -1,
+    pub tokens_used: u64 = 0,
+    pub tokens_limit: u64 = 0,
+    pub steps: Vec[AgentStep],
+    pub diff_files: Vec[DiffFile],
+    pub diff_lines: Vec[DiffHunkLine],
+    pub changed_files: Vec[ChangedFile],
+    pub next_step_id: u32 = 1,
+    line_buf: String = "",
+    esc_state: u8 = 0, // 0=ground, 1=esc, 2=csi, 3=osc, 4=osc_esc
+    in_diff: bool = false,
+    cur_diff_idx: i64 = -1,
+    diff_old_ln: i32 = 0,
+    diff_new_ln: i32 = 0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn lower_ascii(b: i64) -> i64 {
+    return if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn contains_ci(hay: String, needle: String) -> bool {
+    let hl = byte_len(hay)
+    let nl = byte_len(needle)
+    if nl <= 0 { return true }
+    if hl < nl { return false }
+    let limit = hl - nl
+    let mut pos: i64 = 0
+    while pos <= limit {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < nl {
+            if lower_ascii(byte_at(hay, pos + k)) != lower_ascii(byte_at(needle, k)) {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if ok { return true }
+        pos = pos + 1
+    }
+    return false
+}
+
+fn find_ci(hay: String, needle: String, start: i64) -> i64 {
+    let hl = byte_len(hay)
+    let nl = byte_len(needle)
+    if nl <= 0 { return start }
+    if hl < nl || start < 0 || start > hl - nl { return -1 }
+    let limit = hl - nl
+    let mut pos: i64 = start
+    while pos <= limit {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < nl {
+            if lower_ascii(byte_at(hay, pos + k)) != lower_ascii(byte_at(needle, k)) {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if ok { return pos }
+        pos = pos + 1
+    }
+    return -1
+}
+
+fn starts_with_lit(s: String, prefix: String) -> bool {
+    let sl = byte_len(s)
+    let pl = byte_len(prefix)
+    if sl < pl { return false }
+    let mut i: i64 = 0
+    while i < pl {
+        if byte_at(s, i) != byte_at(prefix, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn slice_str(s: String, start: i64, end: i64) -> String {
+    let n = byte_len(s)
+    let s0: i64 = if start < 0 { 0 } else if start > n { n } else { start }
+    let e0: i64 = if end < s0 { s0 } else if end > n { n } else { end }
+    let len = e0 - s0
+    if len <= 0 { return "" }
+    let mut out = Bytes.try_with_capacity(len + 1) catch { return "" }
+    let mut i = s0
+    while i < e0 {
+        out.push_byte(builtin.truncate[u8](byte_at(s, i))) catch { break }
+        i = i + 1
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn trim_str(s: String) -> String {
+    let n = byte_len(s)
+    let mut lo: i64 = 0
+    while lo < n {
+        let b = byte_at(s, lo)
+        if b == 32 || b == 9 || b == 13 || b == 10 { lo = lo + 1 } else { break }
+    }
+    let mut hi: i64 = n
+    while hi > lo {
+        let b = byte_at(s, hi - 1)
+        if b == 32 || b == 9 || b == 13 || b == 10 { hi = hi - 1 } else { break }
+    }
+    return slice_str(s, lo, hi)
+}
+
+fn parse_u64_with_suffix(s: String, start: i64) -> (bool, u64, i64) {
+    let n = byte_len(s)
+    let mut i = start
+    while i < n && (byte_at(s, i) == 32 || byte_at(s, i) == 9) { i = i + 1 }
+    let mut int_part: u64 = 0
+    let mut frac_part: u64 = 0
+    let mut frac_div: u64 = 1
+    let mut seen_dot = false
+    let mut seen_digit = false
+    while i < n {
+        let b = byte_at(s, i)
+        if b >= 48 && b <= 57 {
+            seen_digit = true
+            let d = (b - 48) as u64
+            if seen_dot {
+                if frac_div < 1000 {
+                    frac_part = frac_part * 10 + d
+                    frac_div = frac_div * 10
+                }
+            } else {
+                int_part = int_part * 10 + d
+            }
+            i = i + 1
+        } else if b == 44 && !seen_dot && seen_digit {
+            // Skip thousands comma like 45,200
+            i = i + 1
+        } else if b == 46 && !seen_dot && seen_digit {
+            seen_dot = true
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if !seen_digit { return (false, 0, start) }
+    let mut mult: u64 = 1
+    if i < n {
+        let sb = lower_ascii(byte_at(s, i))
+        if sb == 107 { // 'k'
+            mult = 1000
+            i = i + 1
+        } else if sb == 109 { // 'm'
+            mult = 1000000
+            i = i + 1
+        }
+    }
+    let val = int_part * mult + (if frac_div > 1 { (frac_part * mult) / frac_div } else { 0 })
+    return (true, val, i)
+}
+
+fn detect_agent_kind_from_text(text: String) -> AgentKind {
+    if byte_len(text) == 0 { return AgentKind.None }
+    if contains_ci(text, "codex") { return AgentKind.Codex }
+    if contains_ci(text, "claude") { return AgentKind.Claude }
+    if contains_ci(text, "gemini") { return AgentKind.Gemini }
+    if contains_ci(text, "opencode") { return AgentKind.OpenCode }
+    if contains_ci(text, "aider") { return AgentKind.Aider }
+    if contains_ci(text, "--acp") || contains_ci(text, "acp-agent") { return AgentKind.Acp }
+    return AgentKind.None
+}
+
+fn extract_diff_path(raw: String) -> String {
+    let t = trim_str(raw)
+    if t == "/dev/null" { return "" }
+    if starts_with_lit(t, "a/") || starts_with_lit(t, "b/") {
+        return slice_str(t, 2, byte_len(t))
+    }
+    return t
+}
+
+fn parse_hunk_header(line: String) -> (bool, i32, i32) {
+    // @@ -old_start[,cnt] +new_start[,cnt] @@
+    if !starts_with_lit(line, "@@ ") { return (false, 0, 0) }
+    let n = byte_len(line)
+    let mut old_ln: i32 = 1
+    let mut new_ln: i32 = 1
+    let mut i: i64 = 3
+    while i < n && byte_at(line, i) == 32 { i = i + 1 }
+    if i < n && byte_at(line, i) == 45 { // '-'
+        let (ok, v, next_i) = parse_u64_with_suffix(line, i + 1)
+        if ok { old_ln = builtin.truncate[i32](v) }
+        i = next_i
+    }
+    while i < n && byte_at(line, i) != 43 { i = i + 1 }
+    if i < n && byte_at(line, i) == 43 { // '+'
+        let (ok, v, _next_i) = parse_u64_with_suffix(line, i + 1)
+        if ok { new_ln = builtin.truncate[i32](v) }
+        return (true, old_ln, new_ln)
+    }
+    return (false, 0, 0)
+}
+
+fn is_approval_line(line: String) -> (bool, bool) {
+    // Returns (is_approval, uses_numeric_choices)
+    let uses_nums = contains_ci(line, "1. yes") || contains_ci(line, "2. yes, allow") ||
+        contains_ci(line, "2. yes,") || contains_ci(line, "3. no")
+    if uses_nums {
+        return (true, true)
+    }
+    let matched = contains_ci(line, "allow once") ||
+        contains_ci(line, "yes, allow") ||
+        contains_ci(line, "do you want to") ||
+        contains_ci(line, "allow edits") ||
+        contains_ci(line, "esc to cancel") ||
+        contains_ci(line, "(y/n)") ||
+        contains_ci(line, "[y/n]") ||
+        contains_ci(line, "approve this") ||
+        contains_ci(line, "approve command") ||
+        contains_ci(line, "waiting for approval") ||
+        contains_ci(line, "needs approval")
+    return (matched, false)
+}
+
+pub fn upsert_changed_file(mut files: Vec[ChangedFile], path: String, line_no: i32, add_d: i32, rem_d: i32) -> void {
+    if byte_len(path) == 0 { return }
+    let n = files.len()
+    let mut i: i64 = 0
+    while i < n {
+        if files[i].path == path {
+            let mut cf = files[i]
+            if line_no > 0 && cf.line == 0 { cf.line = line_no }
+            cf.added = cf.added + add_d
+            cf.removed = cf.removed + rem_d
+            files[i] = cf
+            return
+        }
+        i = i + 1
+    }
+    if n < MAX_DIFF_FILES {
+        files.push(ChangedFile {
+            path: path,
+            line: if line_no > 0 { line_no } else { 1 },
+            added: add_d,
+            removed: rem_d,
+        })
+    }
+}
+
+pub fn ensure_diff_file(mut diff_files: Vec[DiffFile], diff_lines_len: i64, path: String) -> i64 {
+    if byte_len(path) == 0 { return -1 }
+    let n = diff_files.len()
+    let mut i: i64 = 0
+    while i < n {
+        if diff_files[i].path == path {
+            return i
+        }
+        i = i + 1
+    }
+    if n >= MAX_DIFF_FILES { return -1 }
+    diff_files.push(DiffFile {
+        path: path,
+        added: 0,
+        removed: 0,
+        line_start: diff_lines_len,
+        line_count: 0,
+    })
+    return n
+}
+
+impl AgentObserver {
+    pub fn new() -> AgentObserver {
+        return AgentObserver {
+            steps: Vec[AgentStep].new(),
+            diff_files: Vec[DiffFile].new(),
+            diff_lines: Vec[DiffHunkLine].new(),
+            changed_files: Vec[ChangedFile].new(),
+        }
+    }
+
+    pub fn elapsed_ms(self, now_ms: u64) -> u64 {
+        if self.started_ms == 0 || now_ms < self.started_ms { return 0 }
+        return now_ms - self.started_ms
+    }
+
+    pub fn total_diff_counts(self) -> (i32, i32) {
+        let mut add: i32 = 0
+        let mut rem: i32 = 0
+        let n = self.diff_files.len()
+        let mut i: i64 = 0
+        while i < n {
+            add = add + self.diff_files[i].added
+            rem = rem + self.diff_files[i].removed
+            i = i + 1
+        }
+        return (add, rem)
+    }
+
+    pub fn diff_lines_for_file(self, file_idx: i64) -> (i64, i64) {
+        if file_idx < 0 || file_idx >= self.diff_files.len() {
+            return (0, 0)
+        }
+        let df = self.diff_files[file_idx]
+        return (df.line_start, df.line_count)
+    }
+
+    pub fn suggested_approval_reply(self, action: ApprovalAction) -> String {
+        return match action {
+            .ApproveOnce => if self.approval_uses_numbers { "1\r" } else { "y\r" },
+            .AllowSession => if self.approval_uses_numbers { "2\r" } else { "a\r" },
+            .Deny => "\x1b",
+        }
+    }
+
+    pub fn clear_approval(mut self, now_ms: u64) -> void {
+        self.approval_prompt = ""
+        self.approval_uses_numbers = false
+        if self.state.code() == AgentRunState.NeedsApproval.code() {
+            self.state = AgentRunState.ToolRunning
+        }
+        self.last_activity_ms = now_ms
+    }
+
+    pub fn observe_process_and_title(
+        mut self,
+        proc_name: String,
+        osc_title: String,
+        osc633_cmd: String,
+        now_ms: u64,
+    ) -> void {
+        let mut detected = detect_agent_kind_from_text(proc_name)
+        if detected.code() == AgentKind.None.code() {
+            detected = detect_agent_kind_from_text(osc633_cmd)
+        }
+        if detected.code() == AgentKind.None.code() {
+            detected = detect_agent_kind_from_text(osc_title)
+        }
+        if detected.code() != AgentKind.None.code() {
+            if self.kind.code() == AgentKind.None.code() {
+                self.started_ms = now_ms
+            }
+            self.kind = detected
+            self.last_activity_ms = now_ms
+            if self.state.code() == AgentRunState.Idle.code() {
+                self.state = AgentRunState.Thinking
+            }
+        }
+    }
+
+    pub fn observe_osc_progress(mut self, state: u8, pct: u8, now_ms: u64) -> void {
+        self.last_activity_ms = now_ms
+        if state == 0 {
+            if self.state.code() == AgentRunState.ToolRunning.code() ||
+                self.state.code() == AgentRunState.Thinking.code() {
+                self.state = AgentRunState.Done
+            }
+        } else if state == 1 {
+            if self.state.code() != AgentRunState.NeedsApproval.code() {
+                self.state = AgentRunState.ToolRunning
+            }
+            let _ = pct
+        } else if state == 2 {
+            self.state = AgentRunState.Error
+        } else if state == 3 {
+            if self.state.code() != AgentRunState.NeedsApproval.code() {
+                self.state = AgentRunState.Thinking
+            }
+        } else if state == 4 {
+            if self.state.code() != AgentRunState.Error.code() {
+                self.state = AgentRunState.NeedsApproval
+            }
+        }
+    }
+
+    pub fn observe_notification(mut self, title: String, body: String, now_ms: u64) -> void {
+        self.last_activity_ms = now_ms
+        let combined = if byte_len(title) > 0 && byte_len(body) > 0 {
+            title + ": " + body
+        } else if byte_len(title) > 0 {
+            title
+        } else {
+            body
+        }
+        let (is_app, uses_nums) = is_approval_line(combined)
+        if is_app || contains_ci(combined, "permission") || contains_ci(combined, "action required") {
+            self.state = AgentRunState.NeedsApproval
+            self.approval_prompt = combined
+            if uses_nums { self.approval_uses_numbers = true }
+        } else if contains_ci(combined, "error") || contains_ci(combined, "failed") {
+            self.state = AgentRunState.Error
+        } else if contains_ci(combined, "done") || contains_ci(combined, "complete") || contains_ci(combined, "finished") {
+            if self.state.code() != AgentRunState.NeedsApproval.code() {
+                self.state = AgentRunState.Done
+            }
+        }
+    }
+
+    fn push_step(mut self, kind: u8, title: String, detail: String, status: u8) -> void {
+        if self.steps.len() >= MAX_OBSERVER_STEPS { return }
+        let id = self.next_step_id
+        self.next_step_id = self.next_step_id + 1
+        self.steps.push(AgentStep {
+            id: id,
+            kind: kind,
+            title: title,
+            detail: detail,
+            status: status,
+            duration_ms: 0,
+            exit_code: 0,
+            is_mcp: false,
+            mcp_server: "",
+        })
+    }
+
+    fn parse_context_and_tokens(mut self, line: String) -> void {
+        // Pattern 1: "context: 42%" or "context 42%"
+        let idx_ctx = find_ci(line, "context", 0)
+        if idx_ctx >= 0 {
+            let mut scan = idx_ctx + 7
+            let n = byte_len(line)
+            while scan < n && (byte_at(line, scan) == 58 || byte_at(line, scan) == 32 || byte_at(line, scan) == 9) {
+                scan = scan + 1
+            }
+            let (ok, val, end_i) = parse_u64_with_suffix(line, scan)
+            if ok && end_i < n && byte_at(line, end_i) == 37 { // '%'
+                let p: i32 = if val > 100 { 100 } else { builtin.truncate[i32](val) }
+                // Check if followed by "left"
+                let tail = slice_str(line, end_i + 1, n)
+                self.context_pct = if contains_ci(tail, "left") { 100 - p } else { p }
+                return
+            }
+        }
+
+        // Pattern 2: "42% left" / "42% context left"
+        let idx_left = find_ci(line, "% left", 0)
+        if idx_left > 0 {
+            let mut back = idx_left
+            while back > 0 {
+                let b = byte_at(line, back - 1)
+                if b >= 48 && b <= 57 { back = back - 1 } else { break }
+            }
+            if back < idx_left {
+                let (ok, val, _e) = parse_u64_with_suffix(line, back)
+                if ok && val <= 100 {
+                    self.context_pct = 100 - builtin.truncate[i32](val)
+                }
+            }
+        }
+
+        // Pattern 3: "12.4k / 200k tokens" or "tokens: 45,200"
+        let idx_slash = find_ci(line, " / ", 0)
+        if idx_slash > 0 && contains_ci(line, "token") {
+            let mut back = idx_slash
+            while back > 0 {
+                let b = lower_ascii(byte_at(line, back - 1))
+                if (b >= 48 && b <= 57) || b == 46 || b == 44 || b == 107 || b == 109 {
+                    back = back - 1
+                } else {
+                    break
+                }
+            }
+            let (ok1, used, _e1) = parse_u64_with_suffix(line, back)
+            let (ok2, lim, _e2) = parse_u64_with_suffix(line, idx_slash + 3)
+            if ok1 && ok2 && lim > 0 {
+                self.tokens_used = used
+                self.tokens_limit = lim
+                let pct = (used * 100) / lim
+                self.context_pct = if pct > 100 { 100 } else { builtin.truncate[i32](pct) }
+                return
+            }
+        }
+
+        let idx_tok = find_ci(line, "tokens:", 0)
+        if idx_tok >= 0 {
+            let (ok, used, _e) = parse_u64_with_suffix(line, idx_tok + 7)
+            if ok && used > 0 {
+                self.tokens_used = used
+                if self.tokens_limit > 0 {
+                    let pct = (used * 100) / self.tokens_limit
+                    self.context_pct = if pct > 100 { 100 } else { builtin.truncate[i32](pct) }
+                }
+            }
+        }
+    }
+
+    fn process_line(mut self, raw_line: String, now_ms: u64) -> void {
+        let trimmed = trim_str(raw_line)
+        if byte_len(trimmed) == 0 {
+            return
+        }
+        self.last_activity_ms = now_ms
+
+        // 1. Unified diff tracking
+        if starts_with_lit(raw_line, "diff --git ") {
+            self.in_diff = true
+            let b_idx = find_ci(raw_line, " b/", 10)
+            if b_idx >= 0 {
+                let path = trim_str(slice_str(raw_line, b_idx + 3, byte_len(raw_line)))
+                let idx = ensure_diff_file(mut self.diff_files, self.diff_lines.len(), path)
+                self.cur_diff_idx = idx
+            }
+            return
+        }
+        if starts_with_lit(raw_line, "--- ") {
+            self.in_diff = true
+            return
+        }
+        if starts_with_lit(raw_line, "+++ ") {
+            self.in_diff = true
+            let path = extract_diff_path(slice_str(raw_line, 4, byte_len(raw_line)))
+            if byte_len(path) > 0 {
+                let idx = ensure_diff_file(mut self.diff_files, self.diff_lines.len(), path)
+                self.cur_diff_idx = idx
+            }
+            return
+        }
+        if self.in_diff && starts_with_lit(raw_line, "@@ ") {
+            let (ok, old_ln, new_ln) = parse_hunk_header(raw_line)
+            if ok {
+                self.diff_old_ln = old_ln
+                self.diff_new_ln = new_ln
+                if self.cur_diff_idx >= 0 && self.cur_diff_idx < self.diff_files.len() {
+                    let fpath = self.diff_files[self.cur_diff_idx].path
+                    upsert_changed_file(mut self.changed_files, fpath, new_ln, 0, 0)
+                }
+            }
+            return
+        }
+        if self.in_diff && self.cur_diff_idx >= 0 && self.cur_diff_idx < self.diff_files.len() {
+            let b0 = byte_at(raw_line, 0)
+            if b0 == 43 || b0 == 45 || b0 == 32 { // '+', '-', ' '
+                let kind: u8 = if b0 == 43 { 1 } else if b0 == 45 { 2 } else { 0 }
+                let old_l = self.diff_old_ln
+                let new_l = self.diff_new_ln
+                let mut df = self.diff_files[self.cur_diff_idx]
+                if kind == 1 {
+                    df.added = df.added + 1
+                    self.diff_new_ln = self.diff_new_ln + 1
+                    upsert_changed_file(mut self.changed_files, df.path, 0, 1, 0)
+                } else if kind == 2 {
+                    df.removed = df.removed + 1
+                    self.diff_old_ln = self.diff_old_ln + 1
+                    upsert_changed_file(mut self.changed_files, df.path, 0, 0, 1)
+                } else {
+                    self.diff_old_ln = self.diff_old_ln + 1
+                    self.diff_new_ln = self.diff_new_ln + 1
+                }
+                if self.diff_lines.len() < MAX_DIFF_LINES && df.line_start + df.line_count == self.diff_lines.len() {
+                    self.diff_lines.push(DiffHunkLine {
+                        kind: kind,
+                        old_ln: if kind == 1 { 0 } else { old_l },
+                        new_ln: if kind == 2 { 0 } else { new_l },
+                        text: slice_str(raw_line, 1, byte_len(raw_line)),
+                    })
+                    df.line_count = df.line_count + 1
+                }
+                self.diff_files[self.cur_diff_idx] = df
+                return
+            } else {
+                self.in_diff = false
+                self.cur_diff_idx = -1
+            }
+        }
+
+        // 2. Context / token bar detection
+        self.parse_context_and_tokens(trimmed)
+
+        // 3. Approval prompt detection
+        let (is_app, uses_nums) = is_approval_line(trimmed)
+        if is_app {
+            self.state = AgentRunState.NeedsApproval
+            self.approval_prompt = trimmed
+            if uses_nums { self.approval_uses_numbers = true }
+            return
+        }
+
+        // 4. Step heuristics (tool / command / thinking lines)
+        if contains_ci(trimmed, "thinking...") || starts_with_lit(trimmed, "Thinking") {
+            self.state = AgentRunState.Thinking
+            self.push_step(0, "Thinking", trimmed, 1)
+        } else if starts_with_lit(trimmed, "Running ") || contains_ci(trimmed, "Tool:") ||
+            starts_with_lit(trimmed, "Bash(") || starts_with_lit(trimmed, "Read(") ||
+            starts_with_lit(trimmed, "Edit(") || starts_with_lit(trimmed, "Write(") {
+            self.state = AgentRunState.ToolRunning
+            self.active_tool_label = trimmed
+            self.push_step(1, trimmed, "", 1)
+        }
+    }
+
+    pub fn observe_pty_bytes(mut self, bytes: String, now_ms: u64) -> void {
+        let n = byte_len(bytes)
+        if n <= 0 { return }
+        let mut cur_buf = Bytes.try_with_capacity(128) catch { return }
+        let prev_len = byte_len(self.line_buf)
+        let mut pi: i64 = 0
+        while pi < prev_len {
+            cur_buf.push_byte(builtin.truncate[u8](byte_at(self.line_buf, pi))) catch { break }
+            pi = pi + 1
+        }
+        let mut i: i64 = 0
+        while i < n {
+            let b = byte_at(bytes, i)
+            if self.esc_state == 0 {
+                if b == 0x1b {
+                    self.esc_state = 1
+                } else if b == 10 { // '\n'
+                    let line = cur_buf.to_str() catch { "" }
+                    cur_buf = Bytes.try_with_capacity(128) catch { Bytes.new() }
+                    self.process_line(line, now_ms)
+                } else if b == 13 { // '\r'
+                    // Ignore CR before LF; standalone CR overwrites nothing in line scanner.
+                } else if b >= 32 || b == 9 {
+                    if cur_buf.len() < MAX_LINE_BUF_BYTES {
+                        cur_buf.push_byte(builtin.truncate[u8](b)) catch {}
+                    }
+                }
+            } else if self.esc_state == 1 { // ESC
+                if b == 91 { // '[' -> CSI
+                    self.esc_state = 2
+                } else if b == 93 { // ']' -> OSC
+                    self.esc_state = 3
+                } else {
+                    self.esc_state = 0
+                }
+            } else if self.esc_state == 2 { // CSI
+                if b >= 0x40 && b <= 0x7e {
+                    self.esc_state = 0
+                }
+            } else if self.esc_state == 3 { // OSC
+                if b == 0x07 {
+                    self.esc_state = 0
+                } else if b == 0x1b {
+                    self.esc_state = 4
+                }
+            } else if self.esc_state == 4 { // OSC ESC
+                if b == 92 { // '\\'
+                    self.esc_state = 0
+                } else {
+                    self.esc_state = 3
+                }
+            }
+            i = i + 1
+        }
+        self.line_buf = cur_buf.to_str() catch { "" }
+        // Inspect trailing incomplete prompt line for approval prompts without trailing newline (e.g. "(y/n) ")
+        let rem = trim_str(self.line_buf)
+        if byte_len(rem) > 0 {
+            let (is_app, uses_nums) = is_approval_line(rem)
+            if is_app {
+                self.state = AgentRunState.NeedsApproval
+                self.approval_prompt = rem
+                if uses_nums { self.approval_uses_numbers = true }
+            }
+            self.parse_context_and_tokens(rem)
+        }
+    }
+}
