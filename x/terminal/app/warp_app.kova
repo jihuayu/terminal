@@ -12,7 +12,8 @@ import x.terminal.app.links.{Link, link_at}
 import x.terminal.app.settings.{Settings, SettingsWatcher, ansi, scheme, config_base}
 import x.terminal.app.settings_panel.{SettingsPanel, SettingsPanelAction}
 import x.terminal.app.context_menu_view.{ContextMenuView, ContextMenuAction}
-import x.terminal.app.datalens_panel.{DataLensPanel, DataLensAction, panel_rect as datalens_panel_rect}
+import x.terminal.app.datalens_panel.{DataLensPanel, DataLensAction, panel_rect_inset as datalens_panel_rect_inset}
+import x.terminal.app.motion.{TerminalMotionState, TOAST_INFO, TOAST_SUCCESS, TOAST_WARN, scale_rgba_alpha}
 import x.terminal.app.keymap.{TerminalKeyAction, resolve_platform_shortcut}
 import x.terminal.app.find_bar.{FindBar}
 import x.terminal.app.panes.{Panes, Area}
@@ -45,7 +46,7 @@ import x.ui.window_shell.{
     WIN_VKEY_UP, WinEventC, create, destroy, kova_win_monotonic_ms,
     kova_win_monotonic_ns, poll_dropped_file, poll_event, poll_resize, kova_win_present_subrect_dirty,
     kova_win_set_ime_caret_rect, kova_win_sleep_ms, set_appearance, supported, sync_generic_chrome,
-    system_dark_mode, wait_events, win_clipboard_copy, win_clipboard_paste,
+    system_dark_mode, system_reduced_motion, refresh_rate_hz, wait_events, win_clipboard_copy, win_clipboard_paste,
     WIN_EV_NONE, win_save_png,
 }
 import x.terminal.core.command_editor.{
@@ -304,6 +305,12 @@ fn rect_contains(r: SurfaceRect, x: f32, y: f32) -> bool {
     return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
+fn pane_header_btn_rect(a: Area, idx: i64) -> SurfaceRect {
+    if idx == 0 { return bounds(a.x + a.w - 72.0, a.y + 3.0, 20.0, 20.0) } // Split
+    if idx == 1 { return bounds(a.x + a.w - 48.0, a.y + 3.0, 20.0, 20.0) } // Zoom/Unzoom
+    return bounds(a.x + a.w - 24.0, a.y + 3.0, 20.0, 20.0)                // Close
+}
+
 /// Real Unified Warp Desktop Application owning live `TerminalPipeline` + `kova-ui` surfaces.
 @unique
 pub struct WarpDesktopApp {
@@ -364,6 +371,17 @@ pub struct WarpDesktopApp {
     pub osc52_pending_kind: u8 = 0,
     pub osc52_pending_b64: String = "",
     pub last_bell_active: bool = false,
+    pub motion: TerminalMotionState,
+    pub hovered_divider_idx: i64 = -1,
+    pub hovered_pane_header_id: u64 = 0,
+    pub hovered_pane_btn: i32 = -1,
+    pub motion_prev_sidebar_target: f32 = 240.0,
+    pub motion_prev_palette_open: bool = false,
+    pub motion_prev_settings_open: bool = false,
+    pub motion_prev_find_open: bool = false,
+    pub motion_prev_menu_open: bool = false,
+    pub motion_prev_datalens_open: bool = false,
+    pub motion_prev_drawer_open: bool = false,
 }
 
 impl Drop for WarpDesktopApp {
@@ -427,6 +445,7 @@ impl WarpDesktopApp {
         let watcher = SettingsWatcher.for_default()
         let sp = SettingsPanel.create(settings)
 
+        let init_side: f32 = if chrome.view.sidebar_open && log_w >= 520.0 { chrome.view.sidebar_width } else { 0.0 }
         let mut app = WarpDesktopApp {
             images: InlineImages.create(),
             settings: settings,
@@ -446,6 +465,8 @@ impl WarpDesktopApp {
             raw_vt_forced: cfg.raw_vt_mode,
             cached_git_branch: branch,
             cached_git_cwd: cwd,
+            motion: TerminalMotionState.create(init_side, false),
+            motion_prev_sidebar_target: init_side,
         }
         app.sync_osc52_policy_to_sessions()
         return Ok(move app)
@@ -494,11 +515,103 @@ impl WarpDesktopApp {
         if save {
             if !self.settings.save() {
                 self.sidebar.notice = "Cannot save settings"
+                self.show_toast("Cannot save settings", TOAST_WARN)
             } else {
                 self.settings_watcher.note_saved()
+                self.show_toast("Settings saved", TOAST_SUCCESS)
             }
         }
         self.mark_all_dirty()
+    }
+
+    pub fn show_toast(mut self, text: String, kind: u8) -> void {
+        self.motion.toast.show(text, kind)
+        self.dirty_timeline = true
+    }
+
+    pub fn visual_sidebar_width(self) -> f32 {
+        let max_w = self.chrome.view.sidebar_width
+        let v = self.motion.sidebar.value
+        if v <= 0.5 { return 0.0 }
+        if v >= max_w - 0.5 { return max_w }
+        return v
+    }
+
+    fn effective_overlay_progress(self, is_open: bool, val: f32, active: bool) -> f32 {
+        if !is_open { return 0.0 }
+        if !active && val <= 0.01 { return 1.0 }
+        return if val < 0.01 { 0.01 } else if val > 1.0 { 1.0 } else { val }
+    }
+
+    pub fn sync_motion_targets(mut self) -> void {
+        let rm = self.motion.reduce_motion
+        let target_side = self.layout().side
+        if target_side != self.motion_prev_sidebar_target {
+            self.motion_prev_sidebar_target = target_side
+            self.motion.sidebar.set_target(target_side, rm)
+        }
+        let pal_open = self.chrome.view.palette_open
+        if pal_open != self.motion_prev_palette_open {
+            self.motion_prev_palette_open = pal_open
+            self.motion.palette_t.start(if pal_open { 1.0 } else { 0.0 }, rm)
+        }
+        let set_open = self.settings_panel.opened
+        if set_open != self.motion_prev_settings_open {
+            self.motion_prev_settings_open = set_open
+            self.motion.settings_t.start(if set_open { 1.0 } else { 0.0 }, rm)
+        }
+        let find_open = self.find.opened
+        if find_open != self.motion_prev_find_open {
+            self.motion_prev_find_open = find_open
+            self.motion.find_t.start(if find_open { 1.0 } else { 0.0 }, rm)
+        }
+        let menu_open = self.context_menu.is_open()
+        if menu_open != self.motion_prev_menu_open {
+            self.motion_prev_menu_open = menu_open
+            self.motion.menu_t.start(if menu_open { 1.0 } else { 0.0 }, rm)
+        }
+        let dl_open = self.datalens_panel.opened
+        if dl_open != self.motion_prev_datalens_open {
+            self.motion_prev_datalens_open = dl_open
+            self.motion.datalens_t.start(if dl_open { 1.0 } else { 0.0 }, rm)
+        }
+        let dr_open = self.chrome.view.drawer_open
+        if dr_open != self.motion_prev_drawer_open {
+            self.motion_prev_drawer_open = dr_open
+            self.motion.drawer_t.start(if dr_open { 1.0 } else { 0.0 }, rm)
+        }
+        let active_ps = self.pool.visible()[0].progress_state
+        let active_pct: f32 = builtin.lossy_to[f32](self.pool.visible()[0].progress_pct)
+        self.motion.indeterminate_progress = active_ps == 3
+        if active_ps != 0 && active_ps != 3 {
+            let clamped: f32 = if active_pct < 0.0 { 0.0 } else if active_pct > 100.0 { 100.0 } else { active_pct }
+            if clamped != self.motion.progress_lerp.target {
+                self.motion.progress_lerp.set_target(clamped, rm)
+            }
+        } else if active_ps == 0 && self.motion.progress_lerp.target != 0.0 {
+            self.motion.progress_lerp.snap(0.0)
+        }
+        self.motion.cursor.focused = self.window_focused
+    }
+
+    pub fn advance_motion(mut self, dt_ms: f32) -> bool {
+        self.sync_motion_targets()
+        let prev_side = self.visual_sidebar_width()
+        let prev_drawer = self.motion.drawer_t.value
+        let changed = self.motion.advance(dt_ms)
+        if changed {
+            if self.visual_sidebar_width() != prev_side || self.motion.sidebar.active {
+                self.mark_all_dirty()
+                self.mono_driver.invalidate_live_cache()
+            } else if self.motion.drawer_t.value != prev_drawer || self.motion.drawer_t.active {
+                self.mark_all_dirty()
+            } else if self.motion.progress_lerp.active || self.motion.indeterminate_progress {
+                self.dirty_titlebar = true
+            } else {
+                self.dirty_timeline = true
+            }
+        }
+        return changed
     }
 
     @io
@@ -515,6 +628,7 @@ impl WarpDesktopApp {
         let pct = (next_sz * 100) / base
         self.zoom_toast_text = fmt_i64(pct) + "%"
         self.zoom_toast_until_ms = now_ms + 1200
+        self.show_toast("Font " + fmt_i64(pct) + "%", TOAST_INFO)
         self.mark_all_dirty()
         return true
     }
@@ -524,6 +638,7 @@ impl WarpDesktopApp {
         if !self.pool.panes.toggle_zoom(self.chrome.view.active_session_id) { return false }
         self.resize_sessions()
         self.mono_driver.invalidate_live_cache()
+        self.show_toast(if self.pool.panes.is_zoomed() { "Pane zoomed" } else { "Pane unzoomed" }, TOAST_INFO)
         self.mark_all_dirty()
         return true
     }
@@ -535,9 +650,20 @@ impl WarpDesktopApp {
         while i < tn {
             let slot_idx = self.pool.tab_slot(i)
             let slot = self.pool.at(slot_idx)
+            let is_active_tab = i == self.pool.panes.active
+            let pct_f: f32 = if is_active_tab && slot[0].progress_state != 0 && slot[0].progress_state != 3 {
+                if self.motion.progress_lerp.active || self.motion.progress_lerp.value > 0.0 {
+                    self.motion.progress_lerp.value
+                } else {
+                    builtin.lossy_to[f32](slot[0].progress_pct)
+                }
+            } else {
+                -1.0
+            }
             tabs.push(TabStatus {
                 progress_state: slot[0].progress_state,
                 progress_pct: slot[0].progress_pct,
+                progress_pct_f: pct_f,
                 bell_unread: slot[0].bell_unread,
                 custom_title: slot[0].custom_title,
             })
@@ -746,6 +872,7 @@ impl WarpDesktopApp {
                 let gate = self.evaluate_current_gate()
                 if !self.direct_input() && gate == EditorFallbackReason.None && self.pool.current()[0].editor.has_selection() {
                     win_clipboard_copy(self.pool.current()[0].editor.selected_text())
+                    self.show_toast("Copied to clipboard", TOAST_SUCCESS)
                     return true
                 }
                 if self.copy_active_raw_selection() { return true }
@@ -756,6 +883,7 @@ impl WarpDesktopApp {
                         if let Some(blk) = self.pool.current()[0].pipeline.session.block_at(bi) {
                             if blk.block_id == self.pool.current()[0].selected_block_id && byte_len(blk.command) > 0 {
                                 win_clipboard_copy(blk.command)
+                                self.show_toast("Copied to clipboard", TOAST_SUCCESS)
                                 return true
                             }
                         }
@@ -1200,6 +1328,13 @@ impl WarpDesktopApp {
             if i >= 0 {
                 let node = self.pool.panes.nodes.index_get(i)
                 if node.id == 0 { return if node.vertical { WIN_CURSOR_RESIZE_EW } else { WIN_CURSOR_RESIZE_NS } }
+                if node.area.w > 120.0 && y >= node.area.y && y < node.area.y + 26.0 {
+                    for bi in 0..3 {
+                        if rect_contains(pane_header_btn_rect(node.area, bi), x, y) {
+                            return WIN_CURSOR_POINTER
+                        }
+                    }
+                }
             }
         }
         return if x < l.width - self.drawer_width() { WIN_CURSOR_TEXT } else { WIN_CURSOR_DEFAULT }
@@ -1268,6 +1403,8 @@ impl WarpDesktopApp {
             self.pool.current()[0].scroll_offset = 0
             changed = true
         }
+        self.motion.scroll_y.snap(0.0)
+        self.motion.cursor.reset()
         if changed { self.dirty_timeline = true }
     }
 
@@ -1282,10 +1419,11 @@ impl WarpDesktopApp {
     }
 
     @io
-    fn copy_active_raw_selection(self) -> bool {
+    fn copy_active_raw_selection(mut self) -> bool {
         let txt = self.active_raw_selection_text()
         if byte_len(txt) == 0 { return false }
         win_clipboard_copy(txt)
+        self.show_toast("Copied to clipboard", TOAST_SUCCESS)
         return true
     }
 
@@ -1303,6 +1441,9 @@ impl WarpDesktopApp {
     /// Handles one native window/keyboard/IME/pointer/wheel event.
     @io
     pub fn handle_event(mut self, ev: WinEventC, now_ms: u64) -> bool {
+        if ev.kind == WIN_EV_KEYDOWN || ev.kind == WIN_EV_TEXT || ev.kind == WIN_EV_MOUSE_DOWN || ev.kind == WIN_EV_WHEEL {
+            self.motion.cursor.reset()
+        }
         if ev.kind == WIN_EV_RESIZE {
             return self.resize_framebuffer(ev.width_px, ev.height_px, ev.scale)
         }
@@ -1425,7 +1566,7 @@ impl WarpDesktopApp {
         if self.datalens_panel.opened {
             let lw = self.logical_width()
             let lh = self.logical_height()
-            let pr = datalens_panel_rect(lw, lh)
+            let pr = datalens_panel_rect_inset(lw, lh, self.datalens_panel.bottom_inset)
             if ev.kind == WIN_EV_MOUSE_MOVE {
                 if self.datalens_panel.mouse_move(ev.mouse_x, ev.mouse_y, lw, lh) {
                     self.dirty_timeline = true
@@ -1436,7 +1577,12 @@ impl WarpDesktopApp {
                 let act = self.datalens_panel.click(ev.mouse_x, ev.mouse_y, lw, lh)
                 match act {
                     .Close => { self.mark_all_dirty(); return true },
-                    .CopyExport(_, txt) => { win_clipboard_copy(txt); self.dirty_timeline = true; return true },
+                    .CopyExport(_, txt) => {
+                        win_clipboard_copy(txt)
+                        self.show_toast("Copied to clipboard", TOAST_SUCCESS)
+                        self.dirty_timeline = true
+                        return true
+                    },
                     .None => { self.dirty_timeline = true; return true },
                 }
             }
@@ -1532,13 +1678,49 @@ impl WarpDesktopApp {
                 return true
             }
         }
-        if ev.kind == WIN_EV_MOUSE_LEAVE { return self.chrome.hover(0, -1) }
+        if ev.kind == WIN_EV_MOUSE_LEAVE {
+            if self.hovered_divider_idx >= 0 || self.hovered_pane_header_id != 0 || self.hovered_pane_btn >= 0 {
+                self.hovered_divider_idx = -1
+                self.hovered_pane_header_id = 0
+                self.hovered_pane_btn = -1
+                self.dirty_timeline = true
+            }
+            return self.chrome.hover(0, -1)
+        }
         if ev.kind == WIN_EV_MOUSE_MOVE {
             if self.chrome.view.palette_open { return self.chrome.hover(0, -1) }
+            let mut hover_dirty = false
+            if self.divided() {
+                let mut next_div: i64 = -1
+                let mut next_hdr_id: u64 = 0
+                let mut next_btn: i32 = -1
+                let pi = self.pool.panes.hit(ev.mouse_x, ev.mouse_y)
+                if pi >= 0 {
+                    let pn = self.pool.panes.nodes.index_get(pi)
+                    if pn.id == 0 {
+                        next_div = pi as i64
+                    } else if pn.area.w > 120.0 && ev.mouse_y >= pn.area.y && ev.mouse_y < pn.area.y + 26.0 {
+                        next_hdr_id = pn.id
+                        for bi in 0..3 {
+                            if rect_contains(pane_header_btn_rect(pn.area, bi), ev.mouse_x, ev.mouse_y) {
+                                next_btn = builtin.truncate[i32](bi)
+                                break
+                            }
+                        }
+                    }
+                }
+                if next_div != self.hovered_divider_idx || next_hdr_id != self.hovered_pane_header_id || next_btn != self.hovered_pane_btn {
+                    self.hovered_divider_idx = next_div
+                    self.hovered_pane_header_id = next_hdr_id
+                    self.hovered_pane_btn = next_btn
+                    self.dirty_timeline = true
+                    hover_dirty = true
+                }
+            }
             let action = self.drawer_action(ev.mouse_x, ev.mouse_y)
-            if action >= 0 { return self.chrome.hover(DRAWER_ACTION, action) }
+            if action >= 0 { return self.chrome.hover(DRAWER_ACTION, action) || hover_dirty }
             let hit = self.layout().hit(ev.mouse_x, ev.mouse_y)
-            return self.chrome.hover(hit.kind, hit.index)
+            return self.chrome.hover(hit.kind, hit.index) || hover_dirty
         }
         if ev.kind == WIN_EV_MOUSE_MOVE && !self.pool.current()[0].sel_dragging && ev.mouse_y >= TITLEBAR_H && ev.mouse_x >= self.layout().side {
             let shift_down = (ev.mods & WIN_MOD_SHIFT) != 0
@@ -1619,6 +1801,8 @@ impl WarpDesktopApp {
             if next_off > 0 { next_off = 0 }
             if next_off != self.pool.visible()[0].scroll_offset {
                 self.pool.current()[0].scroll_offset = next_off
+                self.motion.scroll_y.set_target(builtin.lossy_to[f32](next_off), self.motion.reduce_motion)
+                self.motion.scroll_bar_age_ms = 0.0
                 self.dirty_timeline = true
             }
             return true
@@ -1800,6 +1984,16 @@ impl WarpDesktopApp {
             let node = self.pool.panes.nodes.index_get(i)
             let id = node.id
             if id == 0 { self.pool.panes.drag = i; return true }
+            if node.area.w > 120.0 && y >= node.area.y && y < node.area.y + 26.0 {
+                for bi in 0..3 {
+                    if rect_contains(pane_header_btn_rect(node.area, bi), x, y) {
+                        let _ = self.switch_session(id)
+                        if bi == 0 { return self.split_pane(true) }
+                        if bi == 1 { return self.toggle_pane_zoom() }
+                        return self.close_session(id)
+                    }
+                }
+            }
             let switched = id != self.chrome.view.active_session_id
             let _ = self.switch_session(id)
             if switched || separate { return true }
@@ -2157,7 +2351,10 @@ impl WarpDesktopApp {
 
         let layout = self.layout()
         let drawer_w = self.drawer_width()
-        let main_x = layout.side
+        let sidebar_vis = self.visual_sidebar_width()
+        let mut render_layout = layout
+        render_layout.side = sidebar_vis
+        let main_x = sidebar_vis
         let main_w = log_w - main_x - drawer_w
         let next = self.chrome.publish()
         if next.chrome_dirty != self.damage.chrome_dirty { self.dirty_titlebar = true }
@@ -2173,6 +2370,7 @@ impl WarpDesktopApp {
         let use_full_raw = self.direct_input() || self.find.opened || gate_is_full_raw_pty(gate) ||
             (self.pool.current()[0].pipeline.session.block_count() == 0 && gate != EditorFallbackReason.None)
         let mut sess_fg = self.pool.current()[0].pipeline.session.frame_generation()
+        self.datalens_panel.bottom_inset = if !use_full_raw { self.last_rendered_dock_h + 12.0 } else { 16.0 }
 
         if self.frame_seq == 0 || gate != prev_gate || use_full_raw != self.last_rendered_mode_raw ||
            cwd_short != self.last_rendered_cwd || self.pool.current()[0].selected_block_id != self.last_rendered_sel_block {
@@ -2200,7 +2398,7 @@ impl WarpDesktopApp {
         let redraw_drawer = self.dirty_titlebar
         let chrome_status = self.build_chrome_status(now_ms)
         if self.dirty_titlebar {
-            paint_band_with_status(true, layout, self.sidebar, self.pool, self.chrome, t_tl, self.fb_ptr, self.fb_w_px,
+            paint_band_with_status(true, render_layout, self.sidebar, self.pool, self.chrome, t_tl, self.fb_ptr, self.fb_w_px,
                        self.fb_h_px, sc, gate_badge_label(gate, self.raw_vt_forced), chrome_status)
             dirty_y0 = 0
             let tb_px = builtin.lossy_to[u32](TITLEBAR_H * sc + 1.0)
@@ -2208,8 +2406,8 @@ impl WarpDesktopApp {
             self.dirty_titlebar = false
         }
 
-        if self.dirty_sidebar && main_x > 0.0 {
-            paint_band_with_status(false, layout, self.sidebar, self.pool, self.chrome, t_tl, self.fb_ptr, self.fb_w_px,
+        if self.dirty_sidebar && sidebar_vis > 1.0 {
+            paint_band_with_status(false, render_layout, self.sidebar, self.pool, self.chrome, t_tl, self.fb_ptr, self.fb_w_px,
                        self.fb_h_px, sc, "", self.build_chrome_status(now_ms))
             if dirty_y0 > 0 { dirty_y0 = builtin.lossy_to[u32](TITLEBAR_H * sc) }
             dirty_y1 = self.fb_h_px
@@ -2306,41 +2504,54 @@ impl WarpDesktopApp {
             dirty_y1 = self.fb_h_px
         }
         if self.chrome.view.palette_open {
-            self.render_command_palette(log_w, log_h, sc, stride, t_tl)
+            let pal_p = self.effective_overlay_progress(true, self.motion.palette_t.value, self.motion.palette_t.active)
+            self.render_command_palette(log_w, log_h, sc, stride, t_tl, pal_p)
             dirty_y0 = 0
             dirty_y1 = self.fb_h_px
         }
         let (_, bell_active) = self.pool.visible()[0].pipeline.session.bell_state(now_ms)
-        if bell_active {
-            self.render_bell_pulse(log_w, log_h, sc, stride, t_tl.is_dark)
+        if bell_active && !self.last_bell_active {
+            self.motion.bell_t.from = 1.0
+            self.motion.bell_t.to = 0.0
+            self.motion.bell_t.value = 1.0
+            self.motion.bell_t.elapsed_ms = 0.0
+            self.motion.bell_t.active = !self.motion.reduce_motion
+        }
+        if bell_active || (self.motion.bell_t.active && self.motion.bell_t.value > 0.01) {
+            let ba: f32 = if self.motion.bell_t.active { self.motion.bell_t.value } else { 1.0 }
+            self.render_bell_pulse(log_w, log_h, sc, stride, t_tl.is_dark, ba)
             dirty_y0 = 0
             dirty_y1 = self.fb_h_px
         }
         self.last_bell_active = bell_active
-        if self.zoom_toast_text != "" && now_ms < self.zoom_toast_until_ms {
-            self.render_zoom_toast(log_w, log_h, sc, stride, t_tl.is_dark)
-            let wy_z = builtin.lossy_to[u32](work_y * sc)
-            if wy_z < dirty_y0 { dirty_y0 = wy_z }
-            dirty_y1 = self.fb_h_px
-        }
         if self.osc52_pending_kind != 0 {
             self.render_osc52_prompt(log_w, log_h, sc, stride, t_tl.is_dark)
             dirty_y0 = 0
             dirty_y1 = self.fb_h_px
         }
         if self.datalens_panel.opened {
-            self.datalens_panel.paint_to_fb(t_tl.is_dark, self.fb_ptr, self.fb_w_px, self.fb_h_px, log_w, log_h, sc)
+            let dl_p = self.effective_overlay_progress(true, self.motion.datalens_t.value, self.motion.datalens_t.active)
+            self.datalens_panel.paint_to_fb_progress(t_tl.is_dark, self.fb_ptr, self.fb_w_px, self.fb_h_px, log_w, log_h, sc, dl_p)
             dirty_y0 = 0
             dirty_y1 = self.fb_h_px
         }
         if self.settings_panel.opened {
-            self.settings_panel.paint_to_fb(t_tl.is_dark, self.fb_ptr, self.fb_w_px, self.fb_h_px, log_w, log_h, sc)
+            let sp_p = self.effective_overlay_progress(true, self.motion.settings_t.value, self.motion.settings_t.active)
+            self.settings_panel.paint_to_fb_progress(t_tl.is_dark, self.fb_ptr, self.fb_w_px, self.fb_h_px, log_w, log_h, sc, sp_p)
             dirty_y0 = 0
             dirty_y1 = self.fb_h_px
         }
         if self.context_menu.is_open() {
-            self.context_menu.paint_to_fb(t_tl.is_dark, self.fb_ptr, self.fb_w_px, self.fb_h_px, log_w, log_h, sc)
+            let cm_p = self.effective_overlay_progress(true, self.motion.menu_t.value, self.motion.menu_t.active)
+            self.context_menu.paint_to_fb_progress(t_tl.is_dark, self.fb_ptr, self.fb_w_px, self.fb_h_px, log_w, log_h, sc, cm_p)
             dirty_y0 = 0
+            dirty_y1 = self.fb_h_px
+        }
+        if self.motion.toast.active {
+            let toast_bottom: f32 = if !use_full_raw { self.last_rendered_dock_h + 14.0 } else { 18.0 }
+            self.render_toast(log_w, log_h, sc, stride, t_tl.is_dark, toast_bottom)
+            let wy_z = builtin.lossy_to[u32](work_y * sc)
+            if wy_z < dirty_y0 { dirty_y0 = wy_z }
             dirty_y1 = self.fb_h_px
         }
 
@@ -2389,7 +2600,9 @@ impl WarpDesktopApp {
         let ch = self.mono_driver.logical_cell_h()
         let has_images = self.pool.visible()[0].pipeline.session.image_count() > 0
         let force_pane_full = has_images || self.link.target != "" || self.find.opened || self.preedit != ""
-        let overlay = force_pane_full || split
+        let sb_thumb_alpha = self.motion.scroll_bar_alpha()
+        let show_sb_thumb = self.pool.visible()[0].scroll_offset < 0 && self.pool.visible()[0].pipeline.session.scrollback_len() > 0 && sb_thumb_alpha > 0.01
+        let overlay = force_pane_full || split || show_sb_thumb
         let cur_style: u8 = if !self.window_focused {
             CURSOR_HOLLOW
         } else if self.settings.cursor == "bar" {
@@ -2399,15 +2612,25 @@ impl WarpDesktopApp {
         } else {
             CURSOR_BLOCK
         }
+        self.mono_driver.cursor_alpha = if self.window_focused {
+            self.motion.cursor.alpha(self.motion.reduce_motion)
+        } else {
+            1.0
+        }
+        let sidebar_vis = self.visual_sidebar_width()
+        let target_side = self.layout().side
+        let slide_dx: f32 = sidebar_vis - target_side
         let mut stats = MonoGridRenderStats {}
         for i in 0..self.pool.panes.nodes.len() {
             let n = self.pool.panes.nodes.index_get(i)
             if n.tab != tab || n.id == 0 { continue }
-            let a = n.area
+            let raw_a = n.area
+            let a = Area { x: raw_a.x + slide_dx, y: raw_a.y, w: raw_a.w, h: raw_a.h }
             if a.w <= 1.0 || a.h <= header + 1.0 { continue }
             let active = n.id == self.chrome.view.active_session_id
             let idx = self.pool.index_of(n.id) as usize
-            let x = builtin.lossy_to[u32](a.x * sc)
+            let x_f = a.x * sc
+            let x: u32 = if x_f < 0.0 { 0 } else { builtin.lossy_to[u32](x_f) }
             let y = builtin.lossy_to[u32]((a.y + header) * sc)
             if x >= self.fb_w_px || y >= self.fb_h_px { continue }
             let raw_w = builtin.lossy_to[u32]((a.x + a.w) * sc) - x
@@ -2463,20 +2686,70 @@ impl WarpDesktopApp {
             if n.tab != tab { continue }
             if n.id == 0 {
                 let b = n.bar
+                let hot_div = (i as i64) == self.hovered_divider_idx || (i as i64) == self.pool.panes.drag
                 pt.draw_rect(bounds(b.x, b.y, b.w, b.h), Paint.fill(z.border))
+                if hot_div {
+                    let accent_col: u32 = if z.is_dark { 0x60a5faff } else { z.info }
+                    let grip_col: u32 = if z.is_dark { 0x93c5fdff } else { z.primary }
+                    if n.vertical {
+                        pt.draw_rect(bounds(b.x + (b.w - 2.0) * 0.5, b.y, 2.0, b.h), Paint.fill(accent_col))
+                        let gx = b.x + (b.w - 4.0) * 0.5
+                        let gy = b.y + (b.h - 32.0) * 0.5
+                        pt.draw_rrect(RRect.uniform(bounds(gx, gy, 4.0, 32.0), 2.0), Paint.fill(grip_col))
+                    } else {
+                        pt.draw_rect(bounds(b.x, b.y + (b.h - 2.0) * 0.5, b.w, 2.0), Paint.fill(accent_col))
+                        let gx = b.x + (b.w - 32.0) * 0.5
+                        let gy = b.y + (b.h - 4.0) * 0.5
+                        pt.draw_rrect(RRect.uniform(bounds(gx, gy, 32.0, 4.0), 2.0), Paint.fill(grip_col))
+                    }
+                }
                 continue
             }
             let a = n.area
             if a.w <= 1.0 || a.h <= header { continue }
             let active = n.id == self.chrome.view.active_session_id
             if header > 0.0 {
-                pt.draw_rect(bounds(a.x, a.y, a.w, header), Paint.fill(if active { z.accent } else { z.sidebar }))
+                let hdr_bg: u32 = if active {
+                    if z.is_dark { 0x18181bff } else { z.accent }
+                } else {
+                    z.sidebar
+                }
+                pt.draw_rect(bounds(a.x, a.y, a.w, header), Paint.fill(hdr_bg))
+                pt.draw_rect(bounds(a.x, a.y + header - 1.0 / sc, a.w, 1.0 / sc), Paint.fill(z.border))
+                if active {
+                    let top_accent: u32 = if z.is_dark { 0x60a5faff } else { z.info }
+                    pt.draw_rect(bounds(a.x, a.y, a.w, 2.0), Paint.fill(top_accent))
+                    pt.draw_rect(bounds(a.x, a.y, a.w, a.h), Paint.stroke_inside(z.border, 1.0 / sc))
+                }
                 if a.w > 64.0 {
-                    let label = "PTY " + fmt_u64(n.id) + "    " + self.pool.items.as_slice()[self.pool.index_of(n.id) as usize].cwd
-                    paint_label(mut pt, a.x + 10.0, a.y + 13.0, fit_label(label, a.w - 20.0, z.text_xs),
+                    let dot_col: u32 = if active { 0x10b981ff } else { z.subtle_fg }
+                    pt.draw_circle(a.x + 12.0, a.y + 13.0, 3.0, Paint.fill(dot_col))
+                    let cwd_raw = self.pool.items.as_slice()[self.pool.index_of(n.id) as usize].cwd
+                    let label = shorten_home_cwd(cwd_raw)
+                    let max_lbl_w = if a.w > 160.0 { a.w - 102.0 } else { a.w - 28.0 }
+                    paint_label(mut pt, a.x + 22.0, a.y + 13.0, fit_label(label, max_lbl_w, z.text_xs),
                                 z.text_xs, if active { z.foreground } else { z.muted_fg }, true)
                 }
-                if active { pt.draw_rect(bounds(a.x, a.y, a.w, a.h), Paint.stroke_inside(z.primary, 1.5 / sc)) }
+                if a.w > 120.0 && (active || self.hovered_pane_header_id == n.id) {
+                    let is_hdr_hot = self.hovered_pane_header_id == n.id
+                    let zoomed = self.pool.panes.is_zoomed()
+                    for bi in 0..3 {
+                        let br = pane_header_btn_rect(a, bi)
+                        let btn_hot = is_hdr_hot && self.hovered_pane_btn == builtin.truncate[i32](bi)
+                        if btn_hot {
+                            pt.draw_rrect(RRect.uniform(br, 4.0), Paint.fill(z.accent))
+                        }
+                        let ic = if bi == 0 {
+                            IconId.SplitPane
+                        } else if bi == 1 {
+                            if zoomed { IconId.ChevronDown } else { IconId.ChevronUp }
+                        } else {
+                            IconId.Close
+                        }
+                        let ic_col: u32 = if btn_hot { z.foreground } else { z.muted_fg }
+                        paint_icon(mut pt, ic, br.x + 4.0, br.y + 4.0, 12.0, ic_col, sc)
+                    }
+                }
             }
             if host_os() == "windows" {
                 let idx = self.pool.index_of(n.id) as usize
@@ -2528,26 +2801,47 @@ impl WarpDesktopApp {
                 pt.draw_rect(bounds(x, y + ch - 1.0, w, 1.0), Paint.fill(z.foreground))
             }
             pt.pop_clip_rect(clip)
+            // Fading 4px rounded scrollback thumb on the right edge when scrolled into history
+            let sb_alpha = self.motion.scroll_bar_alpha()
+            let sb_len = self.pool.visible()[0].pipeline.session.scrollback_len()
+            let sb_off = self.pool.visible()[0].scroll_offset
+            if sb_off < 0 && sb_len > 0 && sb_alpha > 0.01 {
+                let vis_rows = builtin.lossy_to[f32](self.pool.visible()[0].pipeline.session.rows())
+                let total_rows = builtin.lossy_to[f32](sb_len) + vis_rows
+                let track_h = a.h - header - 8.0
+                if track_h > 20.0 && total_rows > vis_rows {
+                    let thumb_h_raw = track_h * (vis_rows / total_rows)
+                    let thumb_h: f32 = if thumb_h_raw < 24.0 { 24.0 } else if thumb_h_raw > track_h { track_h } else { thumb_h_raw }
+                    let frac: f32 = (builtin.lossy_to[f32](sb_len) + builtin.lossy_to[f32](sb_off)) / builtin.lossy_to[f32](sb_len)
+                    let f_clamped: f32 = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+                    let ty = a.y + header + 4.0 + (track_h - thumb_h) * f_clamped
+                    let tx = a.x + a.w - 6.0
+                    let thumb_col = scale_rgba_alpha(if z.is_dark { 0xa1a1aab3 } else { 0x52525bb3 }, sb_alpha)
+                    pt.draw_rrect(RRect.uniform(bounds(tx, ty, 4.0, thumb_h), 2.0), Paint.fill(thumb_col))
+                }
+            }
         }
         if self.find.opened {
+            let find_p = self.effective_overlay_progress(true, self.motion.find_t.value, self.motion.find_t.active)
+            let find_y: f32 = 34.0 + 16.0 * find_p
             let left: f32 = if log_w > 456.0 { log_w - 456.0 } else { 4.0 }
-            let bar = bounds(left, 50.0, log_w - left - 14.0, 46.0)
+            let bar = bounds(left, find_y, log_w - left - 14.0, 46.0)
             pt.draw_backdrop_blur(bar, z.radius_md, 12.0, 0x18181b00 | builtin.lossy_to[u32](self.settings.opacity * 255.0))
             paint_card(mut pt, z, bar, sc)
             let field = log_w - left - 260.0
-            paint_input(mut pt, z, bounds(left + 8.0, 58.0, field, 30.0), fit_label(self.find.query, field - 20.0, z.text_base),
+            paint_input(mut pt, z, bounds(left + 8.0, find_y + 8.0, field, 30.0), fit_label(self.find.query, field - 20.0, z.text_base),
                         "Find in terminal", true, false, sc)
             let count = if self.find.invalid { "Invalid" } else { fmt_i64(self.find.current + 1) + " / " + fmt_i64(self.find.hits.len()) }
-            paint_label(mut pt, log_w - 237.0, 73.0, count, z.text_xs, z.muted_fg, false)
+            paint_label(mut pt, log_w - 237.0, find_y + 23.0, count, z.text_xs, z.muted_fg, false)
             for j in 0..5 {
                 let x = log_w - 164.0 + (j as f32) * 28.0
                 if j < 2 {
                     let on = if j == 0 { self.find.exact } else { self.find.regex }
-                    if on { pt.draw_rrect(RRect.uniform(bounds(x, 60.0, 26.0, 26.0), z.radius_sm), Paint.fill(z.accent)) }
-                    paint_label(mut pt, x + 5.0, 73.0, if j == 0 { "Aa" } else { ".*" }, z.text_sm, if on { z.foreground } else { z.muted_fg }, true)
+                    if on { pt.draw_rrect(RRect.uniform(bounds(x, find_y + 10.0, 26.0, 26.0), z.radius_sm), Paint.fill(z.accent)) }
+                    paint_label(mut pt, x + 5.0, find_y + 23.0, if j == 0 { "Aa" } else { ".*" }, z.text_sm, if on { z.foreground } else { z.muted_fg }, true)
                 } else {
                     paint_icon(mut pt, if j == 2 { IconId.ChevronUp } else if j == 3 { IconId.ChevronDown } else { IconId.Close },
-                               x + 6.0, 65.0, 16.0, z.foreground, sc)
+                               x + 6.0, find_y + 15.0, 16.0, z.foreground, sc)
                 }
             }
         }
@@ -2710,15 +3004,17 @@ impl WarpDesktopApp {
         self,
         log_w: f32, log_h: f32, sc: f32, stride: u32,
         t: x.terminal.surface.warp_timeline_surface.TimelineTheme,
+        progress: f32,
     ) -> void {
+        let prog: f32 = if progress <= 0.01 { 0.01 } else if progress > 1.0 { 1.0 } else { progress }
         let pw: f32 = palette_width(log_w)
         let ph: f32 = 324.0
         let px: f32 = (log_w - pw) * 0.5
-        let py: f32 = TITLEBAR_H + 42.0
+        let py: f32 = TITLEBAR_H + 42.0 - (1.0 - prog) * 10.0
         let z = ShadcnTheme.from_dark(t.is_dark)
         let mut pt = Painter.create(log_w, log_h) catch { return }
         pt.save_transform(Affine2D.scale(sc, sc))
-        pt.draw_rect(bounds(0.0, 0.0, log_w, log_h), Paint.fill(0x00000055))
+        pt.draw_rect(bounds(0.0, 0.0, log_w, log_h), Paint.fill(scale_rgba_alpha(0x00000055, prog)))
         let mac = host_os() == "macos"
         if mac {
             // The pinned CoreGraphics backend rejects the entire tape when
@@ -2768,13 +3064,13 @@ impl WarpDesktopApp {
     }
 
     @io
-    fn render_bell_pulse(self, log_w: f32, log_h: f32, sc: f32, stride: u32, is_dark: bool) -> void {
+    fn render_bell_pulse(self, log_w: f32, log_h: f32, sc: f32, stride: u32, is_dark: bool, alpha: f32) -> void {
         let z = ShadcnTheme.from_dark(is_dark)
         let mut pt = Painter.create(log_w, log_h) catch { return }
         pt.save_transform(Affine2D.scale(sc, sc))
         let l = self.layout()
         pt.draw_rect(bounds(l.side + 1.0, TITLEBAR_H + 1.0, log_w - l.side - 2.0, log_h - TITLEBAR_H - 2.0),
-            Paint.stroke_inside(z.warning, 2.0))
+            Paint.stroke_inside(scale_rgba_alpha(z.warning, alpha), 2.0))
         let _ = pt.restore_transform() catch { pt.destroy(); return }
         let mut tape = Bytes.with_capacity(256)
         match pt.finish() {
@@ -2785,15 +3081,35 @@ impl WarpDesktopApp {
     }
 
     @io
-    fn render_zoom_toast(self, log_w: f32, log_h: f32, sc: f32, stride: u32, is_dark: bool) -> void {
+    fn render_toast(self, log_w: f32, log_h: f32, sc: f32, stride: u32, is_dark: bool, bottom_inset: f32) -> void {
+        let a = self.motion.toast.alpha(self.motion.reduce_motion)
+        if a <= 0.01 || self.motion.toast.text == "" { return }
         let z = ShadcnTheme.from_dark(is_dark)
         let mut pt = Painter.create(log_w, log_h) catch { return }
         pt.save_transform(Affine2D.scale(sc, sc))
-        let r = bounds(log_w - 92.0, TITLEBAR_H + 12.0, 76.0, 28.0)
-        paint_card(mut pt, z, r, sc)
-        paint_label(mut pt, r.x + 20.0, r.y + 14.0, self.zoom_toast_text, z.text_sm, z.foreground, true)
+        let txt_w = label_width(self.motion.toast.text, z.text_sm, true)
+        let tw: f32 = if txt_w + 46.0 < 140.0 { 140.0 } else { txt_w + 46.0 }
+        let th: f32 = 34.0
+        let dy = self.motion.toast.offset_y_px(self.motion.reduce_motion)
+        let r = bounds(log_w - tw - 18.0, log_h - th - bottom_inset + dy, tw, th)
+        let sh_col = scale_rgba_alpha(if is_dark { 0x00000088 } else { 0x00000028 }, a)
+        pt.draw_rrect(RRect.uniform(bounds(r.x + 1.0, r.y + 4.0, r.w, r.h), 8.0), Paint.fill(sh_col))
+        let bg_col = scale_rgba_alpha(if is_dark { 0x202024ff } else { 0xffffffff }, a)
+        let bd_col = scale_rgba_alpha(if is_dark { 0x3f3f46ff } else { 0xd4d4d8ff }, a)
+        pt.draw_rrect(RRect.uniform(r, 8.0), Paint.fill(bg_col))
+        pt.draw_rrect(RRect.uniform(r, 8.0), Paint.stroke_inside(bd_col, 1.0))
+        let dot_base: u32 = if self.motion.toast.kind == TOAST_SUCCESS {
+            0x10b981ff
+        } else if self.motion.toast.kind == TOAST_WARN {
+            0xf59e0bff
+        } else {
+            0x60a5faff
+        }
+        pt.draw_circle(r.x + 15.0, r.y + th * 0.5, 3.5, Paint.fill(scale_rgba_alpha(dot_base, a)))
+        let fg_col = scale_rgba_alpha(if is_dark { 0xf4f4f5ff } else { 0x18181bff }, a)
+        paint_label(mut pt, r.x + 27.0, r.y + th * 0.5, self.motion.toast.text, z.text_sm, fg_col, true)
         let _ = pt.restore_transform() catch { pt.destroy(); return }
-        let mut tape = Bytes.with_capacity(256)
+        let mut tape = Bytes.with_capacity(512)
         match pt.finish() {
             Ok(rec) => { let _ = rec.bake_resolved_tape_into(mut tape, 0.0, 0.0, None); rec.destroy() },
             Err(_) => { pt.destroy(); return },
@@ -2947,17 +3263,22 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
     let mut app = WarpDesktopApp.create(cfg)?
     let mut win: usize = 0
     app.chrome.view.drawer_open = cfg.telemetry
+    let mut hz: u32 = 60
     if !cfg.headless && supported() {
         win = create(cfg.title, app.fb_w_px, app.fb_h_px)
         if win == 0 { return Err("Native window creation failed") }
         app.win_handle = win
         set_appearance(win, app.chrome.view.is_dark, backdrop_code(app.settings.backdrop))
+        hz = refresh_rate_hz(win)
+        if hz == 0 { hz = 60 }
+        app.motion.reduce_motion = system_reduced_motion()
         if let Some(size) = poll_resize(win) {
             let _ = app.resize_framebuffer(size.width_px, size.height_px, size.scale)
         }
     }
 
     let start_ms = unsafe { kova_win_monotonic_ms() }
+    let mut last_tick_ms = start_ms
     let mut last_stats = WarpAppFrameStats {}
     let mut last_revision: i64 = 0
     let mut running = true
@@ -2967,9 +3288,10 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
     let mut pointer_x: f32 = -1.0
     let mut pointer_y: f32 = -1.0
     while running {
-        let now_ms = unsafe { kova_win_monotonic_ms() }
         if win != 0 {
-            let _ = wait_events(win, 16)
+            let wait_ms = app.motion.next_wait_ms(hz)
+            let _ = wait_events(win, wait_ms)
+            let ev_now_ms = unsafe { kova_win_monotonic_ms() }
             while true {
                 let ev = poll_event(win)
                 if ev.kind == WIN_EV_NONE { break }
@@ -2983,7 +3305,7 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
                     pointer_x = ev.mouse_x
                     pointer_y = ev.mouse_y
                 }
-                if app.handle_event(ev, now_ms) { dirty = true }
+                if app.handle_event(ev, ev_now_ms) { dirty = true }
                 let next_cursor = app.cursor_at(pointer_x, pointer_y)
                 if next_cursor != cursor {
                     unsafe { kova_win_set_cursor(win, next_cursor) }
@@ -2998,17 +3320,24 @@ pub fn run_warp_desktop_host(cfg: WarpAppConfig) -> Result[WarpAppFrameStats, St
             dirty = true
         }
 
+        let now_ms = unsafe { kova_win_monotonic_ms() }
+        let dt_u64 = if now_ms > last_tick_ms { now_ms - last_tick_ms } else { 0 }
+        last_tick_ms = now_ms
+        if dt_u64 > 0 {
+            let dt_ms = builtin.lossy_to[f32](if dt_u64 > 50 { 50 } else { dt_u64 })
+            if app.advance_motion(dt_ms) { dirty = true }
+        }
+
         let got = app.pump_pty(now_ms)
         if got > 0 && app.dirty_timeline { dirty = true }
         if let Some(reloaded) = app.settings_watcher.poll_reload(now_ms) {
             app.apply_settings(reloaded, false)
+            app.show_toast("Settings reloaded", TOAST_INFO)
             dirty = true
         }
         if app.last_bell_active { dirty = true }
         if app.zoom_toast_text != "" && now_ms >= app.zoom_toast_until_ms {
             app.zoom_toast_text = ""
-            app.mark_all_dirty()
-            dirty = true
         }
         if app.drawer_pending && now_ms >= app.last_drawer_ms + 250 { dirty = true }
 
