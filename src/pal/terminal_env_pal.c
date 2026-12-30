@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +59,19 @@ static int is_dir(const char *path) {
 #endif
 }
 
+#ifdef _WIN32
+static int exe_dir(char *path) {
+    wchar_t wide[PATH_BYTES];
+    DWORD n = GetModuleFileNameW(NULL, wide, PATH_BYTES);
+    if (!n || n >= PATH_BYTES || !to_utf8(wide, path)) return 0;
+    for (char *p = path; *p; ++p) if (*p == '\\') *p = '/';
+    char *slash = strrchr(path, '/');
+    if (!slash) return 0;
+    *slash = 0;
+    return 1;
+}
+#endif
+
 size_t kova_terminal_find_shell_integration_dir(char *out, size_t cap) {
     char cwd[PATH_BYTES], path[PATH_BYTES];
 #ifdef _WIN32
@@ -68,9 +82,45 @@ size_t kova_terminal_find_shell_integration_dir(char *out, size_t cap) {
     const char *dir = getenv("KOVA_SHELL_INTEGRATION_DIR");
 #endif
     if (dir && is_dir(dir)) return copy_result(out, cap, dir);
-    if (!current_dir(cwd)) return 0;
-    int len = snprintf(path, sizeof(path), "%s/assets/shell-integration", cwd);
-    return len > 0 && len < PATH_BYTES && is_dir(path) ? copy_result(out, cap, path) : 0;
+    if (current_dir(cwd)) {
+        int len = snprintf(path, sizeof(path), "%s/assets/shell-integration", cwd);
+        if (len > 0 && len < PATH_BYTES && is_dir(path)) return copy_result(out, cap, path);
+    }
+#ifdef _WIN32
+    char base[PATH_BYTES];
+    if (exe_dir(base)) {
+        for (int up = 0; up <= 3; ++up) {
+            int len = snprintf(path, sizeof(path), "%s/assets/shell-integration", base);
+            if (len > 0 && len < PATH_BYTES && is_dir(path)) return copy_result(out, cap, path);
+            char *slash = strrchr(base, '/');
+            if (!slash || slash == base || (slash == base + 2 && base[1] == ':')) break;
+            *slash = 0;
+        }
+    }
+#endif
+    return 0;
+}
+
+uint64_t kova_terminal_file_mtime_ns(const char *path) {
+    if (!path || !*path) return 0;
+#ifdef _WIN32
+    wchar_t wide[PATH_BYTES];
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!to_wide(path, wide) || !GetFileAttributesExW(wide, GetFileExInfoStandard, &data)) return 0;
+    uint64_t ft = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) |
+                  (uint64_t)data.ftLastWriteTime.dwLowDateTime;
+    const uint64_t epoch_diff_100ns = 116444736000000000ULL;
+    if (ft < epoch_diff_100ns) return 0;
+    return (ft - epoch_diff_100ns) * 100ULL;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+#ifdef __APPLE__
+    return (uint64_t)st.st_mtimespec.tv_sec * 1000000000ULL + (uint64_t)st.st_mtimespec.tv_nsec;
+#else
+    return (uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec;
+#endif
+#endif
 }
 
 static int read_line(const char *path, char *line) {

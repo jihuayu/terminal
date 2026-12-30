@@ -5,6 +5,7 @@
 #include <windows.h>
 #include "kova/pal/kova_pty_pal.h"
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #define KOVA_WIN32_PTY_SPSC_CAP 262144u
@@ -85,15 +86,67 @@ static DWORD WINAPI conpty_reader_main(LPVOID arg) {
     return 0;
 }
 static size_t wlen(const wchar_t* s) { size_t n = 0; while (s[n]) ++n; return n; }
-static bool is_term_env(const wchar_t* p) {
-    return (p[0] == L'T' || p[0] == L't') && (p[1] == L'E' || p[1] == L'e') &&
-           (p[2] == L'R' || p[2] == L'r') && (p[3] == L'M' || p[3] == L'm') && p[4] == L'=';
+static wchar_t wlower_ascii(wchar_t c) { return (c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c; }
+static bool env_key_eq_ci(const wchar_t* entry, const wchar_t* key) {
+    size_t i = 0;
+    while (key[i]) {
+        if (!entry[i] || wlower_ascii(entry[i]) != wlower_ascii(key[i])) return false;
+        ++i;
+    }
+    return entry[i] == L'=';
+}
+static char alower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+static bool str_eq_ci(const char* a, const char* b) {
+    size_t i = 0;
+    while (a[i] && b[i]) {
+        if (alower(a[i]) != alower(b[i])) return false;
+        ++i;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+static bool shell_is_powershell(const char* prog) {
+    if (!prog || !*prog) return false;
+    const char* base = prog;
+    for (const char* p = prog; *p; ++p) if (*p == '\\' || *p == '/') base = p + 1;
+    return str_eq_ci(base, "pwsh") || str_eq_ci(base, "pwsh.exe") ||
+           str_eq_ci(base, "powershell") || str_eq_ci(base, "powershell.exe");
+}
+static bool env_integration_disabled(void) {
+    wchar_t buf[16];
+    DWORD n = GetEnvironmentVariableW(L"KOVA_SHELL_INTEGRATION", buf, 16);
+    return n == 1 && buf[0] == L'0';
 }
 static wchar_t* utf8_to_wide(const char* s) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
     wchar_t* w = (n > 0) ? (wchar_t*)calloc((size_t)n, sizeof(wchar_t)) : NULL;
     if (w) MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
     return w;
+}
+static bool build_pwsh_script_cmd(const char* integration_dir, char* out, size_t cap) {
+    if (!integration_dir || !*integration_dir || env_integration_disabled()) return false;
+    char script[4096];
+    int n = snprintf(script, sizeof(script), "%s\\pwsh\\kova-pwsh.ps1", integration_dir);
+    if (n <= 0 || (size_t)n >= sizeof(script)) return false;
+    for (char* p = script; *p; ++p) if (*p == '/') *p = '\\';
+    wchar_t* wscript = utf8_to_wide(script);
+    if (!wscript) return false;
+    DWORD attrs = GetFileAttributesW(wscript);
+    free(wscript);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    char escaped[4096];
+    size_t elen = 0;
+    for (size_t i = 0; script[i]; ++i) {
+        if (script[i] == '\'') {
+            if (elen + 2 >= sizeof(escaped)) return false;
+            escaped[elen++] = '\''; escaped[elen++] = '\'';
+        } else {
+            if (elen + 1 >= sizeof(escaped)) return false;
+            escaped[elen++] = script[i];
+        }
+    }
+    escaped[elen] = '\0';
+    int cn = snprintf(out, cap, "try { . '%s' } catch {}", escaped);
+    return cn > 0 && (size_t)cn < cap;
 }
 static void append_quoted_w(wchar_t** buf, size_t* len, size_t* cap, const wchar_t* arg) {
     size_t alen = wlen(arg), need = *len + alen * 2 + 8;
@@ -122,13 +175,36 @@ static void append_quoted_w(wchar_t** buf, size_t* len, size_t* cap, const wchar
 static wchar_t* build_env_with_term(void) {
     LPWCH env = GetEnvironmentStringsW();
     const wchar_t* term = L"TERM=xterm-256color";
-    size_t total = 0, tlen = wlen(term) + 1, pos = 0;
-    if (env) for (const wchar_t* p = env; *p; p += wlen(p) + 1) if (!is_term_env(p)) total += wlen(p) + 1;
-    wchar_t* out = (wchar_t*)calloc(total + tlen + 2, sizeof(wchar_t));
+    const wchar_t* colorterm = L"COLORTERM=truecolor";
+    bool keep_disabled = false;
+    size_t total = 0, pos = 0;
+    if (env) {
+        for (const wchar_t* p = env; *p; p += wlen(p) + 1) {
+            if (env_key_eq_ci(p, L"KOVA_SHELL_INTEGRATION") && p[23] == L'0' && p[24] == L'\0')
+                keep_disabled = true;
+            if (env_key_eq_ci(p, L"TERM") || env_key_eq_ci(p, L"COLORTERM") ||
+                env_key_eq_ci(p, L"KOVA_SHELL_INTEGRATION"))
+                continue;
+            total += wlen(p) + 1;
+        }
+    }
+    const wchar_t* ksi = keep_disabled ? L"KOVA_SHELL_INTEGRATION=0" : L"KOVA_SHELL_INTEGRATION=1";
+    size_t tlen = wlen(term) + 1, clen = wlen(colorterm) + 1, klen = wlen(ksi) + 1;
+    wchar_t* out = (wchar_t*)calloc(total + tlen + clen + klen + 2, sizeof(wchar_t));
     if (out) {
-        if (env) for (const wchar_t* p = env; *p; p += wlen(p) + 1)
-            if (!is_term_env(p)) { size_t l = wlen(p) + 1; memcpy(out + pos, p, l * sizeof(wchar_t)); pos += l; }
-        memcpy(out + pos, term, tlen * sizeof(wchar_t));
+        if (env) {
+            for (const wchar_t* p = env; *p; p += wlen(p) + 1) {
+                if (env_key_eq_ci(p, L"TERM") || env_key_eq_ci(p, L"COLORTERM") ||
+                    env_key_eq_ci(p, L"KOVA_SHELL_INTEGRATION"))
+                    continue;
+                size_t l = wlen(p) + 1;
+                memcpy(out + pos, p, l * sizeof(wchar_t));
+                pos += l;
+            }
+        }
+        memcpy(out + pos, term, tlen * sizeof(wchar_t)); pos += tlen;
+        memcpy(out + pos, colorterm, clen * sizeof(wchar_t)); pos += clen;
+        memcpy(out + pos, ksi, klen * sizeof(wchar_t));
     }
     if (env) FreeEnvironmentStringsW(env);
     return out;
@@ -261,21 +337,31 @@ kova_pal_pty_t* kova_pal_pty_spawn_shell_integrated(const char* shell_prog,
                                                     const char* integration_dir,
                                                     uint16_t cols,
                                                     uint16_t rows) {
-    (void)integration_dir;
     wchar_t* dir = cwd && *cwd ? utf8_to_wide(cwd) : NULL;
     if (cwd && *cwd && !dir) return NULL;
+    char pwsh_cmd[4200];
+    bool has_pwsh_hook = build_pwsh_script_cmd(integration_dir, pwsh_cmd, sizeof(pwsh_cmd));
     kova_pal_pty_t* child = NULL;
     if (shell_prog && *shell_prog) {
         if (strncmp(shell_prog, "ssh ", 4) == 0) {
             const char* argv[] = {"ssh.exe", "--", shell_prog + 4, NULL};
             child = spawn_at(dir, argv[0], argv, cols, rows);
+        } else if (has_pwsh_hook && shell_is_powershell(shell_prog)) {
+            const char* argv[] = {shell_prog, "-NoLogo", "-NoExit", "-Command", pwsh_cmd, NULL};
+            child = spawn_at(dir, shell_prog, argv, cols, rows);
         } else {
             child = spawn_at(dir, shell_prog, NULL, cols, rows);
         }
     } else {
         const char* cands[] = {"pwsh.exe", "powershell.exe", "cmd.exe"};
-        for (int i = 0; i < 3 && !child; ++i)
-            child = spawn_at(dir, cands[i], NULL, cols, rows);
+        for (int i = 0; i < 3 && !child; ++i) {
+            if (has_pwsh_hook && i < 2) {
+                const char* argv[] = {cands[i], "-NoLogo", "-NoExit", "-Command", pwsh_cmd, NULL};
+                child = spawn_at(dir, cands[i], argv, cols, rows);
+            } else {
+                child = spawn_at(dir, cands[i], NULL, cols, rows);
+            }
+        }
     }
     free(dir);
     return child;

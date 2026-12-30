@@ -4,7 +4,8 @@
 //! Consumes `TerminalSessionV2` (`vt_engine` + `ScrollbackStore` cells) directly and invokes
 //! `kova_pal_draw_mono_grid_rgba_scroll` / `kova_pal_draw_mono_grid_rgba` from `deps/kova-ui/src/pal/render_pal.cpp`:
 //!   - Hardware/OS font glyph atlas via `kova_pal_mono_font_create_fallback` (CoreText / Pango / DirectWrite)
-//!   - True dirty-row bitset (`dirty_row_bitset`) + row-level `scroll_delta_rows` blit
+//!   - Per-pane independent dirty-row bitset (`dirty_row_bitset`) + row-level `scroll_delta_rows` blit
+//!   - Bar, underline, and unfocused hollow cursor rendering without full-redraw invalidation
 //!   - Contiguous background span coalescing (`MonoBgSpanC`) + non-space glyph instancing (`MonoGlyphInstC`)
 //!   - Zero ANSI re-parsing and zero per-frame scratch reallocations.
 
@@ -29,11 +30,17 @@ import x.terminal.core.types.{
 extern "c" fn kova_terminal_decode_jpeg(data: usize, len: usize, w: u32, h: u32) -> usize
 extern "c" fn kova_terminal_release_jpeg(data: usize) -> void
 
+pub const CURSOR_BLOCK: u8 = 0
+pub const CURSOR_BAR: u8 = 1
+pub const CURSOR_UNDERLINE: u8 = 2
+pub const CURSOR_HOLLOW: u8 = 3
+
 const MAX_SCRATCH_COLS: usize = 512
 const MAX_SCRATCH_ROWS: usize = 256
 const MAX_BG_SPANS: usize = 16384
 const MAX_GLYPHS: usize = 65536
 const MAX_EXT_UTF8_POOL: usize = 32768
+const MAX_PANE_CACHES: i64 = 16
 
 @pure
 @no_alloc
@@ -64,12 +71,107 @@ fn dim_rgb24(rgb: u32) -> u32 {
     return (r << 16) | (g << 8) | b
 }
 
+@io
+fn fill_rgba_rect_clipped(
+    dst_ptr: usize,
+    rect_w_px: u32,
+    rect_h_px: u32,
+    fb_stride_bytes: u32,
+    x0_in: i64,
+    y0_in: i64,
+    x1_in: i64,
+    y1_in: i64,
+    rgba8: u32,
+) -> void {
+    if dst_ptr == 0 || rect_w_px == 0 || rect_h_px == 0 { return }
+    let rw = rect_w_px as i64
+    let rh = rect_h_px as i64
+    let x0 = if x0_in < 0 { 0 } else if x0_in > rw { rw } else { x0_in }
+    let y0 = if y0_in < 0 { 0 } else if y0_in > rh { rh } else { y0_in }
+    let x1 = if x1_in < 0 { 0 } else if x1_in > rw { rw } else { x1_in }
+    let y1 = if y1_in < 0 { 0 } else if y1_in > rh { rh } else { y1_in }
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let sr = builtin.truncate[u8]((rgba8 >> 24) & 0xff)
+    let sg = builtin.truncate[u8]((rgba8 >> 16) & 0xff)
+    let sb = builtin.truncate[u8]((rgba8 >> 8) & 0xff)
+    let sa = rgba8 & 0xff
+    if sa == 0 { return }
+    let stride = fb_stride_bytes as usize
+    let inv_sa = 255 - sa
+
+    let mut y: i64 = y0
+    while y < y1 {
+        let row_base = dst_ptr + (y as usize) * stride
+        let mut x: i64 = x0
+        while x < x1 {
+            let off = x * 4
+            if sa >= 255 {
+                unsafe {
+                    ptr_store[u8](builtin.bitcast[i64](row_base), off, sr)
+                    ptr_store[u8](builtin.bitcast[i64](row_base), off + 1, sg)
+                    ptr_store[u8](builtin.bitcast[i64](row_base), off + 2, sb)
+                    ptr_store[u8](builtin.bitcast[i64](row_base), off + 3, 255)
+                }
+            } else {
+                unsafe {
+                    let dr = ptr_load[u8](builtin.bitcast[i64](row_base), off) as u32
+                    let dg = ptr_load[u8](builtin.bitcast[i64](row_base), off + 1) as u32
+                    let db = ptr_load[u8](builtin.bitcast[i64](row_base), off + 2) as u32
+                    let nr = ((sr as u32) * sa + dr * inv_sa + 127) / 255
+                    let ng = ((sg as u32) * sa + dg * inv_sa + 127) / 255
+                    let nb = ((sb as u32) * sa + db * inv_sa + 127) / 255
+                    ptr_store[u8](builtin.bitcast[i64](row_base), off, builtin.truncate[u8](nr))
+                    ptr_store[u8](builtin.bitcast[i64](row_base), off + 1, builtin.truncate[u8](ng))
+                    ptr_store[u8](builtin.bitcast[i64](row_base), off + 2, builtin.truncate[u8](nb))
+                    ptr_store[u8](builtin.bitcast[i64](row_base), off + 3, 255)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
 pub struct MonoGridRenderStats {
     pub dirty_rows: u32 = 0,
     pub bg_spans: u32 = 0,
     pub glyphs: u32 = 0,
     pub used_scroll_blit: bool = false,
     pub skipped_idle: bool = false,
+}
+
+/// Independent incremental dirty-row cache state for a single terminal pane.
+pub struct MonoGridPaneState {
+    pub pane_id: u64 = 0,
+    pub prev_row_gens: Vec[u64],
+    pub prev_scroll_seq: i64 = 0,
+    pub prev_frame_gen: u64 = 0,
+    pub prev_viewport: i32 = 0,
+    pub prev_sel_active: bool = false,
+    pub prev_sel_sr: i32 = 0,
+    pub prev_sel_sc: u32 = 0,
+    pub prev_sel_er: i32 = 0,
+    pub prev_sel_ec: u32 = 0,
+    pub prev_cursor_col: u32 = 99999,
+    pub prev_cursor_row: u32 = 99999,
+    pub prev_cursor_vis: bool = false,
+    pub prev_cursor_style: u8 = 0,
+    pub prev_cursor_rgba: u32 = 0,
+    pub prev_dst_x_px: u32 = 0,
+    pub prev_dst_y_px: u32 = 0,
+    pub prev_w_px: u32 = 0,
+    pub prev_h_px: u32 = 0,
+    pub has_presented: bool = false,
+}
+
+impl MonoGridPaneState {
+    pub fn create(pane_id: u64) -> MonoGridPaneState {
+        return MonoGridPaneState {
+            pane_id: pane_id,
+            prev_row_gens: Vec[u64].with_capacity(64),
+        }
+    }
 }
 
 @io
@@ -87,10 +189,16 @@ fn alloc_cstr_mono(s: String) -> usize {
     return p
 }
 
-/// Reusable `kova-ui` `render_pal` MonoGrid driver with glyph atlas & dirty-row tracking.
+/// Reusable `kova-ui` `render_pal` MonoGrid driver with shared glyph atlas & per-pane dirty-row caches.
 pub struct MonoGridDriver {
     pub ligatures: bool = false,
     pub viewport: i32 = 0,
+    pub sel_active: bool = false,
+    pub sel_start_row: i32 = 0,
+    pub sel_start_col: u32 = 0,
+    pub sel_end_row: i32 = 0,
+    pub sel_end_col: u32 = 0,
+    pub sel_bg_rgb: u32 = 0x264f78,
     pub font: usize = 0,
     pub font_px: f32 = 13.0,
     pub dpi_scale: f32 = 2.0,
@@ -104,13 +212,7 @@ pub struct MonoGridDriver {
     dirty_bits_buf: usize = 0,
     batch_buf: usize = 0,
     scroll_buf: usize = 0,
-    prev_row_gens: Vec[u64],
-    prev_scroll_seq: i64 = 0,
-    prev_frame_gen: u64 = 0,
-    prev_cursor_col: u32 = 99999,
-    prev_cursor_row: u32 = 99999,
-    prev_cursor_vis: bool = false,
-    has_presented_live: bool = false,
+    pane_states: Vec[MonoGridPaneState],
 }
 
 impl MonoGridDriver {
@@ -197,7 +299,7 @@ impl MonoGridDriver {
             dirty_bits_buf: dirty_bits_buf,
             batch_buf: batch_buf,
             scroll_buf: scroll_buf,
-            prev_row_gens: Vec[u64].with_capacity(64),
+            pane_states: Vec[MonoGridPaneState].with_capacity(8),
         }
     }
 
@@ -211,15 +313,65 @@ impl MonoGridDriver {
         if self.dirty_bits_buf != 0 { unsafe { kova_pty_pal_free(self.dirty_bits_buf) }; self.dirty_bits_buf = 0 }
         if self.batch_buf != 0 { unsafe { kova_pty_pal_free(self.batch_buf) }; self.batch_buf = 0 }
         if self.scroll_buf != 0 { unsafe { kova_pty_pal_free(self.scroll_buf) }; self.scroll_buf = 0 }
+        self.pane_states.clear()
     }
 
     pub fn invalidate_live_cache(mut self) -> void {
-        self.has_presented_live = false
-        self.prev_row_gens.clear()
+        let mut states = self.pane_states.as_mut_slice()
+        let mut i: i64 = 0
+        while i < states.len() {
+            states[i as usize].has_presented = false
+            states[i as usize].prev_row_gens.clear()
+            i += 1
+        }
+    }
+
+    pub fn invalidate_pane_cache(mut self, pane_id: u64) -> void {
+        let mut states = self.pane_states.as_mut_slice()
+        let mut i: i64 = 0
+        while i < states.len() {
+            if states[i as usize].pane_id == pane_id {
+                states[i as usize].has_presented = false
+                states[i as usize].prev_row_gens.clear()
+                return
+            }
+            i += 1
+        }
+    }
+
+    pub fn evict_pane_cache(mut self, pane_id: u64) -> void {
+        let mut i: i64 = 0
+        while i < self.pane_states.len() {
+            if self.pane_states.as_slice()[i as usize].pane_id == pane_id {
+                let _ = self.pane_states.remove(i)
+                return
+            }
+            i += 1
+        }
+    }
+
+    pub fn cached_pane_count(self) -> i64 {
+        return self.pane_states.len()
+    }
+
+    fn find_or_create_pane_slot(mut self, pane_id: u64) -> usize {
+        let mut i: i64 = 0
+        while i < self.pane_states.len() {
+            if self.pane_states.as_slice()[i as usize].pane_id == pane_id {
+                return i as usize
+            }
+            i += 1
+        }
+        if self.pane_states.len() >= MAX_PANE_CACHES {
+            let _ = self.pane_states.remove(0)
+        }
+        self.pane_states.push(MonoGridPaneState.create(pane_id))
+        return (self.pane_states.len() - 1) as usize
     }
 
     pub fn logical_cell_w(self) -> f32 { return self.cell_w_px / self.dpi_scale }
     pub fn logical_cell_h(self) -> f32 { return self.cell_h_px / self.dpi_scale }
+    pub fn scratch_row_buf(self) -> usize { return self.row_buf }
 
     fn emit_row_cells(
         self,
@@ -228,6 +380,10 @@ impl MonoGridDriver {
         grapheme_ptr: usize,
         default_bg_rgb: u32,
         default_fg_rgb: u32,
+        sel_c0: u32,
+        sel_c1: u32,
+        sel_bg_rgb: u32,
+        cursor_col: i32,
         mut bg_n: u32,
         mut glyph_n: u32,
         mut ext_len: u32,
@@ -241,9 +397,23 @@ impl MonoGridDriver {
             let c = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](self.row_buf), builtin.bitcast[i64](x)) }
             let raw_fg: u32 = if c.fg_rgb == DEFAULT_FG_RGB { default_fg_rgb } else { c.fg_rgb & 0x00ffffff }
             let raw_bg: u32 = if c.bg_rgb == DEFAULT_BG_RGB { default_bg_rgb } else { c.bg_rgb & 0x00ffffff }
-            let eff_fg_rgb: u32 = if (c.attrs & ATTR_REVERSE) != 0 { raw_bg } else { raw_fg }
-            let eff_bg_rgb: u32 = if (c.attrs & ATTR_REVERSE) != 0 { raw_fg } else { raw_bg }
-            let fg_final = if (c.attrs & ATTR_DIM) != 0 { dim_rgb24(eff_fg_rgb) } else { eff_fg_rgb }
+            let mut eff_fg_rgb: u32 = if (c.attrs & ATTR_REVERSE) != 0 { raw_bg } else { raw_fg }
+            let mut eff_bg_rgb: u32 = if (c.attrs & ATTR_REVERSE) != 0 { raw_fg } else { raw_bg }
+            let is_cursor_cell = cursor_col >= 0 &&
+                ((x as i32) == cursor_col || ((c.attrs & ATTR_WIDE_CONT) != 0 && x > 0 && ((x - 1) as i32) == cursor_col))
+            let in_sel = sel_c1 > sel_c0 && (x as u32) >= sel_c0 && (x as u32) < sel_c1
+            if is_cursor_cell {
+                let tmp = eff_fg_rgb
+                eff_fg_rgb = eff_bg_rgb
+                eff_bg_rgb = tmp
+                if eff_bg_rgb == eff_fg_rgb {
+                    eff_bg_rgb = default_fg_rgb
+                    eff_fg_rgb = default_bg_rgb
+                }
+            } else if in_sel {
+                eff_bg_rgb = sel_bg_rgb
+            }
+            let fg_final = if !is_cursor_cell && (c.attrs & ATTR_DIM) != 0 { dim_rgb24(eff_fg_rgb) } else { eff_fg_rgb }
 
             let has_bg = eff_bg_rgb != default_bg_rgb
             let bg_rgba = rgb24_to_rgba8(eff_bg_rgb)
@@ -360,12 +530,56 @@ impl MonoGridDriver {
         return (bg_n, glyph_n, ext_len)
     }
 
-    /// Incremental live terminal renderer (`dirty_row_bitset` + `scroll_delta_rows` blit)
-    /// into an RGBA8 sub-rect of the framebuffer. Used for Raw PTY / TUI (vim, htop, password)
-    /// and for active streaming terminal viewports.
     @io
-    pub fn render_live_session_subrect(
+    fn draw_overlay_cursor(
+        self,
+        dst_ptr: usize,
+        rect_w_px: u32,
+        rect_h_px: u32,
+        fb_stride_bytes: u32,
+        ccol: u32,
+        crow: u32,
+        cell_span: u32,
+        cursor_style: u8,
+        cursor_rgba: u32,
+    ) -> void {
+        if cursor_style == CURSOR_BLOCK || cursor_rgba == 0 { return }
+        let pad = 8.0 * self.dpi_scale
+        let x0 = builtin.lossy_to[i64](pad + (ccol as f32) * self.cell_w_px)
+        let y0 = builtin.lossy_to[i64](pad + (crow as f32) * self.cell_h_px)
+        let span_f = builtin.lossy_to[f32](if cell_span >= 2 { 2 } else { 1 })
+        let cw = builtin.lossy_to[i64](self.cell_w_px * span_f + 0.5)
+        let ch = builtin.lossy_to[i64](self.cell_h_px + 0.5)
+        let x1 = x0 + (if cw < 1 { 1 } else { cw })
+        let y1 = y0 + (if ch < 1 { 1 } else { ch })
+        if cursor_style == CURSOR_BAR {
+            let bw_f = 1.5 * self.dpi_scale + 0.5
+            let bw: i64 = if bw_f < 2.0 { 2 } else { builtin.lossy_to[i64](bw_f) }
+            fill_rgba_rect_clipped(dst_ptr, rect_w_px, rect_h_px, fb_stride_bytes, x0, y0, x0 + bw, y1, cursor_rgba)
+            return
+        }
+        if cursor_style == CURSOR_UNDERLINE {
+            let uh_f = 1.5 * self.dpi_scale + 0.5
+            let uh: i64 = if uh_f < 2.0 { 2 } else { builtin.lossy_to[i64](uh_f) }
+            fill_rgba_rect_clipped(dst_ptr, rect_w_px, rect_h_px, fb_stride_bytes, x0, y1 - uh, x1, y1, cursor_rgba)
+            return
+        }
+        if cursor_style == CURSOR_HOLLOW {
+            let th_f = self.dpi_scale + 0.5
+            let th: i64 = if th_f < 1.0 { 1 } else { builtin.lossy_to[i64](th_f) }
+            fill_rgba_rect_clipped(dst_ptr, rect_w_px, rect_h_px, fb_stride_bytes, x0, y0, x1, y0 + th, cursor_rgba)
+            fill_rgba_rect_clipped(dst_ptr, rect_w_px, rect_h_px, fb_stride_bytes, x0, y1 - th, x1, y1, cursor_rgba)
+            fill_rgba_rect_clipped(dst_ptr, rect_w_px, rect_h_px, fb_stride_bytes, x0, y0 + th, x0 + th, y1 - th, cursor_rgba)
+            fill_rgba_rect_clipped(dst_ptr, rect_w_px, rect_h_px, fb_stride_bytes, x1 - th, y0 + th, x1, y1 - th, cursor_rgba)
+        }
+    }
+
+    /// Per-pane incremental terminal renderer with independent dirty-row cache,
+    /// scroll-blit preservation, and block/bar/underline/hollow cursor support.
+    @io
+    pub fn render_pane_session_subrect(
         mut self,
+        pane_id: u64,
         session: TerminalSessionV2,
         rgba_base: usize,
         fb_stride_bytes: u32,
@@ -376,6 +590,7 @@ impl MonoGridDriver {
         default_bg_rgb: u32,
         default_fg_rgb: u32,
         cursor_rgba: u32,
+        cursor_style: u8,
         force_full: bool,
     ) -> MonoGridRenderStats {
         if self.font == 0 || rgba_base == 0 || rect_w_px == 0 || rect_h_px == 0 || self.row_buf == 0 {
@@ -387,13 +602,73 @@ impl MonoGridDriver {
         let cols: usize = if (cols_u32 as usize) > MAX_SCRATCH_COLS { MAX_SCRATCH_COLS } else { cols_u32 as usize }
         let rows: u32 = if (rows_u32 as usize) > MAX_SCRATCH_ROWS { MAX_SCRATCH_ROWS as u32 } else { rows_u32 }
 
+        let slot = self.find_or_create_pane_slot(pane_id)
         let frame_gen = session.frame_generation()
         let cur_scroll = session.scroll_seq()
         let (ccol, crow, cvis) = session.cursor_pos()
 
-        let need_full = force_full || !self.has_presented_live || (self.prev_row_gens.len() as u32) != rows
-        if !need_full && frame_gen == self.prev_frame_gen &&
-           ccol == self.prev_cursor_col && crow == self.prev_cursor_row && cvis == self.prev_cursor_vis {
+        let vp = self.viewport
+        let sel_active = self.sel_active
+        let sel_sr = self.sel_start_row
+        let sel_sc = self.sel_start_col
+        let sel_er = self.sel_end_row
+        let sel_ec = self.sel_end_col
+        let sel_bg_rgb = self.sel_bg_rgb
+
+        let mut p_has_presented = false
+        let mut p_prev_vp: i32 = 0
+        let mut p_prev_rows_len: u32 = 0
+        let mut p_prev_frame_gen: u64 = 0
+        let mut p_prev_scroll_seq: i64 = 0
+        let mut p_prev_sel_active = false
+        let mut p_prev_sel_sr: i32 = 0
+        let mut p_prev_sel_sc: u32 = 0
+        let mut p_prev_sel_er: i32 = 0
+        let mut p_prev_sel_ec: u32 = 0
+        let mut p_prev_ccol: u32 = 99999
+        let mut p_prev_crow: u32 = 99999
+        let mut p_prev_cvis = false
+        let mut p_prev_cstyle: u8 = 0
+        let mut p_prev_crgba: u32 = 0
+        let mut p_prev_dx: u32 = 0
+        let mut p_prev_dy: u32 = 0
+        let mut p_prev_w: u32 = 0
+        let mut p_prev_h: u32 = 0
+        {
+            let ps = self.pane_states.as_slice()
+            p_has_presented = ps[slot].has_presented
+            p_prev_vp = ps[slot].prev_viewport
+            p_prev_rows_len = ps[slot].prev_row_gens.len() as u32
+            p_prev_frame_gen = ps[slot].prev_frame_gen
+            p_prev_scroll_seq = ps[slot].prev_scroll_seq
+            p_prev_sel_active = ps[slot].prev_sel_active
+            p_prev_sel_sr = ps[slot].prev_sel_sr
+            p_prev_sel_sc = ps[slot].prev_sel_sc
+            p_prev_sel_er = ps[slot].prev_sel_er
+            p_prev_sel_ec = ps[slot].prev_sel_ec
+            p_prev_ccol = ps[slot].prev_cursor_col
+            p_prev_crow = ps[slot].prev_cursor_row
+            p_prev_cvis = ps[slot].prev_cursor_vis
+            p_prev_cstyle = ps[slot].prev_cursor_style
+            p_prev_crgba = ps[slot].prev_cursor_rgba
+            p_prev_dx = ps[slot].prev_dst_x_px
+            p_prev_dy = ps[slot].prev_dst_y_px
+            p_prev_w = ps[slot].prev_w_px
+            p_prev_h = ps[slot].prev_h_px
+        }
+
+        let geom_changed = dst_x_px != p_prev_dx || dst_y_px != p_prev_dy ||
+            rect_w_px != p_prev_w || rect_h_px != p_prev_h
+        let viewport_changed = vp != p_prev_vp
+        let sel_changed = sel_active != p_prev_sel_active ||
+            (sel_active && (
+                sel_sr != p_prev_sel_sr || sel_sc != p_prev_sel_sc ||
+                sel_er != p_prev_sel_er || sel_ec != p_prev_sel_ec
+            ))
+        let cursor_changed = ccol != p_prev_ccol || crow != p_prev_crow ||
+            cvis != p_prev_cvis || cursor_style != p_prev_cstyle || cursor_rgba != p_prev_crgba
+        let need_full = force_full || !p_has_presented || geom_changed || viewport_changed || p_prev_rows_len != rows
+        if !need_full && !sel_changed && frame_gen == p_prev_frame_gen && !cursor_changed {
             return MonoGridRenderStats { skipped_idle: true }
         }
 
@@ -402,8 +677,8 @@ impl MonoGridDriver {
         let full_width_band = dst_x_px == 0 && (rect_w_px * 4 == fb_stride_bytes)
         let mut scroll_delta: i32 = 0
         let mut use_scroll = false
-        if !need_full && full_width_band && cur_scroll != self.prev_scroll_seq {
-            let diff = cur_scroll - self.prev_scroll_seq
+        if !need_full && vp == 0 && full_width_band && cur_scroll != p_prev_scroll_seq {
+            let diff = cur_scroll - p_prev_scroll_seq
             if diff > 0 && diff < (rows as i64) {
                 scroll_delta = builtin.truncate[i32](diff)
                 use_scroll = true
@@ -416,8 +691,11 @@ impl MonoGridDriver {
             unsafe { ptr_store[u64](builtin.lossy_to[i64](self.dirty_bits_buf), w_i, 0) }
             w_i += 1
         }
-        while (self.prev_row_gens.len() as u32) < rows {
-            self.prev_row_gens.push(0)
+        {
+            let mut psm = self.pane_states.as_mut_slice()
+            while (psm[slot].prev_row_gens.len() as u32) < rows {
+                psm[slot].prev_row_gens.push(0)
+            }
         }
 
         // When scroll-blit shifts pixels up by `scroll_delta` rows, shift `prev_row_gens` to match
@@ -425,14 +703,15 @@ impl MonoGridDriver {
         let mut shifted_prev_cursor_row: u32 = 99999
         if use_scroll {
             let sd_u32 = builtin.bitcast[u32](scroll_delta)
+            let mut psm = self.pane_states.as_mut_slice()
             let mut sr: u32 = 0
             while sr + sd_u32 < rows {
-                let shifted_gen = self.prev_row_gens.index_get((sr + sd_u32) as i64)
-                let _ = self.prev_row_gens.set(sr as i64, shifted_gen)
+                let shifted_gen = psm[slot].prev_row_gens.index_get((sr + sd_u32) as i64)
+                let _ = psm[slot].prev_row_gens.set(sr as i64, shifted_gen)
                 sr += 1
             }
-            if self.prev_cursor_vis && self.prev_cursor_row >= sd_u32 && self.prev_cursor_row < rows {
-                shifted_prev_cursor_row = self.prev_cursor_row - sd_u32
+            if p_prev_cvis && p_prev_crow >= sd_u32 && p_prev_crow < rows {
+                shifted_prev_cursor_row = p_prev_crow - sd_u32
             }
         }
 
@@ -440,19 +719,36 @@ impl MonoGridDriver {
         let mut bg_n: u32 = 0
         let mut glyph_n: u32 = 0
         let mut ext_len: u32 = 0
+        let mut cursor_cell_span: u32 = 1
         let gptr = session.grapheme_table_ptr()
+        let show_cursor = vp == 0 && cvis && cursor_rgba != 0 && ccol < cols_u32 && crow < rows
 
         let mut r: u32 = 0
         while r < rows {
+            let abs_r = builtin.bitcast[i32](r) + vp
+            let mut cur_c0: u32 = 0
+            let mut cur_c1: u32 = 0
+            if sel_active && abs_r >= sel_sr && abs_r <= sel_er {
+                cur_c0 = if abs_r == sel_sr { sel_sc } else { 0 }
+                cur_c1 = if abs_r == sel_er { sel_ec } else { cols as u32 }
+            }
+            let mut prev_c0: u32 = 0
+            let mut prev_c1: u32 = 0
+            if p_prev_sel_active && abs_r >= p_prev_sel_sr && abs_r <= p_prev_sel_er {
+                prev_c0 = if abs_r == p_prev_sel_sr { p_prev_sel_sc } else { 0 }
+                prev_c1 = if abs_r == p_prev_sel_er { p_prev_sel_ec } else { cols as u32 }
+            }
+            let sel_row_dirty = sel_changed && (cur_c0 != prev_c0 || cur_c1 != prev_c1)
             let gen = session.row_generation(r)
-            let prev_gen = self.prev_row_gens.index_get(r as i64)
+            let prev_gen = self.pane_states.as_slice()[slot].prev_row_gens.index_get(r as i64)
             let is_scroll_exposed = use_scroll && (r >= rows - (scroll_delta as u32))
             let is_cursor_row = (cvis && r == crow) ||
-                (self.prev_cursor_vis && r == self.prev_cursor_row) ||
+                (p_prev_cvis && r == p_prev_crow) ||
                 (r == shifted_prev_cursor_row)
-            let dirty = need_full || gen != prev_gen || is_scroll_exposed || is_cursor_row
+            let dirty = need_full || gen != prev_gen || is_scroll_exposed || is_cursor_row || sel_row_dirty
             if dirty {
-                let _ = self.prev_row_gens.set(r as i64, gen)
+                let mut psm = self.pane_states.as_mut_slice()
+                let _ = psm[slot].prev_row_gens.set(r as i64, gen)
                 let word_idx = (r >> 6) as i64
                 let shift_u64 = (r & 63) as u64
                 let bit = (1 as u64) << shift_u64
@@ -460,29 +756,24 @@ impl MonoGridDriver {
                 unsafe { ptr_store[u64](builtin.lossy_to[i64](self.dirty_bits_buf), word_idx, old_w | bit) }
                 dirty_count += 1
 
-                let got = session.read_logical_row_raw(builtin.bitcast[i32](r) + self.viewport, self.row_buf, cols)
+                let cursor_col_for_row: i32 = if show_cursor && cursor_style == CURSOR_BLOCK && r == crow {
+                    ccol as i32
+                } else { -1 }
+                let got = session.read_logical_row_raw(abs_r, self.row_buf, cols)
+                if show_cursor && cursor_style != CURSOR_BLOCK && r == crow && (ccol as usize) < got {
+                    let cc = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](self.row_buf), ccol as i64) }
+                    if cc.width >= 2 { cursor_cell_span = 2 }
+                }
                 let (nb, ng, ne) = self.emit_row_cells(
-                    builtin.truncate[u16](r), got, gptr, default_bg_rgb, default_fg_rgb, bg_n, glyph_n, ext_len,
+                    builtin.truncate[u16](r), got, gptr, default_bg_rgb, default_fg_rgb,
+                    cur_c0, cur_c1, sel_bg_rgb, cursor_col_for_row,
+                    bg_n, glyph_n, ext_len,
                 )
                 bg_n = nb
                 glyph_n = ng
                 ext_len = ne
             }
             r += 1
-        }
-
-        if self.viewport == 0 && cvis && crow < rows && ccol < cols_u32 && (bg_n as usize) < MAX_BG_SPANS {
-            unsafe {
-                ptr_store[MonoBgSpanC](builtin.lossy_to[i64](self.bg_buf), bg_n as i64, MonoBgSpanC {
-                    row: builtin.truncate[u16](crow),
-                    start_col: builtin.truncate[u16](ccol),
-                    span_cols: 1,
-                    layer: 1,
-                    rgba8: cursor_rgba,
-                    radius_px: 2.0,
-                })
-            }
-            bg_n += 1
         }
 
         let mut images = Vec[MonoImageQuadC].new()
@@ -501,7 +792,7 @@ impl MonoGridDriver {
                         width_px: im.width_px, height_px: im.height_px, generation: im.generation,
                         dst_px: HostRectC {
                             x: 8.0 * self.dpi_scale + (im.anchor_col as f32) * self.cell_w_px,
-                            y: 8.0 * self.dpi_scale + ((im.anchor_abs_row - (self.viewport as i64)) as f32) * self.cell_h_px,
+                            y: 8.0 * self.dpi_scale + ((im.anchor_abs_row - (vp as i64)) as f32) * self.cell_h_px,
                             w: (im.cols_span as f32) * self.cell_w_px, h: (im.rows_span as f32) * self.cell_h_px,
                         },
                     })
@@ -553,13 +844,36 @@ impl MonoGridDriver {
             }
         }
 
-        self.prev_frame_gen = frame_gen
+        if show_cursor && cursor_style != CURSOR_BLOCK {
+            self.draw_overlay_cursor(
+                dst_ptr, rect_w_px, rect_h_px, fb_stride_bytes,
+                ccol, crow, cursor_cell_span, cursor_style, cursor_rgba,
+            )
+        }
+
         for i in 0..decoded.len() { unsafe { kova_terminal_release_jpeg(decoded.index_get(i)) } }
-        self.prev_scroll_seq = cur_scroll
-        self.prev_cursor_col = ccol
-        self.prev_cursor_row = crow
-        self.prev_cursor_vis = cvis
-        self.has_presented_live = true
+
+        {
+            let mut psm = self.pane_states.as_mut_slice()
+            psm[slot].prev_frame_gen = frame_gen
+            psm[slot].prev_scroll_seq = cur_scroll
+            psm[slot].prev_viewport = vp
+            psm[slot].prev_sel_active = sel_active
+            psm[slot].prev_sel_sr = sel_sr
+            psm[slot].prev_sel_sc = sel_sc
+            psm[slot].prev_sel_er = sel_er
+            psm[slot].prev_sel_ec = sel_ec
+            psm[slot].prev_cursor_col = ccol
+            psm[slot].prev_cursor_row = crow
+            psm[slot].prev_cursor_vis = cvis
+            psm[slot].prev_cursor_style = cursor_style
+            psm[slot].prev_cursor_rgba = cursor_rgba
+            psm[slot].prev_dst_x_px = dst_x_px
+            psm[slot].prev_dst_y_px = dst_y_px
+            psm[slot].prev_w_px = rect_w_px
+            psm[slot].prev_h_px = rect_h_px
+            psm[slot].has_presented = true
+        }
 
         return MonoGridRenderStats {
             dirty_rows: dirty_count,
@@ -568,6 +882,30 @@ impl MonoGridDriver {
             used_scroll_blit: use_scroll,
             skipped_idle: false,
         }
+    }
+
+    /// Backward-compatible single-pane wrapper (`pane_id = 0`, block cursor).
+    @io
+    pub fn render_live_session_subrect(
+        mut self,
+        session: TerminalSessionV2,
+        rgba_base: usize,
+        fb_stride_bytes: u32,
+        dst_x_px: u32,
+        dst_y_px: u32,
+        rect_w_px: u32,
+        rect_h_px: u32,
+        default_bg_rgb: u32,
+        default_fg_rgb: u32,
+        cursor_rgba: u32,
+        force_full: bool,
+    ) -> MonoGridRenderStats {
+        return self.render_pane_session_subrect(
+            0, session, rgba_base, fb_stride_bytes,
+            dst_x_px, dst_y_px, rect_w_px, rect_h_px,
+            default_bg_rgb, default_fg_rgb, cursor_rgba,
+            CURSOR_BLOCK, force_full,
+        )
     }
 
     /// Zero-copy Block output rasterizer: reads already-parsed `VtCellC` rows directly from
@@ -608,7 +946,9 @@ impl MonoGridDriver {
             let got = session.read_logical_row_raw(abs_r, self.row_buf, cols)
             if got > 0 {
                 let (nb, ng, ne) = self.emit_row_cells(
-                    builtin.truncate[u16](lr), got, gptr, card_bg_rgb, default_fg_rgb, bg_n, glyph_n, ext_len,
+                    builtin.truncate[u16](lr), got, gptr, card_bg_rgb, default_fg_rgb,
+                    0, 0, 0, -1,
+                    bg_n, glyph_n, ext_len,
                 )
                 bg_n = nb
                 glyph_n = ng

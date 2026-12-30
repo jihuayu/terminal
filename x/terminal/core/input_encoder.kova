@@ -1153,3 +1153,211 @@ pub fn encode_fine_mouse_sequence(
     let r1 = fmt_i64((row_zero_based as i64) + 1)
     return "\x1b[<" + fmt_i64(code) + ";" + c1 + ";" + r1 + final_ch
 }
+
+// ============================================================================
+// Slice A Desktop Helpers: VKey Mapping, Kitty/Legacy Guard & Drop Path Escaping
+// ============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+pub fn translate_vkey_to_input_key(vkey: u32) -> u32 {
+    if vkey == KEY_ENTER { return KEY_ENTER }
+    if vkey == KEY_TAB { return KEY_TAB }
+    if vkey == KEY_ESCAPE { return KEY_ESCAPE }
+    if vkey == KEY_BACKSPACE { return KEY_BACKSPACE }
+    if vkey == KEY_DELETE { return KEY_DELETE }
+    if vkey == KEY_INSERT { return KEY_INSERT }
+    if vkey == KEY_HOME { return KEY_HOME }
+    if vkey == KEY_END { return KEY_END }
+    if vkey == KEY_PAGE_UP { return KEY_PAGE_UP }
+    if vkey == KEY_PAGE_DOWN { return KEY_PAGE_DOWN }
+    if vkey == KEY_ARROW_LEFT { return KEY_ARROW_LEFT }
+    if vkey == KEY_ARROW_RIGHT { return KEY_ARROW_RIGHT }
+    if vkey == KEY_ARROW_UP { return KEY_ARROW_UP }
+    if vkey == KEY_ARROW_DOWN { return KEY_ARROW_DOWN }
+    if vkey >= KEY_F1 && vkey <= KEY_F12 { return vkey }
+    return vkey
+}
+
+// Desktop PTY key encoder wrapping `encode_kitty_or_legacy_key` with the printable-scalar
+// guard so `WIN_EV_TEXT` stays authoritative when Kitty `REPORT_ALL_KEYS` is inactive.
+pub fn encode_desktop_pty_key(
+    kitty_flags: u32,
+    modify_other_keys: u8,
+    app_cursor_keys: bool,
+    key_code: u32,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    super_down: bool,
+) -> String {
+    let enc_key = translate_vkey_to_input_key(key_code)
+    let is_printable = enc_key >= 32 && enc_key < 0x110000
+    if is_printable && !ctrl && !alt && !super_down {
+        if kitty_flags == 0 && modify_other_keys == 0 {
+            return ""
+        }
+        if (kitty_flags & KITTY_KBD_REPORT_ALL_KEYS) == 0 {
+            return ""
+        }
+    }
+    let mut mods: u8 = 0
+    if shift { mods = mods | KITTY_MOD_SHIFT }
+    if alt { mods = mods | KITTY_MOD_ALT }
+    if ctrl { mods = mods | KITTY_MOD_CTRL }
+    if super_down { mods = mods | KITTY_MOD_SUPER }
+    let inp = KittyKeyInput {
+        key_code: enc_key,
+        modifiers: mods,
+        event_type: KEY_EVENT_PRESS,
+    }
+    return encode_kitty_or_legacy_key(kitty_flags, modify_other_keys, app_cursor_keys, inp)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ascii_lower_byte(b: i64) -> i64 {
+    return if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn shell_name_contains_ci(shell: String, needle: String) -> bool {
+    let sl = byte_len(shell)
+    let nl = byte_len(needle)
+    if nl <= 0 { return true }
+    if sl < nl { return false }
+    let limit = sl - nl
+    let mut pos: i64 = 0
+    while pos <= limit {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < nl {
+            if ascii_lower_byte(byte_at(shell, pos + k)) != ascii_lower_byte(byte_at(needle, k)) {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if ok { return true }
+        pos = pos + 1
+    }
+    return false
+}
+
+fn single_quote_posix_str(path: String, start_idx: i64, normalize_slash: bool) -> String {
+    let n = byte_len(path)
+    let mut out = Bytes.try_with_capacity((n - start_idx) + 16) catch { return "" }
+    emit_byte(mut out, 39) // '\''
+    let mut i: i64 = start_idx
+    while i < n {
+        let b = byte_at(path, i)
+        if b >= 32 {
+            if b == 39 {
+                emit_byte(mut out, 39)
+                emit_byte(mut out, 92)
+                emit_byte(mut out, 39)
+                emit_byte(mut out, 39)
+            } else if normalize_slash && b == 92 {
+                emit_byte(mut out, 47)
+            } else {
+                emit_byte(mut out, builtin.truncate[u8](b))
+            }
+        }
+        i = i + 1
+    }
+    emit_byte(mut out, 39)
+    return out.to_str() catch { return "" }
+}
+
+fn single_quote_pwsh_str(path: String) -> String {
+    let n = byte_len(path)
+    let mut out = Bytes.try_with_capacity(n + 16) catch { return "" }
+    emit_byte(mut out, 39) // '\''
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(path, i)
+        if b >= 32 {
+            if b == 39 {
+                emit_byte(mut out, 39)
+                emit_byte(mut out, 39)
+            } else {
+                emit_byte(mut out, builtin.truncate[u8](b))
+            }
+        }
+        i = i + 1
+    }
+    emit_byte(mut out, 39)
+    return out.to_str() catch { return "" }
+}
+
+pub fn escape_dropped_path_for_shell(shell: String, path: String) -> String {
+    if shell_name_contains_ci(shell, "pwsh") || shell_name_contains_ci(shell, "powershell") {
+        return single_quote_pwsh_str(path)
+    }
+
+    let n = byte_len(path)
+    if shell_name_contains_ci(shell, "cmd") {
+        let mut out = Bytes.try_with_capacity(n + 4) catch { return "" }
+        emit_byte(mut out, 34) // '"'
+        let mut i: i64 = 0
+        while i < n {
+            let b = byte_at(path, i)
+            if b >= 32 && b != 34 {
+                emit_byte(mut out, builtin.truncate[u8](b))
+            }
+            i = i + 1
+        }
+        emit_byte(mut out, 34)
+        return out.to_str() catch { return "" }
+    }
+
+    if shell_name_contains_ci(shell, "wsl") {
+        let mut out = Bytes.try_with_capacity(n + 16) catch { return "" }
+        emit_byte(mut out, 39) // '\''
+        let mut i: i64 = 0
+        // Skip leading control chars before checking drive letter.
+        while i < n && byte_at(path, i) < 32 {
+            i = i + 1
+        }
+        if (i + 1) < n && byte_at(path, i + 1) == 58 { // 'X:'
+            let drv = byte_at(path, i)
+            let is_alpha = (drv >= 65 && drv <= 90) || (drv >= 97 && drv <= 122)
+            if is_alpha {
+                emit_byte(mut out, 47)  // '/'
+                emit_byte(mut out, 109) // 'm'
+                emit_byte(mut out, 110) // 'n'
+                emit_byte(mut out, 116) // 't'
+                emit_byte(mut out, 47)  // '/'
+                emit_byte(mut out, builtin.truncate[u8](ascii_lower_byte(drv)))
+                i = i + 2
+                if i < n {
+                    let nb = byte_at(path, i)
+                    if nb >= 32 && nb != 92 && nb != 47 {
+                        emit_byte(mut out, 47)
+                    }
+                }
+            }
+        }
+        while i < n {
+            let b = byte_at(path, i)
+            if b >= 32 {
+                if b == 39 {
+                    emit_byte(mut out, 39)
+                    emit_byte(mut out, 92)
+                    emit_byte(mut out, 39)
+                    emit_byte(mut out, 39)
+                } else if b == 92 {
+                    emit_byte(mut out, 47)
+                } else {
+                    emit_byte(mut out, builtin.truncate[u8](b))
+                }
+            }
+            i = i + 1
+        }
+        emit_byte(mut out, 39)
+        return out.to_str() catch { return "" }
+    }
+
+    return single_quote_posix_str(path, 0, false)
+}

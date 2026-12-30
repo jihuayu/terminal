@@ -442,6 +442,12 @@ pub struct VtSessionObj {
     pub modify_other_keys_alt: u8,
     pub kitty_kbd_primary: KittyKbdStackRaw,
     pub kitty_kbd_alternate: KittyKbdStackRaw,
+
+    // Slice A polish extensions: OSC 9;4 progress bar & non-blocking OSC 52 pending request
+    pub progress_state: u8 = 0,
+    pub progress_percent: u8 = 0,
+    pub osc52_pending_kind: u8 = 0,
+    pub osc52_pending_b64: RawBuf = RawBuf {},
 }
 
 @pure
@@ -733,6 +739,10 @@ pub fn vt_session_create_obj(cols: u32, rows: u32) -> usize {
     s.next_notif_seq = 1
     s.osc99_urgency = 1
     s.visual_bell_duration_ms = 180
+    s.progress_state = 0
+    s.progress_percent = 0
+    s.osc52_pending_kind = 0
+    s.osc52_pending_b64 = RawBuf {}
 
     unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](ptr), 0, s) }
     return ptr
@@ -784,6 +794,7 @@ pub fn vt_session_destroy_obj(ptr: usize) -> void {
     s.osc99_title = free_rawbuf_ptr(s.osc99_title)
     s.osc99_body = free_rawbuf_ptr(s.osc99_body)
     s.render_ext_pool = free_rawbuf_ptr(s.render_ext_pool)
+    s.osc52_pending_b64 = free_rawbuf_ptr(s.osc52_pending_b64)
 
     unsafe {
         let mut hi: usize = 0
@@ -2862,13 +2873,25 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
             let data_ptr = if sep2 < pay_len { pay_ptr.wrapping_add(sep2 + 1) } else { pay_ptr }
             let data_len = if sep2 < pay_len { pay_len - (sep2 + 1) } else { pay_len }
             if bytes_eq_lit(data_ptr, data_len, "?") {
+                s.osc52_pending_kind = 2
+                let mut pb = s.osc52_pending_b64
+                let _ = pb.set_bytes(data_ptr, data_len)
+                s.osc52_pending_b64 = pb
                 if !s.osc_policy.allow_osc52_read { s.blocked_effects_count = s.blocked_effects_count + 1 }
-            } else if !s.osc_policy.allow_osc52_write || (builtin.truncate[u32](data_len)) > s.osc_policy.max_osc52_bytes {
+            } else if data_len > (s.osc_policy.max_osc52_bytes as usize) {
                 s.blocked_effects_count = s.blocked_effects_count + 1
             } else {
-                let mut cb = s.authorized_clipboard
-                let _ = cb.set_bytes(data_ptr, data_len)
-                s.authorized_clipboard = cb
+                s.osc52_pending_kind = 1
+                let mut pb = s.osc52_pending_b64
+                let _ = pb.set_bytes(data_ptr, data_len)
+                s.osc52_pending_b64 = pb
+                if !s.osc_policy.allow_osc52_write {
+                    s.blocked_effects_count = s.blocked_effects_count + 1
+                } else {
+                    let mut cb = s.authorized_clipboard
+                    let _ = cb.set_bytes(data_ptr, data_len)
+                    s.authorized_clipboard = cb
+                }
             }
         } else if bytes_eq_lit(code_ptr, code_len, "8") {
             let sep2 = find_byte_in_range(pay_ptr, 0, pay_len, 59)
@@ -3102,10 +3125,32 @@ fn finish_osc(mut s: VtSessionObj) -> VtSessionObj {
                 }
             }
         } else if bytes_eq_lit(code_ptr, code_len, "9") {
-            // iTerm2 / ConEmu notification: OSC 9 ; <message> (ignore 9;4;... progress bars)
+            // iTerm2 / ConEmu notification: OSC 9 ; <message>, or progress bar: OSC 9 ; 4 ; <state>[;<percent>]
             let is_progress = pay_len >= 2 &&
                 unsafe { ptr_load[u8](builtin.bitcast[i64](pay_ptr), 0) == 52 && ptr_load[u8](builtin.bitcast[i64](pay_ptr), 1) == 59 }
-            if !is_progress && pay_len > 0 {
+            if is_progress {
+                let rest_ptr = pay_ptr.wrapping_add(2)
+                let rest_len = pay_len - 2
+                let sep2 = find_byte_in_range(rest_ptr, 0, rest_len, 59)
+                let st_len = if sep2 < rest_len { sep2 } else { rest_len }
+                let st_val = parse_signed_i32_bytes(rest_ptr, st_len, -1)
+                if st_val >= 0 && st_val <= 4 {
+                    s.progress_state = builtin.truncate[u8](st_val)
+                    if st_val == 0 || st_val == 3 {
+                        s.progress_percent = 0
+                    } else if sep2 < rest_len {
+                        let pct_ptr = rest_ptr.wrapping_add(sep2 + 1)
+                        let pct_len = rest_len - (sep2 + 1)
+                        let sep3 = find_byte_in_range(pct_ptr, 0, pct_len, 59)
+                        let p_len = if sep3 < pct_len { sep3 } else { pct_len }
+                        if p_len > 0 {
+                            let pv = parse_signed_i32_bytes(pct_ptr, p_len, 0)
+                            let clamped: i32 = if pv < 0 { 0 } else if pv > 100 { 100 } else { pv }
+                            s.progress_percent = builtin.truncate[u8](clamped)
+                        }
+                    }
+                }
+            } else if pay_len > 0 {
                 s = push_notification(s, 9, 1, 0, 0, 0, 0, pay_ptr, pay_len)
             }
         } else if bytes_eq_lit(code_ptr, code_len, "99") {
@@ -6210,4 +6255,58 @@ pub fn vt_snapshot_restore_history_obj(
         unsafe { ptr_store[u32](builtin.bitcast[i64](out_rows_loaded_ptr), 0, loaded) }
     }
     return SNAPSHOT_OK
+}
+
+// Slice A polish query & OSC 52 policy helpers
+
+@pure
+@no_alloc
+@no_suspend
+pub fn vt_session_progress(s: VtSessionObj) -> (u8, u8) {
+    return (s.progress_state, s.progress_percent)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn vt_session_bell_state(s: VtSessionObj, now_ms: u64) -> (u32, bool) {
+    let dur: u64 = if s.visual_bell_duration_ms == 0 { 180 } else { s.visual_bell_duration_ms }
+    let active = s.visual_bell_active && now_ms >= s.visual_bell_started_ms &&
+        (now_ms - s.visual_bell_started_ms) < dur
+    return (s.bell_count, active)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn vt_session_mouse_modes(s: VtSessionObj) -> (u8, bool, bool) {
+    return (s.mouse_track_mode, s.mouse_sgr_1006, s.mouse_sgr_pixels_1016)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn vt_session_focus_reporting(s: VtSessionObj) -> bool {
+    return s.focus_reporting
+}
+
+@io
+pub fn vt_session_take_osc52_pending(engine: usize) -> (u8, RawBuf) {
+    if engine == 0 { return (0, RawBuf.empty()) }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](engine), 0) }
+    let kind = s.osc52_pending_kind
+    let buf = s.osc52_pending_b64
+    s.osc52_pending_kind = 0
+    s.osc52_pending_b64 = RawBuf.empty()
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](engine), 0, s) }
+    return (kind, buf)
+}
+
+@io
+pub fn vt_session_set_osc52_policy(engine: usize, allow_write: bool, allow_read: bool) -> void {
+    if engine == 0 { return }
+    let mut s = unsafe { ptr_load[VtSessionObj](builtin.bitcast[i64](engine), 0) }
+    s.osc_policy.allow_osc52_write = allow_write
+    s.osc_policy.allow_osc52_read = allow_read
+    unsafe { ptr_store[VtSessionObj](builtin.bitcast[i64](engine), 0, s) }
 }

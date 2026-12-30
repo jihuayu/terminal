@@ -1,0 +1,371 @@
+//! Slice B unit tests: per-pane MonoGridDriver dirty-row isolation, scroll-blit with bar/hollow
+//! cursor, Settings in-place save & SettingsWatcher hot-reload, ContextMenuView, SettingsPanel,
+//! and DataLensPanel.
+
+package tests.test_terminal_polish_render
+
+import std.fs.{OsFs, read_to_string}
+import std.io.{println}
+import std.os.{host_os}
+import std.text.{byte_at, byte_len}
+import x.terminal.app.context_menu_view.{ContextMenuAction, ContextMenuView}
+import x.terminal.app.datalens_panel.{
+    DataLensAction, DataLensPanel, EXPORT_CSV, EXPORT_JSON, EXPORT_MARKDOWN,
+    panel_rect as lens_panel_rect,
+}
+import x.terminal.app.settings.{Settings, SettingsWatcher, settings_path_in}
+import x.terminal.app.settings_panel.{SettingsPanel, SettingsPanelAction, panel_rect as settings_panel_rect}
+import x.terminal.core.raw_mem.{kova_pty_pal_calloc, kova_pty_pal_free}
+import x.terminal.core.session_v2.{TerminalSessionV2}
+import x.terminal.surface.mono_grid_driver.{
+    CURSOR_BAR, CURSOR_BLOCK, CURSOR_HOLLOW, CURSOR_UNDERLINE, MonoGridDriver,
+}
+import x.ui.{KEY_ARROW_DOWN, KEY_ENTER, KEY_ESCAPE}
+import x.ui.surfaces.types.{SurfaceRect}
+
+fn contains_lit(hay: String, needle: String) -> bool {
+    let nl = byte_len(needle)
+    let hl = byte_len(hay)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let mut i: i64 = 0
+    while i <= hl - nl {
+        let mut ok = true
+        let mut k: i64 = 0
+        while k < nl {
+            if byte_at(hay, i + k) != byte_at(needle, k) { ok = false; break }
+            k += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn temp_test_dir(tag: String) -> String {
+    if host_os() == "windows" {
+        return "kova-out/tmp-polish-render-" + tag
+    }
+    return "/tmp/kova-polish-render-" + tag
+}
+
+@test("MonoGridDriver per-pane dirty-row isolation, cursor styles without full redraw, and evict")
+@io
+fn test_monogrid_per_pane_dirty_isolation_and_evict() -> void {
+    let mut s1 = TerminalSessionV2.create(40, 24, 0) catch { assert(false); return }
+    let mut s2 = TerminalSessionV2.create(40, 24, 0) catch { assert(false); return }
+    let mut drv = MonoGridDriver.create(13.0, 1.0)
+    defer drv.destroy()
+
+    let w: u32 = 800
+    let h: u32 = 500
+    let stride: u32 = w * 4
+    let fb = unsafe { kova_pty_pal_calloc((stride as usize) * (h as usize), 1) }
+    assert(fb != 0)
+    defer unsafe { kova_pty_pal_free(fb) }
+
+    let init1 = "pane-one line 0\r\npane-one line 1\r\n"
+    let init2 = "pane-two line 0\r\npane-two line 1\r\n"
+    let _ = s1.feed(init1.as_bytes(), 10) catch { assert(false); return }
+    let _ = s2.feed(init2.as_bytes(), 10) catch { assert(false); return }
+
+    let r1a = drv.render_pane_session_subrect(
+        101, s1, fb, stride, 0, 0, 400, 500, 0x09090b, 0xe4e4e7, 0xfafafaff, CURSOR_BLOCK, false,
+    )
+    let r2a = drv.render_pane_session_subrect(
+        202, s2, fb, stride, 400, 0, 400, 500, 0x09090b, 0xe4e4e7, 0xfafafaff, CURSOR_BLOCK, false,
+    )
+    assert(r1a.dirty_rows == 24)
+    assert(r2a.dirty_rows == 24)
+    assert(drv.cached_pane_count() == 2)
+
+    // Both unchanged -> both idle-skip independently
+    let r1_idle = drv.render_pane_session_subrect(
+        101, s1, fb, stride, 0, 0, 400, 500, 0x09090b, 0xe4e4e7, 0xfafafaff, CURSOR_BLOCK, false,
+    )
+    let r2_idle = drv.render_pane_session_subrect(
+        202, s2, fb, stride, 400, 0, 400, 500, 0x09090b, 0xe4e4e7, 0xfafafaff, CURSOR_BLOCK, false,
+    )
+    assert(r1_idle.skipped_idle)
+    assert(r2_idle.skipped_idle)
+
+    // Mutate only pane 1 -> pane 1 updates only dirty rows, pane 2 stays idle-skipped!
+    let _ = s1.feed("update!".as_bytes(), 20) catch { assert(false); return }
+    let r1b = drv.render_pane_session_subrect(
+        101, s1, fb, stride, 0, 0, 400, 500, 0x09090b, 0xe4e4e7, 0xfafafaff, CURSOR_BLOCK, false,
+    )
+    let r2b = drv.render_pane_session_subrect(
+        202, s2, fb, stride, 400, 0, 400, 500, 0x09090b, 0xe4e4e7, 0xfafafaff, CURSOR_BLOCK, false,
+    )
+    assert(!r1b.skipped_idle && r1b.dirty_rows > 0 && r1b.dirty_rows < 24)
+    assert(r2b.skipped_idle)
+
+    // Switch cursor styles on pane 1: bar -> underline -> hollow, NEVER triggering full redraw
+    let rb = drv.render_pane_session_subrect(
+        101, s1, fb, stride, 0, 0, 400, 500, 0x09090b, 0xe4e4e7, 0x3b82f6ff, CURSOR_BAR, false,
+    )
+    assert(!rb.skipped_idle && rb.dirty_rows > 0 && rb.dirty_rows <= 2)
+    let ru = drv.render_pane_session_subrect(
+        101, s1, fb, stride, 0, 0, 400, 500, 0x09090b, 0xe4e4e7, 0x3b82f6ff, CURSOR_UNDERLINE, false,
+    )
+    assert(!ru.skipped_idle && ru.dirty_rows > 0 && ru.dirty_rows <= 2)
+    let rh = drv.render_pane_session_subrect(
+        101, s1, fb, stride, 0, 0, 400, 500, 0x09090b, 0xe4e4e7, 0x3b82f6ff, CURSOR_HOLLOW, false,
+    )
+    assert(!rh.skipped_idle && rh.dirty_rows > 0 && rh.dirty_rows <= 2)
+
+    // Evicting pane 1 drops only pane 1's cache; pane 2 stays cached and idle!
+    drv.evict_pane_cache(101)
+    assert(drv.cached_pane_count() == 1)
+    let r2c = drv.render_pane_session_subrect(
+        202, s2, fb, stride, 400, 0, 400, 500, 0x09090b, 0xe4e4e7, 0xfafafaff, CURSOR_BLOCK, false,
+    )
+    assert(r2c.skipped_idle)
+    let r1c = drv.render_pane_session_subrect(
+        101, s1, fb, stride, 0, 0, 400, 500, 0x09090b, 0xe4e4e7, 0xfafafaff, CURSOR_BLOCK, false,
+    )
+    assert(r1c.dirty_rows == 24)
+    assert(drv.cached_pane_count() == 2)
+}
+
+@test("MonoGridDriver preserves scroll-blit with bar and hollow cursors")
+@io
+fn test_monogrid_scroll_blit_with_bar_and_hollow_cursor() -> void {
+    let mut sess = TerminalSessionV2.create(80, 12, 0) catch { assert(false); return }
+    let mut drv = MonoGridDriver.create(13.0, 1.0)
+    defer drv.destroy()
+
+    let w: u32 = 800
+    let h: u32 = 300
+    let stride: u32 = w * 4
+    let fb = unsafe { kova_pty_pal_calloc((stride as usize) * (h as usize), 1) }
+    assert(fb != 0)
+    defer unsafe { kova_pty_pal_free(fb) }
+
+    let mut fill = ""
+    let mut i: i64 = 0
+    while i < 12 {
+        fill = fill + "row content line\r\n"
+        i += 1
+    }
+    let _ = sess.feed(fill.as_bytes(), 10) catch { assert(false); return }
+
+    let r0 = drv.render_pane_session_subrect(
+        1, sess, fb, stride, 0, 0, w, h, 0x09090b, 0xe4e4e7, 0x3b82f6ff, CURSOR_BAR, false,
+    )
+    assert(r0.dirty_rows == 12)
+
+    let _ = sess.feed("scrolled 1\r\nscrolled 2\r\n".as_bytes(), 20) catch { assert(false); return }
+    let r1 = drv.render_pane_session_subrect(
+        1, sess, fb, stride, 0, 0, w, h, 0x09090b, 0xe4e4e7, 0x3b82f6ff, CURSOR_BAR, false,
+    )
+    assert(r1.used_scroll_blit)
+
+    // Verify bar cursor pixel color was actually painted at (col=0, row=11) left edge
+    let (_, crow, _) = sess.cursor_pos()
+    let px_x = builtin.lossy_to[i64](8.0 * drv.dpi_scale)
+    let px_y = builtin.lossy_to[i64](8.0 * drv.dpi_scale + (crow as f32) * drv.cell_h_px + 2.0)
+    let off = px_y * (stride as i64) + px_x * 4
+    let cr = unsafe { ptr_load[u8](builtin.bitcast[i64](fb), off) }
+    let cg = unsafe { ptr_load[u8](builtin.bitcast[i64](fb), off + 1) }
+    let cb = unsafe { ptr_load[u8](builtin.bitcast[i64](fb), off + 2) }
+    assert(cr == 0x3b && cg == 0x82 && cb == 0xf6)
+
+    // Switch to hollow cursor and scroll again -> scroll-blit stays active!
+    let _ = sess.feed("scrolled 3\r\nscrolled 4\r\n".as_bytes(), 30) catch { assert(false); return }
+    let r2 = drv.render_pane_session_subrect(
+        1, sess, fb, stride, 0, 0, w, h, 0x09090b, 0xe4e4e7, 0xeab308ff, CURSOR_HOLLOW, false,
+    )
+    assert(r2.used_scroll_blit)
+}
+
+@test("Settings.save_to updates all known keys in-place and SettingsWatcher hot-reloads")
+@io
+fn test_settings_inplace_save_and_watcher() -> void {
+    let base = temp_test_dir("settings")
+    let fs = OsFs.new(".") catch { assert(false); return }
+    defer fs.destroy()
+    fs.mkdir_all(base + "/kova-terminal") catch { assert(false); return }
+    let cfg_path = settings_path_in(base)
+    let initial = "# User header comment\n" +
+        "theme = \"zinc-dark\"\n" +
+        "font_size = 13\n" +
+        "custom_flag = \"keep-me\"\n" +
+        "cursor_blink = true\n" +
+        "\n[profiles]\nname = \"work\"\n"
+    fs.write_atomic(cfg_path, initial) catch { assert(false); return }
+
+    let mut cfg = Settings.load_from(base)
+    assert(cfg.theme == "zinc-dark")
+    assert(cfg.size == 13)
+    cfg.font = "JetBrains Mono"
+    cfg.size = 16
+    cfg.ligatures = true
+    cfg.theme = "tokyo-night"
+    cfg.cursor = "bar"
+    cfg.cursor_blink = false
+    cfg.backdrop = "mica"
+    cfg.opacity = 0.85
+    cfg.osc52_policy = "allow"
+    assert(cfg.save_to(base))
+
+    let saved = read_to_string(cfg_path) catch { assert(false); return }
+    assert(contains_lit(saved, "# User header comment"))
+    assert(contains_lit(saved, "custom_flag = \"keep-me\""))
+    assert(contains_lit(saved, "[profiles]"))
+    assert(contains_lit(saved, "name = \"work\""))
+    assert(contains_lit(saved, "font_family = \"JetBrains Mono\""))
+    assert(contains_lit(saved, "font_size = 16"))
+    assert(contains_lit(saved, "ligatures = true"))
+    assert(contains_lit(saved, "theme = \"tokyo-night\""))
+    assert(contains_lit(saved, "cursor_style = \"bar\""))
+    assert(contains_lit(saved, "cursor_blink = false"))
+    assert(contains_lit(saved, "backdrop = \"mica\""))
+    assert(contains_lit(saved, "osc52_policy = \"allow\""))
+
+    let reloaded = Settings.load_from(base)
+    assert(reloaded.font == "JetBrains Mono" && reloaded.size == 16 && reloaded.ligatures)
+    assert(reloaded.theme == "tokyo-night" && reloaded.cursor == "bar" && !reloaded.cursor_blink)
+    assert(reloaded.backdrop == "mica" && reloaded.osc52_policy == "allow")
+
+    let mut watcher = SettingsWatcher.create(cfg_path)
+    // First poll at unchanged mtime returns None
+    if let Some(_) = watcher.poll_reload(1000) { assert(false) }
+
+    // Rewrite with new theme and ensure mtime differs (simulate external editor save)
+    let updated = saved + ""
+    fs.write_atomic(cfg_path, "# updated\ntheme = \"gruvbox-dark\"\nfont_size = 18\n") catch { assert(false); return }
+    // Force throttle check (< 1000ms must skip)
+    if let Some(_) = watcher.poll_reload(1500) { assert(false) }
+    // Guarantee non-zero mtime delta even on fast coarse filesystems
+    watcher.last_mtime_ns = 1
+    let res = watcher.poll_reload(2100)
+    match res {
+        Some(next) => {
+            assert(next.theme == "gruvbox-dark" && next.size == 18)
+        },
+        None => { assert(false) },
+    }
+    let _ = updated
+}
+
+@test("ContextMenuView hit-testing, disabled items, keyboard nav, and actions")
+fn test_context_menu_view() -> void {
+    let mut cm = ContextMenuView.create()
+    let view = SurfaceRect { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 }
+    cm.open_terminal_menu(view, 100.0, 120.0, false, true, false, "https://kova.dev", false)
+    assert(cm.is_open())
+    // Copy is index 0 and disabled -> initial active skips straight to Paste (index 1)
+    assert(cm.menu.active == 1)
+
+    // Arrow down moves to Open Link (index 2)
+    let _ = cm.key(KEY_ARROW_DOWN)
+    assert(cm.menu.active == 2)
+    let act = cm.key(KEY_ENTER)
+    match act {
+        .OpenLink(url) => { assert(url == "https://kova.dev") },
+        _ => { assert(false) },
+    }
+    assert(!cm.is_open())
+
+    // Reopen and verify outside click closes cleanly
+    cm.open_terminal_menu(view, 100.0, 120.0, true, false, false, "", true)
+    assert(cm.is_open())
+    assert(cm.menu.active == 0)
+    let outside = cm.click(5.0, 5.0)
+    match outside {
+        .Closed => {},
+        _ => { assert(false) },
+    }
+    assert(!cm.is_open())
+}
+
+@test("SettingsPanel controls emit Apply/Save/Close with updated draft")
+fn test_settings_panel() -> void {
+    let mut panel = SettingsPanel.create(Settings {})
+    panel.open(Settings {})
+    assert(panel.opened)
+    let pr = settings_panel_rect(1280.0, 800.0)
+
+    // Font size '+' button at (pr.x + 250, pr.y + 118)
+    match panel.click(pr.x + 250.0, pr.y + 118.0, 1280.0, 800.0) {
+        .Apply(cfg) => { assert(cfg.size == 14) },
+        _ => { assert(false) },
+    }
+    // Theme swatch 2 (tokyo-night)
+    match panel.click(pr.x + 230.0, pr.y + 195.0, 1280.0, 800.0) {
+        .Apply(cfg) => { assert(cfg.theme == "tokyo-night") },
+        _ => { assert(false) },
+    }
+    // Save via Enter key
+    match panel.key(KEY_ENTER) {
+        .Save(cfg) => { assert(cfg.size == 14 && cfg.theme == "tokyo-night") },
+        _ => { assert(false) },
+    }
+    assert(!panel.opened)
+
+    // Escape closes
+    panel.open(Settings {})
+    match panel.key(KEY_ESCAPE) {
+        .Close => {},
+        _ => { assert(false) },
+    }
+    assert(!panel.opened)
+}
+
+@test("DataLensPanel parses SQL table, filters, sorts numerically, exports CSV/JSON/MD")
+@io
+fn test_datalens_panel() -> void {
+    let table_txt =
+        "+---------+-------+\n" +
+        "| name    | score |\n" +
+        "+---------+-------+\n" +
+        "| charlie | 100   |\n" +
+        "| alice   | 25    |\n" +
+        "| bob     | 10    |\n" +
+        "+---------+-------+\n"
+
+    let mut lens = DataLensPanel.create()
+    assert(lens.open_from_text(table_txt))
+    assert(lens.opened && lens.kind_label == "Table")
+    assert(lens.row_count == 3 && lens.col_count == 2)
+
+    // Filter
+    lens.set_filter("bob")
+    assert(lens.visible_rows.len() == 1)
+    lens.set_filter("")
+    assert(lens.visible_rows.len() == 3)
+
+    // Numeric sort ascending: 10 (bob), 25 (alice), 100 (charlie)
+    lens.toggle_sort(1)
+    let csv_asc = lens.export_text(EXPORT_CSV)
+    assert(contains_lit(csv_asc, "name,score\nbob,10\nalice,25\ncharlie,100\n"))
+
+    // Numeric sort descending: 100 (charlie), 25 (alice), 10 (bob)
+    lens.toggle_sort(1)
+    let json_desc = lens.export_text(EXPORT_JSON)
+    assert(contains_lit(json_desc, "\"name\":\"charlie\",\"score\":\"100\""))
+    let md_desc = lens.export_text(EXPORT_MARKDOWN)
+    assert(contains_lit(md_desc, "| name | score |\n| --- | --- |"))
+
+    // Toggle Raw mode via click
+    let pr = lens_panel_rect(1280.0, 800.0)
+    let _ = lens.click(pr.x + 30.0, pr.y + 20.0, 1280.0, 800.0)
+    assert(!lens.lens_mode)
+
+    // Export CSV via button click
+    match lens.click(pr.x + 50.0, pr.y + pr.h - 20.0, 1280.0, 800.0) {
+        .CopyExport(fmt, payload) => {
+            assert(fmt == EXPORT_CSV)
+            assert(contains_lit(payload, "charlie,100"))
+        },
+        _ => { assert(false) },
+    }
+
+    // Close via Escape
+    match lens.key(KEY_ESCAPE) {
+        .Close => {},
+        _ => { assert(false) },
+    }
+    assert(!lens.opened)
+}

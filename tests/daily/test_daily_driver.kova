@@ -10,7 +10,8 @@ import x.terminal.app.links.{detect, link_at}
 import x.terminal.core.session_v2.{TerminalSessionV2}
 import x.ui.window_shell.{
     WinEventC, WIN_EV_MOUSE_DOWN, WIN_EV_MOUSE_MOVE, WIN_EV_MOUSE_UP, WIN_EV_KEYDOWN,
-    WIN_EV_IME_PREEDIT, WIN_MOD_CTRL, WIN_MOD_SHIFT, WIN_MOD_ALT, WIN_VKEY_LEFT, WIN_VKEY_ENTER,
+    WIN_EV_IME_PREEDIT, WIN_EV_TEXT, WIN_EV_WHEEL, WIN_MOD_CTRL, WIN_MOD_SHIFT, WIN_MOD_ALT,
+    WIN_VKEY_LEFT, WIN_VKEY_ENTER, win_clipboard_paste,
 }
 
 @test
@@ -200,4 +201,229 @@ fn test_inline_protocols_and_replay() -> void {
         let red = unsafe { ptr_load[u8](app.fb_ptr as i64, pixel) }
         assert(red > 200)
     }
+}
+
+fn ev_text(s: String) -> WinEventC {
+    let bytes = s.as_bytes()
+    let mut ev = WinEventC { kind: WIN_EV_TEXT, utf8_len: builtin.truncate[u32](bytes.len()) }
+    for i in 0..bytes.len() {
+        if i < 96 { ev.utf8_bytes[i as usize] = bytes[i as usize] }
+    }
+    return ev
+}
+
+fn ev_preedit(s: String) -> WinEventC {
+    let bytes = s.as_bytes()
+    let mut ev = WinEventC { kind: WIN_EV_IME_PREEDIT, utf8_len: builtin.truncate[u32](bytes.len()), preedit_cursor: builtin.truncate[u32](bytes.len()) }
+    for i in 0..bytes.len() {
+        if i < 96 { ev.utf8_bytes[i as usize] = bytes[i as usize] }
+    }
+    return ev
+}
+
+fn drain_pty_tx(mut app: WarpDesktopApp) -> void {
+    let _ = app.pool.current()[0].pipeline.session.flush_write()
+}
+
+@test
+fn test_raw_pty_single_dispatch_and_ime() -> void {
+    let mut app = WarpDesktopApp.create(WarpAppConfig {
+        width_px: 1024, height_px: 640, dpi_scale: 1.0, headless: true, raw_vt_mode: true,
+    }) catch { assert(false); return }
+    let running = app.pool.visible()[0].running
+    let mut expected_tag = app.pool.visible()[0].pipeline.session.snapshot().request_tag
+
+    // ';' paired KEYDOWN + TEXT -> exactly one PTY write
+    let kd_semi = app.handle_event(WinEventC { kind: WIN_EV_KEYDOWN, key_code: 59, mods: 0 }, 1)
+    assert(!kd_semi)
+    assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == expected_tag)
+    let tx_semi = app.handle_event(ev_text(";"), 1)
+    if running { assert(tx_semi); expected_tag += 1 }
+    assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == expected_tag)
+    drain_pty_tx(mut app)
+
+    // ':' (Shift+';') paired KEYDOWN + TEXT -> exactly one PTY write
+    let kd_colon = app.handle_event(WinEventC { kind: WIN_EV_KEYDOWN, key_code: 59, mods: WIN_MOD_SHIFT }, 2)
+    assert(!kd_colon)
+    assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == expected_tag)
+    let tx_colon = app.handle_event(ev_text(":"), 2)
+    if running { assert(tx_colon); expected_tag += 1 }
+    assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == expected_tag)
+    drain_pty_tx(mut app)
+
+    // 'a' paired KEYDOWN + TEXT -> exactly one PTY write
+    let kd_a = app.handle_event(WinEventC { kind: WIN_EV_KEYDOWN, key_code: 97, mods: 0 }, 3)
+    assert(!kd_a)
+    assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == expected_tag)
+    let tx_a = app.handle_event(ev_text("a"), 3)
+    if running { assert(tx_a); expected_tag += 1 }
+    assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == expected_tag)
+    drain_pty_tx(mut app)
+
+    // AltGr (Ctrl+Alt) printable key on Windows defers to WIN_EV_TEXT
+    if host_os() == "windows" {
+        let kd_altgr = app.handle_event(WinEventC { kind: WIN_EV_KEYDOWN, key_code: 50, mods: WIN_MOD_CTRL | WIN_MOD_ALT }, 4)
+        assert(!kd_altgr)
+        assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == expected_tag)
+    }
+
+    // IME preedit + commit "中文" -> exactly one PTY write
+    assert(app.handle_event(ev_preedit("zhong"), 5) && app.preedit == "zhong")
+    assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == expected_tag)
+    let tx_cjk = app.handle_event(ev_text("中文"), 5)
+    assert(app.preedit == "")
+    if running { assert(tx_cjk); expected_tag += 1 }
+    assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == expected_tag)
+    drain_pty_tx(mut app)
+
+    // Ctrl+C still encodes straight to PTY (\x03)
+    let kd_ctrl_c = app.handle_event(WinEventC { kind: WIN_EV_KEYDOWN, key_code: 99, mods: WIN_MOD_CTRL }, 6)
+    if running { assert(kd_ctrl_c); expected_tag += 1 }
+    assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == expected_tag)
+}
+
+@test
+fn test_raw_pty_selection_cjk_scrollback_and_multi_dpi() -> void {
+    // 1. Direct extraction + scrollback + soft-wrap test
+    let mut sess = TerminalSessionV2.create(24, 6, 0) catch { assert(false); return }
+    let seed = "line1   \r\nline2   \r\nline3   \r\nline4   \r\nline5   \r\nline6   \r\n目录: D:\\oss\\terminal\\kova-out\\bin\r\nkeel-llvm-bridge-f9c8c7ddce72"
+    sess.feed(seed.as_bytes(), 1) catch { assert(false); return }
+    assert_msg(sess.scrollback_len() == 4, "scrollback_len == 4")
+    assert_msg(sess.extract_selection_text(-1, 0, -1, 10) == "line4", "sb -1 == line4")
+    // Verify wrapped line (no '\n' inserted inside soft wrap)
+    let wrapped = sess.extract_selection_text(2, 0, 3, 24)
+    assert_msg(wrapped == "目录: D:\\oss\\terminal\\kova-out\\bin", "wrapped == " + wrapped)
+    // Verify CJK extraction skips ATTR_WIDE_CONT
+    assert_msg(sess.extract_selection_text(2, 0, 2, 4) == "目录", "cjk extract")
+
+    // 2. Full desktop Raw PTY selection, wide-char snap, double/triple-click, wheel scrollback & multi-DPI PNGs
+    let mut app = WarpDesktopApp.create(WarpAppConfig {
+        width_px: 1280, height_px: 800, dpi_scale: 1.0, headless: true, raw_vt_mode: true,
+    }) catch { assert(false); return }
+    let _ = app.render_frame(0)
+    let demo_out = "~\r\n\r\n" +
+        "\x1b[38;2;228;228;231mPS D:\\oss\\terminal> \x1b[38;2;252;211;77mdir \x1b[0mkova-out\\bin\r\n\r\n" +
+        "    \x1b[38;2;161;161;170m目录: D:\\oss\\terminal\\kova-out\\bin\x1b[0m\r\n\r\n" +
+        "Mode                 LastWriteTime         Length Name\r\n" +
+        "----                 -------------         ------ ----\r\n" +
+        "d----          2026/12/29    16:06                \x1b[48;2;30;64;175;38;2;255;255;255mkeel-llvm-bridge-f9c8c7ddce72\x1b[0m\r\n" +
+        "-a---          2026/12/29    23:26        4592128 kova-terminal-desktop.exe\r\n" +
+        "-a---          2026/12/29    23:26        1338368 kova-terminal-mux.exe\r\n\r\n" +
+        "PS D:\\oss\\terminal> echo 中文宽字符测试\x1b[13;26H"
+    app.pool.current()[0].pipeline.session.feed(demo_out.as_bytes(), 1) catch { assert(false); return }
+
+    // Push enough lines via a second scrollback test on same app? Keep row 0 as '~' for visual check first!
+    let cw = app.mono_driver.logical_cell_w()
+    let ch = app.mono_driver.logical_cell_h()
+    let side = app.layout().side
+
+    // Active drag selection spanning '目录' (row 4, cols 4..8) starting on cont cell 5 and ending on cont cell 7
+    let y4 = 40.0 + 8.0 + 4.5 * ch
+    assert_msg(app.handle_event(WinEventC { kind: WIN_EV_MOUSE_DOWN, mouse_x: side + 8.0 + 5.5 * cw, mouse_y: y4, mouse_button: 0 }, 10), "md cjk")
+    assert_msg(app.handle_event(WinEventC { kind: WIN_EV_MOUSE_MOVE, mouse_x: side + 8.0 + 7.5 * cw, mouse_y: y4 }, 11), "mm cjk")
+    assert_msg(app.handle_event(WinEventC { kind: WIN_EV_MOUSE_UP, mouse_x: side + 8.0 + 7.5 * cw, mouse_y: y4 }, 12), "mu cjk")
+    assert_msg(app.pool.visible()[0].sel_active, "sel_active cjk")
+    // Verify snapped selection text extracts exact "目录" (no split CJK glyph)
+    let cjk_snapped = app.active_raw_selection_text()
+    assert_msg(cjk_snapped == "目录", "cjk snapped got=[" + cjk_snapped + "] row4=[" + app.pool.visible()[0].pipeline.session.extract_logical_row_text(4) + "]")
+    if host_os() == "windows" {
+        assert_msg(app.handle_event(WinEventC { kind: WIN_EV_KEYDOWN, key_code: 99, mods: WIN_MOD_CTRL | WIN_MOD_SHIFT }, 13), "ctrl+shift+c")
+        let pasted_cjk = win_clipboard_paste()
+        if pasted_cjk != "" {
+            assert_msg(pasted_cjk == "目录", "clipboard cjk got=[" + pasted_cjk + "]")
+        }
+    }
+
+    // Active selection on 'keel-llvm-bridge-f9c8c7ddce72' (row 8, cols 50..79)
+    let y8 = 40.0 + 8.0 + 8.5 * ch
+    assert_msg(app.handle_event(WinEventC { kind: WIN_EV_MOUSE_DOWN, mouse_x: side + 8.0 + 50.5 * cw, mouse_y: y8, mouse_button: 0, click_count: 2 }, 20), "dblclick")
+    assert_msg(app.pool.visible()[0].sel_active, "sel_active dblclick")
+    let (ok_w, wsr, wsc, wer, wec) = app.pool.visible()[0].normalized_selection()
+    assert_msg(ok_w, "ok_w")
+    let word_got = app.pool.visible()[0].pipeline.session.extract_selection_text(wsr, wsc, wer, wec)
+    assert_msg(word_got == "keel-llvm-bridge-f9c8c7ddce72", "word got=" + word_got)
+
+    // Multi-DPI visual verification: 1.0x, 1.25x, 1.5x, 2.0x with titlebar dirty in the same frame!
+    let scales: [4]f32 = [1.0, 1.25, 1.5, 2.0]
+    let names: [4]String = [
+        "kova-out/term-fix-verify-1x.png",
+        "kova-out/term-fix-verify-125x.png",
+        "kova-out/term-fix-verify-15x.png",
+        "kova-out/term-fix-verify-2x.png",
+    ]
+    for si in 0..4 {
+        let sc = scales[si]
+        let fw = builtin.lossy_to[u32](1280.0 * sc)
+        let fh = builtin.lossy_to[u32](800.0 * sc)
+        assert_msg(app.resize_framebuffer(fw, fh, sc), "resize dpi")
+        app.dirty_titlebar = true
+        app.dirty_timeline = true
+        let st = app.render_frame(30 + (si as u64))
+        // Titlebar dirty must NEVER be overwritten by work_y * sc
+        assert_msg(app.last_dirty_y0_px == 0, "dirty_y0 == 0")
+        assert_msg(app.last_dirty_y1_px == fh, "dirty_y1 == fh")
+        assert_msg(st.mono.glyphs > 0, "mono glyphs > 0")
+        assert_msg(st.mono.bg_spans > 0, "mono bg_spans > 0")
+        // Verify titlebar band [0, 40*sc) is painted (not all zero)
+        let tb_sample = ((builtin.lossy_to[u32](20.0 * sc) * fw + builtin.lossy_to[u32](100.0 * sc)) * 4) as i64
+        let tb_a = unsafe { ptr_load[u8](app.fb_ptr as i64, tb_sample + 3) }
+        assert_msg(tb_a == 255, "titlebar alpha 255")
+        // Verify selection highlight tint (0x264f78) is present on row 8
+        let sc_cw = app.mono_driver.logical_cell_w()
+        let sc_ch = app.mono_driver.logical_cell_h()
+        let sx = builtin.lossy_to[u32]((app.layout().side + 8.0 + 50.5 * sc_cw) * sc)
+        let sy = builtin.lossy_to[u32]((40.0 + 8.0 + 8.1 * sc_ch) * sc)
+        let sp = ((sy * fw + sx) * 4) as i64
+        let sr_px = unsafe { ptr_load[u8](app.fb_ptr as i64, sp) }
+        let sg_px = unsafe { ptr_load[u8](app.fb_ptr as i64, sp + 1) }
+        let sb_px = unsafe { ptr_load[u8](app.fb_ptr as i64, sp + 2) }
+        assert_msg(sr_px == 0x26 && sg_px == 0x4f && sb_px == 0x78, "sel rgb mismatch")
+        if host_os() == "windows" {
+            assert_msg(app.save_screenshot_png(names[si]), "save png")
+            if si == 3 {
+                assert_msg(app.save_screenshot_png("kova-out/term-fix-verify.png"), "save final png")
+            }
+        }
+    }
+
+    // Verify triple-click selects full line and typing clears selection
+    assert(app.handle_event(WinEventC { kind: WIN_EV_MOUSE_DOWN, mouse_x: side + 20.0, mouse_y: y4, mouse_button: 0, click_count: 3 }, 40))
+    assert(app.pool.visible()[0].sel_active)
+    drain_pty_tx(mut app)
+    let _ = app.handle_event(ev_text("x"), 41)
+    assert(!app.pool.visible()[0].sel_active)
+    assert(app.pool.visible()[0].scroll_offset == 0)
+
+    // Verify wheel scrollback + typing snaps scroll_offset back to 0
+    let many = "\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n11\r\n12\r\n13\r\n14\r\n15\r\n16\r\n17\r\n18\r\n19\r\n20\r\n21\r\n22\r\n23\r\n24\r\n25\r\n26\r\n27\r\n28\r\n29\r\n30\r\n31\r\n32\r\n33\r\n34\r\n35\r\n36\r\n37\r\n38\r\n39\r\n40"
+    app.pool.current()[0].pipeline.session.feed(many.as_bytes(), 50) catch { assert(false); return }
+    assert(app.pool.visible()[0].pipeline.session.scrollback_len() > 0)
+    assert(app.handle_event(WinEventC { kind: WIN_EV_WHEEL, mouse_x: side + 100.0, mouse_y: 200.0, delta_y: 120 }, 51))
+    assert(app.pool.visible()[0].scroll_offset == -3)
+    let _ = app.render_frame(52)
+    drain_pty_tx(mut app)
+    let _ = app.handle_event(ev_text("y"), 53)
+    assert(app.pool.visible()[0].scroll_offset == 0)
+
+    // Verify single-click clears selection
+    assert(app.handle_event(WinEventC { kind: WIN_EV_MOUSE_DOWN, mouse_x: side + 20.0, mouse_y: y4, mouse_button: 0, click_count: 3 }, 54))
+    assert(app.pool.visible()[0].sel_active)
+    assert(app.handle_event(WinEventC { kind: WIN_EV_MOUSE_DOWN, mouse_x: side + 20.0, mouse_y: y4, mouse_button: 0, click_count: 1 }, 55))
+    assert(app.handle_event(WinEventC { kind: WIN_EV_MOUSE_UP, mouse_x: side + 20.0, mouse_y: y4 }, 56))
+    assert(!app.pool.visible()[0].sel_active)
+
+    // Verify SGR 1006 wheel forwarding when enabled and !shift, bypassed when shift
+    drain_pty_tx(mut app)
+    app.pool.current()[0].pipeline.session.feed("\x1b[?1006h".as_bytes(), 60) catch { assert(false); return }
+    assert(app.pool.visible()[0].pipeline.session.mouse_sgr_1006())
+    let tag_before = app.pool.visible()[0].pipeline.session.snapshot().request_tag
+    let wh_sgr = app.handle_event(WinEventC { kind: WIN_EV_WHEEL, mouse_x: side + 100.0, mouse_y: 200.0, delta_y: 120 }, 61)
+    if app.pool.visible()[0].running {
+        assert(wh_sgr)
+        assert(app.pool.visible()[0].pipeline.session.snapshot().request_tag == tag_before + 1)
+    }
+    assert(app.pool.visible()[0].scroll_offset == 0)
+    // Shift bypasses SGR 1006 and scrolls scrollback
+    assert(app.handle_event(WinEventC { kind: WIN_EV_WHEEL, mouse_x: side + 100.0, mouse_y: 200.0, delta_y: 120, mods: WIN_MOD_SHIFT }, 62))
+    assert(app.pool.visible()[0].scroll_offset == -3)
 }

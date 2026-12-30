@@ -20,8 +20,9 @@ import x.terminal.core.raw_mem.{
 }
 import x.terminal.core.vt_engine.{
     ensure_session_palette, HyperlinkSlotRaw, KittyImageRaw, total_scrollback_pushed_abs, CommandBlockRaw, VtSessionObj, plane_phys_row, vt_session_active_kitty_kbd_flags,
-    vt_session_active_modify_other_keys, vt_session_create_obj, vt_session_destroy_obj,
-    vt_session_feed_fast, vt_session_resize_obj,
+    vt_session_active_modify_other_keys, vt_session_bell_state, vt_session_create_obj, vt_session_destroy_obj,
+    vt_session_feed_fast, vt_session_focus_reporting, vt_session_mouse_modes, vt_session_progress,
+    vt_session_resize_obj, vt_session_set_osc52_policy, vt_session_take_osc52_pending,
 }
 import x.terminal.core.recording_snapshot.{SnapshotRestoreError, kvts_bytes}
 import x.terminal.core.scrollback_arena.{
@@ -354,6 +355,41 @@ impl TerminalSessionV2 {
     pub fn rows(self) -> u32 { return self.state().rows }
     pub fn scrollback_len(self) -> usize { return self.state().sb.lines_len }
     pub fn frame_generation(self) -> u64 { return self.state().frame_generation }
+    pub fn mouse_sgr_1006(self) -> bool { return self.state().mouse_sgr_1006 }
+    pub fn progress(self) -> (u8, u8) { return vt_session_progress(self.state()) }
+    pub fn bell_state(self, now_ms: u64) -> (u32, bool) { return vt_session_bell_state(self.state(), now_ms) }
+    pub fn mouse_modes(self) -> (u8, bool, bool) { return vt_session_mouse_modes(self.state()) }
+    pub fn focus_reporting(self) -> bool { return vt_session_focus_reporting(self.state()) }
+
+    @io
+    pub fn take_osc52_pending(mut self) -> (u8, String) {
+        let (kind, mut buf) = vt_session_take_osc52_pending(self.engine)
+        let txt = rawbuf_to_string(buf)
+        buf.destroy()
+        return (kind, txt)
+    }
+
+    @io
+    pub fn set_osc52_policy(mut self, allow_write: bool, allow_read: bool) -> void {
+        vt_session_set_osc52_policy(self.engine, allow_write, allow_read)
+    }
+
+    pub fn row_wrapped_prev(self, row_idx: i32) -> bool {
+        let s = self.state()
+        if row_idx >= 0 {
+            let r_u32 = builtin.bitcast[u32](row_idx)
+            if r_u32 >= s.rows || s.row_generations_ptr == 0 { return false }
+            let plane = if s.use_alternate { s.alternate } else { s.primary }
+            if plane.row_wrapped_prev_ptr == 0 { return false }
+            let py = plane_phys_row(plane, r_u32)
+            return unsafe { ptr_load[u8](builtin.bitcast[i64](plane.row_wrapped_prev_ptr), py as i64) != 0 }
+        }
+        let sb_len_i64 = builtin.bitcast[i64](s.sb.lines_len)
+        let idx_i64 = sb_len_i64 + (row_idx as i64)
+        if idx_i64 < 0 || idx_i64 >= sb_len_i64 { return false }
+        let m = s.sb.get_meta(builtin.bitcast[usize](idx_i64))
+        return m.wrapped_prev != 0
+    }
 
     pub fn scroll_seq(self) -> i64 {
         let s = self.state()
@@ -511,6 +547,109 @@ impl TerminalSessionV2 {
                 }
             }
             k += 1
+        }
+        unsafe { kova_pty_pal_free(buf) }
+        return sb_finish(sb)
+    }
+
+    /// Extracts UTF-8 text from a half-open `[start, end)` selection in logical row coordinates
+    /// (negative rows address `ScrollbackStore`). Handles grapheme clusters, skips `ATTR_WIDE_CONT`,
+    /// trims trailing spaces on hard-broken rows, and preserves soft-wrapped lines via `row_wrapped_prev`.
+    @io
+    pub fn extract_selection_text(
+        self,
+        start_abs_row: i32,
+        start_col: u32,
+        end_abs_row: i32,
+        end_col: u32,
+    ) -> String {
+        let s = self.state()
+        if s.cols == 0 || s.rows == 0 { return "" }
+        let mut sr = start_abs_row
+        let mut sc = start_col
+        let mut er = end_abs_row
+        let mut ec = end_col
+        if er < sr || (er == sr && ec < sc) {
+            let tr = sr; sr = er; er = tr
+            let tc = sc; sc = ec; ec = tc
+        }
+        if sr == er && sc == ec { return "" }
+        let min_row: i32 = -(builtin.lossy_to[i32](s.sb.lines_len))
+        let max_row: i32 = builtin.bitcast[i32](s.rows) - 1
+        if er < min_row || sr > max_row { return "" }
+        if sr < min_row { sr = min_row; sc = 0 }
+        if er > max_row { er = max_row; ec = s.cols }
+
+        let mut buf_cols: usize = if s.cols > 512 { s.cols as usize } else { 512 }
+        let mut r_scan = sr
+        while r_scan <= er && r_scan < 0 {
+            let sb_len_i64 = builtin.bitcast[i64](s.sb.lines_len)
+            let idx_i64 = sb_len_i64 + (r_scan as i64)
+            if idx_i64 >= 0 && idx_i64 < sb_len_i64 {
+                let m = s.sb.get_meta(builtin.bitcast[usize](idx_i64))
+                let mc = builtin.lossy_to[usize](m.cols)
+                if mc > buf_cols { buf_cols = mc }
+            }
+            r_scan += 1
+        }
+        let cell_sz = builtin.bitcast[usize](builtin.size_of[VtCellC]())
+        let buf = unsafe { kova_pty_pal_calloc(buf_cols, cell_sz) }
+        if buf == 0 { return "" }
+
+        let sb = sb_new()
+        let mut r = sr
+        while r <= er {
+            let n = self.read_logical_row_raw(r, buf, buf_cols)
+            let c_start: usize = if r == sr {
+                if (sc as usize) < n { sc as usize } else { n }
+            } else { 0 }
+            let c_limit: usize = if r == er {
+                if (ec as usize) < n { ec as usize } else { n }
+            } else { n }
+            let next_wrapped = r < er && self.row_wrapped_prev(r + 1)
+            if c_start < c_limit {
+                let mut emit_end: usize = c_limit
+                if !next_wrapped {
+                    emit_end = c_start
+                    let mut scan = c_start
+                    while scan < c_limit {
+                        let c = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](buf), builtin.bitcast[i64](scan)) }
+                        if (c.attrs & ATTR_WIDE_CONT) == 0 && c.codepoint != 0 && c.codepoint != 32 {
+                            emit_end = scan + 1
+                        }
+                        scan += 1
+                    }
+                }
+                let mut k = c_start
+                while k < emit_end {
+                    let c = unsafe { ptr_load[VtCellC](builtin.bitcast[i64](buf), builtin.bitcast[i64](k)) }
+                    if (c.attrs & ATTR_WIDE_CONT) == 0 {
+                        if (c.attrs & ATTR_HIDDEN) != 0 {
+                            sb_byte(sb, 32)
+                        } else if is_grapheme_handle(c.codepoint) && s.grapheme_table_ptr != 0 {
+                            let ep = grapheme_entry_ptr(s.grapheme_table_ptr, c.codepoint)
+                            if ep != 0 {
+                                let gn = unsafe { ptr_load[u8](builtin.bitcast[i64](ep), 0) } as usize
+                                let up = grapheme_entry_utf8_ptr(ep)
+                                let mut gi: usize = 0
+                                while gi < gn && gi < 64 {
+                                    let b = unsafe { ptr_load[u8](builtin.bitcast[i64](up), builtin.bitcast[i64](gi)) }
+                                    sb_byte(sb, b)
+                                    gi += 1
+                                }
+                            }
+                        } else {
+                            let cp: u32 = if c.codepoint == 0 { 32 } else { c.codepoint }
+                            push_utf8_cp_sb(sb, cp)
+                        }
+                    }
+                    k += 1
+                }
+            }
+            if r < er && !next_wrapped {
+                sb_byte(sb, 10)
+            }
+            r += 1
         }
         unsafe { kova_pty_pal_free(buf) }
         return sb_finish(sb)

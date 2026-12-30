@@ -16,6 +16,12 @@ $global:__KovaBel = [char]0x07
 
 function global:Format-KovaOsc7Uri {
     param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) {
+        return ''
+    }
+    if ($executionContext.SessionState.Path.CurrentLocation.Provider.Name -ne 'FileSystem') {
+        return ''
+    }
     $norm = $Path -replace '\\', '/'
     if (-not $norm.StartsWith('/')) {
         $norm = '/' + $norm
@@ -31,7 +37,7 @@ function global:Format-KovaOsc7Uri {
 function global:Invoke-KovaPreexec {
     param([string]$CommandLine)
     $global:__KovaCmdRunning = $true
-    $clean = ($CommandLine -replace "[\r\n]+", ' ').Trim()
+    $clean = ($CommandLine -replace "[\r\n]+", ' ' -replace "[\x00-\x1f]", '').Trim()
     $esc = $global:__KovaEsc
     $bel = $global:__KovaBel
     [Console]::Write("$esc]633;E;$clean$bel$esc]133;C$bel")
@@ -64,7 +70,10 @@ function global:prompt {
 
     $cwdPath = $executionContext.SessionState.Path.CurrentLocation.ProviderPath
     $osc7 = Format-KovaOsc7Uri -Path $cwdPath
-    $prefix += "$esc]7;$osc7$bel$esc]133;A$bel"
+    if (-not [string]::IsNullOrEmpty($osc7)) {
+        $prefix += "$esc]7;$osc7$bel"
+    }
+    $prefix += "$esc]133;A$bel"
 
     $orig = ''
     try {
