@@ -35,6 +35,16 @@ import x.ui.kit.workspace_ux_v2.{ShortcutPlatformStyle}
 import x.infra.compositor.scene_core.{SceneGraph}
 import x.ui.theme.theme_runtime.{DensityMode, ThemeMode}
 
+fn copy_u8_slice(data: []u8) -> Vec[u8] {
+    let mut out = Vec[u8].with_capacity(data.len())
+    let mut i: i64 = 0
+    while i < data.len() {
+        out.push(data[i])
+        i += 1
+    }
+    return move out
+}
+
 pub struct PipelineFrame {
     pub render: TerminalFrameOutput,
     pub ax: TerminalVirtualAxProjection,
@@ -55,18 +65,14 @@ pub struct TerminalPipeline {
     pub reconnect: RemoteMuxReconnectController,
     pub search_task: Option[IncrementalSearchTask] = None,
     pub recorder: OptInSessionRecorder,
+    ui_destroyed: bool = false,
 }
 
 impl Drop for TerminalPipeline {
     @io
+    @no_suspend
     fn drop(move self) {
         let scene = move self.scene
-        let mut surface = move self.surface
-        let mut wb = move self.workbench
-        surface.destroy()
-        wb.destroy()
-        self.dev_bridge.destroy()
-        // A custom Drop must explicitly consume the nested unique owners.
         let client = move self.client
         let session = move self.session
         let daemon = move self.daemon
@@ -74,6 +80,14 @@ impl Drop for TerminalPipeline {
 }
 
 impl TerminalPipeline {
+    @io
+    pub fn destroy_ui(mut self) -> void {
+        if self.ui_destroyed { return }
+        self.ui_destroyed = true
+        self.surface.destroy()
+        self.workbench.destroy()
+        self.dev_bridge.vault.clear()
+    }
     // The PTY transfers only after all fallible UI setup has succeeded.
     @io
     pub fn create(
@@ -120,7 +134,7 @@ impl TerminalPipeline {
             dev_bridge: TerminalDevBridge.new(env, contract),
             transport: transport,
             reconnect: RemoteMuxReconnectController.create(false),
-            recorder: OptInSessionRecorder.create(builtin.to[u64](8 * 1024 * 1024)),
+            recorder: OptInSessionRecorder.create(8 * 1024 * 1024),
         })
     }
 
@@ -131,11 +145,12 @@ impl TerminalPipeline {
         match outcome {
             .PassthroughToPty { key_code, mods, session_id } => {
                 if session_id != self.client.session_id { return Err("inactive PTY attachment") }
-                let _ = self.session.write_key(encoded) catch { return Err("PTY write failed") }
+                let owned_enc = copy_u8_slice(encoded)
+                let _ = self.session.write_key_vec(owned_enc) catch { return Err("PTY write failed") }
                 let _ = self.session.refresh_transport_echo()
                 self.recorder.set_sensitive_echo_hidden(!self.session.echo_enabled())
-                let _ = self.recorder.append_event_bytes(
-                    now_ms, RecordedEventKind.UserKeystrokeInput, encoded,
+                let _ = self.recorder.append_event_vec(
+                    now_ms, RecordedEventKind.UserKeystrokeInput, owned_enc,
                 )
             },
             _ => {},
@@ -145,7 +160,8 @@ impl TerminalPipeline {
 
     @io
     pub fn feed(mut self, data: []u8, now_ms: u64) -> Result[void, String] {
-        let remote_observation = self.transport.observe_remote_output(data) catch {
+        let owned_data = copy_u8_slice(data)
+        let remote_observation = self.transport.observe_remote_output_vec(owned_data) catch {
             if self.transport.state == TransportConnectionState.HostKeyFailed {
                 let _ = self.workbench.set_active_transport_status(
                     "host-key-failed", "StrictHostKey verification failed", 0,
@@ -161,11 +177,11 @@ impl TerminalPipeline {
             let _ = self.workbench.set_active_transport_status("connected", "", 0)
         }
         let _ = self.session.refresh_transport_echo()
-        self.session.feed(data, now_ms) catch { return Err("VT feed failed") }
+        self.session.feed_vec(owned_data, now_ms) catch { return Err("VT feed failed") }
         let _ = self.session.refresh_transport_echo()
         self.recorder.set_sensitive_echo_hidden(!self.session.echo_enabled())
-        let _ = self.recorder.append_event_bytes(
-            now_ms, RecordedEventKind.PtyOutputBytes, data,
+        let _ = self.recorder.append_event_vec(
+            now_ms, RecordedEventKind.PtyOutputBytes, owned_data,
         )
         self.daemon.delivered(mut self.client, builtin.bitcast[u64](data.len()))
         return Ok(void)
@@ -182,11 +198,11 @@ impl TerminalPipeline {
             )
             return Err("invalid SSH profile")
         }
-        let snapshot = self.transport.take_remote_pty_snapshot()
+        let mut snapshot = self.transport.take_remote_pty_snapshot()
         let handle = spawn_ssh_pty(
             strict_spec, self.transport.cols, self.transport.rows, self.transport.broker_issuer(),
         ) catch {
-            self.transport.abort_remote_pty(snapshot)
+            self.transport.abort_remote_pty(mut snapshot)
             let _ = self.workbench.set_active_transport_status(
                 "failed", "unable to start SSH transport", 0,
             )
@@ -194,21 +210,21 @@ impl TerminalPipeline {
         }
         self.transport.kind = TransportBackendKind.RemoteSessionBroker
         let remote_pty = self.transport.begin_remote_pty(move handle) catch {
-            self.transport.abort_remote_pty(snapshot)
+            self.transport.abort_remote_pty(mut snapshot)
             let _ = self.workbench.set_active_transport_status(
                 "failed", "invalid SSH transport", 0,
             )
             return Err("invalid SSH transport")
         }
         if !self.session.adopt_pty(remote_pty) {
-            self.transport.abort_remote_pty(snapshot)
+            self.transport.abort_remote_pty(mut snapshot)
             unsafe { kova_pal_pty_destroy(remote_pty) }
             let _ = self.workbench.set_active_transport_status(
                 "failed", "unable to attach SSH transport", 0,
             )
             return Err("unable to attach SSH transport")
         }
-        self.transport.commit_remote_pty(snapshot)
+        self.transport.commit_remote_pty(mut snapshot)
         self.reconnect.begin_connect()
         let _ = self.workbench.app.set_pane_ssh_host(
             mut self.workbench.rt, self.workbench.app.active_pane_id,
@@ -252,14 +268,14 @@ impl TerminalPipeline {
 
     pub fn update_search(mut self, query: String) -> Result[u64, String] {
         let generation = self.workbench.app.search.search_generation + 1
-        if !self.session.begin_scrollback_search(query.as_bytes(), generation) {
+        if !self.session.begin_scrollback_search_str(query, generation) {
             return Err("scrollback search allocation failed")
         }
         let (_status, matches, first_row) = self.session.tick_scrollback_search(512)
         let screen = self.session.visible_screen() ?? { return Err("synchronized output pending") }
         let first_abs: u64 = if first_row < 0 {
             let distance = builtin.bitcast[u64](-first_row)
-            if distance > screen.top { builtin.to[u64](0) } else { screen.top - distance }
+            if distance > screen.top { 0 } else { screen.top - distance }
         } else {
             screen.top + builtin.bitcast[u64](first_row)
         }
@@ -302,7 +318,7 @@ impl TerminalPipeline {
         let screen = self.session.visible_screen() ?? { return Err("synchronized output pending") }
         let first_abs: u64 = if first_row < 0 {
             let distance = builtin.bitcast[u64](-first_row)
-            if distance > screen.top { builtin.to[u64](0) } else { screen.top - distance }
+            if distance > screen.top { 0 } else { screen.top - distance }
         } else {
             screen.top + builtin.bitcast[u64](first_row)
         }
@@ -324,7 +340,7 @@ impl TerminalPipeline {
 
     @io
     fn bind_grid(mut self, move table: DetectedGridTable) -> Result[GridKind, String] {
-        self.workbench.reset_datalens_schema(table.headers.as_slice()) catch { return Err("invalid grid schema") }
+        self.workbench.reset_datalens_schema_vec(table.headers) catch { return Err("invalid grid schema") }
         let mut r: i64 = 0
         while r < table.row_count {
             let cells = table.row_slice(r)

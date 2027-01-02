@@ -68,6 +68,8 @@ for suite in dev_isolation core_vt core_obs mux_ssh_lens surface_ui app_workbenc
             suite_args+=("--link-lib=${UI_SYS_PAL_LIB}")
             if [[ "$(uname -s)" == "Darwin" ]]; then
                 suite_args+=("--link-lib=-lc++")
+            elif [[ "$(uname -s)" == "Linux" ]]; then
+                suite_args+=("--link-lib=-lstdc++")
             fi
             ;;
     esac
@@ -75,11 +77,17 @@ for suite in dev_isolation core_vt core_obs mux_ssh_lens surface_ui app_workbenc
         "${KOVA_BIN}" test "${suite_args[@]}" "tests/test_terminal_v2_${suite}.kova"
 done
 
+SSH_E01_LINK_ARGS=(
+    "--link-lib=${SSH_SHIM_LIB}"
+    "--link-lib=${SSH_STUBS_LIB}"
+    "--link-lib=${PAL_LIB}"
+)
+if [[ "$(uname -s)" == "Linux" ]]; then
+    SSH_E01_LINK_ARGS+=("--link-lib=-lutil")
+fi
 run_suite "kova_terminal_ssh_e01_cabi" \
     "${KOVA_BIN}" test --sanitize=mem \
-    "--link-lib=${SSH_SHIM_LIB}" \
-    "--link-lib=${SSH_STUBS_LIB}" \
-    "--link-lib=${PAL_LIB}" \
+    "${SSH_E01_LINK_ARGS[@]}" \
     "tests/ssh/test_ssh_e01_cabi.kova"
 
 run_suite "kova_terminal_layers" "${PYTHON_BIN}" scripts/check_terminal_layers.py

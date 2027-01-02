@@ -108,10 +108,28 @@ def ensure_link_dir(target: Path, link: Path) -> None:
     os.symlink(target, link, target_is_directory=True)
 
 
+def find_kova_i18n_dir(kova_ui_dir: Path) -> Path | None:
+    candidates: list[Path] = []
+    env_dir = os.environ.get("KOVA_I18N_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.append(ROOT / "deps" / "kova-i18n")
+    candidates.append(kova_ui_dir.parent / "kova-i18n")
+    candidates.append(ROOT.parent / "kova-i18n")
+    for cand in candidates:
+        if (cand / "x" / "i18n").is_dir():
+            return cand.resolve()
+    return None
+
+
 def ensure_kova_ui_links(kova_ui_dir: Path) -> None:
     ensure_link_dir(kova_ui_dir, ROOT / "deps" / "kova-ui")
     for pkg in ("ui", "infra", "pal", "dev", "app"):
         ensure_link_dir(kova_ui_dir / "x" / pkg, ROOT / "x" / pkg)
+    kova_i18n_dir = find_kova_i18n_dir(kova_ui_dir)
+    if kova_i18n_dir is not None:
+        ensure_link_dir(kova_i18n_dir, ROOT / "deps" / "kova-i18n")
+        ensure_link_dir(kova_i18n_dir / "x" / "i18n", ROOT / "x" / "i18n")
 
 
 def find_kova_bin() -> str:
@@ -392,9 +410,13 @@ def get_render_link_args(ui: Path) -> list[str]:
             for fw in MACOS_FRAMEWORKS:
                 libs.extend(["-framework", fw])
         else:
+            pal_sys = desktop_sdk(ui) / "lib" / "libkova_pal_sys.a"
+            if pal_sys.is_file():
+                libs.append(str(pal_sys))
             libs.extend(["-lstdc++", "-lpthread", "-ldl", "-lutil", "-lm"])
-            libs.extend(pkg_config_flags(["--libs", "pangocairo>=1.44", "libpng", "zlib"]))
+            libs.extend(pkg_config_flags(["--libs", "gtk4", "pangocairo", "libpng", "zlib"]))
             libs.extend(pkg_config_flags(["--libs", "harfbuzz"], required=False) or ["-lharfbuzz"])
+            libs.extend(pkg_config_flags(["--libs", "libwebp"], required=False))
     return [f"--link-lib={lib}" for lib in libs]
 
 
@@ -409,7 +431,7 @@ def build_all_pal(kova_ui_dir: Path, kova_bin: str, obs: str) -> None:
     ui_inc = kova_ui_dir / "include"
     ui_pal = kova_ui_dir / "src" / "pal"
 
-    pal_c_flags = ["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0"] if IS_LINUX else []
+    pal_c_flags = ["-D_GNU_SOURCE", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0"] if IS_LINUX else []
     pal_lib = build_static_lib(
         "kova_terminal_pal",
         [
@@ -448,7 +470,7 @@ def build_all_pal(kova_ui_dir: Path, kova_bin: str, obs: str) -> None:
         [ui_pal / "sys_pal.c", ui_pal / "native_host_contract.cpp"],
         [ui_inc],
         [],
-        [],
+        pal_c_flags,
         [],
         env,
     )
@@ -647,7 +669,7 @@ def build_kova_cli(kova_ui_dir: Path, kova_bin: str, src_rel: str, out_rel: str,
             f"--obs={obs}",
             f"--link-lib={lib_path('kova_terminal_echo_pal')}",
             f"--link-lib={lib_path('kova_terminal_ui_sys_pal')}",
-            *(["--link-lib=-lc++"] if IS_MAC else []),
+            *(["--link-lib=-lc++"] if IS_MAC else (["--link-lib=-lstdc++"] if IS_LINUX else [])),
             "-o",
             str(out_path),
         ],
