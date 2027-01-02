@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT_DIR = ROOT / "kova-out"
+OUT_DIR = Path(os.environ.get("KOVA_OUT_DIR") or (ROOT / "kova-out")).resolve()
 OBJ_DIR = OUT_DIR / "obj"
 LIB_DIR = OUT_DIR / "lib"
 BIN_DIR = OUT_DIR / "bin"
@@ -367,7 +367,14 @@ def build_static_lib(
 
 
 def desktop_sdk(ui: Path) -> Path:
-    return Path(os.environ.get("KOVA_UI_DESKTOP_SDK") or ui / "build/window/sdk").resolve()
+    env_sdk = os.environ.get("KOVA_UI_DESKTOP_SDK") or os.environ.get("KOVA_UI_SDK_DIR")
+    if env_sdk:
+        return Path(env_sdk).resolve()
+    if IS_LINUX:
+        linux_sdk = ui / "build/window-linux/sdk"
+        if linux_sdk.is_dir():
+            return linux_sdk.resolve()
+    return (ui / "build/window/sdk").resolve()
 
 
 def sdk_file(ui: Path, relative: str) -> Path:
@@ -563,6 +570,7 @@ def build_kova_mux(kova_ui_dir: Path, kova_bin: str, obs: str) -> None:
 
     if needs_rebuild(mux_obj, [*kova_sources, pal_lib]):
         kova_env = dict(env)
+        kova_env.setdefault("KOVA_CGU_ARENA_MIB", "1024")
         kova_env["KOVA_CACHE_DIR"] = str(OUT_DIR / ".kova-cache-mux")
         run(
             [
@@ -633,9 +641,12 @@ def build_kova_render(kova_ui_dir: Path, kova_bin: str, src_rel: str, out_rel: s
     ensure_kova_ui_links(kova_ui_dir)
     if (IS_WIN and not lib_path("kova_terminal_render_pal").is_file()) or not lib_path("kova_terminal_pal").is_file():
         build_all_pal(kova_ui_dir, kova_bin, obs)
-    out_path = ROOT / out_rel
+    out_path = Path(out_rel) if Path(out_rel).is_absolute() else (ROOT / out_rel)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     link_args = get_render_link_args(kova_ui_dir)
+    env.setdefault("KOVA_CGU_MODE", "consistent-hash")
+    env.setdefault("KOVA_CGU_COUNT", "32")
+    env.setdefault("KOVA_CGU_ARENA_MIB", "512")
     env["KOVA_CACHE_DIR"] = str(OUT_DIR / f".kova-cache-{out_path.stem}")
     run(
         [
@@ -657,8 +668,9 @@ def build_kova_cli(kova_ui_dir: Path, kova_bin: str, src_rel: str, out_rel: str,
     ensure_kova_ui_links(kova_ui_dir)
     if not lib_path("kova_terminal_echo_pal").is_file() or not lib_path("kova_terminal_ui_sys_pal").is_file():
         build_all_pal(kova_ui_dir, kova_bin, obs)
-    out_path = ROOT / out_rel
+    out_path = Path(out_rel) if Path(out_rel).is_absolute() else (ROOT / out_rel)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    env.setdefault("KOVA_CGU_ARENA_MIB", "1024")
     env["KOVA_CACHE_DIR"] = str(OUT_DIR / f".kova-cache-{out_path.stem}")
     run(
         [
@@ -695,6 +707,11 @@ def main() -> int:
         help="Build a Kova CLI executable with echo + ui_sys PAL link flags",
     )
     parser.add_argument(
+        "--build-all",
+        action="store_true",
+        help="Build PAL libs and all Kova Terminal executables sequentially",
+    )
+    parser.add_argument(
         "--print-render-link-args",
         action="store_true",
         help="Print --link-lib=... arguments for render PAL (one per line)",
@@ -710,7 +727,14 @@ def main() -> int:
 
     kova_bin = find_kova_bin()
 
-    if args.build_kova_mux:
+    if args.build_all:
+        build_all_pal(kova_ui_dir, kova_bin, args.obs)
+        build_kova_cli(kova_ui_dir, kova_bin, "cmd/kova_terminal/main.kova", str(BIN_DIR / f"kova-terminal{EXE_EXT}"), args.obs)
+        build_kova_render(kova_ui_dir, kova_bin, "cmd/kova_terminal/desktop_main.kova", str(BIN_DIR / f"kova-terminal-desktop{EXE_EXT}"), args.obs)
+        build_kova_render(kova_ui_dir, kova_bin, "tests/bench_terminal_v2_perf.kova", str(BIN_DIR / f"kova-terminal-perf-bench{EXE_EXT}"), args.obs)
+        build_kova_cli(kova_ui_dir, kova_bin, "cmd/kova_terminal_report/main.kova", str(BIN_DIR / f"kova-terminal-visual-report{EXE_EXT}"), args.obs)
+        build_kova_mux(kova_ui_dir, kova_bin, args.obs)
+    elif args.build_kova_mux:
         build_kova_mux(kova_ui_dir, kova_bin, args.obs)
     elif args.build_kova_render:
         build_kova_render(kova_ui_dir, kova_bin, args.build_kova_render[0], args.build_kova_render[1], args.obs)

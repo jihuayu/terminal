@@ -28,6 +28,9 @@ if [[ -z "${KOVA_BIN}" ]]; then
     exit 1
 fi
 export KOVA_BIN
+export KOVA_CGU_MODE="${KOVA_CGU_MODE:-consistent-hash}"
+export KOVA_CGU_COUNT="${KOVA_CGU_COUNT:-32}"
+export KOVA_CGU_ARENA_MIB="${KOVA_CGU_ARENA_MIB:-512}"
 export PATH="$(cd "$(dirname "${KOVA_BIN}")" && pwd):${PATH}"
 
 PYTHON_BIN="${PYTHON:-$(command -v python3 || command -v python || true)}"
@@ -36,11 +39,15 @@ if [[ -z "${PYTHON_BIN}" ]]; then
     exit 1
 fi
 
-echo "=== Terminal v2 build (kova build --release) ==="
-"${KOVA_BIN}" build --release
+OUT_DIR="${KOVA_OUT_DIR:-${ROOT_DIR}/kova-out}"
+if [[ "${KOVA_SKIP_BUILD:-0}" != "1" ]]; then
+    echo "=== Terminal v2 build (build_native_pal.py --build-all) ==="
+    "${PYTHON_BIN}" src/pal/build_native_pal.py --build-all
+fi
+export KOVA_NO_CACHE=1
 
-BIN_DIR="${ROOT_DIR}/kova-out/bin"
-LIB_DIR="${ROOT_DIR}/kova-out/lib"
+BIN_DIR="${OUT_DIR}/bin"
+LIB_DIR="${OUT_DIR}/lib"
 PAL_LIB="${LIB_DIR}/libkova_terminal_pal.a"
 UI_SYS_PAL_LIB="${LIB_DIR}/libkova_terminal_ui_sys_pal.a"
 SSH_SHIM_LIB="${LIB_DIR}/libkova_terminal_ssh_e01_shim.a"
@@ -118,7 +125,7 @@ run_suite "kova_terminal_perf_bench_smoke" "${BIN_DIR}/kova-terminal-perf-bench"
 run_suite "kova_terminal_mux_cli_smoke" "${BIN_DIR}/kova-terminal-mux" --version
 run_suite "kova_terminal_cli_smoke" "${BIN_DIR}/kova-terminal" --version
 run_suite "kova_terminal_cli_headless_smoke" "${BIN_DIR}/kova-terminal" --smoke
-run_suite "kova_terminal_visual_report_tests" "${BIN_DIR}/kova-terminal-visual-report" --out-dir kova-out/visual-report-test-out
+run_suite "kova_terminal_visual_report_tests" "${BIN_DIR}/kova-terminal-visual-report" --out-dir "${OUT_DIR}/visual-report-test-out"
 
 # POSIX-only Python PTY E2E suites.
 if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGWIN* ]]; then

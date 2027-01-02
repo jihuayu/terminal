@@ -41,3 +41,26 @@ void *kova_terminal_decode_jpeg(const unsigned char *data, size_t len, uint32_t 
 }
 
 void kova_terminal_release_jpeg(void *data) { free(data); }
+
+#ifdef __APPLE__
+// Weak fallback until keel-ui's macOS CoreGraphics backend exports kova_pal_image_register_*.
+__attribute__((weak)) uint64_t kova_pal_image_register_bytes(
+    const uint8_t *data, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    (void)data; (void)len;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    return 0;
+}
+
+__attribute__((weak)) uint64_t kova_pal_image_register_file(
+    const char *utf8_path, uint32_t *out_w, uint32_t *out_h) {
+    (void)utf8_path;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    return 0;
+}
+
+__attribute__((weak)) void kova_pal_image_release(uint64_t image_id) {
+    (void)image_id;
+}
+#endif
